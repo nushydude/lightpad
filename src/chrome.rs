@@ -40,6 +40,9 @@ const ERR_INK: u32 = rgb(168, 46, 39);
 const UPDATE_BG: u32 = rgb(221, 236, 224);
 const UPDATE_HOVER: u32 = rgb(206, 226, 210);
 const UPDATE_BORDER: u32 = rgb(174, 202, 181);
+const BANNER_BG: u32 = rgb(246, 245, 239);
+const PROGRESS_TRACK: u32 = rgb(228, 228, 220);
+const PROGRESS_FILL: u32 = rgb(86, 134, 103);
 
 pub const fn scale_dpi(value: i32, dpi: u32) -> i32 {
     let dpi = if dpi == 0 { 96 } else { dpi };
@@ -100,6 +103,23 @@ pub enum ParseState<'a> {
     Error(&'a str),
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum Banner<'a> {
+    None,
+    Progress {
+        label: &'a str,
+        fraction: Option<f64>,
+    },
+    LargeFile {
+        label: &'a str,
+        can_prev: bool,
+        can_next: bool,
+        can_pretty: bool,
+        pretty: bool,
+        wrap: bool,
+    },
+}
+
 pub struct View<'a> {
     pub tabs: &'a [Tab<'a>],
     pub active: usize,
@@ -112,6 +132,7 @@ pub struct View<'a> {
     pub can_format: bool,
     pub parse_state: ParseState<'a>,
     pub update_label: Option<&'a str>,
+    pub banner: Banner<'a>,
     pub panel_height: i32,
 }
 
@@ -133,6 +154,12 @@ pub enum Hit {
     Tab(usize),
     Close(usize),
     TabsOverflow,
+    CancelOp,
+    ViewPrev,
+    ViewNext,
+    ViewJump,
+    ViewPretty,
+    ViewWrap,
 }
 
 pub struct Chrome {
@@ -185,6 +212,10 @@ impl Chrome {
 
     pub fn top(&self) -> i32 {
         self.scale(66)
+    }
+
+    pub fn banner_height(&self) -> i32 {
+        self.scale(34)
     }
 
     pub fn bottom(&self) -> i32 {
@@ -372,6 +403,72 @@ impl Chrome {
         }
     }
 
+    fn banner_cancel_rect(&self, width: i32) -> RECT {
+        let s = |v| self.scale(v);
+        RECT {
+            left: (width - s(82)).max(s(12)),
+            top: self.top() + s(5),
+            right: (width - s(12)).max(s(12)),
+            bottom: self.top() + self.banner_height() - s(5),
+        }
+    }
+
+    fn large_file_buttons(
+        &self,
+        width: i32,
+        can_pretty: bool,
+    ) -> (RECT, RECT, RECT, Option<RECT>, RECT) {
+        let s = |v| self.scale(v);
+        let top = self.top() + s(5);
+        let bottom = self.top() + self.banner_height() - s(5);
+        let mut right = width - s(12);
+
+        let wrap = RECT {
+            left: (right - s(54)).max(0),
+            top,
+            right,
+            bottom,
+        };
+        right = wrap.left - s(6);
+
+        let pretty = if can_pretty {
+            let r = RECT {
+                left: (right - s(60)).max(0),
+                top,
+                right,
+                bottom,
+            };
+            right = r.left - s(6);
+            Some(r)
+        } else {
+            None
+        };
+
+        let jump = RECT {
+            left: (right - s(64)).max(0),
+            top,
+            right,
+            bottom,
+        };
+        right = jump.left - s(6);
+
+        let next = RECT {
+            left: (right - s(64)).max(0),
+            top,
+            right,
+            bottom,
+        };
+        right = next.left - s(6);
+
+        let prev = RECT {
+            left: (right - s(64)).max(0),
+            top,
+            right,
+            bottom,
+        };
+        (prev, next, jump, pretty, wrap)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn hit(
         &self,
@@ -383,6 +480,7 @@ impl Chrome {
         can_format: bool,
         has_parse: bool,
         has_update: bool,
+        banner: &Banner<'_>,
     ) -> Hit {
         fn contains(r: &RECT, x: i32, y: i32) -> bool {
             x >= r.left && x < r.right && y >= r.top && y < r.bottom
@@ -426,6 +524,45 @@ impl Chrome {
                     return Hit::Tab(i);
                 }
             }
+            return Hit::None;
+        }
+        let banner_h = match banner {
+            Banner::None => 0,
+            Banner::Progress { .. } | Banner::LargeFile { .. } => self.banner_height(),
+        };
+        if banner_h > 0 && y < self.top() + banner_h {
+            match banner {
+                Banner::Progress { .. } => {
+                    if contains(&self.banner_cancel_rect(width), x, y) {
+                        return Hit::CancelOp;
+                    }
+                }
+                Banner::LargeFile {
+                    can_prev,
+                    can_next,
+                    can_pretty,
+                    ..
+                } => {
+                    let (prev, next, jump, pretty, wrap) =
+                        self.large_file_buttons(width, *can_pretty);
+                    if *can_prev && contains(&prev, x, y) {
+                        return Hit::ViewPrev;
+                    }
+                    if *can_next && contains(&next, x, y) {
+                        return Hit::ViewNext;
+                    }
+                    if contains(&jump, x, y) {
+                        return Hit::ViewJump;
+                    }
+                    if pretty.is_some_and(|r| contains(&r, x, y)) {
+                        return Hit::ViewPretty;
+                    }
+                    if contains(&wrap, x, y) {
+                        return Hit::ViewWrap;
+                    }
+                }
+                Banner::None => {}
+            }
         }
         Hit::None
     }
@@ -443,8 +580,13 @@ impl Chrome {
             let height = client.bottom.max(0);
             if width > 0 && height > 0 {
                 let bottom = self.bottom().min(height);
+                let banner_h = match view.banner {
+                    Banner::None => 0,
+                    Banner::Progress { .. } | Banner::LargeFile { .. } => self.banner_height(),
+                };
                 let upper = self
                     .top()
+                    .saturating_add(banner_h)
                     .saturating_add(view.panel_height.max(0))
                     .min(height - bottom);
                 if view.tabs.is_empty() && upper < height - bottom {
@@ -520,13 +662,40 @@ impl Chrome {
                 },
                 LINE,
             );
-            // Panel background below tab strip
-            if upper > self.top() {
+            // Banner / Panel background below tab strip
+            let banner_h = match view.banner {
+                Banner::None => 0,
+                Banner::Progress { .. } | Banner::LargeFile { .. } => self.banner_height(),
+            };
+            let banner_bottom = (self.top() + banner_h).min(upper);
+            if banner_h > 0 {
                 fill(
                     dc,
                     RECT {
                         left: 0,
                         top: self.top(),
+                        right: width,
+                        bottom: banner_bottom,
+                    },
+                    BANNER_BG,
+                );
+                fill(
+                    dc,
+                    RECT {
+                        left: 0,
+                        top: (banner_bottom - s(1)).max(self.top()),
+                        right: width,
+                        bottom: banner_bottom,
+                    },
+                    LINE,
+                );
+            }
+            if upper > banner_bottom {
+                fill(
+                    dc,
+                    RECT {
+                        left: 0,
+                        top: banner_bottom,
                         right: width,
                         bottom: upper,
                     },
@@ -536,13 +705,135 @@ impl Chrome {
                     dc,
                     RECT {
                         left: 0,
-                        top: (upper - s(1)).max(self.top()),
+                        top: (upper - s(1)).max(banner_bottom),
                         right: width,
                         bottom: upper,
                     },
                     LINE,
                 );
             }
+            // Banner content (Progress + Cancel, or Large-File Viewer bar)
+            if banner_h > 0 {
+                if !self.small.is_null() {
+                    SelectObject(dc, self.small as _);
+                }
+                match view.banner {
+                    Banner::Progress { label, fraction } => {
+                        let cancel = self.banner_cancel_rect(width);
+                        let bar_w = s(150);
+                        let bar_right = (cancel.left - s(12)).max(s(14));
+                        let bar_left = (bar_right - bar_w).max(s(14));
+                        let text_right = (bar_left - s(12)).max(s(14));
+                        text(
+                            dc,
+                            label,
+                            RECT {
+                                left: s(14),
+                                top: self.top(),
+                                right: text_right,
+                                bottom: banner_bottom - s(1),
+                            },
+                            INK,
+                            DT_LEFT,
+                        );
+                        if bar_right > bar_left + s(20) {
+                            let track = RECT {
+                                left: bar_left,
+                                top: self.top() + s(13),
+                                right: bar_right,
+                                bottom: self.top() + s(21),
+                            };
+                            round_rect(dc, track, s(4), PROGRESS_TRACK, None);
+                            let pct = fraction.unwrap_or(0.35).clamp(0.05, 1.0);
+                            let fill_w = ((track.right - track.left) as f64 * pct).round() as i32;
+                            if fill_w > 2 {
+                                round_rect(
+                                    dc,
+                                    RECT {
+                                        left: track.left,
+                                        top: track.top,
+                                        right: (track.left + fill_w).min(track.right),
+                                        bottom: track.bottom,
+                                    },
+                                    s(4),
+                                    PROGRESS_FILL,
+                                    None,
+                                );
+                            }
+                        }
+                        let bg = if view.hover == Hit::CancelOp {
+                            ERR_HOVER
+                        } else {
+                            ERR_BG
+                        };
+                        round_rect(dc, cancel, s(5), bg, Some(ERR_BORDER));
+                        if !self.semibold.is_null() {
+                            SelectObject(dc, self.semibold as _);
+                        }
+                        text(dc, "Cancel", cancel, ERR_INK, DT_CENTER);
+                    }
+                    Banner::LargeFile {
+                        label,
+                        can_prev,
+                        can_next,
+                        can_pretty,
+                        pretty,
+                        wrap,
+                    } => {
+                        let (prev_r, next_r, jump_r, pretty_r, wrap_r) =
+                            self.large_file_buttons(width, can_pretty);
+                        text(
+                            dc,
+                            label,
+                            RECT {
+                                left: s(14),
+                                top: self.top(),
+                                right: (prev_r.left - s(10)).max(s(14)),
+                                bottom: banner_bottom - s(1),
+                            },
+                            MUTED,
+                            DT_LEFT,
+                        );
+                        let draw_btn =
+                            |r: RECT, lbl: &str, enabled: bool, active: bool, hovered: bool| {
+                                let (bg, border, ink) = if active {
+                                    (
+                                        if hovered { FORMAT_HOVER } else { FORMAT_BG },
+                                        Some(GREEN_BORDER),
+                                        GREEN,
+                                    )
+                                } else if !enabled {
+                                    (BANNER_BG, Some(LINE), rgb(172, 176, 169))
+                                } else {
+                                    (if hovered { PILL_HOVER } else { PILL_BG }, Some(LINE), INK)
+                                };
+                                round_rect(dc, r, s(5), bg, border);
+                                text(dc, lbl, r, ink, DT_CENTER);
+                            };
+                        draw_btn(
+                            prev_r,
+                            "◀ Prev",
+                            can_prev,
+                            false,
+                            view.hover == Hit::ViewPrev,
+                        );
+                        draw_btn(
+                            next_r,
+                            "Next ▶",
+                            can_next,
+                            false,
+                            view.hover == Hit::ViewNext,
+                        );
+                        draw_btn(jump_r, "Jump…", true, false, view.hover == Hit::ViewJump);
+                        if let Some(r) = pretty_r {
+                            draw_btn(r, "Pretty", true, pretty, view.hover == Hit::ViewPretty);
+                        }
+                        draw_btn(wrap_r, "Wrap", true, wrap, view.hover == Hit::ViewWrap);
+                    }
+                    Banner::None => {}
+                }
+            }
+
             // Status bar surface + hairline
             let height = status_top + self.bottom();
             fill(
@@ -790,6 +1081,128 @@ impl Chrome {
                 text(dc, &badge, ov, MUTED, DT_CENTER);
             }
 
+            // Banner content (Progress + Cancel, or Large-File Viewer bar)
+            if banner_h > 0 {
+                if !self.small.is_null() {
+                    SelectObject(dc, self.small as _);
+                }
+                match view.banner {
+                    Banner::Progress { label, fraction } => {
+                        let cancel = self.banner_cancel_rect(width);
+                        let bar_w = s(150);
+                        let bar_right = (cancel.left - s(12)).max(s(14));
+                        let bar_left = (bar_right - bar_w).max(s(14));
+                        let text_right = (bar_left - s(12)).max(s(14));
+                        text(
+                            dc,
+                            label,
+                            RECT {
+                                left: s(14),
+                                top: self.top(),
+                                right: text_right,
+                                bottom: banner_bottom - s(1),
+                            },
+                            INK,
+                            DT_LEFT,
+                        );
+                        if bar_right > bar_left + s(20) {
+                            let track = RECT {
+                                left: bar_left,
+                                top: self.top() + s(13),
+                                right: bar_right,
+                                bottom: self.top() + s(21),
+                            };
+                            round_rect(dc, track, s(4), PROGRESS_TRACK, None);
+                            let pct = fraction.unwrap_or(0.35).clamp(0.05, 1.0);
+                            let fill_w = ((track.right - track.left) as f64 * pct).round() as i32;
+                            if fill_w > 2 {
+                                round_rect(
+                                    dc,
+                                    RECT {
+                                        left: track.left,
+                                        top: track.top,
+                                        right: (track.left + fill_w).min(track.right),
+                                        bottom: track.bottom,
+                                    },
+                                    s(4),
+                                    PROGRESS_FILL,
+                                    None,
+                                );
+                            }
+                        }
+                        let bg = if view.hover == Hit::CancelOp {
+                            ERR_HOVER
+                        } else {
+                            ERR_BG
+                        };
+                        round_rect(dc, cancel, s(5), bg, Some(ERR_BORDER));
+                        if !self.semibold.is_null() {
+                            SelectObject(dc, self.semibold as _);
+                        }
+                        text(dc, "Cancel", cancel, ERR_INK, DT_CENTER);
+                    }
+                    Banner::LargeFile {
+                        label,
+                        can_prev,
+                        can_next,
+                        can_pretty,
+                        pretty,
+                        wrap,
+                    } => {
+                        let (prev_r, next_r, jump_r, pretty_r, wrap_r) =
+                            self.large_file_buttons(width, can_pretty);
+                        text(
+                            dc,
+                            label,
+                            RECT {
+                                left: s(14),
+                                top: self.top(),
+                                right: (prev_r.left - s(10)).max(s(14)),
+                                bottom: banner_bottom - s(1),
+                            },
+                            MUTED,
+                            DT_LEFT,
+                        );
+                        let draw_btn =
+                            |r: RECT, lbl: &str, enabled: bool, active: bool, hovered: bool| {
+                                let (bg, border, ink) = if active {
+                                    (
+                                        if hovered { FORMAT_HOVER } else { FORMAT_BG },
+                                        Some(GREEN_BORDER),
+                                        GREEN,
+                                    )
+                                } else if !enabled {
+                                    (BANNER_BG, Some(LINE), rgb(172, 176, 169))
+                                } else {
+                                    (if hovered { PILL_HOVER } else { PILL_BG }, Some(LINE), INK)
+                                };
+                                round_rect(dc, r, s(5), bg, border);
+                                text(dc, lbl, r, ink, DT_CENTER);
+                            };
+                        draw_btn(
+                            prev_r,
+                            "◀ Prev",
+                            can_prev,
+                            false,
+                            view.hover == Hit::ViewPrev,
+                        );
+                        draw_btn(
+                            next_r,
+                            "Next ▶",
+                            can_next,
+                            false,
+                            view.hover == Hit::ViewNext,
+                        );
+                        draw_btn(jump_r, "Jump…", true, false, view.hover == Hit::ViewJump);
+                        if let Some(r) = pretty_r {
+                            draw_btn(r, "Pretty", true, pretty, view.hover == Hit::ViewPretty);
+                        }
+                        draw_btn(wrap_r, "Wrap", true, wrap, view.hover == Hit::ViewWrap);
+                    }
+                    Banner::None => {}
+                }
+            }
+
             // Status bar
             if !self.small.is_null() {
                 SelectObject(dc, self.small as _);
@@ -900,41 +1313,44 @@ mod tests {
     fn hit_testing_covers_top_menu_controls_and_tabs() {
         let chrome = Chrome::new(96);
         assert_eq!(
-            chrome.hit(900, 20, 16, 2, 0, true, true, false),
+            chrome.hit(900, 20, 16, 2, 0, true, true, false, &Banner::None),
             Hit::Menu(TopMenu::File)
         );
         assert_eq!(
-            chrome.hit(900, 850, 16, 2, 0, true, true, false),
+            chrome.hit(900, 850, 16, 2, 0, true, true, false, &Banner::None),
             Hit::LanguageBtn
         );
         assert_eq!(
-            chrome.hit(900, 760, 16, 2, 0, true, true, false),
+            chrome.hit(900, 760, 16, 2, 0, true, true, false, &Banner::None),
             Hit::FormatBtn
         );
         assert_eq!(
-            chrome.hit(900, 660, 16, 2, 0, true, true, false),
+            chrome.hit(900, 660, 16, 2, 0, true, true, false, &Banner::None),
             Hit::ParseBadge
         );
         assert_eq!(
-            chrome.hit(900, 40, 48, 2, 0, true, true, false),
+            chrome.hit(900, 40, 48, 2, 0, true, true, false, &Banner::None),
             Hit::Tab(0)
         );
-        assert_eq!(chrome.hit(900, 430, 48, 2, 0, true, true, false), Hit::New);
+        assert_eq!(
+            chrome.hit(900, 430, 48, 2, 0, true, true, false, &Banner::None),
+            Hit::New
+        );
     }
 
     #[test]
     fn hit_testing_tracks_visible_tab_window_and_overflow() {
         let chrome = Chrome::new(96);
         assert_eq!(
-            chrome.hit(400, 30, 48, 10, 7, false, false, false),
+            chrome.hit(400, 30, 48, 10, 7, false, false, false, &Banner::None),
             Hit::Tab(6)
         );
         assert_eq!(
-            chrome.hit(400, 370, 48, 10, 7, false, false, false),
+            chrome.hit(400, 370, 48, 10, 7, false, false, false, &Banner::None),
             Hit::TabsOverflow
         );
         assert_eq!(
-            chrome.hit(400, 30, 67, 10, 7, false, false, false),
+            chrome.hit(400, 30, 67, 10, 7, false, false, false, &Banner::None),
             Hit::None
         );
     }
@@ -944,12 +1360,53 @@ mod tests {
         let chrome = Chrome::new(192);
         assert_eq!(chrome.top(), 132);
         assert_eq!(
-            chrome.hit(1200, 40, 32, 2, 0, true, false, false),
+            chrome.hit(1200, 40, 32, 2, 0, true, false, false, &Banner::None),
             Hit::Menu(TopMenu::File)
         );
         assert_eq!(
-            chrome.hit(1200, 1080, 32, 2, 0, true, false, false),
+            chrome.hit(1200, 1080, 32, 2, 0, true, false, false, &Banner::None),
             Hit::LanguageBtn
+        );
+    }
+
+    #[test]
+    fn banner_cancel_and_large_file_controls_are_hit_tested() {
+        let chrome = Chrome::new(96);
+        let prog = Banner::Progress {
+            label: "Opening...",
+            fraction: Some(0.5),
+        };
+        assert_eq!(
+            chrome.hit(900, 860, 82, 1, 0, false, false, false, &prog),
+            Hit::CancelOp
+        );
+        let lf = Banner::LargeFile {
+            label: "Large file",
+            can_prev: true,
+            can_next: true,
+            can_pretty: true,
+            pretty: true,
+            wrap: true,
+        };
+        assert_eq!(
+            chrome.hit(900, 865, 82, 1, 0, false, false, false, &lf),
+            Hit::ViewWrap
+        );
+        assert_eq!(
+            chrome.hit(900, 800, 82, 1, 0, false, false, false, &lf),
+            Hit::ViewPretty
+        );
+        assert_eq!(
+            chrome.hit(900, 735, 82, 1, 0, false, false, false, &lf),
+            Hit::ViewJump
+        );
+        assert_eq!(
+            chrome.hit(900, 665, 82, 1, 0, false, false, false, &lf),
+            Hit::ViewNext
+        );
+        assert_eq!(
+            chrome.hit(900, 595, 82, 1, 0, false, false, false, &lf),
+            Hit::ViewPrev
         );
     }
 }

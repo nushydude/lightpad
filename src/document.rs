@@ -10,7 +10,7 @@ use std::{
     time::SystemTime,
 };
 
-pub const PAGE_BYTES: u64 = 64 * 1024;
+pub const PAGE_BYTES: u64 = 256 * 1024;
 pub const LARGE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,6 +267,7 @@ enum Encoding {
     Utf8Bom,
     Utf16Le,
     Utf16Be,
+    Latin1,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum Eol {
@@ -287,6 +288,7 @@ impl FileFormat {
             Encoding::Utf8Bom => "UTF-8 BOM",
             Encoding::Utf16Le => "UTF-16 LE",
             Encoding::Utf16Be => "UTF-16 BE",
+            Encoding::Latin1 => "ISO-8859-1",
         }
     }
     pub fn eol_label(self) -> &'static str {
@@ -353,6 +355,12 @@ fn decode(bytes: &[u8], enc: Encoding) -> io::Result<String> {
         Encoding::Utf8 | Encoding::Utf8Bom => std::str::from_utf8(bytes)
             .map_err(|_| invalid("File is not valid UTF-8"))?
             .to_owned(),
+        Encoding::Latin1 => {
+            if bytes.contains(&0) {
+                return Err(invalid("Binary files are not supported"));
+            }
+            bytes.iter().map(|&b| b as char).collect()
+        }
         Encoding::Utf16Le | Encoding::Utf16Be => {
             if bytes.len() % 2 != 0 {
                 return Err(invalid("File has incomplete UTF-16 data"));
@@ -372,6 +380,53 @@ fn decode(bytes: &[u8], enc: Encoding) -> io::Result<String> {
         return Err(invalid("Binary files are not supported"));
     }
     Ok(text)
+}
+
+fn decode_large_slice(bytes: &[u8], enc: Encoding) -> io::Result<String> {
+    match decode(bytes, enc) {
+        Ok(text) => Ok(text),
+        Err(_) if matches!(enc, Encoding::Utf8 | Encoding::Utf8Bom) && !bytes.contains(&0) => {
+            // Large files declared as UTF-8 or ISO-8859-1 may contain single-byte Latin-1
+            // characters deeper in the file; decode valid UTF-8 runs and map stray bytes as Latin-1.
+            let mut out = String::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                match std::str::from_utf8(&bytes[i..]) {
+                    Ok(valid) => {
+                        out.push_str(valid);
+                        break;
+                    }
+                    Err(err) => {
+                        let valid_len = err.valid_up_to();
+                        if valid_len > 0 {
+                            out.push_str(&String::from_utf8_lossy(&bytes[i..i + valid_len]));
+                            i += valid_len;
+                        }
+                        if i < bytes.len() {
+                            out.push(bytes[i] as char);
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn declares_latin1(sample: &[u8]) -> bool {
+    let head = &sample[..sample.len().min(256)];
+    let lower: String = head
+        .iter()
+        .map(|&b| (b as char).to_ascii_lowercase())
+        .collect();
+    lower.contains("encoding=\"iso-8859-1\"")
+        || lower.contains("encoding='iso-8859-1'")
+        || lower.contains("encoding=\"windows-1252\"")
+        || lower.contains("encoding='windows-1252'")
+        || lower.contains("charset=iso-8859-1")
+        || lower.contains("charset=windows-1252")
 }
 fn normalize(text: String) -> String {
     let mut breaks = memchr::memchr_iter(b'\r', text.as_bytes()).peekable();
@@ -402,7 +457,19 @@ fn detect_eol(text: &str) -> Eol {
     }
     Eol::Lf
 }
+#[cfg(test)]
 pub fn open(path: &Path) -> io::Result<Opened> {
+    open_with_progress(path, || false, |_, _| {})
+}
+
+pub fn open_with_progress(
+    path: &Path,
+    cancelled: impl Fn() -> bool,
+    mut on_progress: impl FnMut(u64, u64),
+) -> io::Result<Opened> {
+    if cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "Open cancelled"));
+    }
     let meta = fs::metadata(path)?;
     if meta.is_dir() {
         return Err(io::Error::other(
@@ -411,9 +478,13 @@ pub fn open(path: &Path) -> io::Result<Opened> {
     }
     let mut file = File::open(path)?;
     let stamp = Stamp::from_metadata(&file.metadata()?);
+    on_progress(0, stamp.len);
     let mut prefix = [0u8; 3];
     let mut n = 0;
     while n < prefix.len() {
+        if cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Open cancelled"));
+        }
         let read = file.read(&mut prefix[n..])?;
         if read == 0 {
             break;
@@ -427,9 +498,16 @@ pub fn open(path: &Path) -> io::Result<Opened> {
             return Err(invalid("File has incomplete UTF-16 data"));
         }
         file.seek(SeekFrom::Start(bom as u64))?;
-        let mut sample = vec![0; PAGE_BYTES as usize];
+        let mut sample = vec![0; (64 * 1024).min(PAGE_BYTES as usize)];
         let n = file.read(&mut sample)?;
+        if cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Open cancelled"));
+        }
         sample.truncate(n);
+        let mut enc = enc;
+        if enc == Encoding::Utf8 && declares_latin1(&sample) {
+            enc = Encoding::Latin1;
+        }
         // A bounded sample can end inside a multi-byte character.
         let mut decoded = None;
         for trim in 0..=4.min(sample.len()) {
@@ -438,7 +516,12 @@ pub fn open(path: &Path) -> io::Result<Opened> {
                 break;
             }
         }
+        if decoded.is_none() && enc == Encoding::Utf8 && !sample.contains(&0) {
+            enc = Encoding::Latin1;
+            decoded = decode(&sample, enc).ok();
+        }
         let eol = detect_eol(&decoded.ok_or_else(|| invalid("File is not supported text"))?);
+        on_progress(stamp.len, stamp.len);
         return Ok(Opened::Large(LargeFile {
             file,
             len: stamp.len,
@@ -449,7 +532,20 @@ pub fn open(path: &Path) -> io::Result<Opened> {
     }
     file.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::with_capacity(stamp.len as usize + 1);
-    (&mut file).take(stamp.len + 1).read_to_end(&mut bytes)?;
+    let mut chunk = [0u8; 64 * 1024];
+    let limit = stamp.len + 1;
+    while (bytes.len() as u64) < limit {
+        if cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Open cancelled"));
+        }
+        let remain = (limit - bytes.len() as u64).min(chunk.len() as u64) as usize;
+        let read = file.read(&mut chunk[..remain])?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+        on_progress((bytes.len() as u64).min(stamp.len), stamp.len);
+    }
     if bytes.len() as u64 != stamp.len || Stamp::read(path)? != stamp {
         return Err(io::Error::other("File changed while opening it"));
     }
@@ -499,6 +595,13 @@ pub fn save(
     };
     match format.encoding {
         Encoding::Utf8 => tmp.write_all(contents.as_bytes())?,
+        Encoding::Latin1 => {
+            let bytes: Vec<u8> = contents
+                .chars()
+                .map(|c| u8::try_from(c as u32).unwrap_or(b'?'))
+                .collect();
+            tmp.write_all(&bytes)?;
+        }
         Encoding::Utf8Bom => {
             tmp.write_all(&[0xef, 0xbb, 0xbf])?;
             tmp.write_all(contents.as_bytes())?;
@@ -632,24 +735,39 @@ impl LargeFile {
                 end -= 1;
             }
         }
-        let text = normalize(decode(&data[offset..end], self.encoding)?);
+        let text = normalize(decode_large_slice(&data[offset..end], self.encoding)?);
         Ok(Page {
             start,
             end: before + end as u64,
             text,
         })
     }
+    #[cfg(test)]
     pub fn find(
         &mut self,
         needle: &str,
         start: u64,
         cancelled: impl Fn() -> bool,
     ) -> io::Result<Option<u64>> {
+        self.find_with_progress(needle, start, cancelled, |_, _| {})
+    }
+
+    pub fn find_with_progress(
+        &mut self,
+        needle: &str,
+        start: u64,
+        cancelled: impl Fn() -> bool,
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> io::Result<Option<u64>> {
         if needle.is_empty() {
             return Ok(Some(start.max(self.bom).min(self.len)));
         }
         let pattern: Vec<u8> = match self.encoding {
             Encoding::Utf8 | Encoding::Utf8Bom => needle.as_bytes().to_vec(),
+            Encoding::Latin1 => needle
+                .chars()
+                .map(|c| u8::try_from(c as u32).unwrap_or(b'?'))
+                .collect(),
             Encoding::Utf16Le => needle.encode_utf16().flat_map(u16::to_le_bytes).collect(),
             Encoding::Utf16Be => needle.encode_utf16().flat_map(u16::to_be_bytes).collect(),
         };
@@ -685,6 +803,7 @@ impl LargeFile {
                 start += found + 1;
             }
             pos += read as u64;
+            on_progress(pos, self.len);
             let first = buffer.len().saturating_sub(pattern.len() - 1);
             buffer.copy_within(first.., 0);
             buffer.truncate(buffer.len() - first);

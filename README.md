@@ -52,9 +52,10 @@ Drag tabs along the strip to reorder them, click `+` inline to open a new tab, d
 
 ## Files and Limits
 
-- UTF-8, UTF-8 with BOM, and BOM-marked UTF-16 are supported. Saves preserve encoding and apply the first detected line ending consistently.
+- UTF-8, UTF-8 with BOM, BOM-marked UTF-16, and ISO-8859-1 / Latin-1 large files are supported. Saves preserve encoding and apply the first detected line ending consistently.
 - Saves write a temporary file alongside the destination, flush to disk, and replace the destination after a size and modification-time check catches outside edits.
-- Files above 8 MiB open in a read-only viewer with up to 64 KiB of source data per page. Press **Alt+Left / Alt+Right** to page, **Ctrl+G** to jump to a zero-based byte offset, or **Ctrl+F** to search across the full file.
+- Files above 8 MiB open instantly in a read-only paged viewer with 256 KiB per page and a dedicated navigation bar (`◀ Prev`, `Next ▶`, `Jump…`, `Pretty`, `Wrap`). Minified large XML/HTML/JSON feeds automatically open in tolerant **Pretty** view with word wrap enabled. Press **Ctrl+G** to jump by byte offset, percentage (e.g. `25%`), or size (e.g. `100MB`).
+- File opening and full-file searches show live progress bars and can be cancelled at any time via the **Cancel** button or **Escape**.
 
 ## Releasing
 

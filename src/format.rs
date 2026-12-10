@@ -572,6 +572,187 @@ fn format_xml_tags_only(input: &str) -> Result<String, String> {
     Ok(result)
 }
 
+pub fn can_pretty_slice(language: Language) -> bool {
+    matches!(
+        language,
+        Language::Xml | Language::Html | Language::Json | Language::Jsonc
+    )
+}
+
+/// Tolerant, streaming pretty-printer for arbitrary mid-file slices in the read-only
+/// large-file viewer. Never fails on truncated start/end tags or objects.
+pub fn pretty_slice(language: Language, input: &str, indent: Indent) -> String {
+    match language {
+        Language::Xml | Language::Html => pretty_markup_slice(input, indent.unit()),
+        Language::Json | Language::Jsonc => pretty_json_slice(input, indent.unit()),
+        _ => input.to_owned(),
+    }
+}
+
+fn push_indent(out: &mut String, depth: usize, unit: &str) {
+    for _ in 0..depth.min(64) {
+        out.push_str(unit);
+    }
+}
+
+fn pretty_markup_slice(input: &str, unit: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() + input.len() / 8);
+    let mut depth = 0usize;
+    let mut i = 0;
+    let mut prev_was_open = false;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            // Find end of tag/comment/CDATA cleanly without failing on truncation
+            let end = if input[i..].starts_with("<!--") {
+                input[i..]
+                    .find("-->")
+                    .map(|p| i + p + 3)
+                    .unwrap_or(bytes.len())
+            } else if input[i..].starts_with("<![CDATA[") {
+                input[i..]
+                    .find("]]>")
+                    .map(|p| i + p + 3)
+                    .unwrap_or(bytes.len())
+            } else {
+                let mut j = i + 1;
+                let mut quote = 0u8;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    if quote != 0 {
+                        if b == quote {
+                            quote = 0;
+                        }
+                    } else if b == b'"' || b == b'\'' {
+                        quote = b;
+                    } else if b == b'>' {
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                j
+            };
+
+            let tag = &input[i..end];
+            let is_close = tag.starts_with("</");
+            let is_decl = tag.starts_with("<?") || tag.starts_with("<!");
+            let is_self_close = tag.ends_with("/>") || is_decl;
+
+            if is_close {
+                depth = depth.saturating_sub(1);
+                if !prev_was_open && !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                    push_indent(&mut out, depth, unit);
+                }
+                out.push_str(tag);
+                prev_was_open = false;
+            } else {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                push_indent(&mut out, depth, unit);
+                out.push_str(tag);
+                if !is_self_close && tag.ends_with('>') {
+                    depth += 1;
+                    prev_was_open = true;
+                } else {
+                    prev_was_open = false;
+                }
+            }
+            i = end;
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'<' {
+                i += 1;
+            }
+            let text = input[start..i].trim();
+            if !text.is_empty() {
+                if !prev_was_open && !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                    push_indent(&mut out, depth, unit);
+                }
+                out.push_str(text);
+                // Keep `<tag>short text</tag>` inline if a closing tag follows immediately
+                prev_was_open = prev_was_open && input[i..].starts_with("</");
+            }
+        }
+    }
+    out
+}
+
+fn pretty_json_slice(input: &str, unit: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() + input.len() / 8);
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' if i + 1 < bytes.len() => i += 2,
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                out.push_str(&input[start..i]);
+            }
+            b'{' | b'[' => {
+                let open = bytes[i];
+                out.push(open as char);
+                i += 1;
+                let next = bytes[i..]
+                    .iter()
+                    .position(|b| !b.is_ascii_whitespace())
+                    .map(|n| bytes[i + n]);
+                if next != Some(if open == b'{' { b'}' } else { b']' }) {
+                    depth += 1;
+                    out.push('\n');
+                    push_indent(&mut out, depth, unit);
+                }
+            }
+            b'}' | b']' => {
+                if !matches!(out.as_bytes().last(), Some(b'{' | b'[')) {
+                    depth = depth.saturating_sub(1);
+                    out.push('\n');
+                    push_indent(&mut out, depth, unit);
+                }
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            b',' => {
+                out.push(',');
+                i += 1;
+                out.push('\n');
+                push_indent(&mut out, depth, unit);
+            }
+            b':' => {
+                out.push_str(": ");
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !b"{}[],:\"".contains(&bytes[i])
+                {
+                    i += 1;
+                }
+                out.push_str(&input[start..i]);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,5 +948,19 @@ mod tests {
             Some(Language::Markdown)
         );
         assert_eq!(Language::detect_content("just a normal sentence"), None);
+    }
+
+    #[test]
+    fn pretty_slice_handles_truncated_xml_and_json_slices() {
+        let xml_slice = "d>foo</item><item><g:id>123</g:id><title>Test</title></item><item><trun";
+        let out = pretty_slice(Language::Xml, xml_slice, Indent::Spaces2);
+        assert!(out.contains("<g:id>123</g:id>"));
+        assert!(out.contains("<title>Test</title>"));
+        assert!(out.lines().count() >= 5);
+
+        let json_slice = r#""a":1,"b":{"c":2},"d":[3,4"#;
+        let out_json = pretty_slice(Language::Json, json_slice, Indent::Spaces2);
+        assert!(out_json.contains("\"a\": 1,"));
+        assert!(out_json.contains("\"c\": 2"));
     }
 }

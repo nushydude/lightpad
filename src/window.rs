@@ -9,7 +9,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread,
@@ -31,7 +31,7 @@ use windows_sys::Win32::{
 use windows_sys::w;
 
 use crate::{
-    chrome::{self, Chrome, Hit, ParseState, TopMenu},
+    chrome::{self, Banner, Chrome, Hit, ParseState, TopMenu},
     document::{self, FileFormat, Language, LargeFile, Opened, PAGE_BYTES, Page, Stamp},
     editor::{self, message, wide},
     format::{self, Diagnostic, FormatOptions, Indent},
@@ -40,7 +40,9 @@ use crate::{
 
 const WORK_READY: u32 = WM_APP + 1;
 const VALIDATE_TIMER: usize = 1;
+const PROGRESS_TIMER: usize = 2;
 const VALIDATE_DEBOUNCE_MS: u32 = 250;
+const PROGRESS_REFRESH_MS: u32 = 120;
 const DWMWA_CAPTION_COLOR: u32 = 35;
 const APP_ICON_ID: usize = 1;
 const FIND_BUTTON: u32 = 701;
@@ -169,13 +171,24 @@ enum Mode {
     },
     View {
         file: Option<LargeFile>,
+        bom: u64,
         start: u64,
         end: u64,
         total: u64,
+        raw_text: String,
+        pretty: bool,
         back: VecDeque<u64>,
         match_end: Option<(String, u64)>,
+        search_done: Arc<AtomicU64>,
         cancelled: Arc<AtomicBool>,
     },
+}
+
+struct OpenBatch {
+    label: String,
+    done: Arc<AtomicU64>,
+    total: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -418,6 +431,7 @@ struct Window {
     match_case: bool,
     notice: String,
     pending: usize,
+    open_batch: Option<OpenBatch>,
     wrap: bool,
     zoom: usize,
     hover: Hit,
@@ -453,6 +467,106 @@ impl Window {
         })
     }
 
+    fn has_banner(&self) -> bool {
+        self.pending > 0 || self.selected().is_some_and(Tab::viewing)
+    }
+
+    fn banner_height(&self) -> i32 {
+        if self.has_banner() {
+            self.chrome.banner_height()
+        } else {
+            0
+        }
+    }
+
+    fn banner_data(&self) -> (Option<String>, BannerKind) {
+        if self.pending > 0 {
+            let (label, frac) = if let Some(batch) = &self.open_batch {
+                let done = batch.done.load(Ordering::Relaxed);
+                let total = batch.total.load(Ordering::Relaxed);
+                let frac = (total > 0).then(|| (done as f64 / total as f64).clamp(0.0, 1.0));
+                let pct = frac.map_or(String::new(), |f| format!(" ({:.0}%)", f * 100.0));
+                let extra = if self.pending > 1 {
+                    format!(" +{} more", self.pending - 1)
+                } else {
+                    String::new()
+                };
+                (format!("Opening {}{extra}…{pct}", batch.label), frac)
+            } else {
+                (
+                    format!(
+                        "Opening {} file{}…",
+                        self.pending,
+                        if self.pending == 1 { "" } else { "s" }
+                    ),
+                    None,
+                )
+            };
+            return (Some(label), BannerKind::Progress(frac));
+        }
+        if let Some(tab) = self.selected() {
+            if let Mode::View {
+                file,
+                bom,
+                start,
+                end,
+                total,
+                pretty,
+                search_done,
+                ..
+            } = &tab.mode
+            {
+                if file.is_none() {
+                    let pos = search_done.load(Ordering::Relaxed);
+                    let frac = (*total > 0).then(|| (pos as f64 / *total as f64).clamp(0.0, 1.0));
+                    let pct = frac.map_or(0.0, |f| f * 100.0);
+                    let label = format!(
+                        "Searching {}… {pct:.1}% ({} / {})",
+                        tab.label,
+                        byte_size(pos),
+                        byte_size(*total),
+                    );
+                    return (Some(label), BannerKind::Progress(frac));
+                }
+                let pct = if *total > 0 {
+                    (*start as f64 / *total as f64) * 100.0
+                } else {
+                    0.0
+                };
+                let label = format!(
+                    "Large file · {}  ·  {}–{} ({pct:.1}%)",
+                    byte_size(*total),
+                    byte_size(*start),
+                    byte_size(*end),
+                );
+                return (
+                    Some(label),
+                    BannerKind::LargeFile {
+                        can_prev: *start > *bom,
+                        can_next: *end < *total,
+                        can_pretty: format::can_pretty_slice(tab.language),
+                        pretty: *pretty,
+                        wrap: self.wrap,
+                    },
+                );
+            }
+        }
+        (None, BannerKind::None)
+    }
+
+    fn start_progress_timer(&self) {
+        unsafe { SetTimer(self.hwnd, PROGRESS_TIMER, PROGRESS_REFRESH_MS, None) };
+    }
+
+    fn stop_progress_timer_if_idle(&self) {
+        let searching = self
+            .selected()
+            .is_some_and(|t| matches!(t.mode, Mode::View { file: None, .. }));
+        if self.pending == 0 && !searching {
+            unsafe { KillTimer(self.hwnd, PROGRESS_TIMER) };
+        }
+    }
+
     fn schedule_validation(&self) {
         unsafe { SetTimer(self.hwnd, VALIDATE_TIMER, VALIDATE_DEBOUNCE_MS, None) };
     }
@@ -464,7 +578,7 @@ impl Window {
         let replace = self.panel == Panel::Replace;
         let viewing = self.selected().is_some_and(Tab::viewing);
         let show_case = matches!(self.panel, Panel::Find | Panel::Replace) && !viewing;
-        let bar = self.chrome.top();
+        let bar = self.chrome.top() + self.banner_height();
         let panel_height = self.panel_height();
         let label_w = s(74);
         let text_x = s(14) + label_w + s(8);
@@ -679,6 +793,28 @@ impl Window {
                 self.zoom,
             );
         }
+        let (banner_label, banner_kind) = self.banner_data();
+        let banner = match (&banner_label, banner_kind) {
+            (Some(label), BannerKind::Progress(fraction)) => Banner::Progress { label, fraction },
+            (
+                Some(label),
+                BannerKind::LargeFile {
+                    can_prev,
+                    can_next,
+                    can_pretty,
+                    pretty,
+                    wrap,
+                },
+            ) => Banner::LargeFile {
+                label,
+                can_prev,
+                can_next,
+                can_pretty,
+                pretty,
+                wrap,
+            },
+            _ => Banner::None,
+        };
         let parse_state = match (parse_text.as_deref(), parse_is_err) {
             (Some(msg), true) => ParseState::Error(msg),
             (Some(msg), false) => ParseState::Valid(msg),
@@ -698,6 +834,7 @@ impl Window {
                 can_format,
                 parse_state,
                 update_label,
+                banner,
                 panel_height: self.panel_height(),
             },
         );
@@ -706,7 +843,11 @@ impl Window {
     fn apply_panel_labels(&self, panel: Panel) {
         let large = self.selected().is_some_and(Tab::viewing);
         let (label, cue, button) = match panel {
-            Panel::GoTo if large => (w!("Byte offset"), w!("Offset (0-based)"), w!("Go to byte")),
+            Panel::GoTo if large => (
+                w!("Jump to"),
+                w!("Byte offset, % (e.g. 25%), or size (e.g. 100MB)"),
+                w!("Go to"),
+            ),
             Panel::GoTo => (w!("Line"), w!("Line number (1-based)"), w!("Go to line")),
             _ if large => (
                 w!("Find"),
@@ -760,6 +901,19 @@ impl Window {
             message(self.controls.query, EM_SETSEL, 0, -1);
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum BannerKind {
+    None,
+    Progress(Option<f64>),
+    LargeFile {
+        can_prev: bool,
+        can_next: bool,
+        can_pretty: bool,
+        pretty: bool,
+        wrap: bool,
+    },
 }
 
 enum ModalTask {
@@ -1219,8 +1373,17 @@ fn font(chrome: &Chrome, face: *const u16, size: i32) -> HFONT {
     }
 }
 
+#[cfg(test)]
 fn load(path: &Path) -> io::Result<Loaded> {
-    match document::open(path)? {
+    load_with_progress(path, || false, |_, _| {})
+}
+
+fn load_with_progress(
+    path: &Path,
+    cancelled: impl Fn() -> bool,
+    on_progress: impl FnMut(u64, u64),
+) -> io::Result<Loaded> {
+    match document::open_with_progress(path, &cancelled, on_progress)? {
         Opened::Text {
             text,
             format,
@@ -1231,10 +1394,49 @@ fn load(path: &Path) -> io::Result<Loaded> {
             stamp,
         }),
         Opened::Large(mut file) => {
+            if cancelled() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Open cancelled"));
+            }
             let page = file.page(0)?;
             Ok(Loaded::View { file, page })
         }
     }
+}
+
+fn has_very_long_line(text: &str) -> bool {
+    text.lines().any(|line| line.len() > 2_000)
+}
+
+fn parse_large_jump(raw: &str, total: u64) -> Option<u64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(pct_str) = s.strip_suffix('%') {
+        let pct = pct_str.trim().parse::<f64>().ok()?;
+        if !(0.0..=100.0).contains(&pct) {
+            return None;
+        }
+        return Some(((pct / 100.0) * total as f64).round() as u64);
+    }
+    for (suffix, mult) in [
+        ("gib", 1024.0 * 1024.0 * 1024.0),
+        ("gb", 1024.0 * 1024.0 * 1024.0),
+        ("mib", 1024.0 * 1024.0),
+        ("mb", 1024.0 * 1024.0),
+        ("kib", 1024.0),
+        ("kb", 1024.0),
+        ("b", 1.0),
+    ] {
+        if let Some(num_str) = s.strip_suffix(suffix) {
+            let val = num_str.trim().parse::<f64>().ok()?;
+            if val < 0.0 || !val.is_finite() {
+                return None;
+            }
+            return Some((val * mult).round() as u64);
+        }
+    }
+    s.replace([',', '_'], "").parse::<u64>().ok()
 }
 
 fn clamp_window_pos(point: POINT, width: i32, height: i32, dpi: u32) -> (i32, i32) {
@@ -1747,6 +1949,7 @@ impl App {
             match_case: false,
             notice: String::new(),
             pending: 0,
+            open_batch: None,
             wrap: false,
             zoom: 100,
             hover: Hit::None,
@@ -1796,8 +1999,16 @@ impl App {
             validation: ValidationState::Idle,
         };
         let has_loaded = loaded.is_some();
+        let mut auto_wrap = false;
+        let indent = self.format_options.indent;
         if let Some((path, loaded)) = loaded {
-            fill_tab(&mut tab, path, loaded);
+            auto_wrap = fill_tab(&mut tab, path, loaded, indent);
+        }
+        if auto_wrap && !window.wrap {
+            window.wrap = true;
+            for existing in &window.tabs {
+                editor::set_view(existing.edit, window.wrap, window.zoom);
+            }
         }
         editor::set_view(edit, window.wrap, window.zoom);
         window.tabs.push(tab);
@@ -1806,6 +2017,67 @@ impl App {
             self.run_validation_for_active(index);
         }
         true
+    }
+
+    fn cancel_active_operation(&mut self, index: usize) {
+        let Some(window) = self.windows.get_mut(index) else {
+            return;
+        };
+        let mut cancelled_any = false;
+        if let Some(batch) = window.open_batch.take() {
+            batch.cancelled.store(true, Ordering::Relaxed);
+            window.pending = 0;
+            window.notice = "Open cancelled".into();
+            cancelled_any = true;
+        }
+        if let Some(tab) = window.selected_mut() {
+            if let Mode::View {
+                file: None,
+                cancelled,
+                ..
+            } = &tab.mode
+            {
+                cancelled.store(true, Ordering::Relaxed);
+                window.notice = "Cancelling search…".into();
+                cancelled_any = true;
+            }
+        }
+        if cancelled_any {
+            window.stop_progress_timer_if_idle();
+            window.layout();
+        }
+    }
+
+    fn toggle_view_pretty(&mut self, index: usize) {
+        let indent = self.format_options.indent;
+        let Some(window) = self.windows.get_mut(index) else {
+            return;
+        };
+        let Some(tab) = window.selected_mut() else {
+            return;
+        };
+        let language = tab.language;
+        if !format::can_pretty_slice(language) {
+            return;
+        }
+        if let Mode::View {
+            raw_text, pretty, ..
+        } = &mut tab.mode
+        {
+            *pretty = !*pretty;
+            let display = if *pretty {
+                format::pretty_slice(language, raw_text, indent)
+            } else {
+                raw_text.clone()
+            };
+            editor::load(tab.edit, &display, true);
+            window.notice = if *pretty {
+                "Pretty view enabled for current page".into()
+            } else {
+                "Raw view enabled for current page".into()
+            };
+            refresh(window.hwnd);
+        }
     }
 
     fn open_paths(&mut self, index: usize, paths: Vec<PathBuf>) {
@@ -1835,14 +2107,34 @@ impl App {
         }
         let window = &mut self.windows[index];
         let id = window.id;
+        let first_label = file_label(&to_open[0]);
+        let done = Arc::new(AtomicU64::new(0));
+        let total = Arc::new(AtomicU64::new(0));
+        let cancelled = Arc::new(AtomicBool::new(false));
         window.pending += to_open.len();
-        refresh(window.hwnd);
+        window.open_batch = Some(OpenBatch {
+            label: first_label,
+            done: Arc::clone(&done),
+            total: Arc::clone(&total),
+            cancelled: Arc::clone(&cancelled),
+        });
+        window.start_progress_timer();
+        window.layout();
         let send = self.send.clone();
         let notify = self.notify_hwnd as usize;
         let ui = self.main_thread;
         thread::spawn(move || {
             for path in to_open {
-                let data = load(&path);
+                done.store(0, Ordering::Relaxed);
+                total.store(0, Ordering::Relaxed);
+                let data = load_with_progress(
+                    &path,
+                    || cancelled.load(Ordering::Relaxed),
+                    |d, t| {
+                        done.store(d, Ordering::Relaxed);
+                        total.store(t, Ordering::Relaxed);
+                    },
+                );
                 if send
                     .send(Job::Opened {
                         window: id,
@@ -1855,6 +2147,9 @@ impl App {
                     return;
                 }
                 wake_ui(notify as HWND, ui);
+                if cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
             }
         });
     }
@@ -1873,10 +2168,15 @@ impl App {
                             self.windows.iter_mut().find(|entry| entry.id == window)
                         {
                             origin.pending = origin.pending.saturating_sub(1);
-                            refresh(origin.hwnd);
+                            if origin.pending == 0 {
+                                origin.open_batch = None;
+                                origin.stop_progress_timer_if_idle();
+                            }
+                            origin.layout();
                         }
                         let mut reload_error: Option<(HWND, String)> = None;
                         let mut revalidate_win: Option<usize> = None;
+                        let indent = self.format_options.indent;
                         for (win_idx, win) in self.windows.iter_mut().enumerate() {
                             let Some(tab_pos) = win.tabs.iter().position(|tab| tab.id == tab_id)
                             else {
@@ -1886,12 +2186,21 @@ impl App {
                             if tab.reload_token == token && !tab.dirty() {
                                 match data {
                                     Ok(loaded) => {
-                                        fill_tab(tab, path, loaded);
+                                        let auto_wrap = fill_tab(tab, path, loaded, indent);
+                                        if auto_wrap && !win.wrap {
+                                            win.wrap = true;
+                                            for t in &win.tabs {
+                                                editor::set_view(t.edit, win.wrap, win.zoom);
+                                            }
+                                        }
                                         if win.active == tab_pos {
                                             win.sync_panel_for_mode();
                                             win.layout();
                                             revalidate_win = Some(win_idx);
                                         }
+                                    }
+                                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                                        win.notice = "Reload cancelled".into();
                                     }
                                     Err(error) => {
                                         reload_error = Some((
@@ -1919,14 +2228,26 @@ impl App {
                     else {
                         continue;
                     };
+                    let batch_cancelled = self.windows[index]
+                        .open_batch
+                        .as_ref()
+                        .is_some_and(|b| b.cancelled.load(Ordering::Relaxed));
                     self.windows[index].pending = self.windows[index].pending.saturating_sub(1);
+                    if self.windows[index].pending == 0 {
+                        self.windows[index].open_batch = None;
+                        self.windows[index].stop_progress_timer_if_idle();
+                    }
+                    if batch_cancelled {
+                        self.windows[index].layout();
+                        continue;
+                    }
                     match data {
                         Ok(loaded) => {
                             if let Some((win_idx, tab_idx)) = self.find_open_path(&path) {
                                 let hwnd = self.windows[win_idx].hwnd;
                                 self.windows[win_idx].activate(tab_idx);
                                 unsafe { SetForegroundWindow(hwnd) };
-                                refresh(self.windows[index].hwnd);
+                                self.windows[index].layout();
                                 continue;
                             }
                             let reuse_blank = self.windows[index].tabs.len() == 1
@@ -1936,8 +2257,16 @@ impl App {
                                         && editor::length(tab.edit) == 0
                                 });
                             if reuse_blank {
+                                let indent = self.format_options.indent;
                                 let win = &mut self.windows[index];
-                                fill_tab(win.selected_mut().unwrap(), path, loaded);
+                                let auto_wrap =
+                                    fill_tab(win.selected_mut().unwrap(), path, loaded, indent);
+                                if auto_wrap && !win.wrap {
+                                    win.wrap = true;
+                                    for t in &win.tabs {
+                                        editor::set_view(t.edit, win.wrap, win.zoom);
+                                    }
+                                }
                                 win.sync_panel_for_mode();
                                 win.layout();
                                 win.update_title();
@@ -1947,6 +2276,9 @@ impl App {
                                 self.new_tab(index, Some((path, loaded)));
                             }
                         }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                            self.windows[index].notice = "Open cancelled".into();
+                        }
                         Err(error) => {
                             let hwnd = self.windows[index].hwnd;
                             self.push_alert(
@@ -1955,7 +2287,7 @@ impl App {
                             );
                         }
                     }
-                    refresh(self.windows[index].hwnd);
+                    self.windows[index].layout();
                 }
                 Job::Searched {
                     tab: id,
@@ -1968,41 +2300,55 @@ impl App {
                         let Some(tab) = window.tabs.iter_mut().find(|tab| tab.id == id) else {
                             continue;
                         };
-                        let Mode::View { file: slot, .. } = &mut tab.mode else {
+                        let Mode::View {
+                            file: slot,
+                            cancelled,
+                            ..
+                        } = &mut tab.mode
+                        else {
                             break;
                         };
                         if slot.is_some() {
                             break;
                         }
                         *slot = Some(file);
+                        cancelled.store(false, Ordering::Relaxed);
+                        let indent = self.format_options.indent;
                         match result {
-                            Ok(Some(offset)) => match show_page(tab, offset, PageMove::Jump) {
-                                Ok(()) => {
-                                    if let Some(found) =
-                                        editor::find(tab.edit, &query, 0, -1, true, true)
-                                    {
-                                        editor::select(tab.edit, found.start, found.end, true);
+                            Ok(Some(offset)) => {
+                                match show_page(tab, offset, PageMove::Jump, indent) {
+                                    Ok(()) => {
+                                        if let Some(found) =
+                                            editor::find(tab.edit, &query, 0, -1, true, true)
+                                        {
+                                            editor::select(tab.edit, found.start, found.end, true);
+                                        }
+                                        if let Mode::View { match_end, .. } = &mut tab.mode {
+                                            let bytes = if tab.format.label().starts_with("UTF-16")
+                                            {
+                                                query.encode_utf16().count() * 2
+                                            } else {
+                                                query.len()
+                                            };
+                                            *match_end = Some((query, offset + bytes as u64));
+                                        }
+                                        window.notice = format!("Match at byte {offset}");
                                     }
-                                    if let Mode::View { match_end, .. } = &mut tab.mode {
-                                        let bytes = if tab.format.label().starts_with("UTF-16") {
-                                            query.encode_utf16().count() * 2
-                                        } else {
-                                            query.len()
-                                        };
-                                        *match_end = Some((query, offset + bytes as u64));
+                                    Err(error) => {
+                                        search_err = Some((window.hwnd, error.to_string()));
                                     }
-                                    window.notice = format!("Match at byte {offset}");
                                 }
-                                Err(error) => {
-                                    search_err = Some((window.hwnd, error.to_string()));
-                                }
-                            },
+                            }
                             Ok(None) => window.notice = "No matches".into(),
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                                window.notice = "Search cancelled".into();
+                            }
                             Err(error) => {
                                 search_err = Some((window.hwnd, error.to_string()));
                             }
                         }
-                        refresh(window.hwnd);
+                        window.stop_progress_timer_if_idle();
+                        window.layout();
                         break;
                     }
                     if let Some((hwnd, msg)) = search_err {
@@ -2455,6 +2801,28 @@ impl App {
             .selected()
             .is_some_and(|t| !t.viewing() && t.language.can_format());
         let (has_parse, _, _) = window.current_parse_state();
+        let (banner_label, banner_kind) = window.banner_data();
+        let banner = match (&banner_label, banner_kind) {
+            (Some(label), BannerKind::Progress(fraction)) => Banner::Progress { label, fraction },
+            (
+                Some(label),
+                BannerKind::LargeFile {
+                    can_prev,
+                    can_next,
+                    can_pretty,
+                    pretty,
+                    wrap,
+                },
+            ) => Banner::LargeFile {
+                label,
+                can_prev,
+                can_next,
+                can_pretty,
+                pretty,
+                wrap,
+            },
+            _ => Banner::None,
+        };
         window.chrome.hit(
             client(window.hwnd).right,
             x,
@@ -2464,6 +2832,7 @@ impl App {
             can_format,
             has_parse,
             self.available_update.is_some(),
+            &banner,
         )
     }
 
@@ -2503,36 +2872,45 @@ impl App {
     fn go_to(&mut self, index: usize) {
         let wrap = self.windows[index].wrap;
         let hwnd = self.windows[index].hwnd;
+        let indent = self.format_options.indent;
         let query = ui_text(self.windows[index].controls.query);
-        let Ok(value) = query.trim().parse::<u64>() else {
-            self.windows[index].notice = "Enter a number".into();
-            refresh(hwnd);
-            return;
-        };
         let Some(tab) = self.windows[index].selected_mut() else {
             return;
         };
-        if tab.viewing() {
-            if let Err(error) = show_page(tab, value, PageMove::Jump) {
-                self.push_alert(hwnd, error.to_string());
-                return;
-            }
-        } else if let Ok(line) = i32::try_from(value) {
-            if line == 0 {
-                self.windows[index].notice = "Line numbers start at 1".into();
-                refresh(hwnd);
-                return;
-            }
-            let Some(offset) = editor::line_offset(tab.edit, wrap, line) else {
-                self.windows[index].notice = "Line is outside the document".into();
+        if let Mode::View { total, .. } = tab.mode {
+            let Some(offset) = parse_large_jump(&query, total) else {
+                self.windows[index].notice =
+                    "Enter a byte offset, % (e.g. 25%), or size (e.g. 100MB)".into();
                 refresh(hwnd);
                 return;
             };
-            editor::select(tab.edit, offset, offset, true);
+            if let Err(error) = show_page(tab, offset, PageMove::Jump, indent) {
+                self.push_alert(hwnd, error.to_string());
+                return;
+            }
         } else {
-            self.windows[index].notice = "Line is outside the document".into();
-            refresh(hwnd);
-            return;
+            let Ok(value) = query.trim().parse::<u64>() else {
+                self.windows[index].notice = "Enter a number".into();
+                refresh(hwnd);
+                return;
+            };
+            if let Ok(line) = i32::try_from(value) {
+                if line == 0 {
+                    self.windows[index].notice = "Line numbers start at 1".into();
+                    refresh(hwnd);
+                    return;
+                }
+                let Some(offset) = editor::line_offset(tab.edit, wrap, line) else {
+                    self.windows[index].notice = "Line is outside the document".into();
+                    refresh(hwnd);
+                    return;
+                };
+                editor::select(tab.edit, offset, offset, true);
+            } else {
+                self.windows[index].notice = "Line is outside the document".into();
+                refresh(hwnd);
+                return;
+            }
         }
         self.windows[index].show_panel(Panel::Hidden);
     }
@@ -2553,6 +2931,7 @@ impl App {
             file,
             start,
             match_end,
+            search_done,
             cancelled,
             ..
         } = &mut tab.mode
@@ -2569,21 +2948,31 @@ impl App {
                 .as_ref()
                 .filter(|(last, _)| *last == query)
                 .map_or(*start, |(_, end)| *end);
+            cancelled.store(false, Ordering::Relaxed);
+            search_done.store(offset, Ordering::Relaxed);
             let send = self.send.clone();
             let notify = self.notify_hwnd as usize;
             let ui = self.main_thread;
             let cancelled = Arc::clone(cancelled);
+            let progress = Arc::clone(search_done);
             window.notice.clear();
-            refresh(window.hwnd);
+            window.start_progress_timer();
+            window.layout();
             thread::spawn(move || {
                 let stopped = || cancelled.load(Ordering::Relaxed);
-                let result = source.find(&query, offset, stopped).and_then(|result| {
-                    if result.is_none() && offset > 0 {
-                        source.find(&query, 0, stopped)
-                    } else {
-                        Ok(result)
-                    }
-                });
+                let result = source
+                    .find_with_progress(&query, offset, stopped, |pos, _| {
+                        progress.store(pos, Ordering::Relaxed);
+                    })
+                    .and_then(|result| {
+                        if result.is_none() && offset > 0 {
+                            source.find_with_progress(&query, 0, stopped, |pos, _| {
+                                progress.store(pos, Ordering::Relaxed);
+                            })
+                        } else {
+                            Ok(result)
+                        }
+                    });
                 if send
                     .send(Job::Searched {
                         tab: id,
@@ -2772,7 +3161,7 @@ fn paths_match(left: &Path, right: &Path) -> bool {
         .eq_ignore_ascii_case(&right.to_string_lossy())
 }
 
-fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded) {
+fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Indent) -> bool {
     if let Mode::View { cancelled, .. } = &tab.mode {
         cancelled.store(true, Ordering::Relaxed);
     }
@@ -2792,20 +3181,34 @@ fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded) {
             tab.format = format;
             tab.mode = Mode::Edit { stamp: Some(stamp) };
             editor::load(tab.edit, &text, false);
+            false
         }
         Loaded::View { file, page } => {
             tab.format = file.format();
             let total = file.len();
+            let bom = file.bom();
+            let very_long = has_very_long_line(&page.text);
+            let pretty = very_long && format::can_pretty_slice(tab.language);
+            let display = if pretty {
+                format::pretty_slice(tab.language, &page.text, indent)
+            } else {
+                page.text.clone()
+            };
             tab.mode = Mode::View {
                 file: Some(file),
+                bom,
                 start: page.start,
                 end: page.end,
                 total,
+                raw_text: page.text,
+                pretty,
                 back: VecDeque::new(),
                 match_end: None,
+                search_done: Arc::new(AtomicU64::new(0)),
                 cancelled: Arc::new(AtomicBool::new(false)),
             };
-            editor::load(tab.edit, &page.text, true);
+            editor::load(tab.edit, &display, true);
+            very_long
         }
     }
 }
@@ -2816,12 +3219,15 @@ enum PageMove {
     Jump,
 }
 
-fn show_page(tab: &mut Tab, offset: u64, direction: PageMove) -> io::Result<()> {
+fn show_page(tab: &mut Tab, offset: u64, direction: PageMove, indent: Indent) -> io::Result<()> {
+    let language = tab.language;
     let Mode::View {
         file: Some(file),
         start,
         end,
         total,
+        raw_text,
+        pretty,
         back,
         match_end,
         ..
@@ -2848,7 +3254,13 @@ fn show_page(tab: &mut Tab, offset: u64, direction: PageMove) -> io::Result<()> 
     *start = page.start;
     *end = page.end;
     *match_end = None;
-    editor::load(tab.edit, &page.text, true);
+    let display = if *pretty && format::can_pretty_slice(language) {
+        format::pretty_slice(language, &page.text, indent)
+    } else {
+        page.text.clone()
+    };
+    *raw_text = page.text;
+    editor::load(tab.edit, &display, true);
     Ok(())
 }
 
@@ -3385,6 +3797,7 @@ impl App {
                         refresh(window.hwnd);
                     }
                     NextPage | PrevPage => {
+                        let indent = self.format_options.indent;
                         let hwnd = window.hwnd;
                         let mut page_err = None;
                         let tab = window.selected_mut().unwrap();
@@ -3412,7 +3825,7 @@ impl App {
                                 } else {
                                     PageMove::Previous
                                 };
-                                match show_page(tab, next, direction) {
+                                match show_page(tab, next, direction, indent) {
                                     Ok(()) => {
                                         window.notice.clear();
                                     }
@@ -3447,9 +3860,19 @@ impl App {
         let window = &mut self.windows[index];
         let in_panel_input = window.controls.is_text_input(msg.hwnd);
         let in_panel = window.controls.contains(msg.hwnd);
-        if key == VK_ESCAPE && window.panel != Panel::Hidden {
-            window.show_panel(Panel::Hidden);
-            return true;
+        if key == VK_ESCAPE {
+            if window.panel != Panel::Hidden {
+                window.show_panel(Panel::Hidden);
+                return true;
+            }
+            let busy = window.pending > 0
+                || window
+                    .selected()
+                    .is_some_and(|t| matches!(t.mode, Mode::View { file: None, .. }));
+            if busy {
+                self.cancel_active_operation(index);
+                return true;
+            }
         }
         if key == VK_TAB && !control && !alt && window.panel != Panel::Hidden && in_panel {
             let viewing = window.selected().is_some_and(Tab::viewing);
@@ -3629,6 +4052,10 @@ impl App {
                 unsafe { KillTimer(hwnd, VALIDATE_TIMER) };
                 self.run_validation_for_active(index);
             }
+            WM_TIMER if w == PROGRESS_TIMER => {
+                self.windows[index].stop_progress_timer_if_idle();
+                refresh(hwnd);
+            }
             WM_SETFOCUS => self.windows[index].focus_editor(),
             WM_CLOSE => self.queue_close_window(index),
             WM_DESTROY => {
@@ -3673,6 +4100,12 @@ impl App {
                         | Hit::ParseBadge
                         | Hit::New
                         | Hit::TabsOverflow
+                        | Hit::CancelOp
+                        | Hit::ViewPrev
+                        | Hit::ViewNext
+                        | Hit::ViewJump
+                        | Hit::ViewPretty
+                        | Hit::ViewWrap
                 );
                 let cursor = if clickable { IDC_HAND } else { IDC_ARROW };
                 unsafe { SetCursor(LoadCursorW(null_mut(), cursor)) };
@@ -3694,6 +4127,12 @@ impl App {
                     }
                     (WM_LBUTTONDOWN, Hit::FormatBtn) => self.action(index, Action::Format),
                     (WM_LBUTTONDOWN, Hit::ParseBadge) => self.jump_to_diagnostic(index),
+                    (WM_LBUTTONDOWN, Hit::CancelOp) => self.cancel_active_operation(index),
+                    (WM_LBUTTONDOWN, Hit::ViewPrev) => self.action(index, Action::PrevPage),
+                    (WM_LBUTTONDOWN, Hit::ViewNext) => self.action(index, Action::NextPage),
+                    (WM_LBUTTONDOWN, Hit::ViewJump) => self.action(index, Action::GoTo),
+                    (WM_LBUTTONDOWN, Hit::ViewPretty) => self.toggle_view_pretty(index),
+                    (WM_LBUTTONDOWN, Hit::ViewWrap) => self.action(index, Action::Wrap),
                     (WM_LBUTTONDOWN, Hit::Update) => self.action(index, Action::InstallUpdate),
                     (WM_LBUTTONDOWN, Hit::New) => self.action(index, Action::New),
                     (WM_LBUTTONDOWN, Hit::TabsOverflow) => {
@@ -3914,7 +4353,7 @@ mod tests {
         assert!(app.new_tab(main, Some((big.clone(), load(&big).unwrap()))));
         app.action(main, Action::NextPage);
         let tab = app.windows[main].selected_mut().unwrap();
-        show_page(tab, 200, PageMove::Jump).unwrap();
+        show_page(tab, 200, PageMove::Jump, Indent::Spaces2).unwrap();
         app.action(main, Action::PrevPage);
         assert!(matches!(
             app.windows[main].selected().unwrap().mode,
@@ -3925,5 +4364,16 @@ mod tests {
         if !app.notify_hwnd.is_null() {
             unsafe { DestroyWindow(app.notify_hwnd) };
         }
+    }
+
+    #[test]
+    fn parse_large_jump_handles_percentages_sizes_and_bytes() {
+        assert_eq!(parse_large_jump("25%", 1000), Some(250));
+        assert_eq!(parse_large_jump("50.5%", 1000), Some(505));
+        assert_eq!(parse_large_jump("2MB", 10_000_000), Some(2 * 1024 * 1024));
+        assert_eq!(parse_large_jump("512kb", 10_000_000), Some(512 * 1024));
+        assert_eq!(parse_large_jump("123,456", 10_000_000), Some(123_456));
+        assert_eq!(parse_large_jump("150%", 1000), None);
+        assert_eq!(parse_large_jump("abc", 1000), None);
     }
 }
