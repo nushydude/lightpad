@@ -6,10 +6,10 @@ Lightpad is a native Windows text editor written in Rust. It uses Windows Rich E
 
 Download the latest Windows executable from the [Releases page](https://github.com/nushydude/lightpad/releases). No installer is required.
 
-Lightpad checks GitHub Releases automatically in the background (8 seconds after launch) and on demand from **Menu → Updates → Check for updates…**.
+Lightpad checks GitHub Releases automatically in the background (8 seconds after launch) and on demand from **Help → Check for updates…**.
 
 - **Stable channel** reads `https://github.com/nushydude/lightpad/releases/latest/download/latest.json`.
-- **Preview channel** (opt-in from **Menu → Updates → Preview channel**) checks both the stable feed and `app-preview-channel/latest.json`, selecting the highest semantic version.
+- **Preview channel** (opt-in from **Help → Update channel: Preview**) checks both the stable feed and `app-preview-channel/latest.json`, selecting the highest semantic version.
 - Downloads are verified against the published SHA-256 checksum via Windows CNG (`BCrypt`) before swapping the executable and relaunching.
 
 ## Build & Run
@@ -21,9 +21,9 @@ cargo build --release --locked
 .\target\release\lightpad.exe .\notes.md .\config.json
 ```
 
-Open files through the file picker, by dragging them from Explorer onto a Lightpad window, or by passing paths on the command line.
+Open files through **File → Open…**, by dragging them from Explorer onto a Lightpad window, or by passing paths on the command line.
 
-## Editing
+## Editing & Formatting
 
 | Shortcut | Action |
 | --- | --- |
@@ -34,17 +34,21 @@ Open files through the file picker, by dragging them from Explorer onto a Lightp
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+1 through Ctrl+8 / Ctrl+9 | Select a numbered tab / select the last tab |
 | Ctrl+Shift+D | Detach the active tab |
-| Ctrl+F / Ctrl+H | Find / replace |
+| Ctrl+F / Ctrl+H | Find / replace (copies current selection into Find) |
 | F3 / Shift+F3 | Next / previous match |
 | Ctrl+G | Go to line or byte |
 | Alt+Shift+F | Format the active document |
 | Ctrl++ / Ctrl+- / Ctrl+0 | Zoom in / zoom out / reset |
 | F5 | Reload a clean document from disk |
-| F10 | Open the application menu |
+| F10 / Alt+F,E,S,O,V,T,H | Open top menu bar dropdowns |
 
-Drag tabs along the strip to reorder them. Drag a tab out of the strip to detach it, or drop it onto another Lightpad window to attach it there. The tab's right-click menu provides the same window commands.
+Drag tabs along the strip to reorder them, click `+` inline to open a new tab, drag a tab out of the strip to detach it, or drop it onto another Lightpad window to attach it there.
 
-Formatting runs locally for Markdown, JSON, XML, HTML, CSS, JavaScript (including JSX), and TypeScript (including TSX). Lightpad detects the language by file extension. For untitled documents, select it from **Menu → Edit → Language**. Formatting can be undone in one step. JSON preserves key order, duplicate keys, and number spellings. XML formatting indents element structure while protecting non-whitespace text nodes and `xml:space="preserve"` regions.
+### Language Detection, Formatting & Live Diagnostics
+
+- **Auto-detection**: Lightpad detects the language by file extension, and automatically infers the language from content for untitled or plain buffers (JSON, JSONC, XML, HTML, CSS, JavaScript, TypeScript, Markdown, SQL, Rust, Python, TOML, YAML, Shell). Click the top-right language pill (`JSON ▾`) or open **Format → Language** to switch manually or return to **Auto-detect**.
+- **Formatting & Options**: Click **Format** in the top bar (or press **Alt+Shift+F**) for Markdown, JSON, XML, HTML, CSS, JavaScript (including JSX), and TypeScript (including TSX). Configure **Indent: 2 spaces / 4 spaces / Tabs**, **Minify JSON**, and **Format on save** under the **Format** menu. Formatting can be undone in one step.
+- **Live Parse Diagnostics**: JSON, XML, HTML, CSS, JavaScript, and TypeScript buffers are validated asynchronously as you type. Valid buffers display a green `✓ Valid <Language>` badge; syntax errors display a clickable `✕ Error Ln X, Col Y` badge and status bar message that jumps straight to the error location.
 
 ## Files and Limits
 
@@ -61,7 +65,7 @@ The release workflow mirrors the LightFrame release pipeline:
    node scripts/bump-version.mjs patch
    ```
 2. Commit and push to `main`.
-3. `.github/workflows/release.yml` automatically detects the new unreleased version, verifies formatting/clippy/tests, builds `lightpad-windows-x64.exe` and `lightpad-windows-x64.zip`, generates `latest.json` with SHA-256 checksums, publishes the `v<version>` GitHub Release, and syncs `app-preview-channel` for prerelease versions (e.g. `0.2.0-beta.1`).
+3. `.github/workflows/release.yml` automatically detects the new unreleased version, verifies formatting/clippy/tests, builds `lightpad-windows-x64.exe` and `lightpad-windows-x64.zip`, generates `latest.json` with SHA-256 checksums, publishes the `v<version>` GitHub Release, and syncs `app-preview-channel` for prerelease versions (e.g. `0.3.0-beta.1`).
 
 ## Verify
 

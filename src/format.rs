@@ -1,29 +1,90 @@
-//! Conservative, in-process document formatting.
+//! Conservative, in-process document formatting and syntax validation.
 //!
 //! JSON is validated before its original tokens are laid out, preserving duplicate
 //! keys and number spellings. CSS, JavaScript, TypeScript, Markdown and markup
 //! use parsers; XML non-whitespace text nodes and `xml:space="preserve"` regions
 //! are verified before accepting formatted output.
 //! JSON output is capped at 32 MiB while it is being generated.
-//! Unsupported languages return an error instead of changing significant text.
 
 use crate::document::Language;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Indent {
+    #[default]
+    Spaces2,
+    Spaces4,
+    Tabs,
+}
+
+impl Indent {
+    pub fn width(self) -> u8 {
+        match self {
+            Self::Spaces2 => 2,
+            Self::Spaces4 => 4,
+            Self::Tabs => 4,
+        }
+    }
+
+    pub fn use_tabs(self) -> bool {
+        matches!(self, Self::Tabs)
+    }
+
+    fn unit(self) -> &'static str {
+        match self {
+            Self::Spaces2 => "  ",
+            Self::Spaces4 => "    ",
+            Self::Tabs => "\t",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FormatOptions {
+    pub indent: Indent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub message: String,
+}
+
+impl Diagnostic {
+    pub fn short_label(&self) -> String {
+        match (self.line, self.column) {
+            (Some(l), Some(c)) => format!("Error Ln {l}, Col {c}"),
+            (Some(l), None) => format!("Error Ln {l}"),
+            _ => "Syntax error".into(),
+        }
+    }
+
+    pub fn detail(&self) -> String {
+        match (self.line, self.column) {
+            (Some(l), Some(c)) => format!("Line {l}, Col {c}: {}", self.message),
+            (Some(l), None) => format!("Line {l}: {}", self.message),
+            _ => self.message.clone(),
+        }
+    }
+}
+
 #[cfg(test)]
 fn format_document(language: Language, input: &str) -> Result<String, String> {
-    format_document_for(language, None, input)
+    format_document_for(language, None, input, FormatOptions::default())
 }
 
 pub fn format_document_for(
     language: Language,
     extension: Option<&str>,
     input: &str,
+    options: FormatOptions,
 ) -> Result<String, String> {
     match language {
-        Language::Json => format_json(input),
-        Language::Css => malva::format_text(input, malva::Syntax::Css, &Default::default())
-            .map_err(|e| e.to_string()),
-        Language::JavaScript | Language::TypeScript => format_script(language, extension, input),
+        Language::Json => format_json(input, options.indent),
+        Language::Css => format_css(input, options.indent),
+        Language::JavaScript | Language::TypeScript => {
+            format_script(language, extension, input, options.indent)
+        }
         Language::Plain => Ok(input.to_owned()),
         Language::Markdown => {
             let config = dprint_plugin_markdown::configuration::ConfigurationBuilder::new()
@@ -37,17 +98,174 @@ pub fn format_document_for(
                 .map(|result| result.unwrap_or_else(|| input.to_owned()))
                 .map_err(|e| e.to_string())
         }
-        Language::Xml | Language::Html => format_parsed_markup(input, language == Language::Xml),
+        Language::Xml | Language::Html => {
+            format_parsed_markup(input, language == Language::Xml, options.indent)
+        }
         _ => Err("Formatting is not available for this language yet".into()),
     }
+}
+
+pub fn validate_document(
+    language: Language,
+    extension: Option<&str>,
+    input: &str,
+) -> Result<(), Diagnostic> {
+    if input.trim().is_empty() {
+        return Ok(());
+    }
+    match language {
+        Language::Json => {
+            serde_json::from_str::<serde::de::IgnoredAny>(input).map_err(|e| Diagnostic {
+                line: Some(e.line()),
+                column: Some(e.column()),
+                message: strip_json_location(&e.to_string()),
+            })?;
+            Ok(())
+        }
+        Language::Xml => validate_xml(input),
+        Language::Css => {
+            format_css(input, Indent::Spaces2).map_err(|e| diagnostic_from_error(&e))?;
+            Ok(())
+        }
+        Language::JavaScript | Language::TypeScript => {
+            format_script(language, extension, input, Indent::Spaces2)
+                .map_err(|e| diagnostic_from_error(&e))?;
+            Ok(())
+        }
+        Language::Html => {
+            let opts = markup_options(Indent::Spaces2);
+            markup_fmt::format_text(input, markup_fmt::Language::Html, &opts, |code, _| {
+                Ok(code.into())
+            })
+            .map_err(|e| diagnostic_from_error(&e.to_string()))?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_xml(input: &str) -> Result<(), Diagnostic> {
+    let mut reader = quick_xml::Reader::from_str(input);
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Eof) => return Ok(()),
+            Ok(quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e)) => {
+                for attr in e.attributes() {
+                    if let Err(err) = attr {
+                        let pos = reader.error_position() as usize;
+                        let (line, col) = byte_to_line_col(input, pos);
+                        return Err(Diagnostic {
+                            line: Some(line),
+                            column: Some(col),
+                            message: err.to_string(),
+                        });
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let pos = reader.error_position() as usize;
+                let (line, col) = byte_to_line_col(input, pos);
+                return Err(Diagnostic {
+                    line: Some(line),
+                    column: Some(col),
+                    message: err.to_string(),
+                });
+            }
+        }
+    }
+}
+
+fn byte_to_line_col(input: &str, byte_offset: usize) -> (usize, usize) {
+    let clamped = byte_offset.min(input.len());
+    let mut line = 1usize;
+    let mut line_start = 0usize;
+    for (idx, b) in input.as_bytes()[..clamped].iter().enumerate() {
+        if *b == b'\n' {
+            line += 1;
+            line_start = idx + 1;
+        }
+    }
+    let col = input[line_start..clamped].chars().count() + 1;
+    (line, col)
+}
+
+fn strip_json_location(msg: &str) -> String {
+    msg.split(" at line ")
+        .next()
+        .unwrap_or(msg)
+        .trim()
+        .to_owned()
+}
+
+fn diagnostic_from_error(raw: &str) -> Diagnostic {
+    let first_line = raw.lines().next().unwrap_or(raw).trim();
+    let (line, column) = extract_line_col(raw);
+    Diagnostic {
+        line,
+        column,
+        message: first_line.to_owned(),
+    }
+}
+
+fn extract_line_col(text: &str) -> (Option<usize>, Option<usize>) {
+    // Handles patterns like "Line 3, column 5", "at line 3 column 5", "3:5"
+    let lower = text.to_ascii_lowercase();
+    if let Some(pos) = lower.find("line ") {
+        let rest = &lower[pos + 5..];
+        let line: Option<usize> = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .ok();
+        let col = rest.find("col").and_then(|cpos| {
+            let after = &rest[cpos..];
+            after
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .ok()
+        });
+        if line.is_some() {
+            return (line, col);
+        }
+    }
+    // Look for "file.ts:line:col" or "(line:col)"
+    for token in text.split_whitespace() {
+        let cleaned =
+            token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != ':' && c != '.');
+        let parts: Vec<_> = cleaned.rsplit(':').collect();
+        if parts.len() >= 2 {
+            if let (Ok(c), Ok(l)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>()) {
+                if l > 0 {
+                    return (Some(l), Some(c));
+                }
+            }
+        }
+    }
+    (None, None)
+}
+
+fn format_css(input: &str, indent: Indent) -> Result<String, String> {
+    let mut options = malva::config::FormatOptions::default();
+    options.layout.indent_width = usize::from(indent.width());
+    options.layout.use_tabs = indent.use_tabs();
+    malva::format_text(input, malva::Syntax::Css, &options).map_err(|e| e.to_string())
 }
 
 fn format_script(
     language: Language,
     extension: Option<&str>,
     input: &str,
+    indent: Indent,
 ) -> Result<String, String> {
-    let config = dprint_plugin_typescript::configuration::ConfigurationBuilder::new().build();
+    let config = dprint_plugin_typescript::configuration::ConfigurationBuilder::new()
+        .indent_width(indent.width())
+        .use_tabs(indent.use_tabs())
+        .build();
     let ext = extension.map(str::to_ascii_lowercase);
     let path = match (language, ext.as_deref()) {
         (Language::TypeScript, Some("tsx")) => "file.tsx",
@@ -70,6 +288,13 @@ fn format_script(
         })
         .map_err(|e| e.to_string())?;
     Ok(result.unwrap_or_else(|| input.to_owned()))
+}
+
+fn markup_options(indent: Indent) -> markup_fmt::config::FormatOptions {
+    let mut options = markup_fmt::config::FormatOptions::default();
+    options.layout.indent_width = usize::from(indent.width());
+    options.layout.use_tabs = indent.use_tabs();
+    options
 }
 
 fn xml_significant_text(input: &str) -> Result<Vec<String>, String> {
@@ -114,7 +339,7 @@ fn xml_significant_text(input: &str) -> Result<Vec<String>, String> {
     }
 }
 
-fn format_parsed_markup(input: &str, xml: bool) -> Result<String, String> {
+fn format_parsed_markup(input: &str, xml: bool, indent: Indent) -> Result<String, String> {
     let original_text = if xml {
         Some(xml_significant_text(input)?)
     } else {
@@ -125,10 +350,9 @@ fn format_parsed_markup(input: &str, xml: bool) -> Result<String, String> {
     } else {
         markup_fmt::Language::Html
     };
-    let formatted = markup_fmt::format_text(input, language, &Default::default(), |code, _| {
-        Ok(code.into())
-    })
-    .map_err(|e| e.to_string())?;
+    let options = markup_options(indent);
+    let formatted = markup_fmt::format_text(input, language, &options, |code, _| Ok(code.into()))
+        .map_err(|e| e.to_string())?;
     if let Some(original_text) = original_text {
         if xml_significant_text(&formatted)? != original_text {
             // Preserve significant XML text verbatim by falling back to tag-only cleanup.
@@ -138,10 +362,54 @@ fn format_parsed_markup(input: &str, xml: bool) -> Result<String, String> {
     Ok(formatted)
 }
 
-fn format_json(input: &str) -> Result<String, String> {
+pub fn minify_json(input: &str) -> Result<String, String> {
+    serde_json::from_str::<serde::de::IgnoredAny>(input)
+        .map_err(|e| format!("Invalid JSON: {e}"))?;
+    let bytes = input.as_bytes();
+    let mut output = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => i += 2,
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                output.push_str(&input[start..i]);
+            }
+            b'{' | b'}' | b'[' | b']' | b',' | b':' => {
+                output.push(bytes[i] as char);
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !b"{}[],:".contains(&bytes[i])
+                {
+                    i += 1;
+                }
+                output.push_str(&input[start..i]);
+            }
+        }
+    }
+    Ok(output)
+}
+
+fn format_json(input: &str, indent: Indent) -> Result<String, String> {
     // Validate without building a Value DOM; original tokens drive the output.
     serde_json::from_str::<serde::de::IgnoredAny>(input)
         .map_err(|e| format!("Invalid JSON: {e}"))?;
+    let unit = indent.unit();
     let bytes = input.as_bytes();
     let mut output = String::with_capacity(input.len().min(JSON_OUTPUT_LIMIT));
     let mut i = 0;
@@ -174,13 +442,13 @@ fn format_json(input: &str) -> Result<String, String> {
                     .map(|n| bytes[i + n]);
                 if next != Some(if open == b'{' { b'}' } else { b']' }) {
                     depth += 1;
-                    newline_indent(&mut output, depth)?;
+                    newline_indent(&mut output, depth, unit)?;
                 }
             }
             b'}' | b']' => {
                 if !matches!(output.as_bytes().last(), Some(b'{' | b'[')) {
                     depth = depth.saturating_sub(1);
-                    newline_indent(&mut output, depth)?;
+                    newline_indent(&mut output, depth, unit)?;
                 }
                 json_append(&mut output, if bytes[i] == b'}' { "}" } else { "]" })?;
                 i += 1;
@@ -188,7 +456,7 @@ fn format_json(input: &str) -> Result<String, String> {
             b',' => {
                 json_append(&mut output, ",")?;
                 i += 1;
-                newline_indent(&mut output, depth)?;
+                newline_indent(&mut output, depth, unit)?;
             }
             b':' => {
                 json_append(&mut output, ": ")?;
@@ -219,13 +487,15 @@ fn json_append(output: &mut String, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn newline_indent(output: &mut String, depth: usize) -> Result<(), String> {
-    if depth.saturating_mul(2).saturating_add(1) > JSON_OUTPUT_LIMIT.saturating_sub(output.len()) {
+fn newline_indent(output: &mut String, depth: usize, unit: &str) -> Result<(), String> {
+    if depth.saturating_mul(unit.len()).saturating_add(1)
+        > JSON_OUTPUT_LIMIT.saturating_sub(output.len())
+    {
         return Err("Formatted JSON exceeds the 32 MiB output limit".into());
     }
     output.push('\n');
     for _ in 0..depth {
-        output.push_str("  ");
+        output.push_str(unit);
     }
     Ok(())
 }
@@ -315,6 +585,32 @@ mod tests {
             "{\n  \"x\": 1e+02,\n  \"x\": -0.00,\n  \"text\": \"a,\\\\\\\"b\",\n  \"empty\": []\n}"
         );
         assert_eq!(format_document(Language::Json, &actual).unwrap(), actual);
+        assert_eq!(minify_json(&actual).unwrap(), input);
+    }
+
+    #[test]
+    fn json_honors_indent_options() {
+        let input = r#"{"a":[1]}"#;
+        let four = format_document_for(
+            Language::Json,
+            None,
+            input,
+            FormatOptions {
+                indent: Indent::Spaces4,
+            },
+        )
+        .unwrap();
+        assert_eq!(four, "{\n    \"a\": [\n        1\n    ]\n}");
+        let tabs = format_document_for(
+            Language::Json,
+            None,
+            input,
+            FormatOptions {
+                indent: Indent::Tabs,
+            },
+        )
+        .unwrap();
+        assert_eq!(tabs, "{\n\t\"a\": [\n\t\t1\n\t]\n}");
     }
 
     #[test]
@@ -347,6 +643,7 @@ mod tests {
             Language::TypeScript,
             Some("tsx"),
             "export const App=()=><div className=\"a\">hi</div>;",
+            FormatOptions::default(),
         )
         .unwrap();
         assert!(tsx.contains("<div className=\"a\">hi</div>"));
@@ -354,6 +651,7 @@ mod tests {
             Language::JavaScript,
             Some("jsx"),
             "export const App=()=><span>hi</span>;",
+            FormatOptions::default(),
         )
         .unwrap();
         assert!(jsx.contains("<span>hi</span>"));
@@ -410,5 +708,64 @@ mod tests {
                 .unwrap()
                 .contains("let x = '<a >';")
         );
+    }
+
+    #[test]
+    fn validates_syntax_and_reports_locations() {
+        assert!(validate_document(Language::Json, None, r#"{ "hello": "world" }"#).is_ok());
+        let err = validate_document(Language::Json, None, "{\n  \"a\": \n}").unwrap_err();
+        assert_eq!(err.line, Some(3));
+
+        assert!(validate_document(Language::Xml, None, "<root><a/></root>").is_ok());
+        let xml_err =
+            validate_document(Language::Xml, None, "<root>\n  <a></b>\n</root>").unwrap_err();
+        assert!(xml_err.line.is_some());
+
+        assert!(validate_document(Language::JavaScript, None, "const x = 1;").is_ok());
+        assert!(validate_document(Language::JavaScript, None, "const = ;").is_err());
+
+        assert!(validate_document(Language::Css, None, "body { color: red; }").is_ok());
+        assert!(validate_document(Language::Css, None, "body { color: red;").is_err());
+    }
+
+    #[test]
+    fn auto_detects_languages_from_content() {
+        assert_eq!(
+            Language::detect_content(r#"{ "hello": "world" }"#),
+            Some(Language::Json)
+        );
+        assert_eq!(
+            Language::detect_content(r#"{ "broken": }"#),
+            Some(Language::Json)
+        );
+        assert_eq!(
+            Language::detect_content("<!DOCTYPE html><html><body>hi</body></html>"),
+            Some(Language::Html)
+        );
+        assert_eq!(
+            Language::detect_content("<root><item/></root>"),
+            Some(Language::Xml)
+        );
+        assert_eq!(
+            Language::detect_content("body { color: red; }"),
+            Some(Language::Css)
+        );
+        assert_eq!(
+            Language::detect_content("export const x: number = 1;"),
+            Some(Language::TypeScript)
+        );
+        assert_eq!(
+            Language::detect_content("const x = () => console.log(1);"),
+            Some(Language::JavaScript)
+        );
+        assert_eq!(
+            Language::detect_content("SELECT id FROM users WHERE active = 1;"),
+            Some(Language::Sql)
+        );
+        assert_eq!(
+            Language::detect_content("# Heading\nSome text"),
+            Some(Language::Markdown)
+        );
+        assert_eq!(Language::detect_content("just a normal sentence"), None);
     }
 }

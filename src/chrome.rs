@@ -1,6 +1,6 @@
 use std::{mem::zeroed, ptr::null_mut};
 use windows_sys::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::{
         BeginPaint, BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC,
         CreateFontW, DC_BRUSH, DC_PEN, DEFAULT_CHARSET, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
@@ -21,32 +21,96 @@ pub const BAR: u32 = rgb(242, 241, 235);
 pub const INK: u32 = rgb(43, 49, 44);
 const MUTED: u32 = rgb(107, 114, 105);
 const LINE: u32 = rgb(220, 221, 212);
-const GREEN: u32 = rgb(69, 105, 83);
-const GREEN_BORDER: u32 = rgb(194, 212, 194);
-const NEW_BG: u32 = rgb(230, 238, 228);
-const NEW_HOVER: u32 = rgb(216, 229, 214);
-const BTN_HOVER: u32 = rgb(231, 230, 223);
+const GREEN: u32 = rgb(58, 97, 74);
+const GREEN_BORDER: u32 = rgb(186, 207, 189);
+const FORMAT_BG: u32 = rgb(228, 238, 226);
+const FORMAT_HOVER: u32 = rgb(213, 229, 211);
+const PILL_BG: u32 = rgb(233, 232, 225);
+const PILL_HOVER: u32 = rgb(222, 221, 213);
+const MENU_HOVER: u32 = rgb(228, 227, 219);
 const TAB_HOVER: u32 = rgb(234, 233, 226);
-const CLOSE_HOVER: u32 = rgb(222, 221, 214);
-const VERSION_BG: u32 = rgb(233, 232, 224);
+const CLOSE_HOVER: u32 = rgb(221, 220, 212);
+const OK_BG: u32 = rgb(228, 240, 230);
+const OK_BORDER: u32 = rgb(183, 212, 189);
+const OK_INK: u32 = rgb(44, 102, 65);
+const ERR_BG: u32 = rgb(252, 232, 230);
+const ERR_HOVER: u32 = rgb(248, 217, 214);
+const ERR_BORDER: u32 = rgb(232, 174, 168);
+const ERR_INK: u32 = rgb(168, 46, 39);
 const UPDATE_BG: u32 = rgb(221, 236, 224);
 const UPDATE_HOVER: u32 = rgb(206, 226, 210);
 const UPDATE_BORDER: u32 = rgb(174, 202, 181);
-const MARK_INK: u32 = rgb(247, 249, 244);
-const MARK_DOT: u32 = rgb(196, 222, 203);
 
 pub const fn scale_dpi(value: i32, dpi: u32) -> i32 {
     let dpi = if dpi == 0 { 96 } else { dpi };
     ((value as i64 * dpi as i64 + 48) / 96) as i32
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopMenu {
+    File,
+    Edit,
+    Search,
+    Format,
+    View,
+    Tabs,
+    Help,
+}
+
+impl TopMenu {
+    pub const ALL: &[Self] = &[
+        Self::File,
+        Self::Edit,
+        Self::Search,
+        Self::Format,
+        Self::View,
+        Self::Tabs,
+        Self::Help,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::File => "File",
+            Self::Edit => "Edit",
+            Self::Search => "Search",
+            Self::Format => "Format",
+            Self::View => "View",
+            Self::Tabs => "Tabs",
+            Self::Help => "Help",
+        }
+    }
+
+    const fn width(self) -> i32 {
+        match self {
+            Self::File => 40,
+            Self::Edit => 40,
+            Self::Search => 56,
+            Self::Format => 56,
+            Self::View => 44,
+            Self::Tabs => 44,
+            Self::Help => 44,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseState<'a> {
+    None,
+    Valid(&'a str),
+    Error(&'a str),
+}
+
 pub struct View<'a> {
     pub tabs: &'a [Tab<'a>],
     pub active: usize,
     pub hover: Hit,
+    pub open_menu: Option<TopMenu>,
     pub status: &'a str,
+    pub status_is_error: bool,
     pub detail: &'a str,
-    pub version: &'a str,
+    pub language_label: &'a str,
+    pub can_format: bool,
+    pub parse_state: ParseState<'a>,
     pub update_label: Option<&'a str>,
     pub panel_height: i32,
 }
@@ -60,10 +124,12 @@ pub struct Tab<'a> {
 pub enum Hit {
     #[default]
     None,
+    Menu(TopMenu),
+    ParseBadge,
+    FormatBtn,
+    LanguageBtn,
     Update,
     New,
-    Open,
-    Menu,
     Tab(usize),
     Close(usize),
     TabsOverflow,
@@ -74,7 +140,6 @@ pub struct Chrome {
     regular: HFONT,
     semibold: HFONT,
     small: HFONT,
-    micro: HFONT,
 }
 
 impl Chrome {
@@ -105,9 +170,8 @@ impl Chrome {
         Self {
             dpi,
             regular: font(13, FW_NORMAL as i32),
-            semibold: font(14, FW_SEMIBOLD as i32),
+            semibold: font(12, FW_SEMIBOLD as i32),
             small: font(12, FW_NORMAL as i32),
-            micro: font(11, FW_SEMIBOLD as i32),
         }
     }
 
@@ -115,71 +179,155 @@ impl Chrome {
         scale_dpi(value, self.dpi)
     }
 
-    pub fn header_height(&self) -> i32 {
-        self.scale(48)
+    pub fn menu_bar_height(&self) -> i32 {
+        self.scale(32)
     }
 
     pub fn top(&self) -> i32 {
-        self.scale(84)
+        self.scale(66)
     }
 
     pub fn bottom(&self) -> i32 {
-        self.scale(28)
+        self.scale(26)
     }
 
-    fn rect(&self, l: i32, t: i32, r: i32, b: i32) -> RECT {
-        RECT {
-            left: self.scale(l),
-            top: self.scale(t),
-            right: self.scale(r),
-            bottom: self.scale(b),
+    fn menu_rects(&self) -> [(TopMenu, RECT); 7] {
+        let mut x = self.scale(8);
+        let top = self.scale(4);
+        let bottom = self.scale(28);
+        let mut out = [(TopMenu::File, RECT::default()); 7];
+        for (slot, &menu) in out.iter_mut().zip(TopMenu::ALL.iter()) {
+            let w = self.scale(menu.width());
+            *slot = (
+                menu,
+                RECT {
+                    left: x,
+                    top,
+                    right: x + w,
+                    bottom,
+                },
+            );
+            x += w + self.scale(2);
+        }
+        out
+    }
+
+    fn menu_right_edge(&self) -> i32 {
+        self.menu_rects()[6].1.right + self.scale(10)
+    }
+
+    pub fn menu_anchor(&self, menu: TopMenu) -> POINT {
+        for (m, r) in self.menu_rects() {
+            if m == menu {
+                return POINT {
+                    x: r.left,
+                    y: self.menu_bar_height(),
+                };
+            }
+        }
+        POINT {
+            x: self.scale(8),
+            y: self.menu_bar_height(),
         }
     }
 
-    fn controls(&self, width: i32, has_update: bool) -> (Option<RECT>, RECT, RECT, RECT) {
+    fn right_controls(
+        &self,
+        width: i32,
+        can_format: bool,
+        has_parse: bool,
+        has_update: bool,
+    ) -> (Option<RECT>, Option<RECT>, Option<RECT>, Option<RECT>) {
         let s = |v| self.scale(v);
-        let top = s(10);
-        let bottom = s(38);
-        let menu = RECT {
-            left: (width - s(44)).max(0),
-            top,
-            right: (width - s(12)).max(0),
-            bottom,
-        };
-        let open = RECT {
-            left: (menu.left - s(64)).max(0),
-            top,
-            right: (menu.left - s(6)).max(0),
-            bottom,
-        };
-        let new = RECT {
-            left: (open.left - s(76)).max(0),
-            top,
-            right: (open.left - s(6)).max(0),
-            bottom,
-        };
-        let update = if has_update && new.left > s(290) {
-            Some(RECT {
-                left: (new.left - s(126)).max(0),
+        let min_left = self.menu_right_edge();
+        let top = s(4);
+        let bottom = s(28);
+        let mut right = width - s(10);
+
+        let lang_w = s(96);
+        let lang = if right - lang_w >= min_left {
+            let r = RECT {
+                left: right - lang_w,
                 top,
-                right: (new.left - s(8)).max(0),
+                right,
                 bottom,
-            })
+            };
+            right = r.left - s(6);
+            Some(r)
         } else {
             None
         };
-        (update, new, open, menu)
+
+        let fmt_w = s(64);
+        let fmt = if can_format && right - fmt_w >= min_left {
+            let r = RECT {
+                left: right - fmt_w,
+                top,
+                right,
+                bottom,
+            };
+            right = r.left - s(6);
+            Some(r)
+        } else {
+            None
+        };
+
+        let parse_w = s(134);
+        let parse = if has_parse && right - parse_w >= min_left {
+            let r = RECT {
+                left: right - parse_w,
+                top,
+                right,
+                bottom,
+            };
+            right = r.left - s(6);
+            Some(r)
+        } else {
+            None
+        };
+
+        let upd_w = s(98);
+        let upd = if has_update && right - upd_w >= min_left {
+            let r = RECT {
+                left: right - upd_w,
+                top,
+                right,
+                bottom,
+            };
+            Some(r)
+        } else {
+            None
+        };
+
+        (upd, parse, fmt, lang)
     }
 
-    // Keep a contiguous window of tabs visible, moving it as the active tab moves.
+    pub fn language_anchor(&self, width: i32) -> POINT {
+        let (_, _, _, lang) = self.right_controls(width, false, false, false);
+        if let Some(r) = lang {
+            POINT {
+                x: r.left,
+                y: self.menu_bar_height(),
+            }
+        } else {
+            POINT {
+                x: (width - self.scale(110)).max(0),
+                y: self.menu_bar_height(),
+            }
+        }
+    }
+
+    // Keep a contiguous window of tabs visible, leaving room for the inline `+` button.
     fn visible_tabs(&self, width: i32, count: usize, active: usize) -> (usize, usize, i32, bool) {
-        let margin = self.scale(14);
-        let full_available = (width - margin * 2).max(0);
-        let minimum = self.scale(120).max(1);
-        let raw_capacity = (full_available / minimum).max(1) as usize;
+        let left_margin = self.scale(8);
+        let plus_reserve = self.scale(38);
+        let right_margin = self.scale(10);
+        let base_available = (width - left_margin - plus_reserve - right_margin).max(0);
+        let minimum = self.scale(116).max(1);
+        let raw_capacity = (base_available / minimum).max(1) as usize;
         let overflow = count > raw_capacity;
-        let reserve = if overflow { self.scale(44) } else { 0 };
-        let available = (full_available - reserve).max(0);
+        let overflow_reserve = if overflow { self.scale(44) } else { 0 };
+        let available = (base_available - overflow_reserve).max(0);
         let capacity = (available / minimum).max(1) as usize;
         let shown = count.min(capacity);
         let start = active
@@ -190,30 +338,41 @@ impl Chrome {
         let tab_width = if shown == 0 {
             0
         } else {
-            (available / shown as i32).min(self.scale(216))
+            (available / shown as i32).min(self.scale(206))
         };
         (start, shown, tab_width, overflow)
     }
 
     fn tab_rect(&self, index: usize, start: usize, tab_width: i32) -> RECT {
-        let x = self.scale(14) + (index - start) as i32 * tab_width;
+        let x = self.scale(8) + (index - start) as i32 * tab_width;
         RECT {
             left: x,
-            top: self.header_height(),
+            top: self.menu_bar_height(),
             right: x + tab_width,
             bottom: self.top(),
         }
     }
 
-    fn overflow_rect(&self, width: i32) -> RECT {
+    fn new_tab_rect(&self, shown: usize, tab_width: i32) -> RECT {
+        let x = self.scale(8) + shown as i32 * tab_width + self.scale(5);
         RECT {
-            left: (width - self.scale(50)).max(0),
-            top: self.header_height() + self.scale(5),
-            right: (width - self.scale(12)).max(0),
+            left: x,
+            top: self.menu_bar_height() + self.scale(5),
+            right: x + self.scale(26),
             bottom: self.top() - self.scale(5),
         }
     }
 
+    fn overflow_rect(&self, width: i32) -> RECT {
+        RECT {
+            left: (width - self.scale(48)).max(0),
+            top: self.menu_bar_height() + self.scale(5),
+            right: (width - self.scale(10)).max(0),
+            bottom: self.top() - self.scale(5),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn hit(
         &self,
         width: i32,
@@ -221,37 +380,51 @@ impl Chrome {
         y: i32,
         tab_count: usize,
         active: usize,
+        can_format: bool,
+        has_parse: bool,
         has_update: bool,
     ) -> Hit {
         fn contains(r: &RECT, x: i32, y: i32) -> bool {
             x >= r.left && x < r.right && y >= r.top && y < r.bottom
         }
-        let (update, new, open, menu) = self.controls(width, has_update);
-        if contains(&menu, x, y) {
-            return Hit::Menu;
-        }
-        if contains(&open, x, y) {
-            return Hit::Open;
-        }
-        if contains(&new, x, y) {
-            return Hit::New;
-        }
-        if let Some(update) = update {
-            if contains(&update, x, y) {
+        if y < self.menu_bar_height() {
+            for (menu, rect) in self.menu_rects() {
+                if contains(&rect, x, y) {
+                    return Hit::Menu(menu);
+                }
+            }
+            let (upd, parse, fmt, lang) =
+                self.right_controls(width, can_format, has_parse, has_update);
+            if lang.is_some_and(|r| contains(&r, x, y)) {
+                return Hit::LanguageBtn;
+            }
+            if fmt.is_some_and(|r| contains(&r, x, y)) {
+                return Hit::FormatBtn;
+            }
+            if parse.is_some_and(|r| contains(&r, x, y)) {
+                return Hit::ParseBadge;
+            }
+            if upd.is_some_and(|r| contains(&r, x, y)) {
                 return Hit::Update;
             }
+            return Hit::None;
         }
-        let (start, shown, tab_width, overflow) = self.visible_tabs(width, tab_count, active);
-        if overflow && contains(&self.overflow_rect(width), x, y) {
-            return Hit::TabsOverflow;
-        }
-        for i in start..start + shown {
-            let r = self.tab_rect(i, start, tab_width);
-            if contains(&r, x, y) {
-                if x >= r.right - self.scale(32) {
-                    return Hit::Close(i);
+        if y < self.top() {
+            let (start, shown, tab_width, overflow) = self.visible_tabs(width, tab_count, active);
+            if overflow && contains(&self.overflow_rect(width), x, y) {
+                return Hit::TabsOverflow;
+            }
+            if contains(&self.new_tab_rect(shown, tab_width), x, y) {
+                return Hit::New;
+            }
+            for i in start..start + shown {
+                let r = self.tab_rect(i, start, tab_width);
+                if contains(&r, x, y) {
+                    if x >= r.right - self.scale(30) {
+                        return Hit::Close(i);
+                    }
+                    return Hit::Tab(i);
                 }
-                return Hit::Tab(i);
             }
         }
         Hit::None
@@ -325,7 +498,7 @@ impl Chrome {
     unsafe fn draw(&self, dc: HDC, width: i32, upper: i32, status_top: i32, view: &View<'_>) {
         let s = |v| self.scale(v);
         unsafe {
-            // Top bar + tab strip background
+            // Top bar + tab strip surface
             fill(
                 dc,
                 RECT {
@@ -335,6 +508,17 @@ impl Chrome {
                     bottom: upper,
                 },
                 BAR,
+            );
+            // Subtle divider between top menu bar and tab strip
+            fill(
+                dc,
+                RECT {
+                    left: 0,
+                    top: self.menu_bar_height() - s(1),
+                    right: width,
+                    bottom: self.menu_bar_height().min(upper),
+                },
+                LINE,
             );
             // Panel background below tab strip
             if upper > self.top() {
@@ -382,13 +566,6 @@ impl Chrome {
                 LINE,
             );
 
-            // Brand mark matching assets/lightpad.ico
-            round_rect(dc, self.rect(16, 12, 40, 36), s(6), GREEN, None);
-            fill(dc, self.rect(21, 18, 35, 20), MARK_INK);
-            fill(dc, self.rect(21, 23, 33, 25), MARK_INK);
-            fill(dc, self.rect(21, 28, 29, 30), MARK_INK);
-            fill(dc, self.rect(31, 28, 34, 30), MARK_DOT);
-
             let old = if !self.regular.is_null() {
                 SelectObject(dc, self.regular as _)
             } else {
@@ -396,58 +573,89 @@ impl Chrome {
             };
             SetBkMode(dc, TRANSPARENT as i32);
 
-            if !self.semibold.is_null() {
-                SelectObject(dc, self.semibold as _);
-            }
-            text(dc, "Lightpad", self.rect(48, 10, 122, 38), INK, DT_LEFT);
-
-            if !view.version.is_empty() {
-                let badge = self.rect(118, 15, 168, 33);
-                round_rect(dc, badge, s(9), VERSION_BG, Some(LINE));
-                if !self.micro.is_null() {
-                    SelectObject(dc, self.micro as _);
+            // Row 1 (left): Top Menu Bar
+            for (menu, rect) in self.menu_rects() {
+                let active = view.open_menu == Some(menu) || view.hover == Hit::Menu(menu);
+                if active {
+                    round_rect(dc, rect, s(5), MENU_HOVER, None);
                 }
-                text(dc, view.version, badge, MUTED, DT_CENTER);
+                text(dc, menu.label(), rect, INK, DT_CENTER);
             }
 
-            if !self.regular.is_null() {
-                SelectObject(dc, self.regular as _);
+            // Row 1 (right): Update, Parse Status, Format button, Language selector
+            let has_parse = !matches!(view.parse_state, ParseState::None);
+            let (upd, parse, fmt, lang) = self.right_controls(
+                width,
+                view.can_format,
+                has_parse,
+                view.update_label.is_some(),
+            );
+            if !self.small.is_null() {
+                SelectObject(dc, self.small as _);
             }
-            let (update, new, open, menu) = self.controls(width, view.update_label.is_some());
-            if let (Some(rect), Some(label)) = (update, view.update_label) {
+            if let (Some(rect), Some(label)) = (upd, view.update_label) {
                 let bg = if view.hover == Hit::Update {
                     UPDATE_HOVER
                 } else {
                     UPDATE_BG
                 };
-                round_rect(dc, rect, s(6), bg, Some(UPDATE_BORDER));
+                round_rect(dc, rect, s(5), bg, Some(UPDATE_BORDER));
+                text(dc, label, rect, GREEN, DT_CENTER);
+            }
+            if let Some(rect) = parse {
+                match view.parse_state {
+                    ParseState::Valid(msg) => {
+                        round_rect(dc, rect, s(5), OK_BG, Some(OK_BORDER));
+                        text(dc, msg, inset_h(rect, s(6)), OK_INK, DT_CENTER);
+                    }
+                    ParseState::Error(msg) => {
+                        let bg = if view.hover == Hit::ParseBadge {
+                            ERR_HOVER
+                        } else {
+                            ERR_BG
+                        };
+                        round_rect(dc, rect, s(5), bg, Some(ERR_BORDER));
+                        if !self.semibold.is_null() {
+                            SelectObject(dc, self.semibold as _);
+                        }
+                        text(dc, msg, inset_h(rect, s(6)), ERR_INK, DT_CENTER);
+                        if !self.small.is_null() {
+                            SelectObject(dc, self.small as _);
+                        }
+                    }
+                    ParseState::None => {}
+                }
+            }
+            if let Some(rect) = fmt {
+                let bg = if view.hover == Hit::FormatBtn {
+                    FORMAT_HOVER
+                } else {
+                    FORMAT_BG
+                };
+                round_rect(dc, rect, s(5), bg, Some(GREEN_BORDER));
+                if !self.semibold.is_null() {
+                    SelectObject(dc, self.semibold as _);
+                }
+                text(dc, "Format", rect, GREEN, DT_CENTER);
                 if !self.small.is_null() {
                     SelectObject(dc, self.small as _);
                 }
-                text(dc, label, rect, GREEN, DT_CENTER);
-                if !self.regular.is_null() {
-                    SelectObject(dc, self.regular as _);
-                }
             }
-            let new_bg = if view.hover == Hit::New {
-                NEW_HOVER
-            } else {
-                NEW_BG
-            };
-            round_rect(dc, new, s(6), new_bg, Some(GREEN_BORDER));
-            text(dc, "+ New", new, GREEN, DT_CENTER);
-
-            if view.hover == Hit::Open {
-                round_rect(dc, open, s(6), BTN_HOVER, None);
+            if let Some(rect) = lang {
+                let bg = if view.hover == Hit::LanguageBtn {
+                    PILL_HOVER
+                } else {
+                    PILL_BG
+                };
+                round_rect(dc, rect, s(5), bg, Some(LINE));
+                let label = format!("{} ▾", view.language_label);
+                text(dc, &label, inset_h(rect, s(6)), INK, DT_CENTER);
             }
-            text(dc, "Open", open, INK, DT_CENTER);
 
-            if view.hover == Hit::Menu {
-                round_rect(dc, menu, s(6), BTN_HOVER, None);
+            // Row 2: Tab Strip
+            if !self.regular.is_null() {
+                SelectObject(dc, self.regular as _);
             }
-            text(dc, "···", menu, INK, DT_CENTER);
-
-            // Bottom hairline of the tab bar (drawn before active tab so active tab merges cleanly)
             fill(
                 dc,
                 RECT {
@@ -510,9 +718,9 @@ impl Chrome {
                     );
                 }
                 let label = RECT {
-                    left: r.left + s(12),
+                    left: r.left + s(11),
                     top: r.top + s(1),
-                    right: (r.right - s(32)).max(r.left + s(12)),
+                    right: (r.right - s(30)).max(r.left + s(11)),
                     bottom: r.bottom,
                 };
                 text(
@@ -523,10 +731,10 @@ impl Chrome {
                     DT_LEFT,
                 );
                 let close = RECT {
-                    left: r.right - s(26),
-                    top: r.top + s(8),
-                    right: r.right - s(6),
-                    bottom: r.bottom - s(8),
+                    left: r.right - s(24),
+                    top: r.top + s(7),
+                    right: r.right - s(5),
+                    bottom: r.bottom - s(7),
                 };
                 let close_hovered = view.hover == Hit::Close(i);
                 if close_hovered {
@@ -544,21 +752,34 @@ impl Chrome {
                         dc,
                         RECT {
                             left: r.right - s(1),
-                            top: r.top + s(9),
+                            top: r.top + s(8),
                             right: r.right,
-                            bottom: r.bottom - s(9),
+                            bottom: r.bottom - s(8),
                         },
                         LINE,
                     );
                 }
             }
 
+            // Inline `+` new-tab button right after the last visible tab
+            let plus = self.new_tab_rect(shown, tab_width);
+            if view.hover == Hit::New {
+                round_rect(dc, plus, s(5), MENU_HOVER, None);
+            }
+            text(
+                dc,
+                "+",
+                plus,
+                if view.hover == Hit::New { INK } else { MUTED },
+                DT_CENTER,
+            );
+
             if overflow {
                 let ov = self.overflow_rect(width);
                 let bg = if view.hover == Hit::TabsOverflow {
-                    BTN_HOVER
+                    PILL_HOVER
                 } else {
-                    VERSION_BG
+                    PILL_BG
                 };
                 round_rect(dc, ov, s(5), bg, Some(LINE));
                 if !self.small.is_null() {
@@ -578,21 +799,21 @@ impl Chrome {
                 dc,
                 view.status,
                 RECT {
-                    left: s(16),
+                    left: s(14),
                     top: status_top + s(1),
-                    right: (width - detail_width - s(12)).max(s(16)),
+                    right: (width - detail_width - s(12)).max(s(14)),
                     bottom: height,
                 },
-                MUTED,
+                if view.status_is_error { ERR_INK } else { MUTED },
                 DT_LEFT,
             );
             text(
                 dc,
                 view.detail,
                 RECT {
-                    left: (width - detail_width).max(s(16)),
+                    left: (width - detail_width).max(s(14)),
                     top: status_top + s(1),
-                    right: (width - s(16)).max(s(16)),
+                    right: (width - s(14)).max(s(14)),
                     bottom: height,
                 },
                 MUTED,
@@ -608,13 +829,19 @@ impl Chrome {
 impl Drop for Chrome {
     fn drop(&mut self) {
         unsafe {
-            for font in [self.regular, self.semibold, self.small, self.micro] {
+            for font in [self.regular, self.semibold, self.small] {
                 if !font.is_null() {
                     DeleteObject(font as _);
                 }
             }
         }
     }
+}
+
+fn inset_h(mut r: RECT, x: i32) -> RECT {
+    r.left += x;
+    r.right = (r.right - x).max(r.left);
+    r
 }
 
 unsafe fn fill(dc: HDC, rect: RECT, color: u32) {
@@ -670,30 +897,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hit_testing_tracks_visible_tab_window_and_close_targets() {
+    fn hit_testing_covers_top_menu_controls_and_tabs() {
         let chrome = Chrome::new(96);
-        // With overflow reserve (44px) and 120px min tabs, 2 tabs fit in 400px -> window 6..8.
-        assert_eq!(chrome.hit(400, 30, 65, 10, 7, false), Hit::Tab(6));
-        assert_eq!(chrome.hit(400, 165, 65, 10, 7, false), Hit::Close(6));
-        assert_eq!(chrome.hit(400, 220, 65, 10, 7, false), Hit::Tab(7));
-        assert_eq!(chrome.hit(400, 370, 65, 10, 7, false), Hit::TabsOverflow);
-        assert_eq!(chrome.hit(400, 30, 85, 10, 7, false), Hit::None);
+        assert_eq!(
+            chrome.hit(900, 20, 16, 2, 0, true, true, false),
+            Hit::Menu(TopMenu::File)
+        );
+        assert_eq!(
+            chrome.hit(900, 850, 16, 2, 0, true, true, false),
+            Hit::LanguageBtn
+        );
+        assert_eq!(
+            chrome.hit(900, 760, 16, 2, 0, true, true, false),
+            Hit::FormatBtn
+        );
+        assert_eq!(
+            chrome.hit(900, 660, 16, 2, 0, true, true, false),
+            Hit::ParseBadge
+        );
+        assert_eq!(
+            chrome.hit(900, 40, 48, 2, 0, true, true, false),
+            Hit::Tab(0)
+        );
+        assert_eq!(chrome.hit(900, 430, 48, 2, 0, true, true, false), Hit::New);
+    }
+
+    #[test]
+    fn hit_testing_tracks_visible_tab_window_and_overflow() {
+        let chrome = Chrome::new(96);
+        assert_eq!(
+            chrome.hit(400, 30, 48, 10, 7, false, false, false),
+            Hit::Tab(6)
+        );
+        assert_eq!(
+            chrome.hit(400, 370, 48, 10, 7, false, false, false),
+            Hit::TabsOverflow
+        );
+        assert_eq!(
+            chrome.hit(400, 30, 67, 10, 7, false, false, false),
+            Hit::None
+        );
     }
 
     #[test]
     fn controls_and_tab_hits_scale_with_dpi() {
         let chrome = Chrome::new(192);
-        assert_eq!(chrome.top(), 168);
-        assert_eq!(chrome.hit(800, 740, 48, 2, 0, false), Hit::Menu);
-        assert_eq!(chrome.hit(800, 640, 48, 2, 0, false), Hit::Open);
-        assert_eq!(chrome.hit(800, 500, 48, 2, 0, false), Hit::New);
-        assert_eq!(chrome.hit(800, 70, 130, 2, 0, false), Hit::Tab(0));
-    }
-
-    #[test]
-    fn update_pill_is_hit_tested_when_present() {
-        let chrome = Chrome::new(96);
-        assert_eq!(chrome.hit(700, 420, 24, 1, 0, true), Hit::Update);
-        assert_eq!(chrome.hit(700, 420, 24, 1, 0, false), Hit::None);
+        assert_eq!(chrome.top(), 132);
+        assert_eq!(
+            chrome.hit(1200, 40, 32, 2, 0, true, false, false),
+            Hit::Menu(TopMenu::File)
+        );
+        assert_eq!(
+            chrome.hit(1200, 1080, 32, 2, 0, true, false, false),
+            Hit::LanguageBtn
+        );
     }
 }

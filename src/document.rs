@@ -69,6 +69,177 @@ impl Language {
                 | Self::TypeScript
         )
     }
+    pub fn can_validate(self) -> bool {
+        matches!(
+            self,
+            Self::Json | Self::Xml | Self::Html | Self::Css | Self::JavaScript | Self::TypeScript
+        )
+    }
+    /// Infers a likely language from buffer contents for untitled/plain documents.
+    pub fn detect_content(text: &str) -> Option<Self> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Shebang
+        if let Some(first_line) = trimmed.lines().next() {
+            if first_line.starts_with("#!") {
+                let lower = first_line.to_ascii_lowercase();
+                if lower.contains("python") {
+                    return Some(Self::Python);
+                }
+                if lower.contains("node") || lower.contains("deno") || lower.contains("bun") {
+                    return Some(Self::JavaScript);
+                }
+                if lower.contains("sh") || lower.contains("bash") || lower.contains("zsh") {
+                    return Some(Self::Shell);
+                }
+            }
+        }
+        // JSON / JSONC (check before CSS/JS because objects start with `{`)
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            if serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok() {
+                return Some(Self::Json);
+            }
+            // Likely JSON being edited (e.g. `{"key":` or `[\n  {` or invalid JSON draft)
+            let after = trimmed[1..].trim_start();
+            if trimmed.starts_with('{') && (after.starts_with('"') || after.starts_with('}')) {
+                if trimmed.contains("//") || trimmed.contains("/*") {
+                    return Some(Self::Jsonc);
+                }
+                return Some(Self::Json);
+            }
+            if trimmed.starts_with('[')
+                && (after.starts_with('{') || after.starts_with('"') || after.starts_with('['))
+            {
+                if trimmed.contains("//") || trimmed.contains("/*") {
+                    return Some(Self::Jsonc);
+                }
+                return Some(Self::Json);
+            }
+        }
+        // HTML / XML
+        if trimmed.starts_with('<') {
+            let head: String = trimmed.chars().take(128).collect();
+            let lower = head.to_ascii_lowercase();
+            if lower.starts_with("<!doctype html")
+                || lower.starts_with("<html")
+                || lower.starts_with("<head")
+                || lower.starts_with("<body")
+                || lower.starts_with("<div")
+                || lower.starts_with("<section")
+                || lower.starts_with("<main")
+                || lower.starts_with("<article")
+                || lower.starts_with("<span")
+                || lower.starts_with("<p>")
+                || lower.starts_with("<p ")
+                || lower.starts_with("<h1")
+                || lower.starts_with("<script")
+                || lower.starts_with("<style")
+            {
+                return Some(Self::Html);
+            }
+            if lower.starts_with("<?xml")
+                || lower.starts_with("<svg")
+                || (trimmed.contains("</") || trimmed.contains("/>"))
+            {
+                return Some(Self::Xml);
+            }
+        }
+        // SQL
+        let upper_start: String = trimmed
+            .chars()
+            .take(40)
+            .collect::<String>()
+            .to_ascii_uppercase();
+        if (upper_start.starts_with("SELECT ") && trimmed.to_ascii_uppercase().contains(" FROM "))
+            || upper_start.starts_with("CREATE TABLE")
+            || upper_start.starts_with("INSERT INTO")
+            || upper_start.starts_with("UPDATE ")
+            || upper_start.starts_with("DELETE FROM")
+            || upper_start.starts_with("ALTER TABLE")
+        {
+            return Some(Self::Sql);
+        }
+        // Rust
+        if trimmed.contains("fn main(")
+            || trimmed.contains("use std::")
+            || trimmed.starts_with("pub fn ")
+            || trimmed.starts_with("pub struct ")
+            || trimmed.starts_with("impl ")
+        {
+            return Some(Self::Rust);
+        }
+        // TypeScript / JavaScript
+        let has_js_kw = trimmed.starts_with("import ")
+            || trimmed.starts_with("export ")
+            || trimmed.starts_with("const ")
+            || trimmed.starts_with("let ")
+            || trimmed.starts_with("function ")
+            || trimmed.starts_with("async function ")
+            || trimmed.starts_with("interface ")
+            || trimmed.starts_with("type ")
+            || trimmed.contains("console.log(")
+            || trimmed.contains(" => ");
+        if has_js_kw {
+            let has_ts = trimmed.starts_with("interface ")
+                || trimmed.contains("\ninterface ")
+                || trimmed.starts_with("type ")
+                || trimmed.contains(": string")
+                || trimmed.contains(": number")
+                || trimmed.contains(": boolean")
+                || trimmed.contains(": void");
+            return Some(if has_ts {
+                Self::TypeScript
+            } else {
+                Self::JavaScript
+            });
+        }
+        // CSS
+        if (trimmed.contains('{') && trimmed.contains('}') && trimmed.contains(':'))
+            && (trimmed.starts_with('.')
+                || trimmed.starts_with('#')
+                || trimmed.starts_with('@')
+                || trimmed.starts_with(":root")
+                || trimmed.starts_with("body")
+                || trimmed.starts_with("html")
+                || trimmed.contains("color:")
+                || trimmed.contains("display:")
+                || trimmed.contains("background"))
+        {
+            return Some(Self::Css);
+        }
+        // Python
+        if trimmed.starts_with("def ")
+            || trimmed.starts_with("from ") && trimmed.contains(" import ")
+            || (trimmed.starts_with("class ") && trimmed.contains("):"))
+        {
+            return Some(Self::Python);
+        }
+        // TOML
+        if let Some(first_line) = trimmed.lines().next() {
+            if first_line.starts_with('[')
+                && first_line.ends_with(']')
+                && trimmed.lines().skip(1).any(|l| l.contains(" = "))
+            {
+                return Some(Self::Toml);
+            }
+        }
+        // Markdown
+        if trimmed.starts_with("# ")
+            || trimmed.starts_with("## ")
+            || trimmed.starts_with("### ")
+            || trimmed.contains("\n```")
+            || trimmed.starts_with("```")
+        {
+            return Some(Self::Markdown);
+        }
+        // YAML
+        if trimmed.starts_with("---\n") || trimmed.starts_with("---\r\n") {
+            return Some(Self::Yaml);
+        }
+        None
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Plain => "Plain Text",

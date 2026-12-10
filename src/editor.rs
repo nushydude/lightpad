@@ -13,6 +13,7 @@ const EX_SET_SEL: u32 = WM_USER + 55;
 const SET_BACKGROUND: u32 = WM_USER + 67;
 const SET_EVENT_MASK: u32 = WM_USER + 69;
 const SET_TARGET: u32 = WM_USER + 72;
+const GET_TEXT_RANGE: u32 = WM_USER + 75;
 const SET_UNDO_LIMIT: u32 = WM_USER + 82;
 pub const REDO: u32 = WM_USER + 84;
 const STOP_GROUP_TYPING: u32 = WM_USER + 88;
@@ -42,6 +43,12 @@ pub const EDIT_LIMIT: usize = 64 * 1024 * 1024;
 pub struct Selection {
     pub start: i32,
     pub end: i32,
+}
+
+#[repr(C)]
+struct TextRange {
+    range: Selection,
+    text: *mut u16,
 }
 
 #[repr(C)]
@@ -197,6 +204,21 @@ pub fn selection(control: HWND) -> Selection {
     selection
 }
 
+pub fn selected_text(control: HWND) -> String {
+    let sel = selection(control);
+    if sel.end <= sel.start {
+        return String::new();
+    }
+    let len = (sel.end - sel.start) as usize;
+    let mut buffer = vec![0u16; len + 1];
+    let mut tr = TextRange {
+        range: sel,
+        text: buffer.as_mut_ptr(),
+    };
+    let copied = message(control, GET_TEXT_RANGE, 0, &mut tr as *mut _ as isize);
+    String::from_utf16_lossy(&buffer[..copied.max(0) as usize]).replace('\r', "\n")
+}
+
 pub fn select(control: HWND, start: i32, end: i32, scroll: bool) {
     let range = Selection { start, end };
     message(control, EX_SET_SEL, 0, &range as *const _ as isize);
@@ -212,14 +234,21 @@ pub fn replace(control: HWND, text: &str) {
     message(control, STOP_GROUP_TYPING, 0, 0);
 }
 
-pub fn find(control: HWND, needle: &str, start: i32, end: i32, forward: bool) -> Option<Selection> {
+pub fn find(
+    control: HWND,
+    needle: &str,
+    start: i32,
+    end: i32,
+    forward: bool,
+    match_case: bool,
+) -> Option<Selection> {
     let query = wide(needle);
     let mut args = FindText {
         range: Selection { start, end },
         text: query.as_ptr(),
         found: Selection::default(),
     };
-    let flags = FR_MATCHCASE | if forward { FR_DOWN } else { 0 };
+    let flags = if match_case { FR_MATCHCASE } else { 0 } | if forward { FR_DOWN } else { 0 };
     let found = message(control, FIND_TEXT, flags, &mut args as *mut _ as isize);
     (found >= 0).then_some(args.found)
 }
