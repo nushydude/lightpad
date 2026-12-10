@@ -1,0 +1,588 @@
+//! File decoding, newline preservation, and bounded read-only access to large files.
+//!
+//! Editable files are limited to 8 MiB. Large-file offsets refer to bytes in the
+//! original file (including any BOM); pages contain at most 64 KiB of source data.
+//! Only UTF-8 and BOM-marked UTF-16 are supported. Search is case-sensitive.
+use std::{
+    fs::{self, File},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    path::Path,
+    time::SystemTime,
+};
+
+pub const PAGE_BYTES: u64 = 64 * 1024;
+pub const LARGE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    Plain,
+    Markdown,
+    Json,
+    Xml,
+    Html,
+    Css,
+    JavaScript,
+    TypeScript,
+    Rust,
+    Python,
+    Toml,
+    Yaml,
+    Shell,
+    Sql,
+}
+impl Language {
+    pub fn detect(path: &Path) -> Self {
+        match path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "md" | "markdown" => Self::Markdown,
+            "json" | "jsonc" => Self::Json,
+            "xml" | "svg" => Self::Xml,
+            "html" | "htm" => Self::Html,
+            "css" => Self::Css,
+            "js" | "jsx" | "mjs" | "cjs" => Self::JavaScript,
+            "ts" | "tsx" => Self::TypeScript,
+            "rs" => Self::Rust,
+            "py" => Self::Python,
+            "toml" => Self::Toml,
+            "yaml" | "yml" => Self::Yaml,
+            "sh" | "bash" | "zsh" => Self::Shell,
+            "sql" => Self::Sql,
+            _ => Self::Plain,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plain => "Plain Text",
+            Self::Markdown => "Markdown",
+            Self::Json => "JSON",
+            Self::Xml => "XML",
+            Self::Html => "HTML",
+            Self::Css => "CSS",
+            Self::JavaScript => "JavaScript",
+            Self::TypeScript => "TypeScript",
+            Self::Rust => "Rust",
+            Self::Python => "Python",
+            Self::Toml => "TOML",
+            Self::Yaml => "YAML",
+            Self::Shell => "Shell",
+            Self::Sql => "SQL",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum Encoding {
+    #[default]
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum Eol {
+    #[default]
+    Lf,
+    CrLf,
+    Cr,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct FileFormat {
+    encoding: Encoding,
+    eol: Eol,
+}
+impl FileFormat {
+    pub fn label(self) -> &'static str {
+        match self.encoding {
+            Encoding::Utf8 => "UTF-8",
+            Encoding::Utf8Bom => "UTF-8 BOM",
+            Encoding::Utf16Le => "UTF-16 LE",
+            Encoding::Utf16Be => "UTF-16 BE",
+        }
+    }
+    pub fn eol_label(self) -> &'static str {
+        match self.eol {
+            Eol::Lf => "LF",
+            Eol::CrLf => "CRLF",
+            Eol::Cr => "CR",
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+impl Stamp {
+    fn read(path: &Path) -> io::Result<Self> {
+        Ok(Self::from_metadata(&fs::metadata(path)?))
+    }
+
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        }
+    }
+}
+pub enum Opened {
+    Text {
+        text: String,
+        format: FileFormat,
+        stamp: Stamp,
+    },
+    Large(LargeFile),
+}
+pub struct LargeFile {
+    file: File,
+    len: u64,
+    encoding: Encoding,
+    bom: u64,
+    format: FileFormat,
+}
+pub struct Page {
+    pub start: u64,
+    pub end: u64,
+    pub text: String,
+}
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+fn encoding(bytes: &[u8]) -> (Encoding, usize) {
+    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        (Encoding::Utf8Bom, 3)
+    } else if bytes.starts_with(&[0xff, 0xfe]) {
+        (Encoding::Utf16Le, 2)
+    } else if bytes.starts_with(&[0xfe, 0xff]) {
+        (Encoding::Utf16Be, 2)
+    } else {
+        (Encoding::Utf8, 0)
+    }
+}
+fn decode(bytes: &[u8], enc: Encoding) -> io::Result<String> {
+    let text = match enc {
+        Encoding::Utf8 | Encoding::Utf8Bom => std::str::from_utf8(bytes)
+            .map_err(|_| invalid("File is not valid UTF-8"))?
+            .to_owned(),
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            if bytes.len() % 2 != 0 {
+                return Err(invalid("File has incomplete UTF-16 data"));
+            }
+            let words = bytes.chunks_exact(2).map(|b| {
+                if enc == Encoding::Utf16Le {
+                    u16::from_le_bytes([b[0], b[1]])
+                } else {
+                    u16::from_be_bytes([b[0], b[1]])
+                }
+            });
+            String::from_utf16(&words.collect::<Vec<_>>())
+                .map_err(|_| invalid("File is not valid UTF-16"))?
+        }
+    };
+    if text.contains('\0') {
+        return Err(invalid("Binary files are not supported"));
+    }
+    Ok(text)
+}
+fn normalize(text: String) -> String {
+    let mut breaks = memchr::memchr_iter(b'\r', text.as_bytes()).peekable();
+    if breaks.peek().is_none() {
+        return text;
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut start = 0;
+    for end in breaks {
+        output.push_str(&text[start..end]);
+        output.push('\n');
+        start = end + 1 + usize::from(text.as_bytes().get(end + 1) == Some(&b'\n'));
+    }
+    output.push_str(&text[start..]);
+    output
+}
+fn detect_eol(text: &str) -> Eol {
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\r' {
+            return if text.as_bytes().get(i + 1) == Some(&b'\n') {
+                Eol::CrLf
+            } else {
+                Eol::Cr
+            };
+        } else if b == b'\n' {
+            return Eol::Lf;
+        }
+    }
+    Eol::Lf
+}
+pub fn open(path: &Path) -> io::Result<Opened> {
+    let mut file = File::open(path)?;
+    let stamp = Stamp::from_metadata(&file.metadata()?);
+    let mut prefix = [0u8; 3];
+    let n = file.read(&mut prefix)?;
+    let (enc, bom) = encoding(&prefix[..n]);
+    if stamp.len > LARGE_FILE_BYTES {
+        if matches!(enc, Encoding::Utf16Le | Encoding::Utf16Be) && (stamp.len - bom as u64) % 2 != 0
+        {
+            return Err(invalid("File has incomplete UTF-16 data"));
+        }
+        file.seek(SeekFrom::Start(bom as u64))?;
+        let mut sample = vec![0; PAGE_BYTES as usize];
+        let n = file.read(&mut sample)?;
+        sample.truncate(n);
+        // A bounded sample can end inside a multi-byte character.
+        let mut decoded = None;
+        for trim in 0..=4.min(sample.len()) {
+            if let Ok(text) = decode(&sample[..sample.len() - trim], enc) {
+                decoded = Some(text);
+                break;
+            }
+        }
+        let eol = detect_eol(&decoded.ok_or_else(|| invalid("File is not supported text"))?);
+        return Ok(Opened::Large(LargeFile {
+            file,
+            len: stamp.len,
+            encoding: enc,
+            bom: bom as u64,
+            format: FileFormat { encoding: enc, eol },
+        }));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::with_capacity(stamp.len as usize + 1);
+    (&mut file).take(stamp.len + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != stamp.len || Stamp::read(path)? != stamp {
+        return Err(io::Error::other("File changed while opening it"));
+    }
+    let text = decode(
+        bytes
+            .get(bom..)
+            .ok_or_else(|| invalid("Missing text after BOM"))?,
+        enc,
+    )?;
+    let format = FileFormat {
+        encoding: enc,
+        eol: detect_eol(&text),
+    };
+    Ok(Opened::Text {
+        text: normalize(text),
+        format,
+        stamp,
+    })
+}
+pub fn save(
+    path: &Path,
+    text: &str,
+    format: FileFormat,
+    expected: Option<&Stamp>,
+) -> io::Result<Stamp> {
+    let resolved;
+    let path = if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink()) {
+        resolved = fs::canonicalize(path)?;
+        resolved.as_path()
+    } else {
+        path
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let normalized = if text.contains('\r') {
+        std::borrow::Cow::Owned(normalize(text.to_owned()))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    let contents = match format.eol {
+        Eol::Lf => normalized,
+        Eol::CrLf => std::borrow::Cow::Owned(normalized.replace('\n', "\r\n")),
+        Eol::Cr => std::borrow::Cow::Owned(normalized.replace('\n', "\r")),
+    };
+    match format.encoding {
+        Encoding::Utf8 => tmp.write_all(contents.as_bytes())?,
+        Encoding::Utf8Bom => {
+            tmp.write_all(&[0xef, 0xbb, 0xbf])?;
+            tmp.write_all(contents.as_bytes())?;
+        }
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            tmp.write_all(if format.encoding == Encoding::Utf16Le {
+                &[0xff, 0xfe]
+            } else {
+                &[0xfe, 0xff]
+            })?;
+            let mut writer = BufWriter::new(&mut tmp);
+            for word in contents.encode_utf16() {
+                writer.write_all(&if format.encoding == Encoding::Utf16Le {
+                    word.to_le_bytes()
+                } else {
+                    word.to_be_bytes()
+                })?;
+            }
+            writer.flush()?;
+        }
+    }
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+    if let Some(expected) = expected {
+        if Stamp::read(path).ok().as_ref() != Some(expected) {
+            return Err(io::Error::other("File has changed on disk"));
+        }
+    }
+    let saved = tmp.persist(path).map_err(|e| e.error)?;
+    Ok(Stamp::from_metadata(&saved.metadata()?))
+}
+impl LargeFile {
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+    pub fn format(&self) -> FileFormat {
+        self.format
+    }
+    fn read_at(&mut self, start: u64, count: usize) -> io::Result<Vec<u8>> {
+        self.file.seek(SeekFrom::Start(start))?;
+        let mut bytes = vec![0; count];
+        let mut used = 0;
+        while used < count {
+            let n = self.file.read(&mut bytes[used..])?;
+            if n == 0 {
+                break;
+            }
+            used += n;
+        }
+        bytes.truncate(used);
+        Ok(bytes)
+    }
+    pub fn page(&mut self, requested: u64) -> io::Result<Page> {
+        let mut start = requested.max(self.bom).min(self.len);
+        let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
+        if utf16 {
+            start -= (start - self.bom) % 2;
+        }
+        // Include a few surrounding bytes to align both ends with character and CRLF boundaries.
+        let before = start.saturating_sub(4).max(self.bom);
+        let data = self.read_at(before, ((self.len - before).min(PAGE_BYTES + 8)) as usize)?;
+        let mut offset = (start - before) as usize;
+        if offset > data.len() {
+            return Err(io::Error::other("File was truncated. Reload it from disk."));
+        }
+        if utf16 {
+            let word = |b: &[u8]| {
+                if self.encoding == Encoding::Utf16Le {
+                    u16::from_le_bytes([b[0], b[1]])
+                } else {
+                    u16::from_be_bytes([b[0], b[1]])
+                }
+            };
+            if offset >= 2
+                && offset + 1 < data.len()
+                && (0xdc00..=0xdfff).contains(&word(&data[offset..offset + 2]))
+            {
+                offset -= 2;
+            }
+            if offset >= 2
+                && offset + 1 < data.len()
+                && word(&data[offset..offset + 2]) == 10
+                && word(&data[offset - 2..offset]) == 13
+            {
+                offset -= 2;
+            }
+        } else {
+            while offset > 0 && offset < data.len() && data[offset] & 0xc0 == 0x80 {
+                offset -= 1;
+            }
+            if offset > 0
+                && offset < data.len()
+                && data[offset] == b'\n'
+                && data[offset - 1] == b'\r'
+            {
+                offset -= 1;
+            }
+        }
+        start = before + offset as u64;
+        let mut end = (offset + PAGE_BYTES as usize).min(data.len());
+        if utf16 {
+            end -= (end - offset) % 2;
+            let word = |b: &[u8]| {
+                if self.encoding == Encoding::Utf16Le {
+                    u16::from_le_bytes([b[0], b[1]])
+                } else {
+                    u16::from_be_bytes([b[0], b[1]])
+                }
+            };
+            if end < data.len()
+                && end >= offset + 2
+                && (0xd800..=0xdbff).contains(&word(&data[end - 2..end]))
+            {
+                end -= 2;
+            }
+            if end + 1 < data.len()
+                && end >= offset + 2
+                && word(&data[end - 2..end]) == 13
+                && word(&data[end..end + 2]) == 10
+            {
+                end -= 2;
+            }
+        } else {
+            while end < data.len() && end > offset && data[end] & 0xc0 == 0x80 {
+                end -= 1;
+            }
+            if end < data.len() && end > offset && data[end - 1] == b'\r' && data[end] == b'\n' {
+                end -= 1;
+            }
+        }
+        let text = normalize(decode(&data[offset..end], self.encoding)?);
+        Ok(Page {
+            start,
+            end: before + end as u64,
+            text,
+        })
+    }
+    pub fn find(
+        &mut self,
+        needle: &str,
+        start: u64,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<Option<u64>> {
+        if needle.is_empty() {
+            return Ok(Some(start.max(self.bom).min(self.len)));
+        }
+        let pattern: Vec<u8> = match self.encoding {
+            Encoding::Utf8 | Encoding::Utf8Bom => needle.as_bytes().to_vec(),
+            Encoding::Utf16Le => needle.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            Encoding::Utf16Be => needle.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        };
+        let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
+        let mut pos = start.max(self.bom).min(self.len);
+        if utf16 && (pos - self.bom) % 2 != 0 {
+            pos += 1;
+        }
+        let finder = memchr::memmem::Finder::new(&pattern);
+        let mut buffer = Vec::with_capacity(PAGE_BYTES as usize + pattern.len() - 1);
+        self.file.seek(SeekFrom::Start(pos))?;
+        while pos < self.len {
+            if cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Search cancelled",
+                ));
+            }
+            let carried = buffer.len();
+            let read = (&mut self.file)
+                .take((self.len - pos).min(PAGE_BYTES))
+                .read_to_end(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            let base = pos - carried as u64;
+            let mut start = 0;
+            while let Some(found) = finder.find(&buffer[start..]) {
+                let candidate = base + (start + found) as u64;
+                if !utf16 || (candidate - self.bom) % 2 == 0 {
+                    return Ok(Some(candidate));
+                }
+                start += found + 1;
+            }
+            pos += read as u64;
+            let first = buffer.len().saturating_sub(pattern.len() - 1);
+            buffer.copy_within(first.., 0);
+            buffer.truncate(buffer.len() - first);
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn encoding_and_newlines_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt");
+        fs::write(&path, [0xff, 0xfe, b'a', 0, 13, 0, 10, 0, b'b', 0]).unwrap();
+        let Opened::Text {
+            text,
+            format,
+            stamp,
+        } = open(&path).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(text, "a\nb");
+        assert_eq!(format.label(), "UTF-16 LE");
+        assert_eq!(format.eol_label(), "CRLF");
+        save(&path, &text, format, Some(&stamp)).unwrap();
+        assert_eq!(
+            fs::read(path).unwrap(),
+            [0xff, 0xfe, b'a', 0, 13, 0, 10, 0, b'b', 0]
+        );
+    }
+    #[test]
+    fn changed_file_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x");
+        fs::write(&path, "old").unwrap();
+        let Opened::Text { stamp, .. } = open(&path).unwrap() else {
+            panic!()
+        };
+        fs::write(&path, "new contents").unwrap();
+        assert!(save(&path, "ours", FileFormat::default(), Some(&stamp)).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "new contents");
+    }
+    #[test]
+    fn large_page_and_search_cross_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x");
+        let mut bytes = vec![b'a'; LARGE_FILE_BYTES as usize + 1];
+        let at = PAGE_BYTES as usize - 2;
+        bytes[at..at + 4].copy_from_slice("😀".as_bytes());
+        fs::write(&path, bytes).unwrap();
+        let Opened::Large(mut file) = open(&path).unwrap() else {
+            panic!()
+        };
+        let first = file.page(0).unwrap();
+        let second = file.page(first.end).unwrap();
+        assert_eq!(first.end, at as u64);
+        assert_eq!(second.start, first.end);
+        assert!(second.text.starts_with('😀'));
+        assert_eq!(file.find("a😀a", 0, || false).unwrap(), Some(at as u64 - 1));
+    }
+    #[test]
+    fn rejects_binary_and_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x");
+        for bytes in [&b"a\0b"[..], &b"\xff"[..]] {
+            fs::write(&path, bytes).unwrap();
+            assert!(open(&path).is_err());
+        }
+    }
+    #[test]
+    fn utf16_pages_preserve_surrogates_and_crlf() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x");
+        let mut bytes = vec![0xff, 0xfe];
+        for _ in 0..(PAGE_BYTES / 2 - 1) {
+            bytes.extend_from_slice(&[b'a', 0]);
+        }
+        for word in "😀\r\nnext".encode_utf16() {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.resize(LARGE_FILE_BYTES as usize + 2, 0);
+        // Fill the tail with valid UTF-16 text rather than NUL characters.
+        let tail = 2 + PAGE_BYTES as usize - 2 + "😀\r\nnext".encode_utf16().count() * 2;
+        for pair in bytes[tail..].chunks_exact_mut(2) {
+            pair.copy_from_slice(&[b'a', 0]);
+        }
+        fs::write(&path, bytes).unwrap();
+        let Opened::Large(mut file) = open(&path).unwrap() else {
+            panic!()
+        };
+        let first = file.page(0).unwrap();
+        let second = file.page(first.end).unwrap();
+        assert_eq!(first.end, PAGE_BYTES);
+        assert!(second.text.starts_with("😀\nnext"));
+        assert_eq!(
+            file.find("😀\r\nnext", 0, || false).unwrap(),
+            Some(first.end)
+        );
+    }
+}
