@@ -41,6 +41,7 @@ const FIND_BUTTON: u32 = 701;
 const REPLACE_BUTTON: u32 = 702;
 const REPLACE_ALL_BUTTON: u32 = 703;
 const HIDE_PANEL: u32 = 704;
+const SS_CENTERIMAGE: u32 = 0x0200;
 const MOVE_FIRST: u32 = 1000;
 const TAB_FIRST: u32 = 3000;
 const LANGUAGE_FIRST: u32 = 5000;
@@ -220,6 +221,8 @@ enum Panel {
 }
 
 struct Controls {
+    query_label: HWND,
+    replacement_label: HWND,
     query: HWND,
     replacement: HWND,
     find: HWND,
@@ -260,6 +263,8 @@ impl Controls {
         };
         let button = |label, id| create(w!("BUTTON"), label, BS_PUSHBUTTON as u32, id, 0);
         Self {
+            query_label: create(w!("STATIC"), w!("Find"), SS_CENTERIMAGE, 0, 0),
+            replacement_label: create(w!("STATIC"), w!("Replace"), SS_CENTERIMAGE, 0, 0),
             query: edit(w!("Find text")),
             replacement: edit(w!("Replace with")),
             find: button(w!("Find next"), FIND_BUTTON),
@@ -269,8 +274,10 @@ impl Controls {
         }
     }
 
-    fn handles(&self) -> [HWND; 6] {
+    fn handles(&self) -> [HWND; 8] {
         [
+            self.query_label,
+            self.replacement_label,
             self.query,
             self.replacement,
             self.find,
@@ -331,7 +338,7 @@ impl Window {
         let replace = self.panel == Panel::Replace;
         let bar = self.chrome.top();
         let panel_height = self.panel_height();
-        let text_x = s(14);
+        let text_x = s(74);
         let close_x = client.right - s(43);
         let button_x = close_x - s(99);
         let query_width = (button_x - text_x - s(8)).max(1);
@@ -344,6 +351,15 @@ impl Window {
         let row = bar + s(5);
         let second_row = row + s(34);
         let c = &self.controls;
+        place(c.query_label, s(15), row, s(59), s(28), panel);
+        place(
+            c.replacement_label,
+            s(15),
+            second_row,
+            s(59),
+            s(28),
+            replace,
+        );
         place(c.query, text_x, row, query_width, s(28), panel);
         place(c.find, button_x, row, s(92), s(28), panel);
         place(c.hide, close_x, row, s(29), s(28), panel);
@@ -487,13 +503,18 @@ impl Window {
     fn show_panel(&mut self, panel: Panel) {
         self.panel = panel;
         let large = self.selected().is_some_and(Tab::viewing);
-        let (cue, button) = match panel {
-            Panel::GoTo if large => (w!("Byte offset (0-based)"), w!("Go to byte")),
-            Panel::GoTo => (w!("Line number (1-based)"), w!("Go to line")),
-            _ => (w!("Find text (case-sensitive)"), w!("Find next")),
+        let (label, cue, button) = match panel {
+            Panel::GoTo if large => (w!("Byte offset"), w!("Offset (0-based)"), w!("Go to byte")),
+            Panel::GoTo => (w!("Line"), w!("Line number (1-based)"), w!("Go to line")),
+            _ => (
+                w!("Find"),
+                w!("Find text (case-sensitive)"),
+                w!("Find next"),
+            ),
         };
         message(self.controls.query, EM_SETCUEBANNER, 1, cue as isize);
         unsafe {
+            SetWindowTextW(self.controls.query_label, label);
             SetWindowTextW(self.controls.find, button);
             if panel == Panel::GoTo {
                 SetWindowTextW(self.controls.query, w!(""));
