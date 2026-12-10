@@ -528,6 +528,7 @@ impl Window {
                 (client.bottom - y - self.chrome.bottom()).max(0),
                 true,
             );
+            editor::set_padding(tab.edit, s(18), s(14), s(10));
         }
         refresh(self.hwnd);
     }
@@ -1768,12 +1769,7 @@ impl App {
     fn new_tab(&mut self, index: usize, loaded: Option<(PathBuf, Loaded)>) -> bool {
         let id = self.id();
         let window = &mut self.windows[index];
-        let edit = editor::create(
-            window.hwnd,
-            self.instance,
-            window.edit_font,
-            window.chrome.scale(17),
-        );
+        let edit = editor::create(window.hwnd, self.instance, window.edit_font);
         if edit.is_null() {
             let hwnd = window.hwnd;
             self.push_alert(hwnd, "Lightpad couldn't create a text buffer.");
@@ -2411,7 +2407,7 @@ impl App {
         if target.active >= new_index && !target.tabs.is_empty() {
             target.active += 1;
         }
-        editor::set_font(edit, target.edit_font, target.chrome.scale(17));
+        editor::set_font(edit, target.edit_font);
         editor::set_view(edit, target.wrap, target.zoom);
         target.tabs.insert(new_index, tab);
         target.activate(new_index);
@@ -3579,7 +3575,7 @@ impl App {
         let edit_font = font(&window.chrome, w!("Consolas"), 16);
         let ui_font = font(&window.chrome, w!("Segoe UI"), 14);
         for tab in &window.tabs {
-            editor::set_font(tab.edit, edit_font, window.chrome.scale(17));
+            editor::set_font(tab.edit, edit_font);
         }
         for control in window.controls.handles() {
             message(control, WM_SETFONT, ui_font as usize, 1);

@@ -1,7 +1,7 @@
 use std::{ffi::OsStr, os::windows::ffi::OsStrExt, ptr::null_mut};
 
 use windows_sys::Win32::{
-    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::HFONT,
     UI::{Controls::*, WindowsAndMessaging::*},
 };
@@ -29,7 +29,6 @@ pub const SEL_CHANGE: u32 = 0x0702;
 const TM_PLAINTEXT: usize = 1;
 const ENM_CHANGE: isize = 0x0000_0001;
 const ENM_SELCHANGE: isize = 0x0008_0000;
-const EC_LEFT_AND_RIGHT_MARGIN: usize = 0x0001 | 0x0002;
 const GTL_PRECISE: u32 = 0x0002;
 const GTL_NUMCHARS: u32 = 0x0008;
 const FR_DOWN: usize = 0x0001;
@@ -81,7 +80,7 @@ pub fn message(window: HWND, id: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { SendMessageW(window, id, w, l) }
 }
 
-pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT, margin: i32) -> HWND {
+pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
     let control = unsafe {
         CreateWindowExW(
             0,
@@ -111,19 +110,24 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT, margin: i32) -> HW
         message(control, SET_UNDO_LIMIT, 256, 0);
         message(control, SET_BACKGROUND, 0, crate::chrome::PAPER as isize);
         message(control, SET_EVENT_MASK, 0, ENM_CHANGE | ENM_SELCHANGE);
-        set_font(control, font, margin);
+        set_font(control, font);
     }
     control
 }
 
-pub fn set_font(control: HWND, font: HFONT, margin: i32) {
+pub fn set_font(control: HWND, font: HFONT) {
     message(control, WM_SETFONT, font as usize, 1);
-    message(
-        control,
-        EM_SETMARGINS,
-        EC_LEFT_AND_RIGHT_MARGIN,
-        (margin | (margin << 16)) as isize,
-    );
+}
+
+pub fn set_padding(control: HWND, horizontal: i32, top: i32, bottom: i32) {
+    let mut rect = RECT::default();
+    if unsafe { GetClientRect(control, &mut rect) } != 0 {
+        rect.left = horizontal.min(rect.right);
+        rect.right = (rect.right - horizontal).max(rect.left);
+        rect.top = top.min(rect.bottom);
+        rect.bottom = (rect.bottom - bottom).max(rect.top);
+        message(control, EM_SETRECT, 0, &rect as *const RECT as isize);
+    }
 }
 
 pub fn set_view(control: HWND, wrap: bool, zoom: usize) {
