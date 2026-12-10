@@ -18,6 +18,7 @@ pub enum Language {
     Plain,
     Markdown,
     Json,
+    Jsonc,
     Xml,
     Html,
     Css,
@@ -40,12 +41,13 @@ impl Language {
             .as_str()
         {
             "md" | "markdown" => Self::Markdown,
-            "json" | "jsonc" => Self::Json,
+            "json" => Self::Json,
+            "jsonc" => Self::Jsonc,
             "xml" | "svg" => Self::Xml,
             "html" | "htm" => Self::Html,
             "css" => Self::Css,
             "js" | "jsx" | "mjs" | "cjs" => Self::JavaScript,
-            "ts" | "tsx" => Self::TypeScript,
+            "ts" | "tsx" | "mts" | "cts" => Self::TypeScript,
             "rs" => Self::Rust,
             "py" => Self::Python,
             "toml" => Self::Toml,
@@ -55,11 +57,24 @@ impl Language {
             _ => Self::Plain,
         }
     }
+    pub fn can_format(self) -> bool {
+        matches!(
+            self,
+            Self::Markdown
+                | Self::Json
+                | Self::Xml
+                | Self::Html
+                | Self::Css
+                | Self::JavaScript
+                | Self::TypeScript
+        )
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Plain => "Plain Text",
             Self::Markdown => "Markdown",
             Self::Json => "JSON",
+            Self::Jsonc => "JSONC",
             Self::Xml => "XML",
             Self::Html => "HTML",
             Self::Css => "CSS",
@@ -217,10 +232,23 @@ fn detect_eol(text: &str) -> Eol {
     Eol::Lf
 }
 pub fn open(path: &Path) -> io::Result<Opened> {
+    let meta = fs::metadata(path)?;
+    if meta.is_dir() {
+        return Err(io::Error::other(
+            "Directories cannot be opened as text files",
+        ));
+    }
     let mut file = File::open(path)?;
     let stamp = Stamp::from_metadata(&file.metadata()?);
     let mut prefix = [0u8; 3];
-    let n = file.read(&mut prefix)?;
+    let mut n = 0;
+    while n < prefix.len() {
+        let read = file.read(&mut prefix[n..])?;
+        if read == 0 {
+            break;
+        }
+        n += read;
+    }
     let (enc, bom) = encoding(&prefix[..n]);
     if stamp.len > LARGE_FILE_BYTES {
         if matches!(enc, Encoding::Utf16Le | Encoding::Utf16Be) && (stamp.len - bom as u64) % 2 != 0
@@ -334,6 +362,9 @@ pub fn save(
 impl LargeFile {
     pub fn len(&self) -> u64 {
         self.len
+    }
+    pub fn bom(&self) -> u64 {
+        self.bom
     }
     pub fn format(&self) -> FileFormat {
         self.format

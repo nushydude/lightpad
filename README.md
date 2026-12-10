@@ -2,16 +2,26 @@
 
 Lightpad is a native Windows text editor written in Rust. It uses Windows Rich Edit for text input, Unicode, clipboard integration, selection, and undo. A tab keeps its editor control when it moves between windows, so its selection and undo history travel with it.
 
-## Run
+## Download & Updates
 
-Open `target\release\lightpad.exe`, or build it from this repository with Rust and the Windows MSVC build tools.
+Download the latest Windows executable from the [Releases page](https://github.com/nushydude/lightpad/releases). No installer is required.
+
+Lightpad checks GitHub Releases automatically in the background (8 seconds after launch) and on demand from **Menu → Updates → Check for updates…**.
+
+- **Stable channel** reads `https://github.com/nushydude/lightpad/releases/latest/download/latest.json`.
+- **Preview channel** (opt-in from **Menu → Updates → Preview channel**) checks both the stable feed and `app-preview-channel/latest.json`, selecting the highest semantic version.
+- Downloads are verified against the published SHA-256 checksum via Windows CNG (`BCrypt`) before swapping the executable and relaunching.
+
+## Build & Run
+
+Build from source with Rust and the Windows MSVC build tools:
 
 ```powershell
 cargo build --release --locked
 .\target\release\lightpad.exe .\notes.md .\config.json
 ```
 
-Open files through the file picker, by dragging them from Explorer onto a Lightpad window, or by passing paths on the command line. No installer is required.
+Open files through the file picker, by dragging them from Explorer onto a Lightpad window, or by passing paths on the command line.
 
 ## Editing
 
@@ -34,21 +44,34 @@ Open files through the file picker, by dragging them from Explorer onto a Lightp
 
 Drag tabs along the strip to reorder them. Drag a tab out of the strip to detach it, or drop it onto another Lightpad window to attach it there. The tab's right-click menu provides the same window commands.
 
-Formatting runs locally for Markdown, JSON, XML, HTML, CSS, JavaScript, and TypeScript. Lightpad detects the language by file extension. For untitled documents, select it from **Menu → Edit → Language**. Formatting can be undone in one step. JSON preserves key order, duplicate keys, and number spellings. XML formatting preserves text nodes and can fall back to changes inside tags when indentation would change text.
+Formatting runs locally for Markdown, JSON, XML, HTML, CSS, JavaScript (including JSX), and TypeScript (including TSX). Lightpad detects the language by file extension. For untitled documents, select it from **Menu → Edit → Language**. Formatting can be undone in one step. JSON preserves key order, duplicate keys, and number spellings. XML formatting indents element structure while protecting non-whitespace text nodes and `xml:space="preserve"` regions.
 
-## Files and limits
+## Files and Limits
 
-- UTF-8, UTF-8 with BOM, and BOM-marked UTF-16 are supported. A save preserves the encoding and applies the first detected line ending consistently. Mixed line endings are normalized on save.
-- Saves write a temporary file alongside the destination and replace the destination after the write finishes. A size and modification-time check catches typical outside edits before replacement.
-- Files above 8 MiB open in a read-only viewer, with up to 64 KiB of source data per page. Press **Alt+Left / Alt+Right** to page, **Ctrl+G** to jump to a zero-based byte offset, or **Ctrl+F** to search across the full file. Search is case-sensitive. The large-file viewer searches forward.
-- Syntax highlighting and crash recovery are outside this release. Format Document changes the text layout.
+- UTF-8, UTF-8 with BOM, and BOM-marked UTF-16 are supported. Saves preserve encoding and apply the first detected line ending consistently.
+- Saves write a temporary file alongside the destination, flush to disk, and replace the destination after a size and modification-time check catches outside edits.
+- Files above 8 MiB open in a read-only viewer with up to 64 KiB of source data per page. Press **Alt+Left / Alt+Right** to page, **Ctrl+G** to jump to a zero-based byte offset, or **Ctrl+F** to search across the full file.
+
+## Releasing
+
+The release workflow mirrors the LightFrame release pipeline:
+
+1. Bump the version in `Cargo.toml` and `Cargo.lock`:
+   ```powershell
+   node scripts/bump-version.mjs patch
+   ```
+2. Commit and push to `main`.
+3. `.github/workflows/release.yml` automatically detects the new unreleased version, verifies formatting/clippy/tests, builds `lightpad-windows-x64.exe` and `lightpad-windows-x64.zip`, generates `latest.json` with SHA-256 checksums, publishes the `v<version>` GitHub Release, and syncs `app-preview-channel` for prerelease versions (e.g. `0.2.0-beta.1`).
 
 ## Verify
 
 ```powershell
+node scripts/bump-version.mjs --check
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-The native integration test exercises Rich Edit, cross-window tab movement, selection, undo and redo, search, line jumps, and saving a Unicode document with CRLF line endings. Run it in a Windows desktop session.
+## License
+
+Lightpad is licensed under the MIT License. See [LICENSE](LICENSE).

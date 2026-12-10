@@ -1,0 +1,243 @@
+name: Release
+
+on:
+  push:
+    branches: ['main']
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: 'Keep the GitHub release as a draft instead of publishing automatically'
+        type: boolean
+        default: false
+      force:
+        description: 'Run the release build even if the v<version> tag already exists'
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  detect-release:
+    name: Detect Release Version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify version consistency and check existing tag
+        id: check
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_RELEASE: ${{ inputs.force == true }}
+        run: |
+          VERSION="$(node scripts/bump-version.mjs --check --print)"
+          TAG="v${VERSION}"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$FORCE_RELEASE" = "true" ]; then
+              echo "Tag ${TAG} already exists, but force=true was requested."
+              echo "should_release=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Tag ${TAG} already exists; skipping release build."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "Detected new unreleased version ${VERSION} (${TAG})."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  publish-windows:
+    name: Build & Publish Windows Release
+    needs: detect-release
+    if: needs.detect-release.outputs.should_release == 'true'
+    permissions:
+      contents: write
+    timeout-minutes: 25
+    runs-on: windows-2025
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify version consistency
+        run: node scripts/bump-version.mjs --check
+
+      - name: Verify formatting, clippy, and tests
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Generate release notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.detect-release.outputs.tag }}
+        run: |
+          if ! gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="${RELEASE_TAG}" \
+            -f target_commitish="${GITHUB_SHA}" \
+            --jq .body > release-notes.md; then
+            printf 'Release %s.\n' "${RELEASE_TAG}" > release-notes.md
+          fi
+
+      - name: Package artifacts and generate latest.json
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.detect-release.outputs.version }}
+          RELEASE_TAG: ${{ needs.detect-release.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $exe = "dist/lightpad-windows-x64.exe"
+          $zip = "dist/lightpad-windows-x64.zip"
+          Copy-Item "target/release/lightpad.exe" $exe -Force
+          Compress-Archive -Path $exe, "README.md", "LICENSE" -DestinationPath $zip -Force
+          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  lightpad-windows-x64.exe" | Out-File -FilePath "$exe.sha256" -Encoding ascii -NoNewline
+
+          $notes = if (Test-Path "release-notes.md") { Get-Content -Raw "release-notes.md" } else { "Release $env:RELEASE_TAG" }
+          $manifest = [ordered]@{
+            version  = $env:VERSION
+            notes    = $notes.Trim()
+            pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            url      = "https://github.com/$env:REPO/releases/download/$env:RELEASE_TAG/lightpad-windows-x64.exe"
+            sha256   = $hash
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Out-File -FilePath "dist/latest.json" -Encoding utf8
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.detect-release.outputs.tag }}
+          VERSION: ${{ needs.detect-release.outputs.version }}
+          IS_PRERELEASE: ${{ needs.detect-release.outputs.prerelease }}
+          KEEP_DRAFT: ${{ inputs.draft == true }}
+        run: |
+          FLAGS=(--repo "${GITHUB_REPOSITORY}" --title "Lightpad v${VERSION}" --notes-file release-notes.md)
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            FLAGS+=(--prerelease)
+          fi
+          if [ "$KEEP_DRAFT" = "true" ]; then
+            FLAGS+=(--draft)
+          fi
+
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" \
+              dist/lightpad-windows-x64.exe \
+              dist/lightpad-windows-x64.exe.sha256 \
+              dist/lightpad-windows-x64.zip \
+              dist/latest.json \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber
+            EDIT_FLAGS=(--repo "${GITHUB_REPOSITORY}" --title "Lightpad v${VERSION}" --notes-file release-notes.md)
+            if [ "$KEEP_DRAFT" != "true" ]; then
+              EDIT_FLAGS+=(--draft=false)
+            fi
+            gh release edit "${RELEASE_TAG}" "${EDIT_FLAGS[@]}"
+          else
+            gh release create "${RELEASE_TAG}" \
+              dist/lightpad-windows-x64.exe \
+              dist/lightpad-windows-x64.exe.sha256 \
+              dist/lightpad-windows-x64.zip \
+              dist/latest.json \
+              --target "${GITHUB_SHA}" \
+              "${FLAGS[@]}"
+          fi
+
+  publish-preview-manifest:
+    name: Sync Preview Channel Manifest
+    needs: [detect-release, publish-windows]
+    if: >
+      needs.detect-release.outputs.should_release == 'true' &&
+      needs.detect-release.outputs.prerelease == 'true' &&
+      inputs.draft != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      PREVIEW_CHANNEL_TAG: app-preview-channel
+
+    steps:
+      - name: Download prerelease updater manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.detect-release.outputs.tag }}
+        run: |
+          mkdir -p preview-channel
+          gh release download "$RELEASE_TAG" \
+            --repo "$GH_REPO" \
+            --pattern latest.json \
+            --dir preview-channel \
+            --clobber
+
+      - name: Publish preview channel manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$PREVIEW_CHANNEL_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release edit "$PREVIEW_CHANNEL_TAG" \
+              --repo "$GH_REPO" \
+              --draft=false \
+              --prerelease \
+              --latest=false \
+              --title "Lightpad Preview Channel" \
+              --notes "Machine-maintained updater manifest for opt-in preview builds."
+          else
+            gh release create "$PREVIEW_CHANNEL_TAG" \
+              --repo "$GH_REPO" \
+              --prerelease \
+              --latest=false \
+              --title "Lightpad Preview Channel" \
+              --notes "Machine-maintained updater manifest for opt-in preview builds."
+          fi
+
+          gh release upload "$PREVIEW_CHANNEL_TAG" preview-channel/latest.json \
+            --repo "$GH_REPO" \
+            --clobber

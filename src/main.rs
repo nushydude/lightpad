@@ -4,8 +4,10 @@ mod chrome;
 mod document;
 mod editor;
 mod format;
+mod update;
 mod window;
 
 fn main() {
+    update::cleanup_old_binary();
     window::run();
 }

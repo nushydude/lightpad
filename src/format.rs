@@ -2,18 +2,28 @@
 //!
 //! JSON is validated before its original tokens are laid out, preserving duplicate
 //! keys and number spellings. CSS, JavaScript, TypeScript, Markdown and markup
-//! use parsers; XML text nodes are checked before accepting formatted output.
+//! use parsers; XML non-whitespace text nodes and `xml:space="preserve"` regions
+//! are verified before accepting formatted output.
 //! JSON output is capped at 32 MiB while it is being generated.
-//! unsupported languages return an error instead of changing significant text.
+//! Unsupported languages return an error instead of changing significant text.
 
 use crate::document::Language;
 
-pub fn format_document(language: Language, input: &str) -> Result<String, String> {
+#[cfg(test)]
+fn format_document(language: Language, input: &str) -> Result<String, String> {
+    format_document_for(language, None, input)
+}
+
+pub fn format_document_for(
+    language: Language,
+    extension: Option<&str>,
+    input: &str,
+) -> Result<String, String> {
     match language {
         Language::Json => format_json(input),
         Language::Css => malva::format_text(input, malva::Syntax::Css, &Default::default())
             .map_err(|e| e.to_string()),
-        Language::JavaScript | Language::TypeScript => format_script(language, input),
+        Language::JavaScript | Language::TypeScript => format_script(language, extension, input),
         Language::Plain => Ok(input.to_owned()),
         Language::Markdown => {
             let config = dprint_plugin_markdown::configuration::ConfigurationBuilder::new()
@@ -32,12 +42,22 @@ pub fn format_document(language: Language, input: &str) -> Result<String, String
     }
 }
 
-fn format_script(language: Language, input: &str) -> Result<String, String> {
+fn format_script(
+    language: Language,
+    extension: Option<&str>,
+    input: &str,
+) -> Result<String, String> {
     let config = dprint_plugin_typescript::configuration::ConfigurationBuilder::new().build();
-    let path = if language == Language::TypeScript {
-        "file.ts"
-    } else {
-        "file.js"
+    let ext = extension.map(str::to_ascii_lowercase);
+    let path = match (language, ext.as_deref()) {
+        (Language::TypeScript, Some("tsx")) => "file.tsx",
+        (Language::TypeScript, Some("mts")) => "file.mts",
+        (Language::TypeScript, Some("cts")) => "file.cts",
+        (Language::TypeScript, _) => "file.ts",
+        (Language::JavaScript, Some("jsx")) => "file.jsx",
+        (Language::JavaScript, Some("mjs")) => "file.mjs",
+        (Language::JavaScript, Some("cjs")) => "file.cjs",
+        _ => "file.js",
     };
     let result =
         dprint_plugin_typescript::format_text(dprint_plugin_typescript::FormatTextOptions {
@@ -52,27 +72,42 @@ fn format_script(language: Language, input: &str) -> Result<String, String> {
     Ok(result.unwrap_or_else(|| input.to_owned()))
 }
 
-fn xml_text(input: &str) -> Result<Vec<String>, String> {
+fn xml_significant_text(input: &str) -> Result<Vec<String>, String> {
     let mut reader = quick_xml::Reader::from_str(input);
     let mut text = Vec::new();
-    let mut depth = 0usize;
+    let mut preserve_stack: Vec<bool> = Vec::new();
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Eof) => return Ok(text),
-            Ok(quick_xml::events::Event::Text(e)) if depth > 0 => text.push(e.as_ref().to_owned()),
-            Ok(quick_xml::events::Event::CData(e)) if depth > 0 => text.push(e.as_ref().to_owned()),
-            Ok(quick_xml::events::Event::Start(e)) => {
-                for attr in e.attributes() {
-                    attr.map_err(|e| format!("Invalid XML: {e}"))?;
+            Ok(quick_xml::events::Event::Text(e)) if !preserve_stack.is_empty() => {
+                let raw: &str = e.as_ref();
+                let preserve = preserve_stack.last().copied().unwrap_or(false);
+                if preserve || !raw.bytes().all(|b| b.is_ascii_whitespace()) {
+                    text.push(raw.to_owned());
                 }
-                depth += 1;
+            }
+            Ok(quick_xml::events::Event::CData(e)) if !preserve_stack.is_empty() => {
+                let raw: &str = e.as_ref();
+                text.push(raw.to_owned());
+            }
+            Ok(quick_xml::events::Event::Start(e)) => {
+                let mut preserve = preserve_stack.last().copied().unwrap_or(false);
+                for attr in e.attributes() {
+                    let attr = attr.map_err(|e| format!("Invalid XML: {e}"))?;
+                    if attr.key.as_ref() == "xml:space" {
+                        preserve = attr.value.as_ref() == "preserve";
+                    }
+                }
+                preserve_stack.push(preserve);
             }
             Ok(quick_xml::events::Event::Empty(e)) => {
                 for attr in e.attributes() {
                     attr.map_err(|e| format!("Invalid XML: {e}"))?;
                 }
             }
-            Ok(quick_xml::events::Event::End(_)) => depth = depth.saturating_sub(1),
+            Ok(quick_xml::events::Event::End(_)) => {
+                preserve_stack.pop();
+            }
             Ok(_) => {}
             Err(e) => return Err(format!("Invalid XML: {e}")),
         }
@@ -80,7 +115,11 @@ fn xml_text(input: &str) -> Result<Vec<String>, String> {
 }
 
 fn format_parsed_markup(input: &str, xml: bool) -> Result<String, String> {
-    let original_text = if xml { Some(xml_text(input)?) } else { None };
+    let original_text = if xml {
+        Some(xml_significant_text(input)?)
+    } else {
+        None
+    };
     let language = if xml {
         markup_fmt::Language::Xml
     } else {
@@ -91,17 +130,18 @@ fn format_parsed_markup(input: &str, xml: bool) -> Result<String, String> {
     })
     .map_err(|e| e.to_string())?;
     if let Some(original_text) = original_text {
-        if xml_text(&formatted)? != original_text {
-            // XML whitespace is data. The fallback only changes tag spacing.
-            return format_markup(input, true);
+        if xml_significant_text(&formatted)? != original_text {
+            // Preserve significant XML text verbatim by falling back to tag-only cleanup.
+            return format_xml_tags_only(input);
         }
     }
     Ok(formatted)
 }
 
 fn format_json(input: &str) -> Result<String, String> {
-    // Value is used solely for validation, never as the source of output.
-    serde_json::from_str::<serde_json::Value>(input).map_err(|e| format!("Invalid JSON: {e}"))?;
+    // Validate without building a Value DOM; original tokens drive the output.
+    serde_json::from_str::<serde::de::IgnoredAny>(input)
+        .map_err(|e| format!("Invalid JSON: {e}"))?;
     let bytes = input.as_bytes();
     let mut output = String::with_capacity(input.len().min(JSON_OUTPUT_LIMIT));
     let mut i = 0;
@@ -190,42 +230,7 @@ fn newline_indent(output: &mut String, depth: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn format_markup(input: &str, xml: bool) -> Result<String, String> {
-    if xml {
-        let mut reader = quick_xml::Reader::from_str(input);
-        loop {
-            match reader.read_event() {
-                Ok(quick_xml::events::Event::Eof) => break,
-                Ok(quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e)) => {
-                    for attribute in e.attributes() {
-                        attribute.map_err(|e| format!("Invalid XML: {e}"))?;
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => return Err(format!("Invalid XML: {e}")),
-            }
-        }
-    } else {
-        let lower = input.to_ascii_lowercase();
-        if [
-            "<script",
-            "<style",
-            "<textarea",
-            "<title",
-            "<xmp",
-            "<iframe",
-            "<noembed",
-            "<noframes",
-            "<plaintext",
-        ]
-        .iter()
-        .any(|tag| lower.contains(tag))
-        {
-            return Err(
-                "HTML raw-text elements require a full parser; formatting cancelled".into(),
-            );
-        }
-    }
+fn format_xml_tags_only(input: &str) -> Result<String, String> {
     let bytes = input.as_bytes();
     let mut result = String::with_capacity(input.len());
     let mut last = 0;
@@ -260,7 +265,8 @@ fn format_markup(input: &str, xml: bool) -> Result<String, String> {
         }
         if bytes[i] != b'<'
             || i + 1 == bytes.len()
-            || !(bytes[i + 1].is_ascii_alphabetic() || matches!(bytes[i + 1], b'/' | b'?'))
+            || !(bytes[i + 1].is_ascii_alphabetic()
+                || matches!(bytes[i + 1], b'/' | b'?' | b'_' | b':'))
         {
             i += 1;
             continue;
@@ -332,11 +338,25 @@ mod tests {
     }
 
     #[test]
-    fn formats_script_and_css_with_parsers() {
+    fn formats_script_jsx_tsx_and_css_with_parsers() {
         let js = format_document(Language::JavaScript, "const x=/a;b/;let y=1;").unwrap();
         assert!(js.contains("const x = /a;b/;"));
         let ts = format_document(Language::TypeScript, "const x:number=1;").unwrap();
         assert!(ts.contains("x: number = 1"));
+        let tsx = format_document_for(
+            Language::TypeScript,
+            Some("tsx"),
+            "export const App=()=><div className=\"a\">hi</div>;",
+        )
+        .unwrap();
+        assert!(tsx.contains("<div className=\"a\">hi</div>"));
+        let jsx = format_document_for(
+            Language::JavaScript,
+            Some("jsx"),
+            "export const App=()=><span>hi</span>;",
+        )
+        .unwrap();
+        assert!(jsx.contains("<span>hi</span>"));
         let css = format_document(Language::Css, "a{color:red;background:blue}").unwrap();
         assert!(css.contains("color: red;"));
         assert!(css.contains("background: blue"));
@@ -346,6 +366,7 @@ mod tests {
     fn refuses_ambiguous_or_unbalanced_input() {
         assert!(format_document(Language::JavaScript, "const = ;").is_err());
         assert!(format_document(Language::Css, "a { color: red;").is_err());
+        assert!(format_document(Language::Jsonc, "// comment\n{}").is_err());
     }
 
     #[test]
@@ -358,13 +379,29 @@ mod tests {
     }
 
     #[test]
-    fn markup_only_changes_tag_spacing() {
-        let compact = "<root a = \"1\"></root>";
-        let readable = format_document(Language::Xml, compact).unwrap();
-        assert_ne!(readable, compact);
-        let xml = "<a x=\"a > b\" >x <b /> y</a>";
-        let formatted = format_document(Language::Xml, xml).unwrap();
-        assert_eq!(xml_text(xml).unwrap(), xml_text(&formatted).unwrap());
+    fn xml_indents_compact_elements_while_protecting_significant_text() {
+        let compact = "<root><item a=\"1\">hello</item><item a=\"2\"/></root>";
+        let indented = format_document(Language::Xml, compact).unwrap();
+        assert!(
+            indented.contains('\n'),
+            "expected multi-line XML:\n{indented}"
+        );
+        assert_eq!(
+            xml_significant_text(compact).unwrap(),
+            xml_significant_text(&indented).unwrap()
+        );
+
+        let mixed = "<a x=\"a > b\" >x <b /> y</a>";
+        let formatted = format_document(Language::Xml, mixed).unwrap();
+        assert_eq!(
+            xml_significant_text(mixed).unwrap(),
+            xml_significant_text(&formatted).unwrap()
+        );
+
+        let preserved = "<pre xml:space=\"preserve\">  keep   spaces  </pre>";
+        let formatted_pre = format_document(Language::Xml, preserved).unwrap();
+        assert!(formatted_pre.contains("  keep   spaces  "));
+
         let html = format_document(Language::Html, "<div><span>hello</span></div>").unwrap();
         assert!(html.contains("<span>hello</span>"));
         assert!(format_document(Language::Xml, "<a><b></a>").is_err());
