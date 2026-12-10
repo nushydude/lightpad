@@ -861,6 +861,9 @@ pub fn run() {
             }
             with_app(App::finish_jobs);
             drain_deferred();
+            if with_app(|app| app.windows.is_empty()).unwrap_or(true) {
+                break;
+            }
         }
         APP.with(|slot| {
             if let Some(app) = slot.borrow_mut().take() {
@@ -884,6 +887,9 @@ fn drain_deferred() {
     while let Some(task) = pop_deferred() {
         run_modal_task(task);
         with_app(App::finish_jobs);
+        if with_app(|app| app.windows.is_empty()).unwrap_or(true) {
+            break;
+        }
     }
 }
 
