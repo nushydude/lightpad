@@ -95,6 +95,21 @@ impl CompiledQuery {
         }
     }
 
+    /// Finds the first match at or after `from_byte`, wrapping to the start of `text`.
+    /// Returns `(matched_range, 1_based_match_index, total_match_count)`.
+    pub fn find_from(&self, text: &str, from_byte: usize) -> Option<(TextMatch, usize, usize)> {
+        let hits = self.find_all(text);
+        let total = hits.len();
+        if total == 0 {
+            return None;
+        }
+        let chosen_idx = hits
+            .iter()
+            .position(|m| m.byte_start >= from_byte)
+            .unwrap_or(0);
+        Some((hits[chosen_idx], chosen_idx + 1, total))
+    }
+
     /// Finds the next (or previous) match relative to `caret_start..caret_end`.
     /// Returns `(matched_range, 1_based_match_index, total_match_count)`.
     pub fn find_relative(
@@ -515,5 +530,66 @@ mod tests {
     fn newline_normalization_and_crlf_roundtrip() {
         assert_eq!(normalize_newlines("a\r\nb\rc\nd"), "a\nb\nc\nd");
         assert_eq!(to_crlf("a\nb\r\nc"), "a\r\nb\r\nc");
+    }
+
+    #[test]
+    fn find_from_stays_anchored_and_wraps() {
+        let doc = "alpha f fo foo bar";
+        let opts = SearchOptions {
+            match_case: true,
+            regex: false,
+        };
+        let anchor = 6; // byte index of "f" in "f fo foo"
+        let q1 = CompiledQuery::compile("f", opts).unwrap();
+        assert_eq!(
+            q1.find_from(doc, anchor),
+            Some((
+                TextMatch {
+                    byte_start: 6,
+                    byte_end: 7
+                },
+                1,
+                3
+            ))
+        );
+
+        let q2 = CompiledQuery::compile("fo", opts).unwrap();
+        assert_eq!(
+            q2.find_from(doc, anchor),
+            Some((
+                TextMatch {
+                    byte_start: 8,
+                    byte_end: 10
+                },
+                1,
+                2
+            ))
+        );
+
+        let q3 = CompiledQuery::compile("foo", opts).unwrap();
+        assert_eq!(
+            q3.find_from(doc, anchor),
+            Some((
+                TextMatch {
+                    byte_start: 11,
+                    byte_end: 14
+                },
+                1,
+                1
+            ))
+        );
+
+        // Past the last match wraps around to the first match.
+        assert_eq!(
+            q1.find_from(doc, 15),
+            Some((
+                TextMatch {
+                    byte_start: 6,
+                    byte_end: 7
+                },
+                1,
+                3
+            ))
+        );
     }
 }

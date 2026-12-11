@@ -6,9 +6,13 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{HFONT, InvalidateRect},
-    UI::{Controls::*, WindowsAndMessaging::*},
+    UI::{
+        Controls::*,
+        Input::KeyboardAndMouse::{GetDoubleClickTime, SetFocus},
+        WindowsAndMessaging::*,
+    },
 };
 
 const EX_GET_SEL: u32 = WM_USER + 52;
@@ -36,6 +40,121 @@ const SET_SCROLL_POS: u32 = WM_USER + 222;
 const GET_ZOOM: u32 = WM_USER + 224;
 const SET_ZOOM: u32 = WM_USER + 225;
 pub const SEL_CHANGE: u32 = 0x0702;
+const SUBCLASS_PROP: *const u16 = windows_sys::w!("LightpadEditSubclass");
+
+struct EditSubclassState {
+    orig_proc: WNDPROC,
+    last_dblclk_time: u32,
+    last_dblclk_pt: POINT,
+    has_dblclk: bool,
+    swallow_lbutton_up: bool,
+}
+
+unsafe extern "system" fn edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
+    let raw_ptr = unsafe { GetPropW(hwnd, SUBCLASS_PROP) } as *mut EditSubclassState;
+    if raw_ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+    }
+
+    if msg == WM_NCDESTROY {
+        let state = unsafe { Box::from_raw(raw_ptr) };
+        unsafe {
+            RemovePropW(hwnd, SUBCLASS_PROP);
+            let orig_raw = state.orig_proc.map_or(0, |f| f as usize as isize);
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig_raw);
+            return CallWindowProcW(state.orig_proc, hwnd, msg, w, l);
+        }
+    }
+
+    let orig_proc = unsafe { (*raw_ptr).orig_proc };
+    match msg {
+        WM_LBUTTONDBLCLK => {
+            let pt = POINT {
+                x: (l as i16) as i32,
+                y: ((l >> 16) as i16) as i32,
+            };
+            let now = unsafe { GetMessageTime() as u32 };
+            unsafe {
+                let state = &mut *raw_ptr;
+                state.last_dblclk_time = now;
+                state.last_dblclk_pt = pt;
+                state.has_dblclk = true;
+                state.swallow_lbutton_up = false;
+            }
+        }
+        WM_LBUTTONDOWN => {
+            let pt = POINT {
+                x: (l as i16) as i32,
+                y: ((l >> 16) as i16) as i32,
+            };
+            let now = unsafe { GetMessageTime() as u32 };
+            let (max_dx, max_dy, max_dt) = unsafe {
+                (
+                    (GetSystemMetrics(SM_CXDOUBLECLK) / 2).max(4),
+                    (GetSystemMetrics(SM_CYDOUBLECLK) / 2).max(4),
+                    GetDoubleClickTime(),
+                )
+            };
+            let is_triple = unsafe {
+                let state = &mut *raw_ptr;
+                let hit = state.has_dblclk
+                    && now.wrapping_sub(state.last_dblclk_time) <= max_dt
+                    && (pt.x - state.last_dblclk_pt.x).abs() <= max_dx
+                    && (pt.y - state.last_dblclk_pt.y).abs() <= max_dy;
+                state.has_dblclk = false;
+                if hit {
+                    state.swallow_lbutton_up = true;
+                }
+                hit
+            };
+            if is_triple {
+                unsafe { SetFocus(hwnd) };
+                let char_u16 =
+                    message(hwnd, EM_CHARFROMPOS, 0, &pt as *const POINT as isize).max(0) as i32;
+                let body = text(hwnd);
+                let byte_pos = crate::search::utf16_to_byte(&body, char_u16);
+                let sel = selection(hwnd);
+                let cur_sel = (
+                    crate::search::utf16_to_byte(&body, sel.start),
+                    crate::search::utf16_to_byte(&body, sel.end),
+                );
+                let (s_byte, e_byte) =
+                    crate::edit_ops::triple_click_range(&body, byte_pos, cur_sel);
+                let s_u16 = crate::search::byte_to_utf16(&body, s_byte);
+                let e_u16 = crate::search::byte_to_utf16(&body, e_byte);
+                select(hwnd, s_u16, e_u16, false);
+                return 0;
+            }
+        }
+        WM_MOUSEMOVE if unsafe { (*raw_ptr).swallow_lbutton_up } => {
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            let swallowed = unsafe {
+                let state = &mut *raw_ptr;
+                let was = state.swallow_lbutton_up;
+                state.swallow_lbutton_up = false;
+                was
+            };
+            if swallowed {
+                return 0;
+            }
+        }
+        WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_KILLFOCUS => unsafe {
+            let state = &mut *raw_ptr;
+            state.has_dblclk = false;
+            state.swallow_lbutton_up = false;
+        },
+        _ => {}
+    }
+
+    unsafe { CallWindowProcW(orig_proc, hwnd, msg, w, l) }
+}
 
 const TM_RICHTEXT: usize = 2;
 const SCF_SELECTION: usize = 0x0001;
@@ -259,6 +378,20 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
         message(control, SET_BACKGROUND, 0, crate::chrome::PAPER as isize);
         message(control, SET_EVENT_MASK, 0, BASE_EVENT_MASK);
         set_font(control, font);
+        let sub_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+            edit_subclass_proc;
+        let orig_raw =
+            unsafe { SetWindowLongPtrW(control, GWLP_WNDPROC, sub_proc as usize as isize) };
+        let orig_proc: WNDPROC = unsafe { std::mem::transmute::<isize, WNDPROC>(orig_raw) };
+        let state = Box::new(EditSubclassState {
+            orig_proc,
+            last_dblclk_time: 0,
+            last_dblclk_pt: POINT { x: 0, y: 0 },
+            has_dblclk: false,
+            swallow_lbutton_up: false,
+        });
+        let state_ptr = Box::into_raw(state);
+        unsafe { SetPropW(control, SUBCLASS_PROP, state_ptr as HANDLE) };
     }
     control
 }
@@ -437,6 +570,20 @@ fn raw_utf16(control: HWND) -> Vec<u16> {
 pub fn text(control: HWND) -> String {
     let buffer = raw_utf16(control);
     String::from_utf16_lossy(&buffer).replace('\r', "\n")
+}
+
+pub fn text_prefix(control: HWND, max_chars: i32) -> String {
+    let len = length(control).min(max_chars.max(0));
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buffer = vec![0u16; len as usize + 1];
+    let mut tr = TextRange {
+        range: Selection { start: 0, end: len },
+        text: buffer.as_mut_ptr(),
+    };
+    let copied = message(control, GET_TEXT_RANGE, 0, &mut tr as *mut _ as isize);
+    String::from_utf16_lossy(&buffer[..copied.max(0) as usize]).replace('\r', "\n")
 }
 
 pub fn selection(control: HWND) -> Selection {
@@ -723,5 +870,31 @@ mod tests {
         assert_eq!(logical_line_offset_utf16(&units, 2), Some(6));
         assert_eq!(logical_line_offset_utf16(&units, 3), Some(15));
         assert_eq!(logical_line_offset_utf16(&units, 4), None);
+    }
+
+    #[test]
+    fn text_prefix_reads_bounded_utf16_range() {
+        let host = unsafe {
+            CreateWindowExW(
+                0,
+                windows_sys::w!("STATIC"),
+                windows_sys::w!(""),
+                WS_POPUP,
+                0,
+                0,
+                200,
+                200,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        let edit = create(host, null_mut(), null_mut());
+        assert!(!edit.is_null());
+        load(edit, "hello 😀\nworld", false);
+        assert_eq!(text_prefix(edit, 5), "hello");
+        assert_eq!(text_prefix(edit, 64), "hello 😀\nworld");
+        unsafe { DestroyWindow(host) };
     }
 }

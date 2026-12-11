@@ -19,6 +19,183 @@ fn line_bounds(text: &str, start: usize, end: usize) -> (usize, usize) {
     (line_start, line_end)
 }
 
+/// Computes the byte range to select on a triple-click at `byte_offset`.
+///
+/// Prefers the tightest non-empty enclosing delimiter pair (`"..."`, `'...'`,
+/// `` `...` ``, `(...)`, `[...]`, `{...}`, XML/HTML `>...</`, or single-line
+/// `<...>`) containing `byte_offset` that differs from `current_sel`, falling
+/// back to the full logical line (excluding its trailing `\n`).
+pub fn triple_click_range(
+    text: &str,
+    byte_offset: usize,
+    current_sel: (usize, usize),
+) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let mut pos = byte_offset.min(text.len());
+    while pos > 0 && !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    let (mut sel_s, mut sel_e) = (current_sel.0.min(text.len()), current_sel.1.min(text.len()));
+    if sel_s > sel_e {
+        std::mem::swap(&mut sel_s, &mut sel_e);
+    }
+    while sel_s > 0 && !text.is_char_boundary(sel_s) {
+        sel_s -= 1;
+    }
+    while sel_e < text.len() && !text.is_char_boundary(sel_e) {
+        sel_e += 1;
+    }
+    let normalized_sel = (sel_s, sel_e);
+
+    let (line_start, line_end) = line_bounds(text, pos, pos);
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
+    let mut push = |s: usize, e: usize| {
+        if s <= pos && pos <= e && s < e {
+            candidates.push((s, e));
+        }
+    };
+
+    // 1. Quotes on the current logical line ("...", '...', `...`).
+    let line = &text[line_start..line_end];
+    for quote in ['"', '\'', '`'] {
+        let mut open: Option<usize> = None;
+        let mut escaped = false;
+        for (i, ch) in line.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if open.is_some() && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == quote {
+                if quote == '\'' {
+                    let prev_alnum = line[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric());
+                    let next_alnum = line[i + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric());
+                    if prev_alnum && next_alnum {
+                        continue;
+                    }
+                }
+                if let Some(inner_start) = open {
+                    push(line_start + inner_start, line_start + i);
+                    open = None;
+                } else {
+                    open = Some(i + quote.len_utf8());
+                }
+            }
+        }
+    }
+
+    // 2. Balanced brackets (), [], {} in a +/- 64 KiB window around `pos`.
+    const BRACKET_WINDOW: usize = 65_536;
+    let mut win_start = pos.saturating_sub(BRACKET_WINDOW);
+    while win_start < text.len() && !text.is_char_boundary(win_start) {
+        win_start += 1;
+    }
+    let mut win_end = pos.saturating_add(BRACKET_WINDOW).min(text.len());
+    while win_end > 0 && !text.is_char_boundary(win_end) {
+        win_end -= 1;
+    }
+    if win_start < win_end {
+        let mut stack: Vec<(u8, usize)> = Vec::new();
+        for (rel, b) in text[win_start..win_end].bytes().enumerate() {
+            let abs = win_start + rel;
+            match b {
+                b'(' | b'[' | b'{' => stack.push((b, abs)),
+                b')' | b']' | b'}' => {
+                    let expected = match b {
+                        b')' => b'(',
+                        b']' => b'[',
+                        _ => b'{',
+                    };
+                    if let Some(idx) = stack.iter().rposition(|&(op, _)| op == expected) {
+                        let (_, open_abs) = stack[idx];
+                        stack.truncate(idx);
+                        push(open_abs + 1, abs);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 3. XML/HTML tag inner content (>...</).
+    let bytes = text.as_bytes();
+    let back_bytes = pos.saturating_sub(win_start);
+    let back_gt = (0..back_bytes)
+        .rev()
+        .map(|off| win_start + off)
+        .find_map(|idx| match bytes[idx] {
+            b'>' => Some(Some(idx)),
+            b'<' => Some(None),
+            _ => None,
+        })
+        .flatten();
+    if let Some(gt_idx) = back_gt {
+        let not_self_closing = gt_idx == 0 || bytes[gt_idx - 1] != b'/';
+        let tag_start_floor = gt_idx.saturating_sub(2_048);
+        let has_tag_open = (tag_start_floor..gt_idx)
+            .rev()
+            .find_map(|idx| match bytes[idx] {
+                b'<' => Some(true),
+                b'>' => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false);
+        if not_self_closing && has_tag_open {
+            let fwd_lt = (pos..win_end)
+                .find_map(|idx| match bytes[idx] {
+                    b'<' => Some(Some(idx)),
+                    b'>' => Some(None),
+                    _ => None,
+                })
+                .flatten();
+            if let Some(lt_idx) = fwd_lt {
+                if text[lt_idx..].starts_with("</") {
+                    push(gt_idx + 1, lt_idx);
+                }
+            }
+        }
+    }
+
+    // 4. Single-line angle brackets (<...>).
+    let line_pos = pos.clamp(line_start, line_end);
+    let prev_lt = (line_start..line_pos)
+        .rev()
+        .find_map(|idx| match bytes[idx] {
+            b'<' => Some(Some(idx)),
+            b'>' => Some(None),
+            _ => None,
+        });
+    if let Some(Some(lt_idx)) = prev_lt {
+        let next_gt = (line_pos..line_end).find_map(|idx| match bytes[idx] {
+            b'>' => Some(Some(idx)),
+            b'<' => Some(None),
+            _ => None,
+        });
+        if let Some(Some(gt_idx)) = next_gt {
+            push(lt_idx + 1, gt_idx);
+        }
+    }
+
+    candidates.sort_by(|a, b| (a.1 - a.0).cmp(&(b.1 - b.0)).then_with(|| b.0.cmp(&a.0)));
+    candidates.dedup();
+
+    candidates
+        .into_iter()
+        .find(|&cand| cand != normalized_sel)
+        .unwrap_or((line_start, line_end))
+}
+
 /// Duplicates the selected text (if non-empty) or the current line below itself.
 /// Returns `(new_text, new_sel_start, new_sel_end)`.
 pub fn duplicate_line_or_selection(text: &str, start: usize, end: usize) -> (String, usize, usize) {
@@ -359,5 +536,69 @@ mod tests {
 
         let (upper, _, _) = transform_case("hello world", 0, 5, true);
         assert_eq!(upper, "HELLO world");
+    }
+
+    #[test]
+    fn triple_click_selects_delimiters_and_falls_back_to_line() {
+        // Double quotes, single quotes with apostrophe, backticks, escaped quotes.
+        let quotes = r#"say "hello \"world\"" and 'don't stop' or `a b`"#;
+        let p_world = quotes.find("world").unwrap();
+        let (s, e) = triple_click_range(quotes, p_world, (0, 0));
+        assert_eq!(&quotes[s..e], r#"hello \"world\""#);
+
+        let p_stop = quotes.find("stop").unwrap();
+        let (s, e) = triple_click_range(quotes, p_stop, (0, 0));
+        assert_eq!(&quotes[s..e], "don't stop");
+
+        let p_tick = quotes.find("a b").unwrap();
+        let (s, e) = triple_click_range(quotes, p_tick, (0, 0));
+        assert_eq!(&quotes[s..e], "a b");
+
+        // Nested brackets: picks innermost, expands if current_sel matches it.
+        let nested = "foo(bar[baz])";
+        let p_baz = nested.find("baz").unwrap();
+        assert_eq!(
+            triple_click_range(nested, p_baz, (0, 0)),
+            (p_baz, p_baz + 3)
+        );
+        // Double-click already selected "baz" -> triple-click expands to "bar[baz]".
+        let p_bar = nested.find("bar").unwrap();
+        let (s, e) = triple_click_range(nested, p_baz, (p_baz, p_baz + 3));
+        assert_eq!(&nested[s..e], "bar[baz]");
+        assert_eq!(s, p_bar);
+
+        // JSON URL.
+        let json = r#"  "url": "https://example.com/a/b","#;
+        let p_ex = json.find("example").unwrap();
+        let (s, e) = triple_click_range(json, p_ex, (0, 0));
+        assert_eq!(&json[s..e], "https://example.com/a/b");
+
+        // XML tag text content vs non-XML comparison.
+        let xml = "<g:title>Botanic Garden Bowl</g:title>";
+        let p_garden = xml.find("Garden").unwrap();
+        let (s, e) = triple_click_range(xml, p_garden, (0, 0));
+        assert_eq!(&xml[s..e], "Botanic Garden Bowl");
+
+        let cmp_line = "if a > b && c < d";
+        let p_and = cmp_line.find("&&").unwrap();
+        let (s, e) = triple_click_range(cmp_line, p_and, (0, 0));
+        assert_eq!(&cmp_line[s..e], cmp_line);
+
+        // Single-line angle brackets.
+        let generic = "let x: Vec<String> = Vec::new();";
+        let p_str = generic.find("String").unwrap();
+        let (s, e) = triple_click_range(generic, p_str, (0, 0));
+        assert_eq!(&generic[s..e], "String");
+
+        // Multi-line block and Unicode text.
+        let block = "{\n  alpha: 😀beta\n}\nplain second line\n";
+        let p_beta = block.find("beta").unwrap();
+        let (s, e) = triple_click_range(block, p_beta, (0, 0));
+        assert_eq!(&block[s..e], "\n  alpha: 😀beta\n");
+
+        // Plain line fallback (excluding trailing '\n').
+        let p_plain = block.find("second").unwrap();
+        let (s, e) = triple_click_range(block, p_plain, (0, 0));
+        assert_eq!(&block[s..e], "plain second line");
     }
 }
