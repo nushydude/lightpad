@@ -41,6 +41,7 @@ use crate::{
     document::{self, FileFormat, Language, LargeFile, Opened, PAGE_BYTES, Page, Stamp},
     editor::{self, message, wide},
     format::{self, Diagnostic, FormatOptions, Indent},
+    highlight::{self, HighlightSpan},
     search::{self, CompiledQuery, SearchOptions, TextMatch},
     update::{self, UpdateChannel, UpdateInfo},
 };
@@ -122,6 +123,7 @@ enum Action {
     IndentTabs,
     FormatOnSave,
     Wrap,
+    ToggleSyntax,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -166,6 +168,7 @@ impl Action {
         Self::IndentTabs,
         Self::FormatOnSave,
         Self::Wrap,
+        Self::ToggleSyntax,
         Self::ZoomIn,
         Self::ZoomOut,
         Self::ZoomReset,
@@ -336,7 +339,8 @@ enum Job {
         tab: u64,
         seq: u64,
         language: Language,
-        result: Result<(), Diagnostic>,
+        result: Option<Result<(), Diagnostic>>,
+        spans: Vec<HighlightSpan>,
     },
     UpdateChecked {
         window: Option<u64>,
@@ -559,6 +563,7 @@ struct Window {
     pending: usize,
     open_batch: Option<OpenBatch>,
     wrap: bool,
+    syntax_highlight: bool,
     zoom: usize,
     hover: Hit,
     open_menu: Option<TopMenu>,
@@ -1985,12 +1990,15 @@ impl App {
         let Some(window) = self.windows.get_mut(index) else {
             return;
         };
+        let syntax_highlight = window.syntax_highlight;
+        let hwnd = window.hwnd;
         let Some(tab) = window.selected_mut() else {
             return;
         };
         if tab.viewing() {
             tab.validation = ValidationState::Idle;
-            refresh(window.hwnd);
+            highlight_tab_now(tab, syntax_highlight);
+            refresh(hwnd);
             return;
         }
         let text = editor::text(tab.edit);
@@ -2000,9 +2008,13 @@ impl App {
                 tab.language = detected;
             }
         }
-        if !tab.language.can_validate() || text.trim().is_empty() {
+        let should_validate = tab.language.can_validate() && !text.trim().is_empty();
+        let should_highlight =
+            syntax_highlight && tab.language != Language::Plain && !text.is_empty();
+        if !should_validate && !should_highlight {
             tab.validation = ValidationState::Idle;
-            refresh(window.hwnd);
+            editor::apply_highlights(tab.edit, &[], highlight::COLOR_DEFAULT);
+            refresh(hwnd);
             return;
         }
         tab.validation_seq += 1;
@@ -2013,15 +2025,22 @@ impl App {
         let send = self.send.clone();
         let notify = self.notify_hwnd as usize;
         let ui = self.main_thread;
-        refresh(window.hwnd);
+        refresh(hwnd);
         thread::spawn(move || {
-            let result = format::validate_document(language, extension.as_deref(), &text);
+            let result = should_validate
+                .then(|| format::validate_document(language, extension.as_deref(), &text));
+            let spans = if should_highlight {
+                highlight::tokenize(language, &text)
+            } else {
+                Vec::new()
+            };
             if send
                 .send(Job::Validated {
                     tab: tab_id,
                     seq,
                     language,
                     result,
+                    spans,
                 })
                 .is_ok()
             {
@@ -2234,6 +2253,7 @@ impl App {
             pending: 0,
             open_batch: None,
             wrap: false,
+            syntax_highlight: true,
             zoom: 100,
             hover: Hit::None,
             open_menu: None,
@@ -2336,6 +2356,7 @@ impl App {
         let Some(window) = self.windows.get_mut(index) else {
             return;
         };
+        let syntax_highlight = window.syntax_highlight;
         let Some(tab) = window.selected_mut() else {
             return;
         };
@@ -2354,7 +2375,9 @@ impl App {
                 raw_text.clone()
             };
             editor::load(tab.edit, &display, true);
-            window.notice = if *pretty {
+            let is_pretty = *pretty;
+            highlight_tab_now(tab, syntax_highlight);
+            window.notice = if is_pretty {
                 "Pretty view enabled for current page".into()
             } else {
                 "Raw view enabled for current page".into()
@@ -2598,10 +2621,17 @@ impl App {
                         *slot = Some(file);
                         cancelled.store(false, Ordering::Relaxed);
                         let indent = self.format_options.indent;
+                        let syntax_highlight = window.syntax_highlight;
                         match result {
                             Ok(Some((offset, matched_bytes))) => {
-                                match jump_and_highlight_large(tab, offset, &query, options, indent)
-                                {
+                                match jump_and_highlight_large(
+                                    tab,
+                                    offset,
+                                    &query,
+                                    options,
+                                    indent,
+                                    syntax_highlight,
+                                ) {
                                     Ok(()) => {
                                         if let Mode::View { match_end, .. } = &mut tab.mode {
                                             *match_end = Some((
@@ -2794,16 +2824,26 @@ impl App {
                     seq,
                     language,
                     result,
+                    spans,
                 } => {
                     for window in &mut self.windows {
+                        let syntax_highlight = window.syntax_highlight;
                         let Some(tab) = window.tabs.iter_mut().find(|tab| tab.id == id) else {
                             continue;
                         };
                         if tab.validation_seq == seq && tab.language == language && !tab.viewing() {
                             tab.validation = match result {
-                                Ok(()) => ValidationState::Valid,
-                                Err(diag) => ValidationState::Error(diag),
+                                Some(Ok(())) => ValidationState::Valid,
+                                Some(Err(diag)) => ValidationState::Error(diag),
+                                None => ValidationState::Idle,
                             };
+                            if syntax_highlight {
+                                editor::apply_highlights(
+                                    tab.edit,
+                                    &spans,
+                                    highlight::COLOR_DEFAULT,
+                                );
+                            }
                             refresh(window.hwnd);
                         }
                         break;
@@ -3256,6 +3296,7 @@ impl App {
         let wrap = self.windows[index].wrap;
         let hwnd = self.windows[index].hwnd;
         let indent = self.format_options.indent;
+        let syntax_highlight = self.windows[index].syntax_highlight;
         let query = ui_text(self.windows[index].controls.query);
         let Some(tab) = self.windows[index].selected_mut() else {
             return;
@@ -3267,7 +3308,7 @@ impl App {
                 refresh(hwnd);
                 return;
             };
-            if let Err(error) = show_page(tab, offset, PageMove::Jump, indent) {
+            if let Err(error) = show_page(tab, offset, PageMove::Jump, indent, syntax_highlight) {
                 self.push_alert(hwnd, error.to_string());
                 return;
             }
@@ -3597,6 +3638,7 @@ impl App {
             self.windows[index].activate(tab_pos);
         }
         let hwnd = self.windows[index].hwnd;
+        let syntax_highlight = self.windows[index].syntax_highlight;
         let tab = &mut self.windows[index].tabs[tab_pos];
         match target {
             MatchTarget::Edit { start, end } => {
@@ -3607,7 +3649,14 @@ impl App {
                 unsafe { SetFocus(tab.edit) };
             }
             MatchTarget::Large { offset } => {
-                match jump_and_highlight_large(tab, offset, &query, options, indent) {
+                match jump_and_highlight_large(
+                    tab,
+                    offset,
+                    &query,
+                    options,
+                    indent,
+                    syntax_highlight,
+                ) {
                     Ok(()) => {
                         self.windows[index].notice = format!("Match at byte {offset}");
                     }
@@ -3814,13 +3863,29 @@ fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Indent) -> boo
     }
 }
 
+fn highlight_tab_now(tab: &Tab, enabled: bool) {
+    if !enabled || tab.language == Language::Plain {
+        editor::apply_highlights(tab.edit, &[], highlight::COLOR_DEFAULT);
+        return;
+    }
+    let text = editor::text(tab.edit);
+    let spans = highlight::tokenize(tab.language, &text);
+    editor::apply_highlights(tab.edit, &spans, highlight::COLOR_DEFAULT);
+}
+
 enum PageMove {
     Next,
     Previous,
     Jump,
 }
 
-fn show_page(tab: &mut Tab, offset: u64, direction: PageMove, indent: Indent) -> io::Result<()> {
+fn show_page(
+    tab: &mut Tab,
+    offset: u64,
+    direction: PageMove,
+    indent: Indent,
+    syntax_highlight: bool,
+) -> io::Result<()> {
     let language = tab.language;
     let Mode::View {
         file: Some(file),
@@ -3862,6 +3927,10 @@ fn show_page(tab: &mut Tab, offset: u64, direction: PageMove, indent: Indent) ->
     };
     *raw_text = page.text;
     editor::load(tab.edit, &display, true);
+    if syntax_highlight && language != Language::Plain {
+        let spans = highlight::tokenize(language, &display);
+        editor::apply_highlights(tab.edit, &spans, highlight::COLOR_DEFAULT);
+    }
     Ok(())
 }
 
@@ -3871,10 +3940,11 @@ fn jump_and_highlight_large(
     query: &str,
     options: SearchOptions,
     indent: Indent,
+    syntax_highlight: bool,
 ) -> io::Result<()> {
     // Load ~1 KiB of leading context so the match isn't cramped on line 1.
     let target_start = offset.saturating_sub(1024);
-    show_page(tab, target_start, PageMove::Jump, indent)?;
+    show_page(tab, target_start, PageMove::Jump, indent, syntax_highlight)?;
 
     let Ok(compiled) = CompiledQuery::compile(query, options) else {
         return Ok(());
@@ -3925,6 +3995,7 @@ fn jump_and_highlight_large(
     let mut found = find_nth(tab.edit, occurrence_index);
     if found.is_none() {
         // If Pretty view split the searched term across tags/newlines, fall back to raw view.
+        let mut fell_back = false;
         if let Mode::View {
             raw_text, pretty, ..
         } = &mut tab.mode
@@ -3932,8 +4003,12 @@ fn jump_and_highlight_large(
             if *pretty {
                 *pretty = false;
                 editor::load(tab.edit, raw_text, true);
-                found = find_nth(tab.edit, occurrence_index);
+                fell_back = true;
             }
+        }
+        if fell_back {
+            highlight_tab_now(tab, syntax_highlight);
+            found = find_nth(tab.edit, occurrence_index);
         }
     }
     if let Some(sel) = found {
@@ -4179,6 +4254,15 @@ impl App {
             }
             MenuKind::Top(TopMenu::View) => {
                 menu.action(Wrap, "Word wrap", if window.wrap { MF_CHECKED } else { 0 });
+                menu.action(
+                    ToggleSyntax,
+                    "Syntax highlighting",
+                    if window.syntax_highlight {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
+                );
                 menu.separator();
                 menu.action(ZoomIn, "Zoom in\tCtrl++", 0);
                 menu.action(ZoomOut, "Zoom out\tCtrl+-", 0);
@@ -4517,7 +4601,7 @@ impl App {
                                 message(edit, WM_COPY, 0, 0);
                             }
                             Paste if !viewing => {
-                                message(edit, WM_PASTE, 0, 0);
+                                editor::paste_plain_text(edit);
                                 window.schedule_validation();
                             }
                             SelectAll => editor::select(edit, 0, -1, false),
@@ -4541,8 +4625,22 @@ impl App {
                         }
                         refresh(window.hwnd);
                     }
+                    ToggleSyntax => {
+                        window.syntax_highlight = !window.syntax_highlight;
+                        let enabled = window.syntax_highlight;
+                        for tab in &window.tabs {
+                            highlight_tab_now(tab, enabled);
+                        }
+                        window.notice = if enabled {
+                            "Syntax highlighting enabled".into()
+                        } else {
+                            "Syntax highlighting disabled".into()
+                        };
+                        refresh(window.hwnd);
+                    }
                     NextPage | PrevPage => {
                         let indent = self.format_options.indent;
+                        let syntax_highlight = window.syntax_highlight;
                         let hwnd = window.hwnd;
                         let mut page_err = None;
                         let tab = window.selected_mut().unwrap();
@@ -4570,7 +4668,7 @@ impl App {
                                 } else {
                                     PageMove::Previous
                                 };
-                                match show_page(tab, next, direction, indent) {
+                                match show_page(tab, next, direction, indent, syntax_highlight) {
                                     Ok(()) => {
                                         window.notice.clear();
                                     }
@@ -4764,6 +4862,7 @@ impl App {
                 }
             }
             (true, false, false, VK_Y) if !in_panel_input => Redo,
+            (true, false, false, VK_V) if !in_panel_input => Paste,
             (false, true, true, VK_F) => Format,
             (false, _, false, VK_F3) => {
                 if shift {
@@ -5104,6 +5203,11 @@ mod tests {
         // Verify titlebar includes app version.
         assert!(ui_text(app.windows[main].hwnd).contains(&format!("v{}", update::CURRENT_VERSION)));
 
+        // Syntax highlighting does not mark the document dirty or pollute Undo/Redo.
+        assert!(!editor::dirty(edit));
+        highlight_tab_now(app.windows[main].selected().unwrap(), true);
+        assert!(!editor::dirty(edit));
+
         let found = editor::find(edit, "42", 0, -1, true, true).unwrap();
         editor::select(edit, found.start, found.end, true);
         assert_eq!(editor::selected_text(edit), "42");
@@ -5115,6 +5219,8 @@ mod tests {
 
         editor::select(edit, found.start, found.end, true);
         editor::replace(edit, "43");
+        assert!(editor::dirty(edit));
+        highlight_tab_now(app.windows[main].selected().unwrap(), true);
         assert!(editor::dirty(edit));
         let changed = editor::text(edit);
         let selection = editor::selection(edit);
@@ -5274,7 +5380,7 @@ mod tests {
         assert!(process_memory_bytes().is_some_and(|bytes| bytes > 0));
         app.action(main, Action::NextPage);
         let tab = app.windows[main].selected_mut().unwrap();
-        show_page(tab, 200, PageMove::Jump, Indent::Spaces2).unwrap();
+        show_page(tab, 200, PageMove::Jump, Indent::Spaces2, true).unwrap();
         app.action(main, Action::PrevPage);
         assert!(matches!(
             app.windows[main].selected().unwrap().mode,

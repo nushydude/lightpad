@@ -1,8 +1,13 @@
-use std::{ffi::OsStr, os::windows::ffi::OsStrExt, ptr::null_mut};
+use std::{
+    ffi::OsStr,
+    mem::{size_of, zeroed},
+    os::windows::ffi::OsStrExt,
+    ptr::{null, null_mut},
+};
 
 use windows_sys::Win32::{
-    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::HFONT,
+    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::{HFONT, InvalidateRect},
     UI::{Controls::*, WindowsAndMessaging::*},
 };
 
@@ -10,7 +15,10 @@ const EX_GET_SEL: u32 = WM_USER + 52;
 const EX_LIMIT_TEXT: u32 = WM_USER + 53;
 const EX_LINE_FROM_CHAR: u32 = WM_USER + 54;
 const EX_SET_SEL: u32 = WM_USER + 55;
+const GET_OLE_INTERFACE: u32 = WM_USER + 60;
+const PASTE_SPECIAL: u32 = WM_USER + 64;
 const SET_BACKGROUND: u32 = WM_USER + 67;
+const SET_CHAR_FORMAT: u32 = WM_USER + 68;
 const SET_EVENT_MASK: u32 = WM_USER + 69;
 const SET_TARGET: u32 = WM_USER + 72;
 const GET_TEXT_RANGE: u32 = WM_USER + 75;
@@ -23,11 +31,19 @@ const GET_TEXT_LENGTH: u32 = WM_USER + 95;
 const SET_TEXT: u32 = WM_USER + 97;
 #[cfg(test)]
 const FIND_TEXT: u32 = WM_USER + 124;
+const GET_SCROLL_POS: u32 = WM_USER + 221;
+const SET_SCROLL_POS: u32 = WM_USER + 222;
 const GET_ZOOM: u32 = WM_USER + 224;
 const SET_ZOOM: u32 = WM_USER + 225;
 pub const SEL_CHANGE: u32 = 0x0702;
 
-const TM_PLAINTEXT: usize = 1;
+const TM_RICHTEXT: usize = 2;
+const SCF_SELECTION: usize = 0x0001;
+const SCF_ALL: usize = 0x0004;
+const CFM_COLOR: u32 = 0x4000_0000;
+const CF_UNICODETEXT: usize = 13;
+const TOM_SUSPEND: i32 = -9_999_995;
+const TOM_RESUME: i32 = -9_999_994;
 const ENM_CHANGE: isize = 0x0000_0001;
 const ENM_SELCHANGE: isize = 0x0008_0000;
 const GTL_PRECISE: u32 = 0x0002;
@@ -76,6 +92,104 @@ struct TextOptions {
     codepage: u32,
 }
 
+#[repr(C)]
+struct CharFormatW {
+    cb_size: u32,
+    dw_mask: u32,
+    dw_effects: u32,
+    y_height: i32,
+    y_offset: i32,
+    cr_text_color: u32,
+    b_char_set: u8,
+    b_pitch_and_family: u8,
+    sz_face_name: [u16; 32],
+}
+
+impl CharFormatW {
+    fn color(rgb: u32) -> Self {
+        let mut cf: Self = unsafe { zeroed() };
+        cf.cb_size = size_of::<Self>() as u32;
+        cf.dw_mask = CFM_COLOR;
+        cf.cr_text_color = rgb;
+        cf
+    }
+}
+
+#[repr(C)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+// IID_ITextDocument = {8CC497C0-A1DF-11CE-8098-00AA0047BE5D}
+const IID_ITEXTDOCUMENT: Guid = Guid {
+    data1: 0x8CC4_97C0,
+    data2: 0xA1DF,
+    data3: 0x11CE,
+    data4: [0x80, 0x98, 0x00, 0xAA, 0x00, 0x47, 0xBE, 0x5D],
+};
+
+struct TomGuard {
+    doc: *mut *const usize,
+}
+
+impl TomGuard {
+    fn acquire(control: HWND) -> Option<Self> {
+        let mut ole: *mut *const usize = null_mut();
+        if message(control, GET_OLE_INTERFACE, 0, &mut ole as *mut _ as isize) == 0 || ole.is_null()
+        {
+            return None;
+        }
+        unsafe {
+            let vtbl = *ole;
+            let qi: unsafe extern "system" fn(
+                *mut *const usize,
+                *const Guid,
+                *mut *mut *const usize,
+            ) -> i32 = std::mem::transmute(*vtbl.add(0));
+            let release: unsafe extern "system" fn(*mut *const usize) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            let mut doc: *mut *const usize = null_mut();
+            let hr = qi(ole, &IID_ITEXTDOCUMENT, &mut doc);
+            release(ole);
+            if hr < 0 || doc.is_null() {
+                return None;
+            }
+            let doc_vtbl = *doc;
+            let freeze: unsafe extern "system" fn(*mut *const usize, *mut i32) -> i32 =
+                std::mem::transmute(*doc_vtbl.add(18));
+            let undo: unsafe extern "system" fn(*mut *const usize, i32, *mut i32) -> i32 =
+                std::mem::transmute(*doc_vtbl.add(22));
+            let mut count = 0i32;
+            let _ = freeze(doc, &mut count);
+            let mut prop = 0i32;
+            let _ = undo(doc, TOM_SUSPEND, &mut prop);
+            Some(Self { doc })
+        }
+    }
+}
+
+impl Drop for TomGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let doc_vtbl = *self.doc;
+            let unfreeze: unsafe extern "system" fn(*mut *const usize, *mut i32) -> i32 =
+                std::mem::transmute(*doc_vtbl.add(19));
+            let undo: unsafe extern "system" fn(*mut *const usize, i32, *mut i32) -> i32 =
+                std::mem::transmute(*doc_vtbl.add(22));
+            let release: unsafe extern "system" fn(*mut *const usize) -> u32 =
+                std::mem::transmute(*doc_vtbl.add(2));
+            let mut prop = 0i32;
+            let _ = undo(self.doc, TOM_RESUME, &mut prop);
+            let mut count = 0i32;
+            let _ = unfreeze(self.doc, &mut count);
+            release(self.doc);
+        }
+    }
+}
+
 pub fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain(Some(0)).collect()
 }
@@ -109,7 +223,7 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
         )
     };
     if !control.is_null() {
-        message(control, SET_TEXT_MODE, TM_PLAINTEXT, 0);
+        message(control, SET_TEXT_MODE, TM_RICHTEXT, 0);
         message(control, EX_LIMIT_TEXT, 0, EDIT_LIMIT as isize);
         message(control, SET_UNDO_LIMIT, 256, 0);
         message(control, SET_BACKGROUND, 0, crate::chrome::PAPER as isize);
@@ -156,6 +270,88 @@ pub fn zoom(control: HWND) -> Option<usize> {
     None
 }
 
+pub fn paste_plain_text(control: HWND) {
+    message(control, PASTE_SPECIAL, CF_UNICODETEXT, 0);
+}
+
+pub fn apply_highlights(
+    control: HWND,
+    spans: &[crate::highlight::HighlightSpan],
+    default_color: u32,
+) {
+    let was_dirty = dirty(control);
+    let was_readonly =
+        (unsafe { GetWindowLongW(control, GWL_STYLE) } as u32 & ES_READONLY as u32) != 0;
+    let saved_sel = selection(control);
+    let mut saved_scroll = POINT { x: 0, y: 0 };
+    message(
+        control,
+        GET_SCROLL_POS,
+        0,
+        &mut saved_scroll as *mut POINT as isize,
+    );
+
+    message(control, WM_SETREDRAW, 0, 0);
+    message(control, SET_EVENT_MASK, 0, 0);
+    if was_readonly {
+        message(control, EM_SETREADONLY, 0, 0);
+    }
+    let _tom = TomGuard::acquire(control);
+
+    let base_cf = CharFormatW::color(default_color);
+    message(
+        control,
+        SET_CHAR_FORMAT,
+        SCF_ALL,
+        &base_cf as *const CharFormatW as isize,
+    );
+
+    let max_len = length(control);
+    let mut cf = CharFormatW::color(default_color);
+    for span in spans {
+        if span.start_u16 >= max_len {
+            break;
+        }
+        let end = span.end_u16.min(max_len);
+        if end <= span.start_u16 {
+            continue;
+        }
+        let range = Selection {
+            start: span.start_u16,
+            end,
+        };
+        message(control, EX_SET_SEL, 0, &range as *const Selection as isize);
+        cf.cr_text_color = span.color;
+        message(
+            control,
+            SET_CHAR_FORMAT,
+            SCF_SELECTION,
+            &cf as *const CharFormatW as isize,
+        );
+    }
+
+    message(
+        control,
+        EX_SET_SEL,
+        0,
+        &saved_sel as *const Selection as isize,
+    );
+    message(
+        control,
+        SET_SCROLL_POS,
+        0,
+        &saved_scroll as *const POINT as isize,
+    );
+    drop(_tom);
+    if was_readonly {
+        message(control, EM_SETREADONLY, 1, 0);
+    }
+    message(control, EM_SETMODIFY, usize::from(was_dirty), 0);
+    message(control, SET_EVENT_MASK, 0, ENM_CHANGE | ENM_SELCHANGE);
+    message(control, WM_SETREDRAW, 1, 0);
+    unsafe { InvalidateRect(control, null(), 0) };
+}
+
 pub fn load(control: HWND, text: &str, read_only: bool) {
     message(control, EM_SETREADONLY, 0, 0);
     let options = TextOptions {
@@ -168,6 +364,13 @@ pub fn load(control: HWND, text: &str, read_only: bool) {
         SET_TEXT,
         &options as *const _ as usize,
         buffer.as_ptr() as isize,
+    );
+    let base_cf = CharFormatW::color(crate::highlight::COLOR_DEFAULT);
+    message(
+        control,
+        SET_CHAR_FORMAT,
+        SCF_ALL,
+        &base_cf as *const CharFormatW as isize,
     );
     message(control, EM_EMPTYUNDOBUFFER, 0, 0);
     message(control, EM_SETMODIFY, 0, 0);
@@ -324,6 +527,50 @@ fn logical_line_offset_utf16(units: &[u16], line_1based: usize) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn char_format_struct_matches_win32_layout() {
+        assert_eq!(size_of::<CharFormatW>(), 92);
+    }
+
+    #[test]
+    fn tom_suspend_preserves_undo_for_highlights() {
+        unsafe {
+            windows_sys::Win32::System::LibraryLoader::LoadLibraryW(windows_sys::w!(
+                "Msftedit.dll"
+            ));
+        }
+        let host = unsafe {
+            CreateWindowExW(
+                0,
+                windows_sys::w!("STATIC"),
+                windows_sys::w!(""),
+                WS_POPUP,
+                0,
+                0,
+                200,
+                200,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        let edit = create(host, null_mut(), null_mut());
+        assert!(!edit.is_null());
+        load(edit, "{\"a\": 42}", false);
+        select(edit, 6, 8, false);
+        replace(edit, "43");
+        assert_eq!(text(edit), "{\"a\": 43}");
+        let spans = crate::highlight::tokenize(crate::document::Language::Json, "{\"a\": 43}");
+        assert!(!spans.is_empty());
+        apply_highlights(edit, &spans, crate::highlight::COLOR_DEFAULT);
+        assert!(dirty(edit));
+        message(edit, EM_UNDO, 0, 0);
+        let after_undo_1 = text(edit);
+        unsafe { DestroyWindow(host) };
+        assert_eq!(after_undo_1, "{\"a\": 42}");
+    }
 
     #[test]
     fn logical_line_helpers_match_utf16_offsets() {
