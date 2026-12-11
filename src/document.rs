@@ -336,6 +336,17 @@ pub struct Page {
     pub end: u64,
     pub text: String,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LargeMatch {
+    pub offset: u64,
+    pub snippet: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LargeSearchAll {
+    pub matches: Vec<LargeMatch>,
+    pub total: usize,
+    pub truncated: bool,
+}
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -742,6 +753,80 @@ impl LargeFile {
             text,
         })
     }
+    fn encode_pattern(&self, needle: &str, match_case: bool) -> Vec<u8> {
+        let needle_cow: std::borrow::Cow<'_, str> = if match_case {
+            std::borrow::Cow::Borrowed(needle)
+        } else {
+            std::borrow::Cow::Owned(needle.to_ascii_lowercase())
+        };
+        match self.encoding {
+            Encoding::Utf8 | Encoding::Utf8Bom => needle_cow.as_bytes().to_vec(),
+            Encoding::Latin1 => needle_cow
+                .chars()
+                .map(|c| u8::try_from(c as u32).unwrap_or(b'?'))
+                .collect(),
+            Encoding::Utf16Le => needle_cow
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+            Encoding::Utf16Be => needle_cow
+                .encode_utf16()
+                .flat_map(u16::to_be_bytes)
+                .collect(),
+        }
+    }
+
+    fn lower_search_buf(&self, src: &[u8], dst: &mut Vec<u8>) {
+        dst.clear();
+        dst.extend_from_slice(src);
+        match self.encoding {
+            Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Latin1 => {
+                dst.make_ascii_lowercase();
+            }
+            Encoding::Utf16Le => {
+                for pair in dst.chunks_exact_mut(2) {
+                    if pair[1] == 0 && pair[0].is_ascii_uppercase() {
+                        pair[0] = pair[0].to_ascii_lowercase();
+                    }
+                }
+            }
+            Encoding::Utf16Be => {
+                for pair in dst.chunks_exact_mut(2) {
+                    if pair[0] == 0 && pair[1].is_ascii_uppercase() {
+                        pair[1] = pair[1].to_ascii_lowercase();
+                    }
+                }
+            }
+        }
+    }
+
+    fn snippet_from_buffer(&self, buffer: &[u8], at: usize, pat_len: usize) -> String {
+        let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
+        let pad = if utf16 { 96 } else { 48 };
+        let mut s = at.saturating_sub(pad);
+        let mut e = (at + pat_len + pad).min(buffer.len());
+        if utf16 {
+            s -= s % 2;
+            e -= (e - s) % 2;
+        } else {
+            while s < at && (buffer[s] & 0xc0) == 0x80 {
+                s += 1;
+            }
+            while e > at + pat_len && e < buffer.len() && (buffer[e] & 0xc0) == 0x80 {
+                e -= 1;
+            }
+        }
+        let raw = decode_large_slice(&buffer[s..e], self.encoding).unwrap_or_default();
+        raw.chars()
+            .map(|c| match c {
+                '\r' | '\n' | '\t' => ' ',
+                _ => c,
+            })
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    }
+
     #[cfg(test)]
     pub fn find(
         &mut self,
@@ -749,35 +834,33 @@ impl LargeFile {
         start: u64,
         cancelled: impl Fn() -> bool,
     ) -> io::Result<Option<u64>> {
-        self.find_with_progress(needle, start, cancelled, |_, _| {})
+        self.find_with_progress(needle, start, true, cancelled, |_, _| {})
     }
 
     pub fn find_with_progress(
         &mut self,
         needle: &str,
         start: u64,
+        match_case: bool,
         cancelled: impl Fn() -> bool,
         mut on_progress: impl FnMut(u64, u64),
     ) -> io::Result<Option<u64>> {
         if needle.is_empty() {
             return Ok(Some(start.max(self.bom).min(self.len)));
         }
-        let pattern: Vec<u8> = match self.encoding {
-            Encoding::Utf8 | Encoding::Utf8Bom => needle.as_bytes().to_vec(),
-            Encoding::Latin1 => needle
-                .chars()
-                .map(|c| u8::try_from(c as u32).unwrap_or(b'?'))
-                .collect(),
-            Encoding::Utf16Le => needle.encode_utf16().flat_map(u16::to_le_bytes).collect(),
-            Encoding::Utf16Be => needle.encode_utf16().flat_map(u16::to_be_bytes).collect(),
-        };
+        let pattern = self.encode_pattern(needle, match_case);
+        if pattern.is_empty() {
+            return Ok(None);
+        }
         let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
         let mut pos = start.max(self.bom).min(self.len);
         if utf16 && (pos - self.bom) % 2 != 0 {
             pos += 1;
         }
         let finder = memchr::memmem::Finder::new(&pattern);
-        let mut buffer = Vec::with_capacity(PAGE_BYTES as usize + pattern.len() - 1);
+        let chunk_bytes: u64 = 1024 * 1024;
+        let mut buffer = Vec::with_capacity(chunk_bytes as usize + pattern.len() - 1);
+        let mut scratch = Vec::new();
         self.file.seek(SeekFrom::Start(pos))?;
         while pos < self.len {
             if cancelled() {
@@ -788,19 +871,25 @@ impl LargeFile {
             }
             let carried = buffer.len();
             let read = (&mut self.file)
-                .take((self.len - pos).min(PAGE_BYTES))
+                .take((self.len - pos).min(chunk_bytes))
                 .read_to_end(&mut buffer)?;
             if read == 0 {
                 break;
             }
+            let haystack: &[u8] = if match_case {
+                &buffer
+            } else {
+                self.lower_search_buf(&buffer, &mut scratch);
+                &scratch
+            };
             let base = pos - carried as u64;
-            let mut start = 0;
-            while let Some(found) = finder.find(&buffer[start..]) {
-                let candidate = base + (start + found) as u64;
+            let mut cursor = 0;
+            while let Some(found) = finder.find(&haystack[cursor..]) {
+                let candidate = base + (cursor + found) as u64;
                 if !utf16 || (candidate - self.bom) % 2 == 0 {
                     return Ok(Some(candidate));
                 }
-                start += found + 1;
+                cursor += found + 1;
             }
             pos += read as u64;
             on_progress(pos, self.len);
@@ -809,6 +898,95 @@ impl LargeFile {
             buffer.truncate(buffer.len() - first);
         }
         Ok(None)
+    }
+
+    pub fn find_all_with_progress(
+        &mut self,
+        needle: &str,
+        match_case: bool,
+        max_results: usize,
+        cancelled: impl Fn() -> bool,
+        mut on_progress: impl FnMut(u64, usize),
+    ) -> io::Result<LargeSearchAll> {
+        if needle.is_empty() {
+            return Ok(LargeSearchAll {
+                matches: Vec::new(),
+                total: 0,
+                truncated: false,
+            });
+        }
+        let pattern = self.encode_pattern(needle, match_case);
+        if pattern.is_empty() {
+            return Ok(LargeSearchAll {
+                matches: Vec::new(),
+                total: 0,
+                truncated: false,
+            });
+        }
+        let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
+        let mut pos = self.bom.min(self.len);
+        let finder = memchr::memmem::Finder::new(&pattern);
+        let chunk_bytes: u64 = 1024 * 1024;
+        let carry_len = pattern.len().saturating_sub(1);
+        let mut buffer = Vec::with_capacity(chunk_bytes as usize + carry_len);
+        let mut scratch = Vec::new();
+        let mut matches = Vec::new();
+        let mut total = 0usize;
+        let mut last_match_end: u64 = 0;
+        self.file.seek(SeekFrom::Start(pos))?;
+
+        while pos < self.len {
+            if cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Search cancelled",
+                ));
+            }
+            let carried = buffer.len();
+            let read = (&mut self.file)
+                .take((self.len - pos).min(chunk_bytes))
+                .read_to_end(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            let haystack: &[u8] = if match_case {
+                &buffer
+            } else {
+                self.lower_search_buf(&buffer, &mut scratch);
+                &scratch
+            };
+            let base = pos - carried as u64;
+            let mut cursor = 0;
+            while let Some(found) = finder.find(&haystack[cursor..]) {
+                let rel = cursor + found;
+                let candidate = base + rel as u64;
+                if (!utf16 || (candidate - self.bom) % 2 == 0) && candidate >= last_match_end {
+                    total += 1;
+                    last_match_end = candidate + pattern.len() as u64;
+                    if matches.len() < max_results {
+                        let snippet = self.snippet_from_buffer(&buffer, rel, pattern.len());
+                        matches.push(LargeMatch {
+                            offset: candidate,
+                            snippet,
+                        });
+                    }
+                    cursor = rel + pattern.len();
+                } else {
+                    cursor = rel + 1;
+                }
+            }
+            pos += read as u64;
+            on_progress(pos, total);
+            let first = buffer.len().saturating_sub(carry_len);
+            buffer.copy_within(first.., 0);
+            buffer.truncate(buffer.len() - first);
+        }
+
+        Ok(LargeSearchAll {
+            truncated: total > matches.len(),
+            matches,
+            total,
+        })
     }
 }
 
@@ -905,5 +1083,32 @@ mod tests {
             file.find("😀\r\nnext", 0, || false).unwrap(),
             Some(first.end)
         );
+    }
+    #[test]
+    fn large_find_all_supports_case_insensitive_search_and_snippets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.xml");
+        let mut bytes = vec![b' '; LARGE_FILE_BYTES as usize + 64];
+        bytes[100..118].copy_from_slice(b"<item>Alpha</item>");
+        let mid = 2 * 1024 * 1024;
+        bytes[mid..mid + 18].copy_from_slice(b"<item>ALPHA</item>");
+        fs::write(&path, bytes).unwrap();
+        let Opened::Large(mut file) = open(&path).unwrap() else {
+            panic!()
+        };
+        let insensitive = file
+            .find_all_with_progress("alpha", false, 10, || false, |_, _| {})
+            .unwrap();
+        assert_eq!(insensitive.total, 2);
+        assert_eq!(insensitive.matches.len(), 2);
+        assert_eq!(insensitive.matches[0].offset, 106);
+        assert_eq!(insensitive.matches[1].offset, mid as u64 + 6);
+        assert!(insensitive.matches[0].snippet.contains("Alpha"));
+
+        let sensitive = file
+            .find_all_with_progress("ALPHA", true, 10, || false, |_, _| {})
+            .unwrap();
+        assert_eq!(sensitive.total, 1);
+        assert_eq!(sensitive.matches[0].offset, mid as u64 + 6);
     }
 }

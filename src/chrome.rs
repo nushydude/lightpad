@@ -134,6 +134,7 @@ pub struct View<'a> {
     pub update_label: Option<&'a str>,
     pub banner: Banner<'a>,
     pub panel_height: i32,
+    pub results_height: i32,
 }
 
 pub struct Tab<'a> {
@@ -599,6 +600,30 @@ impl Chrome {
                             bottom: height - bottom,
                         },
                         PAPER,
+                    );
+                }
+                if view.results_height > 0 {
+                    let res_top = (height - bottom - view.results_height).max(upper);
+                    let hdr_h = self.scale(28);
+                    fill(
+                        dc,
+                        RECT {
+                            left: 0,
+                            top: res_top,
+                            right: width,
+                            bottom: (res_top + hdr_h).min(height - bottom),
+                        },
+                        PAPER,
+                    );
+                    fill(
+                        dc,
+                        RECT {
+                            left: 0,
+                            top: res_top,
+                            right: width,
+                            bottom: (res_top + self.scale(1)).min(height - bottom),
+                        },
+                        LINE,
                     );
                 }
                 let mem = CreateCompatibleDC(dc);

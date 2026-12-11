@@ -34,7 +34,7 @@ Open files through **File → Open…**, by dragging them from Explorer onto a L
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+1 through Ctrl+8 / Ctrl+9 | Select a numbered tab / select the last tab |
 | Ctrl+Shift+D | Detach the active tab |
-| Ctrl+F / Ctrl+H | Find / replace (copies current selection into Find) |
+| Ctrl+F / Ctrl+Shift+F / Ctrl+H | Find / Find all / Replace (copies current selection into Find) |
 | F3 / Shift+F3 | Next / previous match |
 | Ctrl+G | Go to line or byte |
 | Alt+Shift+F | Format the active document |
