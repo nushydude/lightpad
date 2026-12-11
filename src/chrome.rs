@@ -201,6 +201,9 @@ pub enum Banner<'a> {
         pretty: bool,
         wrap: bool,
     },
+    Conflict {
+        label: &'a str,
+    },
 }
 
 pub struct Gutter<'a> {
@@ -254,6 +257,8 @@ pub enum Hit {
     ViewJump,
     ViewPretty,
     ViewWrap,
+    ConflictReload,
+    ConflictKeep,
 }
 
 pub struct Chrome {
@@ -570,6 +575,29 @@ impl Chrome {
         (prev, next, jump, pretty, wrap)
     }
 
+    fn conflict_buttons(&self, width: i32) -> (RECT, RECT) {
+        let s = |v| self.scale(v);
+        let top = self.top() + s(5);
+        let bottom = self.top() + self.banner_height() - s(5);
+        let mut right = width - s(12);
+
+        let keep = RECT {
+            left: (right - s(84)).max(0),
+            top,
+            right,
+            bottom,
+        };
+        right = keep.left - s(6);
+
+        let reload = RECT {
+            left: (right - s(116)).max(0),
+            top,
+            right,
+            bottom,
+        };
+        (reload, keep)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn hit(
         &self,
@@ -629,7 +657,9 @@ impl Chrome {
         }
         let banner_h = match banner {
             Banner::None => 0,
-            Banner::Progress { .. } | Banner::LargeFile { .. } => self.banner_height(),
+            Banner::Progress { .. } | Banner::LargeFile { .. } | Banner::Conflict { .. } => {
+                self.banner_height()
+            }
         };
         if banner_h > 0 && y < self.top() + banner_h {
             match banner {
@@ -662,6 +692,15 @@ impl Chrome {
                         return Hit::ViewWrap;
                     }
                 }
+                Banner::Conflict { .. } => {
+                    let (reload, keep) = self.conflict_buttons(width);
+                    if contains(&reload, x, y) {
+                        return Hit::ConflictReload;
+                    }
+                    if contains(&keep, x, y) {
+                        return Hit::ConflictKeep;
+                    }
+                }
                 Banner::None => {}
             }
         }
@@ -684,7 +723,9 @@ impl Chrome {
                 let bottom = self.bottom().min(height);
                 let banner_h = match view.banner {
                     Banner::None => 0,
-                    Banner::Progress { .. } | Banner::LargeFile { .. } => self.banner_height(),
+                    Banner::Progress { .. }
+                    | Banner::LargeFile { .. }
+                    | Banner::Conflict { .. } => self.banner_height(),
                 };
                 let upper = self
                     .top()
@@ -883,7 +924,9 @@ impl Chrome {
             // Banner / Panel background below tab strip
             let banner_h = match view.banner {
                 Banner::None => 0,
-                Banner::Progress { .. } | Banner::LargeFile { .. } => self.banner_height(),
+                Banner::Progress { .. } | Banner::LargeFile { .. } | Banner::Conflict { .. } => {
+                    self.banner_height()
+                }
             };
             let banner_bottom = (self.top() + banner_h).min(upper);
             if banner_h > 0 {
@@ -1304,6 +1347,41 @@ impl Chrome {
                         }
                         draw_btn(wrap_r, "Wrap", true, wrap, view.hover == Hit::ViewWrap);
                     }
+                    Banner::Conflict { label } => {
+                        let (reload_r, keep_r) = self.conflict_buttons(width);
+                        text(
+                            dc,
+                            label,
+                            RECT {
+                                left: s(14),
+                                top: self.top(),
+                                right: (reload_r.left - s(10)).max(s(14)),
+                                bottom: banner_bottom - s(1),
+                            },
+                            p.err_ink,
+                            DT_LEFT,
+                        );
+                        let reload_bg = if view.hover == Hit::ConflictReload {
+                            p.err_hover
+                        } else {
+                            p.err_bg
+                        };
+                        round_rect(dc, reload_r, s(5), reload_bg, Some(p.err_border));
+                        if !self.semibold.is_null() {
+                            SelectObject(dc, self.semibold as _);
+                        }
+                        text(dc, "Reload from disk", reload_r, p.err_ink, DT_CENTER);
+                        if !self.small.is_null() {
+                            SelectObject(dc, self.small as _);
+                        }
+                        let keep_bg = if view.hover == Hit::ConflictKeep {
+                            p.pill_hover
+                        } else {
+                            p.pill_bg
+                        };
+                        round_rect(dc, keep_r, s(5), keep_bg, Some(p.line));
+                        text(dc, "Keep draft", keep_r, p.ink, DT_CENTER);
+                    }
                     Banner::None => {}
                 }
             }
@@ -1540,6 +1618,18 @@ mod tests {
         assert_eq!(
             chrome.hit(900, 595, 82, 1, 0, false, false, false, &lf),
             Hit::ViewPrev
+        );
+
+        let conflict = Banner::Conflict {
+            label: "sample.json changed on disk",
+        };
+        assert_eq!(
+            chrome.hit(900, 845, 82, 1, 0, false, false, false, &conflict),
+            Hit::ConflictKeep
+        );
+        assert_eq!(
+            chrome.hit(900, 740, 82, 1, 0, false, false, false, &conflict),
+            Hit::ConflictReload
         );
     }
 }

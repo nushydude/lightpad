@@ -93,6 +93,7 @@ pub struct Settings {
     pub always_on_top: bool,
     pub indent: IndentSetting,
     pub format_on_save: bool,
+    pub restore_session: bool,
     pub update_channel: ChannelSetting,
     pub window_width: i32,
     pub window_height: i32,
@@ -111,6 +112,7 @@ impl Default for Settings {
             always_on_top: false,
             indent: IndentSetting::Spaces2,
             format_on_save: false,
+            restore_session: true,
             update_channel: ChannelSetting::Stable,
             window_width: 980,
             window_height: 680,
@@ -177,12 +179,13 @@ impl Settings {
 }
 
 #[cfg(not(test))]
+pub fn data_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|dir| std::path::PathBuf::from(dir).join("Lightpad"))
+}
+
+#[cfg(not(test))]
 fn settings_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("APPDATA").map(|dir| {
-        std::path::PathBuf::from(dir)
-            .join("Lightpad")
-            .join("settings.json")
-    })
+    data_dir().map(|dir| dir.join("settings.json"))
 }
 
 pub fn system_prefers_dark() -> bool {

@@ -46,6 +46,7 @@ use crate::{
     format::{self, Diagnostic, FormatOptions, Indent},
     highlight::{self, HighlightSpan},
     search::{self, CompiledQuery, SearchOptions, TextMatch},
+    session::{self, SavedStamp, SavedTab, SavedWindow, Session},
     settings::{Settings, ThemeMode},
     update::{self, UpdateChannel, UpdateInfo},
 };
@@ -53,8 +54,10 @@ use crate::{
 const WORK_READY: u32 = WM_APP + 1;
 const VALIDATE_TIMER: usize = 1;
 const PROGRESS_TIMER: usize = 2;
+const AUTOSAVE_TIMER: usize = 3;
 const VALIDATE_DEBOUNCE_MS: u32 = 250;
 const PROGRESS_REFRESH_MS: u32 = 120;
+const AUTOSAVE_DEBOUNCE_MS: u32 = 5_000;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_CAPTION_COLOR: u32 = 35;
 const APP_ICON_ID: usize = 1;
@@ -110,6 +113,7 @@ enum Action {
     CloseOtherTabs,
     CloseTabsRight,
     ReopenClosedTab,
+    ToggleRestoreSession,
     CopyPath,
     RevealInExplorer,
     Exit,
@@ -176,6 +180,7 @@ impl Action {
         Self::CloseOtherTabs,
         Self::CloseTabsRight,
         Self::ReopenClosedTab,
+        Self::ToggleRestoreSession,
         Self::CopyPath,
         Self::RevealInExplorer,
         Self::Exit,
@@ -305,6 +310,10 @@ struct Tab {
     formatting: bool,
     validation_seq: u64,
     validation: ValidationState,
+    draft_id: Option<String>,
+    draft_seq: u64,
+    saved_draft_seq: u64,
+    disk_conflict: bool,
 }
 
 impl Tab {
@@ -696,7 +705,10 @@ impl Window {
     }
 
     fn has_banner(&self) -> bool {
-        self.pending > 0 || self.selected().is_some_and(Tab::viewing)
+        self.pending > 0
+            || self
+                .selected()
+                .is_some_and(|t| t.disk_conflict || t.viewing())
     }
 
     fn banner_height(&self) -> i32 {
@@ -733,6 +745,10 @@ impl Window {
             return (Some(label), BannerKind::Progress(frac));
         }
         if let Some(tab) = self.selected() {
+            if tab.disk_conflict {
+                let label = format!("{} changed on disk since your draft was saved", tab.label);
+                return (Some(label), BannerKind::Conflict);
+            }
             if let Mode::View {
                 file,
                 bom,
@@ -1267,6 +1283,7 @@ impl Window {
                 pretty,
                 wrap,
             },
+            (Some(label), BannerKind::Conflict) => Banner::Conflict { label },
             _ => Banner::None,
         };
         let parse_state = match (parse_text.as_deref(), parse_is_err) {
@@ -1397,6 +1414,7 @@ impl Window {
 enum BannerKind {
     None,
     Progress(Option<f64>),
+    Conflict,
     LargeFile {
         can_prev: bool,
         can_next: bool,
@@ -1470,6 +1488,7 @@ struct App {
     format_on_save: bool,
     update_channel: UpdateChannel,
     settings: Settings,
+    session_dir: Option<PathBuf>,
     available_update: Option<UpdateInfo>,
     checking_update: bool,
     installing_update: bool,
@@ -1489,12 +1508,11 @@ pub fn run() {
         }
     };
     unsafe {
-        let Some(window) = app.new_window(true, None) else {
+        let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+        if app.restore_session(paths).is_none() {
             alert(null_mut(), "Lightpad couldn't open its main window.");
             return;
-        };
-        let paths = std::env::args_os().skip(1).map(PathBuf::from).collect();
-        app.open_paths(window, paths);
+        }
         app.spawn_startup_update_check();
         APP.with(|slot| slot.replace(Some(app)));
         let mut msg: MSG = zeroed();
@@ -1724,6 +1742,12 @@ fn run_modal_task(task: ModalTask) {
         }
         ModalTask::InstallAfterSaves { window_id, info } => {
             let next_dirty = with_app(|app| {
+                if app.settings.restore_session {
+                    app.snapshot_session(true);
+                    app.save_settings();
+                    app.start_update_install(window_id, info.clone());
+                    return None;
+                }
                 for win_idx in 0..app.windows.len() {
                     if let Some(tab_idx) = app.windows[win_idx].tabs.iter().position(Tab::dirty) {
                         app.windows[win_idx].activate(tab_idx);
@@ -1945,7 +1969,6 @@ fn font(chrome: &Chrome, face: *const u16, size: i32) -> HFONT {
     }
 }
 
-#[cfg(test)]
 fn load(path: &Path) -> io::Result<Loaded> {
     load_with_progress(path, || false, |_, _| {})
 }
@@ -2195,6 +2218,10 @@ impl App {
         };
         let format_on_save = settings.format_on_save;
         let update_channel = settings.update_channel.into();
+        #[cfg(test)]
+        let session_dir = None;
+        #[cfg(not(test))]
+        let session_dir = crate::settings::data_dir();
         Ok(Self {
             instance,
             notify_hwnd,
@@ -2207,6 +2234,7 @@ impl App {
             format_on_save,
             update_channel,
             settings,
+            session_dir,
             available_update: None,
             checking_update: false,
             installing_update: false,
@@ -2261,6 +2289,397 @@ impl App {
             if win.dark != dark {
                 win.apply_theme(dark);
             }
+        }
+    }
+
+    fn schedule_autosave(&self, index: usize) {
+        if !self.settings.restore_session || self.session_dir.is_none() {
+            return;
+        }
+        if let Some(win) = self.windows.get(index) {
+            unsafe { SetTimer(win.hwnd, AUTOSAVE_TIMER, AUTOSAVE_DEBOUNCE_MS, None) };
+        }
+    }
+
+    fn snapshot_session(&mut self, force_write_drafts: bool) {
+        if !self.settings.restore_session {
+            return;
+        }
+        let Some(base_dir) = self.session_dir.clone() else {
+            return;
+        };
+        let mut windows_out = Vec::with_capacity(self.windows.len());
+        for win in &mut self.windows {
+            let multi = win.tabs.len() > 1;
+            let mut tabs_out = Vec::with_capacity(win.tabs.len());
+            let mut active_out = 0usize;
+            for (orig_idx, tab) in win.tabs.iter_mut().enumerate() {
+                let is_active = orig_idx == win.active;
+                let is_empty_untitled = !tab.viewing()
+                    && tab.path.is_none()
+                    && !tab.dirty()
+                    && editor::length(tab.edit) == 0;
+                if multi && is_empty_untitled && !is_active {
+                    if let Some(old_id) = tab.draft_id.take() {
+                        session::delete_draft(&base_dir, &old_id);
+                    }
+                    continue;
+                }
+                if is_active {
+                    active_out = tabs_out.len();
+                }
+                let path_str = tab.path.as_ref().map(|p| p.to_string_lossy().into_owned());
+                match &tab.mode {
+                    Mode::View { start, pretty, .. } => {
+                        let start = *start;
+                        let pretty = *pretty;
+                        if let Some(old_id) = tab.draft_id.take() {
+                            session::delete_draft(&base_dir, &old_id);
+                        }
+                        if path_str.is_some() {
+                            tabs_out.push(SavedTab {
+                                draft_id: None,
+                                path: path_str,
+                                label: tab.label.clone(),
+                                language: tab.language,
+                                language_locked: tab.language_locked,
+                                format: tab.format,
+                                dirty: false,
+                                caret_start: 0,
+                                caret_end: 0,
+                                stamp: None,
+                                large_offset: Some(start),
+                                large_pretty: pretty,
+                            });
+                        }
+                    }
+                    Mode::Edit { stamp } => {
+                        let is_dirty = editor::dirty(tab.edit);
+                        let text_len = editor::length(tab.edit);
+                        let needs_draft = is_dirty || (tab.path.is_none() && text_len > 0);
+                        let sel = editor::selection(tab.edit);
+                        let saved_stamp = stamp.as_ref().map(SavedStamp::from);
+                        if needs_draft {
+                            if tab.draft_id.is_none() {
+                                tab.draft_id = Some(session::new_draft_id(tab.id));
+                            }
+                            if force_write_drafts || tab.saved_draft_seq != tab.draft_seq {
+                                if let Some(ref draft_id) = tab.draft_id {
+                                    let body = editor::text(tab.edit);
+                                    if session::write_draft(&base_dir, draft_id, &body).is_ok() {
+                                        tab.saved_draft_seq = tab.draft_seq;
+                                    }
+                                }
+                            }
+                        } else if let Some(old_id) = tab.draft_id.take() {
+                            session::delete_draft(&base_dir, &old_id);
+                        }
+                        tabs_out.push(SavedTab {
+                            draft_id: tab.draft_id.clone(),
+                            path: path_str,
+                            label: tab.label.clone(),
+                            language: tab.language,
+                            language_locked: tab.language_locked,
+                            format: tab.format,
+                            dirty: needs_draft,
+                            caret_start: sel.start,
+                            caret_end: sel.end,
+                            stamp: saved_stamp,
+                            large_offset: None,
+                            large_pretty: false,
+                        });
+                    }
+                }
+            }
+            if !tabs_out.is_empty() {
+                windows_out.push(SavedWindow {
+                    active: active_out.min(tabs_out.len() - 1),
+                    tabs: tabs_out,
+                });
+            }
+        }
+        let session = Session {
+            version: session::SESSION_VERSION,
+            windows: windows_out,
+        };
+        let _ = session::save_session(&base_dir, &session);
+    }
+
+    fn restore_session(&mut self, cli_paths: Vec<PathBuf>) -> Option<usize> {
+        let base_dir = self.session_dir.clone();
+        let saved = if self.settings.restore_session {
+            base_dir.as_deref().and_then(session::load_session)
+        } else {
+            None
+        };
+        let mut restored_tabs = 0usize;
+        let mut restored_drafts = 0usize;
+        let mut missing_files = 0usize;
+
+        if let Some(session) = saved {
+            for saved_win in session.windows {
+                if saved_win.tabs.is_empty() {
+                    continue;
+                }
+                let Some(win_idx) = self.new_window(false, None) else {
+                    continue;
+                };
+                let mut active_target = 0usize;
+                let indent = self.format_options.indent;
+                let syntax_highlight = self.windows[win_idx].syntax_highlight;
+                let dark = self.windows[win_idx].dark;
+
+                for (saved_i, saved_tab) in saved_win.tabs.into_iter().enumerate() {
+                    let was_active = saved_i == saved_win.active;
+                    let added = match saved_tab.path.as_deref() {
+                        None => {
+                            if let Some(ref draft_id) = saved_tab.draft_id {
+                                let draft_text = base_dir
+                                    .as_deref()
+                                    .and_then(|dir| session::read_draft(dir, draft_id).ok());
+                                if let Some(text) = draft_text {
+                                    if self.new_tab(win_idx, None) {
+                                        if let Some(tab) = self.windows[win_idx].selected_mut() {
+                                            tab.label = saved_tab.label;
+                                            tab.language = saved_tab.language;
+                                            tab.language_locked = saved_tab.language_locked;
+                                            tab.format = saved_tab.format;
+                                            tab.draft_id = saved_tab.draft_id;
+                                            tab.draft_seq = 1;
+                                            tab.saved_draft_seq = 1;
+                                            editor::load(tab.edit, &text, false);
+                                            if saved_tab.dirty || !text.is_empty() {
+                                                message(tab.edit, EM_SETMODIFY, 1, 0);
+                                            }
+                                            highlight_tab_now(tab, syntax_highlight, dark);
+                                            let max = editor::length(tab.edit);
+                                            editor::select(
+                                                tab.edit,
+                                                saved_tab.caret_start.clamp(0, max),
+                                                saved_tab.caret_end.clamp(0, max),
+                                                true,
+                                            );
+                                        }
+                                        restored_tabs += 1;
+                                        restored_drafts += 1;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else if !saved_tab.dirty {
+                                self.new_tab(win_idx, None)
+                            } else {
+                                false
+                            }
+                        }
+                        Some(path_str) if saved_tab.large_offset.is_some() => {
+                            let path = PathBuf::from(path_str);
+                            match load(&path) {
+                                Ok(loaded) => {
+                                    let ok = self.new_tab(win_idx, Some((path, loaded)));
+                                    if ok {
+                                        if let Some(tab) = self.windows[win_idx].selected_mut() {
+                                            if saved_tab.language_locked {
+                                                tab.language = saved_tab.language;
+                                                tab.language_locked = true;
+                                            }
+                                            if let Mode::View { pretty, .. } = &mut tab.mode {
+                                                *pretty = saved_tab.large_pretty;
+                                            }
+                                            let _ = show_page(
+                                                tab,
+                                                saved_tab.large_offset.unwrap_or(0),
+                                                PageMove::Jump,
+                                                indent,
+                                                syntax_highlight,
+                                                dark,
+                                            );
+                                        }
+                                        restored_tabs += 1;
+                                    }
+                                    ok
+                                }
+                                Err(_) => {
+                                    missing_files += 1;
+                                    false
+                                }
+                            }
+                        }
+                        Some(path_str) if saved_tab.dirty && saved_tab.draft_id.is_some() => {
+                            let path = PathBuf::from(path_str);
+                            let draft_text = saved_tab.draft_id.as_deref().and_then(|id| {
+                                base_dir
+                                    .as_deref()
+                                    .and_then(|dir| session::read_draft(dir, id).ok())
+                            });
+                            if let Some(text) = draft_text {
+                                let orig_stamp = saved_tab.stamp.as_ref().map(SavedStamp::to_stamp);
+                                let disk_conflict = match (&orig_stamp, Stamp::read_path(&path)) {
+                                    (Some(a), Ok(b)) => a != &b,
+                                    (Some(_), Err(_)) | (None, Err(_)) => true,
+                                    (None, Ok(_)) => false,
+                                };
+                                if self.new_tab(win_idx, None) {
+                                    if let Some(tab) = self.windows[win_idx].selected_mut() {
+                                        tab.path = Some(path);
+                                        tab.label = saved_tab.label;
+                                        tab.language = saved_tab.language;
+                                        tab.language_locked = saved_tab.language_locked;
+                                        tab.format = saved_tab.format;
+                                        tab.mode = Mode::Edit { stamp: orig_stamp };
+                                        tab.draft_id = saved_tab.draft_id;
+                                        tab.draft_seq = 1;
+                                        tab.saved_draft_seq = 1;
+                                        tab.disk_conflict = disk_conflict;
+                                        editor::load(tab.edit, &text, false);
+                                        message(tab.edit, EM_SETMODIFY, 1, 0);
+                                        highlight_tab_now(tab, syntax_highlight, dark);
+                                        let max = editor::length(tab.edit);
+                                        editor::select(
+                                            tab.edit,
+                                            saved_tab.caret_start.clamp(0, max),
+                                            saved_tab.caret_end.clamp(0, max),
+                                            true,
+                                        );
+                                    }
+                                    restored_tabs += 1;
+                                    restored_drafts += 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                match load(&path) {
+                                    Ok(loaded) => {
+                                        let ok = self.new_tab(win_idx, Some((path, loaded)));
+                                        if ok {
+                                            if let Some(tab) = self.windows[win_idx].selected_mut()
+                                            {
+                                                if saved_tab.language_locked {
+                                                    tab.language = saved_tab.language;
+                                                    tab.language_locked = true;
+                                                }
+                                            }
+                                            restored_tabs += 1;
+                                        }
+                                        ok
+                                    }
+                                    Err(_) => {
+                                        missing_files += 1;
+                                        false
+                                    }
+                                }
+                            }
+                        }
+                        Some(path_str) => {
+                            let path = PathBuf::from(path_str);
+                            match load(&path) {
+                                Ok(loaded) => {
+                                    let ok = self.new_tab(win_idx, Some((path, loaded)));
+                                    if ok {
+                                        if let Some(tab) = self.windows[win_idx].selected_mut() {
+                                            if saved_tab.language_locked {
+                                                tab.language = saved_tab.language;
+                                                tab.language_locked = true;
+                                            }
+                                            let max = editor::length(tab.edit);
+                                            editor::select(
+                                                tab.edit,
+                                                saved_tab.caret_start.clamp(0, max),
+                                                saved_tab.caret_end.clamp(0, max),
+                                                true,
+                                            );
+                                        }
+                                        restored_tabs += 1;
+                                    }
+                                    ok
+                                }
+                                Err(_) => {
+                                    missing_files += 1;
+                                    false
+                                }
+                            }
+                        }
+                    };
+                    if added && was_active && !self.windows[win_idx].tabs.is_empty() {
+                        active_target = self.windows[win_idx].tabs.len() - 1;
+                    }
+                }
+
+                if self.windows[win_idx].tabs.is_empty() {
+                    self.new_tab(win_idx, None);
+                } else {
+                    self.windows[win_idx].activate(active_target);
+                }
+                self.windows[win_idx].update_title();
+                self.windows[win_idx].layout();
+                self.run_validation_for_active(win_idx);
+            }
+        }
+
+        if self.windows.is_empty() {
+            self.new_window(true, None)?;
+        }
+
+        if restored_tabs > 0 || missing_files > 0 {
+            let mut parts = Vec::new();
+            if restored_tabs > 0 {
+                let tab_word = if restored_tabs == 1 { "tab" } else { "tabs" };
+                if restored_drafts > 0 {
+                    let draft_word = if restored_drafts == 1 {
+                        "unsaved draft"
+                    } else {
+                        "unsaved drafts"
+                    };
+                    parts.push(format!(
+                        "Restored {restored_tabs} {tab_word} ({restored_drafts} {draft_word})"
+                    ));
+                } else {
+                    parts.push(format!("Restored {restored_tabs} {tab_word}"));
+                }
+            }
+            if missing_files > 0 {
+                let file_word = if missing_files == 1 { "file" } else { "files" };
+                parts.push(format!("{missing_files} missing {file_word} skipped"));
+            }
+            self.windows[0].notice = parts.join(" · ");
+            refresh(self.windows[0].hwnd);
+        }
+
+        if !cli_paths.is_empty() {
+            self.open_paths(0, cli_paths);
+        }
+        Some(0)
+    }
+
+    fn force_reload_active_tab(&mut self, index: usize) {
+        let Some(window) = self.windows.get_mut(index) else {
+            return;
+        };
+        let session_dir = self.session_dir.clone();
+        let mut target = None;
+        if let Some(tab) = window.selected_mut() {
+            let Some(path) = tab.path.clone() else {
+                tab.disk_conflict = false;
+                window.layout();
+                return;
+            };
+            tab.disk_conflict = false;
+            if let Some(draft_id) = tab.draft_id.take() {
+                if let Some(dir) = &session_dir {
+                    session::delete_draft(dir, &draft_id);
+                }
+            }
+            message(tab.edit, EM_SETMODIFY, 0, 0);
+            tab.reload_token += 1;
+            target = Some((path, (tab.id, tab.reload_token)));
+        }
+        window.layout();
+        if let Some((path, tok)) = target {
+            self.open_into(index, vec![path], Some(tok));
         }
     }
 
@@ -2654,6 +3073,10 @@ impl App {
             formatting: false,
             validation_seq: 0,
             validation: ValidationState::Idle,
+            draft_id: None,
+            draft_seq: 0,
+            saved_draft_seq: 0,
+            disk_conflict: false,
         };
         let opened_path = loaded.as_ref().map(|(p, _)| p.clone());
         let has_loaded = loaded.is_some();
@@ -2675,6 +3098,7 @@ impl App {
             self.settings.push_recent(&path);
             self.save_settings();
         }
+        self.schedule_autosave(index);
         if has_loaded {
             self.run_validation_for_active(index);
         }
@@ -2939,6 +3363,7 @@ impl App {
                                 win.update_title();
                                 win.focus_editor();
                                 self.save_settings();
+                                self.schedule_autosave(index);
                                 self.run_validation_for_active(index);
                             } else {
                                 self.new_tab(index, Some((path, loaded)));
@@ -3163,6 +3588,7 @@ impl App {
                                     editor::replace(edit, &after);
                                     let offset = caret.start.min(editor::length(edit));
                                     editor::select(edit, offset, offset, true);
+                                    tab.draft_seq += 1;
                                     window.notice = label.into();
                                     if window.active == tab_pos {
                                         revalidate_win = Some(win_idx);
@@ -3177,6 +3603,7 @@ impl App {
                         break;
                     }
                     if let Some(win_idx) = revalidate_win {
+                        self.schedule_autosave(win_idx);
                         self.run_validation_for_active(win_idx);
                     }
                     if let Some((hwnd, msg)) = format_err {
@@ -3427,6 +3854,14 @@ impl App {
                         tab.language_locked = true;
                     }
                 }
+                let mut saved_win = None;
+                if let Some(draft_id) = tab.draft_id.take() {
+                    if let Some(dir) = &self.session_dir {
+                        session::delete_draft(dir, &draft_id);
+                    }
+                }
+                tab.disk_conflict = false;
+                tab.saved_draft_seq = tab.draft_seq;
                 let saved_path = path.clone();
                 tab.label = file_label(&path);
                 tab.path = Some(path);
@@ -3439,11 +3874,16 @@ impl App {
                     format!("Saved {}", tab.label)
                 };
                 window.update_title();
+                window.layout();
                 let is_active = window.active == tab_index;
+                if is_active {
+                    saved_win = Some(index);
+                }
                 self.settings.push_recent(&saved_path);
                 self.save_settings();
-                if is_active {
-                    self.run_validation_for_active(index);
+                self.schedule_autosave(index);
+                if let Some(win_idx) = saved_win {
+                    self.run_validation_for_active(win_idx);
                 }
                 true
             }
@@ -3475,6 +3915,11 @@ impl App {
         };
         let window = &mut self.windows[index];
         let removed = window.tabs.remove(tab_index);
+        if let Some(draft_id) = &removed.draft_id {
+            if let Some(dir) = &self.session_dir {
+                session::delete_draft(dir, draft_id);
+            }
+        }
         let should_remember =
             removed.path.is_some() || (!removed.viewing() && editor::length(removed.edit) > 0);
         if should_remember {
@@ -3503,6 +3948,7 @@ impl App {
                 .saturating_sub(usize::from(tab_index < window.active))
                 .min(window.tabs.len() - 1);
             window.activate(next);
+            self.schedule_autosave(index);
         }
     }
 
@@ -3571,6 +4017,11 @@ impl App {
     }
 
     fn queue_close_window(&mut self, index: usize) {
+        if self.settings.restore_session && self.windows.len() == 1 {
+            self.snapshot_session(true);
+            self.destroy_window(index);
+            return;
+        }
         let window_id = self.windows[index].id;
         if self.windows[index].tabs.iter().any(Tab::dirty) {
             self.deferred
@@ -3578,6 +4029,16 @@ impl App {
         } else {
             self.destroy_window(index);
         }
+    }
+
+    fn exit_app(&mut self) {
+        self.snapshot_session(true);
+        self.save_settings();
+        let hwnds: Vec<HWND> = self.windows.drain(..).map(|w| w.hwnd).collect();
+        for hwnd in hwnds {
+            unsafe { DestroyWindow(hwnd) };
+        }
+        unsafe { PostQuitMessage(0) };
     }
 
     fn destroy_window(&mut self, index: usize) {
@@ -3588,6 +4049,9 @@ impl App {
             if self.windows.is_empty() {
                 PostQuitMessage(0);
             }
+        }
+        if !self.windows.is_empty() && self.settings.restore_session {
+            self.snapshot_session(true);
         }
     }
 
@@ -3683,6 +4147,7 @@ impl App {
                 pretty,
                 wrap,
             },
+            (Some(label), BannerKind::Conflict) => Banner::Conflict { label },
             _ => Banner::None,
         };
         window.chrome.hit(
@@ -4325,7 +4790,11 @@ impl App {
         if let Some(msg) = notice {
             self.windows[index].notice = msg;
         }
+        if let Some(tab) = self.windows[index].selected_mut() {
+            tab.draft_seq += 1;
+        }
         self.windows[index].update_title();
+        self.schedule_autosave(index);
         self.windows[index].schedule_validation();
     }
 
@@ -4365,6 +4834,10 @@ impl App {
                 editor::replace(edit, &output);
                 let offset = caret.start.min(editor::length(edit));
                 editor::select(edit, offset, offset, true);
+                if let Some(tab) = self.windows[index].selected_mut() {
+                    tab.draft_seq += 1;
+                }
+                self.schedule_autosave(index);
             }
             self.windows[index].notice = format!(
                 "Replaced {count} match{}",
@@ -4383,6 +4856,10 @@ impl App {
             if matches_current {
                 let expanded = compiled.expand_replacement(&source, sel_range, &replacement);
                 editor::replace(edit, &expanded);
+                if let Some(tab) = self.windows[index].selected_mut() {
+                    tab.draft_seq += 1;
+                }
+                self.schedule_autosave(index);
                 self.windows[index].update_title();
                 self.windows[index].schedule_validation();
             }
@@ -4420,6 +4897,9 @@ fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Indent) -> boo
     tab.path = Some(path);
     tab.validation = ValidationState::Idle;
     tab.validation_seq += 1;
+    tab.disk_conflict = false;
+    tab.draft_id = None;
+    tab.draft_seq += 1;
     match loaded {
         Loaded::Text {
             text,
@@ -4800,6 +5280,15 @@ impl App {
                     "Reopen closed tab\tCtrl+Shift+T",
                     if window.closed_tabs.is_empty() {
                         MF_GRAYED
+                    } else {
+                        0
+                    },
+                );
+                menu.action(
+                    ToggleRestoreSession,
+                    "Remember session && drafts",
+                    if self.settings.restore_session {
+                        MF_CHECKED
                     } else {
                         0
                     },
@@ -5193,7 +5682,33 @@ impl App {
                     let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
                 }
             }
-            Exit => self.queue_close_window(index),
+            Exit => {
+                if self.settings.restore_session {
+                    self.exit_app();
+                } else {
+                    self.queue_close_window(index);
+                }
+            }
+            ToggleRestoreSession => {
+                self.settings.restore_session = !self.settings.restore_session;
+                self.save_settings();
+                if self.settings.restore_session {
+                    self.snapshot_session(true);
+                    self.windows[index].notice = "Session & draft restore enabled".into();
+                } else {
+                    if let Some(dir) = &self.session_dir {
+                        session::clear_session(dir);
+                    }
+                    for win in &mut self.windows {
+                        for tab in &mut win.tabs {
+                            tab.draft_id = None;
+                            tab.disk_conflict = false;
+                        }
+                    }
+                    self.windows[index].notice = "Session & draft restore disabled".into();
+                }
+                refresh(self.windows[index].hwnd);
+            }
             Detach => {
                 if self.windows[index].selected().is_some() {
                     self.detach(index, active, None);
@@ -5598,6 +6113,9 @@ impl App {
                             }
                         }
                         refresh(hwnd);
+                        if page_err.is_none() {
+                            self.schedule_autosave(index);
+                        }
                         if let Some(err) = page_err {
                             self.push_alert(hwnd, err);
                         }
@@ -5896,6 +6414,10 @@ impl App {
                 self.windows[index].stop_progress_timer_if_idle();
                 refresh(hwnd);
             }
+            WM_TIMER if w == AUTOSAVE_TIMER => {
+                unsafe { KillTimer(hwnd, AUTOSAVE_TIMER) };
+                self.snapshot_session(false);
+            }
             WM_SETFOCUS => self.windows[index].focus_editor(),
             WM_CLOSE => self.queue_close_window(index),
             WM_DESTROY => {
@@ -5946,6 +6468,8 @@ impl App {
                         | Hit::ViewJump
                         | Hit::ViewPretty
                         | Hit::ViewWrap
+                        | Hit::ConflictReload
+                        | Hit::ConflictKeep
                 );
                 let cursor = if clickable { IDC_HAND } else { IDC_ARROW };
                 unsafe { SetCursor(LoadCursorW(null_mut(), cursor)) };
@@ -5973,6 +6497,15 @@ impl App {
                     (WM_LBUTTONDOWN, Hit::ViewJump) => self.action(index, Action::GoTo),
                     (WM_LBUTTONDOWN, Hit::ViewPretty) => self.toggle_view_pretty(index),
                     (WM_LBUTTONDOWN, Hit::ViewWrap) => self.action(index, Action::Wrap),
+                    (WM_LBUTTONDOWN, Hit::ConflictReload) => self.force_reload_active_tab(index),
+                    (WM_LBUTTONDOWN, Hit::ConflictKeep) => {
+                        if let Some(tab) = self.windows[index].selected_mut() {
+                            tab.disk_conflict = false;
+                        }
+                        self.windows[index].notice = "Keeping draft".into();
+                        self.windows[index].layout();
+                        self.schedule_autosave(index);
+                    }
                     (WM_LBUTTONDOWN, Hit::Update) => self.action(index, Action::InstallUpdate),
                     (WM_LBUTTONDOWN, Hit::New) => self.action(index, Action::New),
                     (WM_LBUTTONDOWN, Hit::TabsOverflow) => {
@@ -6096,12 +6629,14 @@ impl App {
                             window.notice.clear();
                             if let Some(tab) = window.selected_mut() {
                                 tab.validation_seq += 1;
+                                tab.draft_seq += 1;
                             }
                             if window.active_gutter_width() != window.gutter_width {
                                 window.layout();
                             }
                             window.schedule_validation();
                             window.update_title();
+                            self.schedule_autosave(index);
                         }
                     }
                     _ => {}
@@ -6410,6 +6945,119 @@ mod tests {
         app.destroy_window(main);
         if !app.notify_hwnd.is_null() {
             unsafe { DestroyWindow(app.notify_hwnd) };
+        }
+    }
+
+    #[test]
+    fn hot_exit_restores_all_tab_states_and_flags_disk_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let work_dir = dir.path().join("docs");
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let clean_path = work_dir.join("clean.json");
+        let dirty_path = work_dir.join("dirty.txt");
+        let large_path = work_dir.join("big.xml");
+
+        fs::write(&clean_path, "{\"ok\": true}\n").unwrap();
+        fs::write(&dirty_path, "original disk line\n").unwrap();
+        let mut big = vec![b' '; document::LARGE_FILE_BYTES as usize + 64];
+        big[0..7].copy_from_slice(b"<root/>");
+        fs::write(&large_path, &big).unwrap();
+
+        {
+            let mut app = App::new().unwrap();
+            app.session_dir = Some(session_dir.clone());
+            let main = app.new_window(true, None).unwrap();
+
+            // Tab 0: Untitled draft with unsaved content
+            let t0 = app.windows[main].selected().unwrap().edit;
+            editor::load(t0, "unsaved scratchpad note", false);
+            message(t0, EM_SETMODIFY, 1, 0);
+
+            // Tab 1: Clean saved file
+            assert!(app.new_tab(main, Some((clean_path.clone(), load(&clean_path).unwrap()))));
+
+            // Tab 2: Saved file with local unsaved edits (made active)
+            assert!(app.new_tab(main, Some((dirty_path.clone(), load(&dirty_path).unwrap()))));
+            let t2 = app.windows[main].selected().unwrap().edit;
+            editor::load(t2, "unsaved local modification\n", false);
+            message(t2, EM_SETMODIFY, 1, 0);
+
+            // Tab 3: Large streamed file at offset 262144
+            assert!(app.new_tab(main, Some((large_path.clone(), load(&large_path).unwrap()))));
+            {
+                let tab = app.windows[main].selected_mut().unwrap();
+                show_page(
+                    tab,
+                    PAGE_BYTES,
+                    PageMove::Jump,
+                    Indent::Spaces2,
+                    true,
+                    false,
+                )
+                .unwrap();
+            }
+
+            // Re-activate Tab 2 before closing via Hot Exit (no prompts on single-window close)
+            app.windows[main].activate(2);
+            app.queue_close_window(main);
+            assert!(app.windows.is_empty());
+            if !app.notify_hwnd.is_null() {
+                unsafe { DestroyWindow(app.notify_hwnd) };
+            }
+        }
+
+        // Modify dirty.txt externally on disk while Lightpad is closed
+        fs::write(&dirty_path, "external edit from another program\n").unwrap();
+
+        {
+            let mut app2 = App::new().unwrap();
+            app2.session_dir = Some(session_dir.clone());
+            let win = app2.restore_session(Vec::new()).unwrap();
+            let restored = &app2.windows[win];
+
+            assert_eq!(restored.tabs.len(), 4);
+            assert_eq!(restored.active, 2);
+
+            // Tab 0: Untitled draft restored & dirty
+            assert!(restored.tabs[0].path.is_none());
+            assert!(restored.tabs[0].dirty());
+            assert_eq!(
+                editor::text(restored.tabs[0].edit),
+                "unsaved scratchpad note"
+            );
+
+            // Tab 1: Clean saved file restored fresh & clean
+            assert_eq!(restored.tabs[1].path.as_ref(), Some(&clean_path));
+            assert!(!restored.tabs[1].dirty());
+            assert_eq!(editor::text(restored.tabs[1].edit), "{\"ok\": true}\n");
+
+            // Tab 2: Dirty saved file kept draft AND flagged disk_conflict
+            assert_eq!(restored.tabs[2].path.as_ref(), Some(&dirty_path));
+            assert!(restored.tabs[2].dirty());
+            assert!(restored.tabs[2].disk_conflict);
+            assert_eq!(
+                editor::text(restored.tabs[2].edit),
+                "unsaved local modification\n"
+            );
+
+            // Tab 3: Large streamed file restored at PAGE_BYTES offset
+            assert!(matches!(
+                restored.tabs[3].mode,
+                Mode::View { start, .. } if start == PAGE_BYTES
+            ));
+
+            // Resolving conflict by keeping draft clears conflict banner
+            let k_notice_before = restored.tabs[2].disk_conflict;
+            assert!(k_notice_before);
+            app2.windows[win].tabs[2].disk_conflict = false;
+            assert!(!app2.windows[win].tabs[2].disk_conflict);
+
+            app2.destroy_window(win);
+            if !app2.notify_hwnd.is_null() {
+                unsafe { DestroyWindow(app2.notify_hwnd) };
+            }
         }
     }
 

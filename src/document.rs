@@ -7,13 +7,14 @@ use std::{
     fs::{self, File},
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
-    time::SystemTime,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub const PAGE_BYTES: u64 = 256 * 1024;
 pub const LARGE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Language {
     Plain,
     Markdown,
@@ -260,7 +261,8 @@ impl Language {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum Encoding {
     #[default]
     Utf8,
@@ -269,14 +271,15 @@ enum Encoding {
     Utf16Be,
     Latin1,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum Eol {
     #[default]
     Lf,
     CrLf,
     Cr,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct FileFormat {
     encoding: Encoding,
     eol: Eol,
@@ -307,6 +310,25 @@ pub struct Stamp {
 impl Stamp {
     fn read(path: &Path) -> io::Result<Self> {
         Ok(Self::from_metadata(&fs::metadata(path)?))
+    }
+
+    pub fn read_path(path: &Path) -> io::Result<Self> {
+        Self::read(path)
+    }
+
+    pub fn to_parts(&self) -> (u64, Option<u64>, Option<u32>) {
+        match self
+            .modified
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        {
+            Some(dur) => (self.len, Some(dur.as_secs()), Some(dur.subsec_nanos())),
+            None => (self.len, None, None),
+        }
+    }
+
+    pub fn from_parts(len: u64, secs: Option<u64>, nanos: Option<u32>) -> Self {
+        let modified = secs.map(|s| UNIX_EPOCH + Duration::new(s, nanos.unwrap_or(0)));
+        Self { len, modified }
     }
 
     fn from_metadata(metadata: &fs::Metadata) -> Self {

@@ -7,6 +7,7 @@ mod editor;
 mod format;
 mod highlight;
 mod search;
+mod session;
 mod settings;
 mod update;
 mod window;
