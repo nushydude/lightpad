@@ -20,29 +20,112 @@ pub const PAPER: u32 = rgb(250, 249, 245);
 pub const BAR: u32 = rgb(242, 241, 235);
 pub const INK: u32 = rgb(43, 49, 44);
 pub const MUTED: u32 = rgb(107, 114, 105);
-const LINE: u32 = rgb(220, 221, 212);
-const GREEN: u32 = rgb(58, 97, 74);
-const GREEN_BORDER: u32 = rgb(186, 207, 189);
-const FORMAT_BG: u32 = rgb(228, 238, 226);
-const FORMAT_HOVER: u32 = rgb(213, 229, 211);
-const PILL_BG: u32 = rgb(233, 232, 225);
-const PILL_HOVER: u32 = rgb(222, 221, 213);
-const MENU_HOVER: u32 = rgb(228, 227, 219);
-const TAB_HOVER: u32 = rgb(234, 233, 226);
-const CLOSE_HOVER: u32 = rgb(221, 220, 212);
-const OK_BG: u32 = rgb(228, 240, 230);
-const OK_BORDER: u32 = rgb(183, 212, 189);
-const OK_INK: u32 = rgb(44, 102, 65);
-const ERR_BG: u32 = rgb(252, 232, 230);
-const ERR_HOVER: u32 = rgb(248, 217, 214);
-const ERR_BORDER: u32 = rgb(232, 174, 168);
-const ERR_INK: u32 = rgb(168, 46, 39);
-const UPDATE_BG: u32 = rgb(221, 236, 224);
-const UPDATE_HOVER: u32 = rgb(206, 226, 210);
-const UPDATE_BORDER: u32 = rgb(174, 202, 181);
-const BANNER_BG: u32 = rgb(246, 245, 239);
-const PROGRESS_TRACK: u32 = rgb(228, 228, 220);
-const PROGRESS_FILL: u32 = rgb(86, 134, 103);
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub paper: u32,
+    pub bar: u32,
+    pub gutter_bg: u32,
+    pub ink: u32,
+    pub muted: u32,
+    pub disabled_ink: u32,
+    pub line: u32,
+    pub green: u32,
+    pub green_border: u32,
+    pub format_bg: u32,
+    pub format_hover: u32,
+    pub pill_bg: u32,
+    pub pill_hover: u32,
+    pub menu_hover: u32,
+    pub tab_hover: u32,
+    pub close_hover: u32,
+    pub ok_bg: u32,
+    pub ok_border: u32,
+    pub ok_ink: u32,
+    pub err_bg: u32,
+    pub err_hover: u32,
+    pub err_border: u32,
+    pub err_ink: u32,
+    pub update_bg: u32,
+    pub update_hover: u32,
+    pub update_border: u32,
+    pub banner_bg: u32,
+    pub progress_track: u32,
+    pub progress_fill: u32,
+    pub input_bg: u32,
+}
+
+impl Palette {
+    pub const LIGHT: Self = Self {
+        paper: PAPER,
+        bar: BAR,
+        gutter_bg: rgb(245, 244, 239),
+        ink: INK,
+        muted: MUTED,
+        disabled_ink: rgb(172, 176, 169),
+        line: rgb(220, 221, 212),
+        green: rgb(58, 97, 74),
+        green_border: rgb(186, 207, 189),
+        format_bg: rgb(228, 238, 226),
+        format_hover: rgb(213, 229, 211),
+        pill_bg: rgb(233, 232, 225),
+        pill_hover: rgb(222, 221, 213),
+        menu_hover: rgb(228, 227, 219),
+        tab_hover: rgb(234, 233, 226),
+        close_hover: rgb(221, 220, 212),
+        ok_bg: rgb(228, 240, 230),
+        ok_border: rgb(183, 212, 189),
+        ok_ink: rgb(44, 102, 65),
+        err_bg: rgb(252, 232, 230),
+        err_hover: rgb(248, 217, 214),
+        err_border: rgb(232, 174, 168),
+        err_ink: rgb(168, 46, 39),
+        update_bg: rgb(221, 236, 224),
+        update_hover: rgb(206, 226, 210),
+        update_border: rgb(174, 202, 181),
+        banner_bg: rgb(246, 245, 239),
+        progress_track: rgb(228, 228, 220),
+        progress_fill: rgb(86, 134, 103),
+        input_bg: rgb(255, 255, 253),
+    };
+
+    pub const DARK: Self = Self {
+        paper: rgb(26, 29, 27),
+        bar: rgb(34, 38, 35),
+        gutter_bg: rgb(30, 34, 31),
+        ink: rgb(228, 232, 226),
+        muted: rgb(146, 155, 147),
+        disabled_ink: rgb(92, 98, 93),
+        line: rgb(52, 58, 53),
+        green: rgb(118, 192, 144),
+        green_border: rgb(62, 106, 77),
+        format_bg: rgb(38, 60, 46),
+        format_hover: rgb(48, 76, 58),
+        pill_bg: rgb(44, 49, 45),
+        pill_hover: rgb(56, 62, 57),
+        menu_hover: rgb(48, 54, 49),
+        tab_hover: rgb(42, 47, 43),
+        close_hover: rgb(60, 66, 61),
+        ok_bg: rgb(36, 58, 43),
+        ok_border: rgb(60, 102, 74),
+        ok_ink: rgb(124, 204, 150),
+        err_bg: rgb(68, 36, 35),
+        err_hover: rgb(84, 44, 43),
+        err_border: rgb(128, 66, 64),
+        err_ink: rgb(244, 148, 142),
+        update_bg: rgb(36, 60, 45),
+        update_hover: rgb(46, 74, 56),
+        update_border: rgb(64, 108, 78),
+        banner_bg: rgb(31, 35, 32),
+        progress_track: rgb(48, 54, 50),
+        progress_fill: rgb(108, 178, 132),
+        input_bg: rgb(36, 40, 37),
+    };
+
+    pub const fn for_theme(dark: bool) -> Self {
+        if dark { Self::DARK } else { Self::LIGHT }
+    }
+}
 
 pub const fn scale_dpi(value: i32, dpi: u32) -> i32 {
     let dpi = if dpi == 0 { 96 } else { dpi };
@@ -120,6 +203,14 @@ pub enum Banner<'a> {
     },
 }
 
+pub struct Gutter<'a> {
+    pub width: i32,
+    pub top: i32,
+    pub height: i32,
+    pub lines: &'a [crate::editor::GutterLine],
+    pub line_height: i32,
+}
+
 pub struct View<'a> {
     pub tabs: &'a [Tab<'a>],
     pub active: usize,
@@ -135,6 +226,8 @@ pub struct View<'a> {
     pub banner: Banner<'a>,
     pub panel_height: i32,
     pub results_height: i32,
+    pub dark: bool,
+    pub gutter: Option<Gutter<'a>>,
 }
 
 pub struct Tab<'a> {
@@ -168,14 +261,15 @@ pub struct Chrome {
     regular: HFONT,
     semibold: HFONT,
     small: HFONT,
+    mono: HFONT,
 }
 
 impl Chrome {
     pub fn new(dpi: u32) -> Self {
         let dpi = dpi.max(1);
-        let font = |size: i32, weight: i32| {
+        let font = |face_name: &str, size: i32, weight: i32| {
             let height = -scale_dpi(size, dpi);
-            let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+            let face: Vec<u16> = face_name.encode_utf16().chain(Some(0)).collect();
             unsafe {
                 CreateFontW(
                     height,
@@ -197,10 +291,16 @@ impl Chrome {
         };
         Self {
             dpi,
-            regular: font(13, FW_NORMAL as i32),
-            semibold: font(12, FW_SEMIBOLD as i32),
-            small: font(12, FW_NORMAL as i32),
+            regular: font("Segoe UI", 13, FW_NORMAL as i32),
+            semibold: font("Segoe UI", 12, FW_SEMIBOLD as i32),
+            small: font("Segoe UI", 12, FW_NORMAL as i32),
+            mono: font("Consolas", 13, FW_NORMAL as i32),
         }
+    }
+
+    pub fn gutter_width(&self, total_lines: i32) -> i32 {
+        let digits = total_lines.max(1).to_string().len().max(3) as i32;
+        self.scale(18 + digits * 9)
     }
 
     pub fn scale(&self, value: i32) -> i32 {
@@ -580,6 +680,7 @@ impl Chrome {
             let width = client.right.max(0);
             let height = client.bottom.max(0);
             if width > 0 && height > 0 {
+                let p = Palette::for_theme(view.dark);
                 let bottom = self.bottom().min(height);
                 let banner_h = match view.banner {
                     Banner::None => 0,
@@ -599,7 +700,7 @@ impl Chrome {
                             right: width,
                             bottom: height - bottom,
                         },
-                        PAPER,
+                        p.paper,
                     );
                 }
                 if view.results_height > 0 {
@@ -613,7 +714,7 @@ impl Chrome {
                             right: width,
                             bottom: (res_top + hdr_h).min(height - bottom),
                         },
-                        PAPER,
+                        p.paper,
                     );
                     fill(
                         dc,
@@ -623,14 +724,42 @@ impl Chrome {
                             right: width,
                             bottom: (res_top + self.scale(1)).min(height - bottom),
                         },
-                        LINE,
+                        p.line,
                     );
+                }
+                if let Some(gutter) = &view.gutter {
+                    if gutter.width > 0 && gutter.height > 0 {
+                        let gmem = CreateCompatibleDC(dc);
+                        let gbmp = CreateCompatibleBitmap(dc, gutter.width, gutter.height);
+                        if !gmem.is_null() && !gbmp.is_null() {
+                            let old = SelectObject(gmem, gbmp as _);
+                            self.draw_gutter(gmem, gutter, &p);
+                            BitBlt(
+                                dc,
+                                0,
+                                gutter.top,
+                                gutter.width,
+                                gutter.height,
+                                gmem,
+                                0,
+                                0,
+                                SRCCOPY,
+                            );
+                            SelectObject(gmem, old);
+                        }
+                        if !gbmp.is_null() {
+                            DeleteObject(gbmp as _);
+                        }
+                        if !gmem.is_null() {
+                            DeleteDC(gmem);
+                        }
+                    }
                 }
                 let mem = CreateCompatibleDC(dc);
                 let bitmap = CreateCompatibleBitmap(dc, width, (upper + bottom).max(1));
                 if !mem.is_null() && !bitmap.is_null() {
                     let old = SelectObject(mem, bitmap as _);
-                    self.draw(mem, width, upper, upper, view);
+                    self.draw(mem, width, upper, upper, view, &p);
                     if upper > 0 {
                         BitBlt(dc, 0, 0, width, upper, mem, 0, 0, SRCCOPY);
                     }
@@ -649,7 +778,7 @@ impl Chrome {
                     }
                     SelectObject(mem, old);
                 } else {
-                    self.draw(dc, width, upper, height - bottom, view);
+                    self.draw(dc, width, upper, height - bottom, view, &p);
                 }
                 if !bitmap.is_null() {
                     DeleteObject(bitmap as _);
@@ -662,7 +791,71 @@ impl Chrome {
         }
     }
 
-    unsafe fn draw(&self, dc: HDC, width: i32, upper: i32, status_top: i32, view: &View<'_>) {
+    unsafe fn draw_gutter(&self, dc: HDC, gutter: &Gutter<'_>, p: &Palette) {
+        let s = |v| self.scale(v);
+        unsafe {
+            fill(
+                dc,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: gutter.width,
+                    bottom: gutter.height,
+                },
+                p.gutter_bg,
+            );
+            fill(
+                dc,
+                RECT {
+                    left: (gutter.width - s(1)).max(0),
+                    top: 0,
+                    right: gutter.width,
+                    bottom: gutter.height,
+                },
+                p.line,
+            );
+            let old = if !self.mono.is_null() {
+                SelectObject(dc, self.mono as _)
+            } else {
+                null_mut()
+            };
+            SetBkMode(dc, TRANSPARENT as i32);
+            let row_h = gutter.line_height.max(s(16));
+            let pad_r = s(10);
+            for item in gutter.lines {
+                if item.y + row_h < 0 || item.y >= gutter.height {
+                    continue;
+                }
+                let label = item.line.to_string();
+                let r = RECT {
+                    left: s(4),
+                    top: item.y,
+                    right: (gutter.width - pad_r).max(s(4)),
+                    bottom: item.y + row_h,
+                };
+                text(
+                    dc,
+                    &label,
+                    r,
+                    if item.active { p.ink } else { p.muted },
+                    DT_RIGHT,
+                );
+            }
+            if !old.is_null() {
+                SelectObject(dc, old);
+            }
+        }
+    }
+
+    unsafe fn draw(
+        &self,
+        dc: HDC,
+        width: i32,
+        upper: i32,
+        status_top: i32,
+        view: &View<'_>,
+        p: &Palette,
+    ) {
         let s = |v| self.scale(v);
         unsafe {
             // Top bar + tab strip surface
@@ -674,7 +867,7 @@ impl Chrome {
                     right: width,
                     bottom: upper,
                 },
-                BAR,
+                p.bar,
             );
             // Subtle divider between top menu bar and tab strip
             fill(
@@ -685,7 +878,7 @@ impl Chrome {
                     right: width,
                     bottom: self.menu_bar_height().min(upper),
                 },
-                LINE,
+                p.line,
             );
             // Banner / Panel background below tab strip
             let banner_h = match view.banner {
@@ -702,7 +895,7 @@ impl Chrome {
                         right: width,
                         bottom: banner_bottom,
                     },
-                    BANNER_BG,
+                    p.banner_bg,
                 );
                 fill(
                     dc,
@@ -712,7 +905,7 @@ impl Chrome {
                         right: width,
                         bottom: banner_bottom,
                     },
-                    LINE,
+                    p.line,
                 );
             }
             if upper > banner_bottom {
@@ -724,7 +917,7 @@ impl Chrome {
                         right: width,
                         bottom: upper,
                     },
-                    PAPER,
+                    p.paper,
                 );
                 fill(
                     dc,
@@ -734,129 +927,8 @@ impl Chrome {
                         right: width,
                         bottom: upper,
                     },
-                    LINE,
+                    p.line,
                 );
-            }
-            // Banner content (Progress + Cancel, or Large-File Viewer bar)
-            if banner_h > 0 {
-                if !self.small.is_null() {
-                    SelectObject(dc, self.small as _);
-                }
-                match view.banner {
-                    Banner::Progress { label, fraction } => {
-                        let cancel = self.banner_cancel_rect(width);
-                        let bar_w = s(150);
-                        let bar_right = (cancel.left - s(12)).max(s(14));
-                        let bar_left = (bar_right - bar_w).max(s(14));
-                        let text_right = (bar_left - s(12)).max(s(14));
-                        text(
-                            dc,
-                            label,
-                            RECT {
-                                left: s(14),
-                                top: self.top(),
-                                right: text_right,
-                                bottom: banner_bottom - s(1),
-                            },
-                            INK,
-                            DT_LEFT,
-                        );
-                        if bar_right > bar_left + s(20) {
-                            let track = RECT {
-                                left: bar_left,
-                                top: self.top() + s(13),
-                                right: bar_right,
-                                bottom: self.top() + s(21),
-                            };
-                            round_rect(dc, track, s(4), PROGRESS_TRACK, None);
-                            let pct = fraction.unwrap_or(0.35).clamp(0.05, 1.0);
-                            let fill_w = ((track.right - track.left) as f64 * pct).round() as i32;
-                            if fill_w > 2 {
-                                round_rect(
-                                    dc,
-                                    RECT {
-                                        left: track.left,
-                                        top: track.top,
-                                        right: (track.left + fill_w).min(track.right),
-                                        bottom: track.bottom,
-                                    },
-                                    s(4),
-                                    PROGRESS_FILL,
-                                    None,
-                                );
-                            }
-                        }
-                        let bg = if view.hover == Hit::CancelOp {
-                            ERR_HOVER
-                        } else {
-                            ERR_BG
-                        };
-                        round_rect(dc, cancel, s(5), bg, Some(ERR_BORDER));
-                        if !self.semibold.is_null() {
-                            SelectObject(dc, self.semibold as _);
-                        }
-                        text(dc, "Cancel", cancel, ERR_INK, DT_CENTER);
-                    }
-                    Banner::LargeFile {
-                        label,
-                        can_prev,
-                        can_next,
-                        can_pretty,
-                        pretty,
-                        wrap,
-                    } => {
-                        let (prev_r, next_r, jump_r, pretty_r, wrap_r) =
-                            self.large_file_buttons(width, can_pretty);
-                        text(
-                            dc,
-                            label,
-                            RECT {
-                                left: s(14),
-                                top: self.top(),
-                                right: (prev_r.left - s(10)).max(s(14)),
-                                bottom: banner_bottom - s(1),
-                            },
-                            MUTED,
-                            DT_LEFT,
-                        );
-                        let draw_btn =
-                            |r: RECT, lbl: &str, enabled: bool, active: bool, hovered: bool| {
-                                let (bg, border, ink) = if active {
-                                    (
-                                        if hovered { FORMAT_HOVER } else { FORMAT_BG },
-                                        Some(GREEN_BORDER),
-                                        GREEN,
-                                    )
-                                } else if !enabled {
-                                    (BANNER_BG, Some(LINE), rgb(172, 176, 169))
-                                } else {
-                                    (if hovered { PILL_HOVER } else { PILL_BG }, Some(LINE), INK)
-                                };
-                                round_rect(dc, r, s(5), bg, border);
-                                text(dc, lbl, r, ink, DT_CENTER);
-                            };
-                        draw_btn(
-                            prev_r,
-                            "◀ Prev",
-                            can_prev,
-                            false,
-                            view.hover == Hit::ViewPrev,
-                        );
-                        draw_btn(
-                            next_r,
-                            "Next ▶",
-                            can_next,
-                            false,
-                            view.hover == Hit::ViewNext,
-                        );
-                        draw_btn(jump_r, "Jump…", true, false, view.hover == Hit::ViewJump);
-                        if let Some(r) = pretty_r {
-                            draw_btn(r, "Pretty", true, pretty, view.hover == Hit::ViewPretty);
-                        }
-                        draw_btn(wrap_r, "Wrap", true, wrap, view.hover == Hit::ViewWrap);
-                    }
-                    Banner::None => {}
-                }
             }
 
             // Status bar surface + hairline
@@ -869,7 +941,7 @@ impl Chrome {
                     right: width,
                     bottom: height,
                 },
-                PAPER,
+                p.paper,
             );
             fill(
                 dc,
@@ -879,7 +951,7 @@ impl Chrome {
                     right: width,
                     bottom: (status_top + s(1)).min(height),
                 },
-                LINE,
+                p.line,
             );
 
             let old = if !self.regular.is_null() {
@@ -893,9 +965,9 @@ impl Chrome {
             for (menu, rect) in self.menu_rects() {
                 let active = view.open_menu == Some(menu) || view.hover == Hit::Menu(menu);
                 if active {
-                    round_rect(dc, rect, s(5), MENU_HOVER, None);
+                    round_rect(dc, rect, s(5), p.menu_hover, None);
                 }
-                text(dc, menu.label(), rect, INK, DT_CENTER);
+                text(dc, menu.label(), rect, p.ink, DT_CENTER);
             }
 
             // Row 1 (right): Update, Parse Status, Format button, Language selector
@@ -911,30 +983,30 @@ impl Chrome {
             }
             if let (Some(rect), Some(label)) = (upd, view.update_label) {
                 let bg = if view.hover == Hit::Update {
-                    UPDATE_HOVER
+                    p.update_hover
                 } else {
-                    UPDATE_BG
+                    p.update_bg
                 };
-                round_rect(dc, rect, s(5), bg, Some(UPDATE_BORDER));
-                text(dc, label, rect, GREEN, DT_CENTER);
+                round_rect(dc, rect, s(5), bg, Some(p.update_border));
+                text(dc, label, rect, p.green, DT_CENTER);
             }
             if let Some(rect) = parse {
                 match view.parse_state {
                     ParseState::Valid(msg) => {
-                        round_rect(dc, rect, s(5), OK_BG, Some(OK_BORDER));
-                        text(dc, msg, inset_h(rect, s(6)), OK_INK, DT_CENTER);
+                        round_rect(dc, rect, s(5), p.ok_bg, Some(p.ok_border));
+                        text(dc, msg, inset_h(rect, s(6)), p.ok_ink, DT_CENTER);
                     }
                     ParseState::Error(msg) => {
                         let bg = if view.hover == Hit::ParseBadge {
-                            ERR_HOVER
+                            p.err_hover
                         } else {
-                            ERR_BG
+                            p.err_bg
                         };
-                        round_rect(dc, rect, s(5), bg, Some(ERR_BORDER));
+                        round_rect(dc, rect, s(5), bg, Some(p.err_border));
                         if !self.semibold.is_null() {
                             SelectObject(dc, self.semibold as _);
                         }
-                        text(dc, msg, inset_h(rect, s(6)), ERR_INK, DT_CENTER);
+                        text(dc, msg, inset_h(rect, s(6)), p.err_ink, DT_CENTER);
                         if !self.small.is_null() {
                             SelectObject(dc, self.small as _);
                         }
@@ -944,28 +1016,28 @@ impl Chrome {
             }
             if let Some(rect) = fmt {
                 let bg = if view.hover == Hit::FormatBtn {
-                    FORMAT_HOVER
+                    p.format_hover
                 } else {
-                    FORMAT_BG
+                    p.format_bg
                 };
-                round_rect(dc, rect, s(5), bg, Some(GREEN_BORDER));
+                round_rect(dc, rect, s(5), bg, Some(p.green_border));
                 if !self.semibold.is_null() {
                     SelectObject(dc, self.semibold as _);
                 }
-                text(dc, "Format", rect, GREEN, DT_CENTER);
+                text(dc, "Format", rect, p.green, DT_CENTER);
                 if !self.small.is_null() {
                     SelectObject(dc, self.small as _);
                 }
             }
             if let Some(rect) = lang {
                 let bg = if view.hover == Hit::LanguageBtn {
-                    PILL_HOVER
+                    p.pill_hover
                 } else {
-                    PILL_BG
+                    p.pill_bg
                 };
-                round_rect(dc, rect, s(5), bg, Some(LINE));
+                round_rect(dc, rect, s(5), bg, Some(p.line));
                 let label = format!("{} ▾", view.language_label);
-                text(dc, &label, inset_h(rect, s(6)), INK, DT_CENTER);
+                text(dc, &label, inset_h(rect, s(6)), p.ink, DT_CENTER);
             }
 
             // Row 2: Tab Strip
@@ -980,7 +1052,7 @@ impl Chrome {
                     right: width,
                     bottom: self.top().min(upper),
                 },
-                LINE,
+                p.line,
             );
 
             let (start, shown, tab_width, overflow) =
@@ -990,7 +1062,7 @@ impl Chrome {
                 let is_active = i == view.active;
                 let is_tab_hover = view.hover == Hit::Tab(i) || view.hover == Hit::Close(i);
                 if is_active {
-                    fill(dc, r, PAPER);
+                    fill(dc, r, p.paper);
                     fill(
                         dc,
                         RECT {
@@ -999,7 +1071,7 @@ impl Chrome {
                             right: r.right,
                             bottom: r.top + s(2),
                         },
-                        GREEN,
+                        p.green,
                     );
                     fill(
                         dc,
@@ -1009,7 +1081,7 @@ impl Chrome {
                             right: r.left + s(1),
                             bottom: r.bottom,
                         },
-                        LINE,
+                        p.line,
                     );
                     fill(
                         dc,
@@ -1019,7 +1091,7 @@ impl Chrome {
                             right: r.right,
                             bottom: r.bottom,
                         },
-                        LINE,
+                        p.line,
                     );
                 } else if is_tab_hover {
                     fill(
@@ -1030,7 +1102,7 @@ impl Chrome {
                             right: r.right - s(2),
                             bottom: r.bottom - s(2),
                         },
-                        TAB_HOVER,
+                        p.tab_hover,
                     );
                 }
                 let label = RECT {
@@ -1043,7 +1115,7 @@ impl Chrome {
                     dc,
                     tab.label,
                     label,
-                    if is_active { INK } else { MUTED },
+                    if is_active { p.ink } else { p.muted },
                     DT_LEFT,
                 );
                 let close = RECT {
@@ -1054,12 +1126,12 @@ impl Chrome {
                 };
                 let close_hovered = view.hover == Hit::Close(i);
                 if close_hovered {
-                    round_rect(dc, close, s(4), CLOSE_HOVER, None);
+                    round_rect(dc, close, s(4), p.close_hover, None);
                 }
                 let (glyph, color) = if tab.dirty && !close_hovered {
-                    ("●", GREEN)
+                    ("●", p.green)
                 } else {
-                    ("×", if close_hovered { INK } else { MUTED })
+                    ("×", if close_hovered { p.ink } else { p.muted })
                 };
                 text(dc, glyph, close, color, DT_CENTER);
 
@@ -1072,7 +1144,7 @@ impl Chrome {
                             right: r.right,
                             bottom: r.bottom - s(8),
                         },
-                        LINE,
+                        p.line,
                     );
                 }
             }
@@ -1080,30 +1152,34 @@ impl Chrome {
             // Inline `+` new-tab button right after the last visible tab
             let plus = self.new_tab_rect(shown, tab_width);
             if view.hover == Hit::New {
-                round_rect(dc, plus, s(5), MENU_HOVER, None);
+                round_rect(dc, plus, s(5), p.menu_hover, None);
             }
             text(
                 dc,
                 "+",
                 plus,
-                if view.hover == Hit::New { INK } else { MUTED },
+                if view.hover == Hit::New {
+                    p.ink
+                } else {
+                    p.muted
+                },
                 DT_CENTER,
             );
 
             if overflow {
                 let ov = self.overflow_rect(width);
                 let bg = if view.hover == Hit::TabsOverflow {
-                    PILL_HOVER
+                    p.pill_hover
                 } else {
-                    PILL_BG
+                    p.pill_bg
                 };
-                round_rect(dc, ov, s(5), bg, Some(LINE));
+                round_rect(dc, ov, s(5), bg, Some(p.line));
                 if !self.small.is_null() {
                     SelectObject(dc, self.small as _);
                 }
                 let hidden = view.tabs.len().saturating_sub(shown);
                 let badge = format!("+{hidden}");
-                text(dc, &badge, ov, MUTED, DT_CENTER);
+                text(dc, &badge, ov, p.muted, DT_CENTER);
             }
 
             // Banner content (Progress + Cancel, or Large-File Viewer bar)
@@ -1127,7 +1203,7 @@ impl Chrome {
                                 right: text_right,
                                 bottom: banner_bottom - s(1),
                             },
-                            INK,
+                            p.ink,
                             DT_LEFT,
                         );
                         if bar_right > bar_left + s(20) {
@@ -1137,7 +1213,7 @@ impl Chrome {
                                 right: bar_right,
                                 bottom: self.top() + s(21),
                             };
-                            round_rect(dc, track, s(4), PROGRESS_TRACK, None);
+                            round_rect(dc, track, s(4), p.progress_track, None);
                             let pct = fraction.unwrap_or(0.35).clamp(0.05, 1.0);
                             let fill_w = ((track.right - track.left) as f64 * pct).round() as i32;
                             if fill_w > 2 {
@@ -1150,21 +1226,21 @@ impl Chrome {
                                         bottom: track.bottom,
                                     },
                                     s(4),
-                                    PROGRESS_FILL,
+                                    p.progress_fill,
                                     None,
                                 );
                             }
                         }
                         let bg = if view.hover == Hit::CancelOp {
-                            ERR_HOVER
+                            p.err_hover
                         } else {
-                            ERR_BG
+                            p.err_bg
                         };
-                        round_rect(dc, cancel, s(5), bg, Some(ERR_BORDER));
+                        round_rect(dc, cancel, s(5), bg, Some(p.err_border));
                         if !self.semibold.is_null() {
                             SelectObject(dc, self.semibold as _);
                         }
-                        text(dc, "Cancel", cancel, ERR_INK, DT_CENTER);
+                        text(dc, "Cancel", cancel, p.err_ink, DT_CENTER);
                     }
                     Banner::LargeFile {
                         label,
@@ -1185,21 +1261,25 @@ impl Chrome {
                                 right: (prev_r.left - s(10)).max(s(14)),
                                 bottom: banner_bottom - s(1),
                             },
-                            MUTED,
+                            p.muted,
                             DT_LEFT,
                         );
                         let draw_btn =
                             |r: RECT, lbl: &str, enabled: bool, active: bool, hovered: bool| {
                                 let (bg, border, ink) = if active {
                                     (
-                                        if hovered { FORMAT_HOVER } else { FORMAT_BG },
-                                        Some(GREEN_BORDER),
-                                        GREEN,
+                                        if hovered { p.format_hover } else { p.format_bg },
+                                        Some(p.green_border),
+                                        p.green,
                                     )
                                 } else if !enabled {
-                                    (BANNER_BG, Some(LINE), rgb(172, 176, 169))
+                                    (p.banner_bg, Some(p.line), p.disabled_ink)
                                 } else {
-                                    (if hovered { PILL_HOVER } else { PILL_BG }, Some(LINE), INK)
+                                    (
+                                        if hovered { p.pill_hover } else { p.pill_bg },
+                                        Some(p.line),
+                                        p.ink,
+                                    )
                                 };
                                 round_rect(dc, r, s(5), bg, border);
                                 text(dc, lbl, r, ink, DT_CENTER);
@@ -1243,7 +1323,11 @@ impl Chrome {
                     right: (width - detail_width - s(12)).max(s(14)),
                     bottom: height,
                 },
-                if view.status_is_error { ERR_INK } else { MUTED },
+                if view.status_is_error {
+                    p.err_ink
+                } else {
+                    p.muted
+                },
                 DT_LEFT,
             );
             text(
@@ -1255,7 +1339,7 @@ impl Chrome {
                     right: (width - s(14)).max(s(14)),
                     bottom: height,
                 },
-                MUTED,
+                p.muted,
                 DT_RIGHT,
             );
             if !old.is_null() {
@@ -1268,7 +1352,7 @@ impl Chrome {
 impl Drop for Chrome {
     fn drop(&mut self) {
         unsafe {
-            for font in [self.regular, self.semibold, self.small] {
+            for font in [self.regular, self.semibold, self.small, self.mono] {
                 if !font.is_null() {
                     DeleteObject(font as _);
                 }

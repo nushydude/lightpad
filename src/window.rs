@@ -20,7 +20,9 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
     System::{
+        DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
         LibraryLoader::*,
+        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
         ProcessStatus::{
             K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
         },
@@ -37,12 +39,14 @@ use windows_sys::Win32::{
 use windows_sys::w;
 
 use crate::{
-    chrome::{self, Banner, Chrome, Hit, ParseState, TopMenu},
+    chrome::{self, Banner, Chrome, Gutter, Hit, Palette, ParseState, TopMenu},
     document::{self, FileFormat, Language, LargeFile, Opened, PAGE_BYTES, Page, Stamp},
+    edit_ops,
     editor::{self, message, wide},
     format::{self, Diagnostic, FormatOptions, Indent},
     highlight::{self, HighlightSpan},
     search::{self, CompiledQuery, SearchOptions, TextMatch},
+    settings::{Settings, ThemeMode},
     update::{self, UpdateChannel, UpdateInfo},
 };
 
@@ -51,8 +55,10 @@ const VALIDATE_TIMER: usize = 1;
 const PROGRESS_TIMER: usize = 2;
 const VALIDATE_DEBOUNCE_MS: u32 = 250;
 const PROGRESS_REFRESH_MS: u32 = 120;
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_CAPTION_COLOR: u32 = 35;
 const APP_ICON_ID: usize = 1;
+const CF_UNICODETEXT_CLIP: u32 = 13;
 const FIND_BUTTON: u32 = 701;
 const REPLACE_BUTTON: u32 = 702;
 const REPLACE_ALL_BUTTON: u32 = 703;
@@ -72,6 +78,8 @@ const MOVE_FIRST: u32 = 1000;
 const TAB_FIRST: u32 = 3000;
 const LANGUAGE_AUTO: u32 = 4999;
 const LANGUAGE_FIRST: u32 = 5000;
+const RECENT_FIRST: u32 = 6000;
+const RECENT_CLEAR: u32 = 6099;
 
 const LANGUAGES: &[Language] = &[
     Language::Plain,
@@ -99,6 +107,11 @@ enum Action {
     Save,
     SaveAs,
     CloseTab,
+    CloseOtherTabs,
+    CloseTabsRight,
+    ReopenClosedTab,
+    CopyPath,
+    RevealInExplorer,
     Exit,
     NewWindow,
     Detach,
@@ -108,8 +121,19 @@ enum Action {
     Copy,
     Paste,
     SelectAll,
+    DuplicateLine,
+    MoveLineUp,
+    MoveLineDown,
+    ToggleComment,
+    SortLinesAsc,
+    SortLinesDesc,
+    DeduplicateLines,
+    TrimTrailingWhitespace,
+    ToUppercase,
+    ToLowercase,
     Find,
     FindAll,
+    FindAllTabs,
     Replace,
     NextMatch,
     PrevMatch,
@@ -123,7 +147,12 @@ enum Action {
     IndentTabs,
     FormatOnSave,
     Wrap,
+    ToggleLineNumbers,
     ToggleSyntax,
+    ToggleAlwaysOnTop,
+    ThemeSystem,
+    ThemeLight,
+    ThemeDark,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -144,6 +173,11 @@ impl Action {
         Self::Save,
         Self::SaveAs,
         Self::CloseTab,
+        Self::CloseOtherTabs,
+        Self::CloseTabsRight,
+        Self::ReopenClosedTab,
+        Self::CopyPath,
+        Self::RevealInExplorer,
         Self::Exit,
         Self::NewWindow,
         Self::Detach,
@@ -153,8 +187,19 @@ impl Action {
         Self::Copy,
         Self::Paste,
         Self::SelectAll,
+        Self::DuplicateLine,
+        Self::MoveLineUp,
+        Self::MoveLineDown,
+        Self::ToggleComment,
+        Self::SortLinesAsc,
+        Self::SortLinesDesc,
+        Self::DeduplicateLines,
+        Self::TrimTrailingWhitespace,
+        Self::ToUppercase,
+        Self::ToLowercase,
         Self::Find,
         Self::FindAll,
+        Self::FindAllTabs,
         Self::Replace,
         Self::NextMatch,
         Self::PrevMatch,
@@ -168,7 +213,12 @@ impl Action {
         Self::IndentTabs,
         Self::FormatOnSave,
         Self::Wrap,
+        Self::ToggleLineNumbers,
         Self::ToggleSyntax,
+        Self::ToggleAlwaysOnTop,
+        Self::ThemeSystem,
+        Self::ThemeLight,
+        Self::ThemeDark,
         Self::ZoomIn,
         Self::ZoomOut,
         Self::ZoomReset,
@@ -543,6 +593,14 @@ impl Controls {
     }
 }
 
+struct ClosedTab {
+    path: Option<PathBuf>,
+    label: String,
+    text: Option<String>,
+    language: Language,
+    language_locked: bool,
+}
+
 struct Window {
     id: u64,
     hwnd: HWND,
@@ -551,8 +609,11 @@ struct Window {
     ui_font: HFONT,
     list_font: HFONT,
     paper_brush: HBRUSH,
+    input_brush: HBRUSH,
+    dark: bool,
     tabs: Vec<Tab>,
     active: usize,
+    closed_tabs: Vec<ClosedTab>,
     controls: Controls,
     panel: Panel,
     results: Option<SearchResults>,
@@ -563,7 +624,10 @@ struct Window {
     pending: usize,
     open_batch: Option<OpenBatch>,
     wrap: bool,
+    line_numbers: bool,
     syntax_highlight: bool,
+    always_on_top: bool,
+    gutter_width: i32,
     zoom: usize,
     hover: Hit,
     open_menu: Option<TopMenu>,
@@ -578,6 +642,7 @@ impl Drop for Window {
             DeleteObject(self.ui_font);
             DeleteObject(self.list_font);
             DeleteObject(self.paper_brush);
+            DeleteObject(self.input_brush);
         }
     }
 }
@@ -756,7 +821,76 @@ impl Window {
         }
     }
 
-    fn layout(&self) {
+    fn active_gutter_width(&self) -> i32 {
+        if !self.line_numbers {
+            return 0;
+        }
+        let Some(tab) = self.selected() else {
+            return 0;
+        };
+        if tab.viewing() {
+            return 0;
+        }
+        let vis_lines = message(tab.edit, EM_GETLINECOUNT, 0, 0).max(1) as i32;
+        self.chrome.gutter_width(vis_lines)
+    }
+
+    fn apply_theme(&mut self, dark: bool) {
+        self.dark = dark;
+        let p = Palette::for_theme(dark);
+        let new_paper = unsafe { CreateSolidBrush(p.paper) };
+        let new_input = unsafe { CreateSolidBrush(p.input_bg) };
+        unsafe {
+            DeleteObject(std::mem::replace(&mut self.paper_brush, new_paper));
+            DeleteObject(std::mem::replace(&mut self.input_brush, new_input));
+            let dark_flag: u32 = u32::from(dark);
+            DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_flag as *const _ as _,
+                size_of::<u32>() as u32,
+            );
+            let caption = p.bar;
+            DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_CAPTION_COLOR,
+                &caption as *const _ as _,
+                size_of::<u32>() as u32,
+            );
+        }
+        for control in self.controls.ui_handles() {
+            editor::set_control_dark_theme(control, dark);
+        }
+        for control in self.controls.mono_handles() {
+            editor::set_control_dark_theme(control, dark);
+        }
+        for tab in &self.tabs {
+            editor::set_background(tab.edit, p.paper, dark);
+            highlight_tab_now(tab, self.syntax_highlight, dark);
+        }
+        refresh(self.hwnd);
+    }
+
+    fn apply_always_on_top(&self) {
+        unsafe {
+            let insert_after = if self.always_on_top {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            SetWindowPos(
+                self.hwnd,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn layout(&mut self) {
         let client = client(self.hwnd);
         let s = |value| self.chrome.scale(value);
         let panel = self.panel != Panel::Hidden;
@@ -871,9 +1005,19 @@ impl Window {
             0
         };
         let editor_h = (avail_h - results_h).max(0);
+        let gutter_w = self.active_gutter_width();
+        self.gutter_width = gutter_w;
         if let Some(tab) = self.selected() {
-            place(tab.edit, 0, editor_top, client.right, editor_h, true);
-            editor::set_padding(tab.edit, s(18), s(14), s(10));
+            place(
+                tab.edit,
+                gutter_w,
+                editor_top,
+                (client.right - gutter_w).max(1),
+                editor_h,
+                true,
+            );
+            let pad_h = if gutter_w > 0 { s(12) } else { s(18) };
+            editor::set_padding(tab.edit, pad_h, s(14), s(10));
         }
         let res_top = editor_top + editor_h;
         let hdr_h = s(28);
@@ -1130,6 +1274,29 @@ impl Window {
             (Some(msg), false) => ParseState::Valid(msg),
             _ => ParseState::None,
         };
+        let client_rect = client(self.hwnd);
+        let editor_top = self.chrome.top() + self.banner_height() + self.panel_height();
+        let status_top = (client_rect.bottom - self.chrome.bottom()).max(editor_top);
+        let editor_h = (status_top - editor_top - self.results_height()).max(0);
+        let gutter_lines: Vec<editor::GutterLine>;
+        let gutter = if self.gutter_width > 0 && editor_h > 0 {
+            if let Some(tab) = self.selected().filter(|t| !t.viewing()) {
+                let (lines, _) = editor::visible_lines(tab.edit, self.wrap, editor_h);
+                gutter_lines = lines;
+                let line_height = self.chrome.scale((19 * self.zoom as i32 + 50) / 100);
+                Some(Gutter {
+                    width: self.gutter_width,
+                    top: editor_top,
+                    height: editor_h,
+                    lines: &gutter_lines,
+                    line_height,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         self.chrome.paint(
             self.hwnd,
             &crate::chrome::View {
@@ -1147,6 +1314,8 @@ impl Window {
                 banner,
                 panel_height: self.panel_height(),
                 results_height: self.results_height(),
+                dark: self.dark,
+                gutter,
             },
         );
     }
@@ -1300,6 +1469,7 @@ struct App {
     format_options: FormatOptions,
     format_on_save: bool,
     update_channel: UpdateChannel,
+    settings: Settings,
     available_update: Option<UpdateInfo>,
     checking_update: bool,
     installing_update: bool,
@@ -1917,8 +2087,38 @@ fn file_dialog(hwnd: HWND, save: bool, initial: Option<&str>) -> Vec<PathBuf> {
     }
 }
 
+fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
+    let utf16 = wide(text);
+    let bytes = utf16.len() * size_of::<u16>();
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if mem.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let ptr = GlobalLock(mem) as *mut u16;
+        if ptr.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
+        GlobalUnlock(mem);
+        let ok = !SetClipboardData(CF_UNICODETEXT_CLIP, mem).is_null();
+        CloseClipboard();
+        ok
+    }
+}
+
 impl App {
     fn new() -> Result<Self, &'static str> {
+        #[cfg(test)]
+        let settings = Settings::default();
+        #[cfg(not(test))]
+        let settings = Settings::load();
         let (instance, main_thread, notify_hwnd) = unsafe {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             if LoadLibraryExW(w!("Msftedit.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
@@ -1990,6 +2190,11 @@ impl App {
             (instance, GetCurrentThreadId(), notify_hwnd)
         };
         let (send, receive) = mpsc::channel();
+        let format_options = FormatOptions {
+            indent: settings.indent.into(),
+        };
+        let format_on_save = settings.format_on_save;
+        let update_channel = settings.update_channel.into();
         Ok(Self {
             instance,
             notify_hwnd,
@@ -1998,14 +2203,65 @@ impl App {
             main_thread,
             send,
             receive,
-            format_options: FormatOptions::default(),
-            format_on_save: false,
-            update_channel: UpdateChannel::Stable,
+            format_options,
+            format_on_save,
+            update_channel,
+            settings,
             available_update: None,
             checking_update: false,
             installing_update: false,
             deferred: VecDeque::new(),
         })
+    }
+
+    fn save_settings(&mut self) {
+        self.settings.indent = self.format_options.indent.into();
+        self.settings.format_on_save = self.format_on_save;
+        self.settings.update_channel = self.update_channel.into();
+        if let Some(win) = self.windows.first() {
+            self.settings.wrap = win.wrap;
+            self.settings.zoom = win.zoom;
+            self.settings.line_numbers = win.line_numbers;
+            self.settings.syntax_highlight = win.syntax_highlight;
+            self.settings.always_on_top = win.always_on_top;
+            let mut rc: RECT = unsafe { zeroed() };
+            if unsafe { IsIconic(win.hwnd) == 0 && GetWindowRect(win.hwnd, &mut rc) != 0 } {
+                let maximized = unsafe { IsZoomed(win.hwnd) != 0 };
+                self.settings.window_maximized = maximized;
+                if !maximized {
+                    let dpi = unsafe { GetDpiForWindow(win.hwnd) }.max(96);
+                    let unscale =
+                        |px: i32| ((px as i64 * 96 + (dpi as i64 / 2)) / dpi as i64) as i32;
+                    self.settings.window_width = unscale(rc.right - rc.left).clamp(600, 3840);
+                    self.settings.window_height = unscale(rc.bottom - rc.top).clamp(360, 2160);
+                }
+            }
+        }
+        #[cfg(not(test))]
+        self.settings.save();
+    }
+
+    fn set_theme_mode(&mut self, mode: ThemeMode) {
+        self.settings.theme = mode;
+        let dark = mode.is_dark();
+        for win in &mut self.windows {
+            if win.dark != dark {
+                win.apply_theme(dark);
+            }
+        }
+        self.save_settings();
+    }
+
+    fn refresh_system_theme(&mut self) {
+        if self.settings.theme != ThemeMode::System {
+            return;
+        }
+        let dark = ThemeMode::System.is_dark();
+        for win in &mut self.windows {
+            if win.dark != dark {
+                win.apply_theme(dark);
+            }
+        }
     }
 
     fn id(&mut self) -> u64 {
@@ -2059,13 +2315,14 @@ impl App {
             return;
         };
         let syntax_highlight = window.syntax_highlight;
+        let dark = window.dark;
         let hwnd = window.hwnd;
         let Some(tab) = window.selected_mut() else {
             return;
         };
         if tab.viewing() {
             tab.validation = ValidationState::Idle;
-            highlight_tab_now(tab, syntax_highlight);
+            highlight_tab_now(tab, syntax_highlight, dark);
             refresh(hwnd);
             return;
         }
@@ -2081,7 +2338,7 @@ impl App {
             syntax_highlight && tab.language != Language::Plain && !text.is_empty();
         if !should_validate && !should_highlight {
             tab.validation = ValidationState::Idle;
-            editor::apply_highlights(tab.edit, &[], highlight::COLOR_DEFAULT);
+            editor::apply_highlights(tab.edit, &[], highlight::default_color(dark));
             refresh(hwnd);
             return;
         }
@@ -2098,7 +2355,7 @@ impl App {
             let result = should_validate
                 .then(|| format::validate_document(language, extension.as_deref(), &text));
             let spans = if should_highlight {
-                highlight::tokenize(language, &text)
+                highlight::tokenize(language, &text, dark)
             } else {
                 Vec::new()
             };
@@ -2236,8 +2493,8 @@ impl App {
                 96
             }
         };
-        let init_w = chrome::scale_dpi(1080, initial_dpi);
-        let init_h = chrome::scale_dpi(740, initial_dpi);
+        let init_w = chrome::scale_dpi(self.settings.window_width, initial_dpi);
+        let init_h = chrome::scale_dpi(self.settings.window_height, initial_dpi);
         let (x, y) = at.map_or((CW_USEDEFAULT, CW_USEDEFAULT), |point| {
             clamp_window_pos(point, init_w, init_h, initial_dpi)
         });
@@ -2264,8 +2521,8 @@ impl App {
         let actual_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         let chrome = Chrome::new(actual_dpi);
         if actual_dpi != initial_dpi {
-            let w = chrome.scale(1080);
-            let h = chrome.scale(740);
+            let w = chrome.scale(self.settings.window_width);
+            let h = chrome.scale(self.settings.window_height);
             unsafe {
                 SetWindowPos(
                     hwnd,
@@ -2278,14 +2535,24 @@ impl App {
                 );
             }
         }
+        let dark = self.settings.theme.is_dark();
+        let palette = Palette::for_theme(dark);
         let edit_font = font(&chrome, w!("Consolas"), 16);
         let ui_font = font(&chrome, w!("Segoe UI"), 14);
         let list_font = font(&chrome, w!("Consolas"), 13);
-        let paper_brush = unsafe { CreateSolidBrush(chrome::PAPER) };
+        let paper_brush = unsafe { CreateSolidBrush(palette.paper) };
+        let input_brush = unsafe { CreateSolidBrush(palette.input_bg) };
         let controls = Controls::new(hwnd, self.instance);
         unsafe {
             DragAcceptFiles(hwnd, 1);
-            let caption = chrome::BAR;
+            let dark_flag = u32::from(dark);
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_flag as *const _ as _,
+                size_of::<u32>() as u32,
+            );
+            let caption = palette.bar;
             DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_CAPTION_COLOR,
@@ -2295,9 +2562,11 @@ impl App {
         }
         for control in controls.ui_handles() {
             message(control, WM_SETFONT, ui_font as usize, 1);
+            editor::set_control_dark_theme(control, dark);
         }
         for control in controls.mono_handles() {
             message(control, WM_SETFONT, list_font as usize, 1);
+            editor::set_control_dark_theme(control, dark);
         }
         let id = self.id();
         let index = self.windows.len();
@@ -2309,8 +2578,11 @@ impl App {
             ui_font,
             list_font,
             paper_brush,
+            input_brush,
+            dark,
             tabs: Vec::new(),
             active: 0,
+            closed_tabs: Vec::new(),
             controls,
             panel: Panel::Hidden,
             results: None,
@@ -2320,14 +2592,20 @@ impl App {
             notice: String::new(),
             pending: 0,
             open_batch: None,
-            wrap: false,
-            syntax_highlight: true,
-            zoom: 100,
+            wrap: self.settings.wrap,
+            line_numbers: self.settings.line_numbers,
+            syntax_highlight: self.settings.syntax_highlight,
+            always_on_top: self.settings.always_on_top,
+            gutter_width: 0,
+            zoom: self.settings.zoom,
             hover: Hit::None,
             open_menu: None,
             tracking_mouse: false,
             drag: None,
         });
+        if self.settings.always_on_top {
+            self.windows[index].apply_always_on_top();
+        }
         if blank {
             self.new_tab(index, None);
         }
@@ -2337,7 +2615,11 @@ impl App {
                 if cfg!(test) {
                     SW_SHOWNOACTIVATE
                 } else {
-                    SW_SHOWNORMAL
+                    if self.windows.len() == 1 && self.settings.window_maximized {
+                        SW_SHOWMAXIMIZED
+                    } else {
+                        SW_SHOWNORMAL
+                    }
                 },
             )
         };
@@ -2355,6 +2637,10 @@ impl App {
             self.push_alert(hwnd, "Lightpad couldn't create a text buffer.");
             return false;
         }
+        let dark = window.dark;
+        let palette = Palette::for_theme(dark);
+        editor::set_background(edit, palette.paper, dark);
+        editor::apply_highlights(edit, &[], highlight::default_color(dark));
         let mut tab = Tab {
             id,
             edit,
@@ -2369,6 +2655,7 @@ impl App {
             validation_seq: 0,
             validation: ValidationState::Idle,
         };
+        let opened_path = loaded.as_ref().map(|(p, _)| p.clone());
         let has_loaded = loaded.is_some();
         let mut auto_wrap = false;
         let indent = self.format_options.indent;
@@ -2384,6 +2671,10 @@ impl App {
         editor::set_view(edit, window.wrap, window.zoom);
         window.tabs.push(tab);
         window.activate(window.tabs.len() - 1);
+        if let Some(path) = opened_path {
+            self.settings.push_recent(&path);
+            self.save_settings();
+        }
         if has_loaded {
             self.run_validation_for_active(index);
         }
@@ -2425,6 +2716,7 @@ impl App {
             return;
         };
         let syntax_highlight = window.syntax_highlight;
+        let dark = window.dark;
         let Some(tab) = window.selected_mut() else {
             return;
         };
@@ -2444,7 +2736,7 @@ impl App {
             };
             editor::load(tab.edit, &display, true);
             let is_pretty = *pretty;
-            highlight_tab_now(tab, syntax_highlight);
+            highlight_tab_now(tab, syntax_highlight, dark);
             window.notice = if is_pretty {
                 "Pretty view enabled for current page".into()
             } else {
@@ -2632,6 +2924,7 @@ impl App {
                                 });
                             if reuse_blank {
                                 let indent = self.format_options.indent;
+                                self.settings.push_recent(&path);
                                 let win = &mut self.windows[index];
                                 let auto_wrap =
                                     fill_tab(win.selected_mut().unwrap(), path, loaded, indent);
@@ -2645,6 +2938,7 @@ impl App {
                                 win.layout();
                                 win.update_title();
                                 win.focus_editor();
+                                self.save_settings();
                                 self.run_validation_for_active(index);
                             } else {
                                 self.new_tab(index, Some((path, loaded)));
@@ -2690,6 +2984,7 @@ impl App {
                         cancelled.store(false, Ordering::Relaxed);
                         let indent = self.format_options.indent;
                         let syntax_highlight = window.syntax_highlight;
+                        let dark = window.dark;
                         match result {
                             Ok(Some((offset, matched_bytes))) => {
                                 match jump_and_highlight_large(
@@ -2699,6 +2994,7 @@ impl App {
                                     options,
                                     indent,
                                     syntax_highlight,
+                                    dark,
                                 ) {
                                     Ok(()) => {
                                         if let Mode::View { match_end, .. } = &mut tab.mode {
@@ -2896,6 +3192,7 @@ impl App {
                 } => {
                     for window in &mut self.windows {
                         let syntax_highlight = window.syntax_highlight;
+                        let dark = window.dark;
                         let Some(tab) = window.tabs.iter_mut().find(|tab| tab.id == id) else {
                             continue;
                         };
@@ -2909,7 +3206,7 @@ impl App {
                                 editor::apply_highlights(
                                     tab.edit,
                                     &spans,
-                                    highlight::COLOR_DEFAULT,
+                                    highlight::default_color(dark),
                                 );
                             }
                             refresh(window.hwnd);
@@ -3130,6 +3427,7 @@ impl App {
                         tab.language_locked = true;
                     }
                 }
+                let saved_path = path.clone();
                 tab.label = file_label(&path);
                 tab.path = Some(path);
                 tab.mode = Mode::Edit { stamp: Some(stamp) };
@@ -3141,7 +3439,10 @@ impl App {
                     format!("Saved {}", tab.label)
                 };
                 window.update_title();
-                if window.active == tab_index {
+                let is_active = window.active == tab_index;
+                self.settings.push_recent(&saved_path);
+                self.save_settings();
+                if is_active {
                     self.run_validation_for_active(index);
                 }
                 true
@@ -3174,6 +3475,25 @@ impl App {
         };
         let window = &mut self.windows[index];
         let removed = window.tabs.remove(tab_index);
+        let should_remember =
+            removed.path.is_some() || (!removed.viewing() && editor::length(removed.edit) > 0);
+        if should_remember {
+            let text = if removed.path.is_none() && !removed.viewing() {
+                Some(editor::text(removed.edit))
+            } else {
+                None
+            };
+            window.closed_tabs.push(ClosedTab {
+                path: removed.path.clone(),
+                label: removed.label.clone(),
+                text,
+                language: removed.language,
+                language_locked: removed.language_locked,
+            });
+            if window.closed_tabs.len() > 16 {
+                window.closed_tabs.remove(0);
+            }
+        }
         unsafe { DestroyWindow(removed.edit) };
         if window.tabs.is_empty() {
             self.new_tab(index, None);
@@ -3183,6 +3503,56 @@ impl App {
                 .saturating_sub(usize::from(tab_index < window.active))
                 .min(window.tabs.len() - 1);
             window.activate(next);
+        }
+    }
+
+    fn reopen_closed_tab(&mut self, index: usize) {
+        let Some(closed) = self.windows[index].closed_tabs.pop() else {
+            self.windows[index].notice = "No recently closed tabs".into();
+            refresh(self.windows[index].hwnd);
+            return;
+        };
+        if let Some(path) = closed.path {
+            self.open_paths(index, vec![path]);
+        } else if let Some(body) = closed.text {
+            if self.new_tab(index, None) {
+                let win = &mut self.windows[index];
+                if let Some(tab) = win.selected_mut() {
+                    tab.label = closed.label;
+                    tab.language = closed.language;
+                    tab.language_locked = closed.language_locked;
+                    editor::load(tab.edit, &body, false);
+                    message(tab.edit, EM_SETMODIFY, 1, 0);
+                }
+                win.update_title();
+                self.run_validation_for_active(index);
+            }
+        }
+    }
+
+    fn close_other_tabs(&mut self, index: usize) {
+        let active_id = match self.windows[index].selected() {
+            Some(tab) => tab.id,
+            None => return,
+        };
+        let to_close: Vec<usize> = self.windows[index]
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.id != active_id)
+            .map(|(i, _)| i)
+            .rev()
+            .collect();
+        for tab_idx in to_close {
+            self.queue_close_tab(index, tab_idx);
+        }
+    }
+
+    fn close_tabs_right(&mut self, index: usize) {
+        let active = self.windows[index].active;
+        let len = self.windows[index].tabs.len();
+        for tab_idx in (active + 1..len).rev() {
+            self.queue_close_tab(index, tab_idx);
         }
     }
 
@@ -3211,6 +3581,7 @@ impl App {
     }
 
     fn destroy_window(&mut self, index: usize) {
+        self.save_settings();
         let window = self.windows.remove(index);
         unsafe {
             DestroyWindow(window.hwnd);
@@ -3365,6 +3736,7 @@ impl App {
         let hwnd = self.windows[index].hwnd;
         let indent = self.format_options.indent;
         let syntax_highlight = self.windows[index].syntax_highlight;
+        let dark = self.windows[index].dark;
         let query = ui_text(self.windows[index].controls.query);
         let Some(tab) = self.windows[index].selected_mut() else {
             return;
@@ -3376,7 +3748,9 @@ impl App {
                 refresh(hwnd);
                 return;
             };
-            if let Err(error) = show_page(tab, offset, PageMove::Jump, indent, syntax_highlight) {
+            if let Err(error) =
+                show_page(tab, offset, PageMove::Jump, indent, syntax_highlight, dark)
+            {
                 self.push_alert(hwnd, error.to_string());
                 return;
             }
@@ -3707,6 +4081,7 @@ impl App {
         }
         let hwnd = self.windows[index].hwnd;
         let syntax_highlight = self.windows[index].syntax_highlight;
+        let dark = self.windows[index].dark;
         let tab = &mut self.windows[index].tabs[tab_pos];
         match target {
             MatchTarget::Edit { start, end } => {
@@ -3724,6 +4099,7 @@ impl App {
                     options,
                     indent,
                     syntax_highlight,
+                    dark,
                 ) {
                     Ok(()) => {
                         self.windows[index].notice = format!("Match at byte {offset}");
@@ -3796,6 +4172,161 @@ impl App {
                 wake_ui(notify as HWND, ui);
             }
         });
+    }
+
+    fn find_all_tabs(&mut self, index: usize) {
+        let window = &mut self.windows[index];
+        let query = window.query_text();
+        if query.is_empty() {
+            window.show_panel(Panel::Find);
+            return;
+        }
+        let options = window.search_options();
+        let compiled = match CompiledQuery::compile(&query, options) {
+            Ok(c) => c,
+            Err(err) => {
+                window.set_results(None, None, &[]);
+                window.notice = err;
+                refresh(window.hwnd);
+                return;
+            }
+        };
+        let mut hits = Vec::new();
+        let mut rows = Vec::new();
+        let mut total = 0usize;
+        let mut tabs_with_hits = 0usize;
+        let mut skipped_large = 0usize;
+
+        for tab in &window.tabs {
+            if tab.viewing() {
+                skipped_large += 1;
+                continue;
+            }
+            let text = editor::text(tab.edit);
+            let matches = compiled.find_all(&text);
+            if matches.is_empty() {
+                continue;
+            }
+            tabs_with_hits += 1;
+            total += matches.len();
+            let remaining = MAX_SEARCH_ALL_HITS.saturating_sub(hits.len());
+            if remaining == 0 {
+                continue;
+            }
+            let lines: Vec<&str> = text.split('\n').collect();
+            let mut line_starts_byte = Vec::with_capacity(lines.len());
+            let mut acc_byte = 0usize;
+            for line in &lines {
+                line_starts_byte.push(acc_byte);
+                acc_byte += line.len() + 1;
+            }
+            let shown = &matches[..matches.len().min(remaining)];
+            let u16_ranges = search::matches_to_utf16(&text, shown);
+            for (m, &(start_u16, end_u16)) in shown.iter().zip(u16_ranges.iter()) {
+                let start_line = match line_starts_byte.binary_search(&m.byte_start) {
+                    Ok(i) => i,
+                    Err(i) => i.saturating_sub(1),
+                };
+                let end_probe = m
+                    .byte_end
+                    .saturating_sub(usize::from(m.byte_end > m.byte_start));
+                let end_line = match line_starts_byte.binary_search(&end_probe) {
+                    Ok(i) => i,
+                    Err(i) => i.saturating_sub(1),
+                };
+                let preview = if end_line > start_line {
+                    search::compact_preview(&text[m.byte_start..m.byte_end], 120)
+                } else {
+                    lines
+                        .get(start_line)
+                        .copied()
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(120)
+                        .collect()
+                };
+                rows.push(format!(
+                    "[{}]  Ln {:>4} |  {preview}",
+                    tab.label,
+                    start_line + 1
+                ));
+                hits.push(SearchHit {
+                    tab_id: tab.id,
+                    target: MatchTarget::Edit {
+                        start: start_u16,
+                        end: end_u16,
+                    },
+                });
+            }
+        }
+
+        let query_preview = search::compact_preview(&query, 50);
+        if total == 0 {
+            window.set_results(None, None, &[]);
+            window.notice = if skipped_large > 0 {
+                format!("No matches across open editable tabs ({skipped_large} large tab skipped)")
+            } else {
+                format!("No matches for \"{query_preview}\" across open tabs")
+            };
+            refresh(window.hwnd);
+            return;
+        }
+        let mode_tag = if options.regex { " (regex)" } else { "" };
+        let header = format!(
+            "Find in all tabs{mode_tag}: \"{query_preview}\" — {total} match{} in {tabs_with_hits} tab{} · click to jump",
+            if total == 1 { "" } else { "es" },
+            if tabs_with_hits == 1 { "" } else { "s" },
+        );
+        window.notice = format!(
+            "Found {total} match{} across {tabs_with_hits} tab{}",
+            if total == 1 { "" } else { "es" },
+            if tabs_with_hits == 1 { "" } else { "s" },
+        );
+        window.set_results(
+            Some(SearchResults {
+                query,
+                options,
+                hits,
+            }),
+            Some(&header),
+            &rows,
+        );
+    }
+
+    fn apply_edit_transform(
+        &mut self,
+        index: usize,
+        notice: Option<String>,
+        new_text: String,
+        new_sel_start_byte: usize,
+        new_sel_end_byte: usize,
+    ) {
+        let hwnd = self.windows[index].hwnd;
+        let Some(tab) = self.windows[index].selected() else {
+            return;
+        };
+        if tab.viewing() {
+            return;
+        }
+        if new_text.encode_utf16().count() > editor::EDIT_LIMIT {
+            self.push_alert(
+                hwnd,
+                "That edit would exceed Lightpad's editable buffer limit.",
+            );
+            return;
+        }
+        let edit = tab.edit;
+        let start_u16 = search::byte_to_utf16(&new_text, new_sel_start_byte);
+        let end_u16 = search::byte_to_utf16(&new_text, new_sel_end_byte);
+        editor::select(edit, 0, -1, false);
+        editor::replace(edit, &new_text);
+        editor::select(edit, start_u16, end_u16, true);
+        if let Some(msg) = notice {
+            self.windows[index].notice = msg;
+        }
+        self.windows[index].update_title();
+        self.windows[index].schedule_validation();
     }
 
     fn replace_query(&mut self, index: usize, all: bool) {
@@ -3931,14 +4462,15 @@ fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Indent) -> boo
     }
 }
 
-fn highlight_tab_now(tab: &Tab, enabled: bool) {
+fn highlight_tab_now(tab: &Tab, enabled: bool, dark: bool) {
+    let default_ink = highlight::default_color(dark);
     if !enabled || tab.language == Language::Plain {
-        editor::apply_highlights(tab.edit, &[], highlight::COLOR_DEFAULT);
+        editor::apply_highlights(tab.edit, &[], default_ink);
         return;
     }
     let text = editor::text(tab.edit);
-    let spans = highlight::tokenize(tab.language, &text);
-    editor::apply_highlights(tab.edit, &spans, highlight::COLOR_DEFAULT);
+    let spans = highlight::tokenize(tab.language, &text, dark);
+    editor::apply_highlights(tab.edit, &spans, default_ink);
 }
 
 enum PageMove {
@@ -3953,6 +4485,7 @@ fn show_page(
     direction: PageMove,
     indent: Indent,
     syntax_highlight: bool,
+    dark: bool,
 ) -> io::Result<()> {
     let language = tab.language;
     let Mode::View {
@@ -3995,9 +4528,12 @@ fn show_page(
     };
     *raw_text = page.text;
     editor::load(tab.edit, &display, true);
+    let default_ink = highlight::default_color(dark);
     if syntax_highlight && language != Language::Plain {
-        let spans = highlight::tokenize(language, &display);
-        editor::apply_highlights(tab.edit, &spans, highlight::COLOR_DEFAULT);
+        let spans = highlight::tokenize(language, &display, dark);
+        editor::apply_highlights(tab.edit, &spans, default_ink);
+    } else {
+        editor::apply_highlights(tab.edit, &[], default_ink);
     }
     Ok(())
 }
@@ -4009,10 +4545,18 @@ fn jump_and_highlight_large(
     options: SearchOptions,
     indent: Indent,
     syntax_highlight: bool,
+    dark: bool,
 ) -> io::Result<()> {
     // Load ~1 KiB of leading context so the match isn't cramped on line 1.
     let target_start = offset.saturating_sub(1024);
-    show_page(tab, target_start, PageMove::Jump, indent, syntax_highlight)?;
+    show_page(
+        tab,
+        target_start,
+        PageMove::Jump,
+        indent,
+        syntax_highlight,
+        dark,
+    )?;
 
     let Ok(compiled) = CompiledQuery::compile(query, options) else {
         return Ok(());
@@ -4075,7 +4619,7 @@ fn jump_and_highlight_large(
             }
         }
         if fell_back {
-            highlight_tab_now(tab, syntax_highlight);
+            highlight_tab_now(tab, syntax_highlight, dark);
             found = find_nth(tab.edit, occurrence_index);
         }
     }
@@ -4189,6 +4733,10 @@ impl App {
                 return Some(menu);
             }
             MenuKind::TabContext => {
+                let has_path = if tab.path.is_some() { 0 } else { MF_GRAYED };
+                menu.action(CopyPath, "Copy file path", has_path);
+                menu.action(RevealInExplorer, "Reveal in Explorer", has_path);
+                menu.separator();
                 menu.action(Detach, "Detach tab\tCtrl+Shift+D", 0);
                 if self.windows.len() > 1 {
                     let move_to = Popup::new();
@@ -4209,12 +4757,53 @@ impl App {
                 }
                 menu.separator();
                 menu.action(CloseTab, "Close tab\tCtrl+W", 0);
+                menu.action(
+                    CloseOtherTabs,
+                    "Close other tabs",
+                    if window.tabs.len() > 1 { 0 } else { MF_GRAYED },
+                );
+                menu.action(
+                    CloseTabsRight,
+                    "Close tabs to the right",
+                    if window.active + 1 < window.tabs.len() {
+                        0
+                    } else {
+                        MF_GRAYED
+                    },
+                );
+                menu.action(
+                    ReopenClosedTab,
+                    "Reopen closed tab\tCtrl+Shift+T",
+                    if window.closed_tabs.is_empty() {
+                        MF_GRAYED
+                    } else {
+                        0
+                    },
+                );
                 return Some(menu);
             }
             MenuKind::Top(TopMenu::File) => {
                 menu.action(New, "New tab\tCtrl+N", 0);
                 menu.action(NewWindow, "New window\tCtrl+Shift+N", 0);
                 menu.action(Open, "Open…\tCtrl+O", 0);
+                if !self.settings.recent_files.is_empty() {
+                    let recent = Popup::new();
+                    for (idx, path) in self.settings.recent_files.iter().enumerate() {
+                        recent.item(RECENT_FIRST + idx as u32, &path.replace('&', "&&"), 0);
+                    }
+                    recent.separator();
+                    recent.item(RECENT_CLEAR, "Clear recent files", 0);
+                    menu.submenu("Open recent", recent);
+                }
+                menu.action(
+                    ReopenClosedTab,
+                    "Reopen closed tab\tCtrl+Shift+T",
+                    if window.closed_tabs.is_empty() {
+                        MF_GRAYED
+                    } else {
+                        0
+                    },
+                );
                 menu.separator();
                 menu.action(Save, "Save\tCtrl+S", editable);
                 menu.action(SaveAs, "Save as…\tCtrl+Shift+S", editable);
@@ -4235,11 +4824,31 @@ impl App {
                 menu.action(Copy, "Copy\tCtrl+C", 0);
                 menu.action(Paste, "Paste\tCtrl+V", editable);
                 menu.separator();
+                let lines = Popup::new();
+                lines.action(
+                    DuplicateLine,
+                    "Duplicate line / selection\tCtrl+D",
+                    editable,
+                );
+                lines.action(MoveLineUp, "Move line up\tAlt+Up", editable);
+                lines.action(MoveLineDown, "Move line down\tAlt+Down", editable);
+                lines.action(ToggleComment, "Toggle comment\tCtrl+/", editable);
+                lines.separator();
+                lines.action(SortLinesAsc, "Sort lines (A → Z)", editable);
+                lines.action(SortLinesDesc, "Sort lines (Z → A)", editable);
+                lines.action(DeduplicateLines, "Remove duplicate lines", editable);
+                lines.action(TrimTrailingWhitespace, "Trim trailing whitespace", editable);
+                lines.separator();
+                lines.action(ToUppercase, "UPPERCASE", editable);
+                lines.action(ToLowercase, "lowercase", editable);
+                menu.submenu("Lines & Text", lines);
+                menu.separator();
                 menu.action(SelectAll, "Select all\tCtrl+A", 0);
             }
             MenuKind::Top(TopMenu::Search) => {
                 menu.action(Find, "Find…\tCtrl+F", 0);
                 menu.action(FindAll, "Find all…\tCtrl+Shift+F", 0);
+                menu.action(FindAllTabs, "Find in all open tabs…\tCtrl+Alt+F", 0);
                 menu.action(Replace, "Replace…\tCtrl+H", editable);
                 menu.separator();
                 menu.action(NextMatch, "Find next\tF3", 0);
@@ -4323,6 +4932,11 @@ impl App {
             MenuKind::Top(TopMenu::View) => {
                 menu.action(Wrap, "Word wrap", if window.wrap { MF_CHECKED } else { 0 });
                 menu.action(
+                    ToggleLineNumbers,
+                    "Line numbers",
+                    if window.line_numbers { MF_CHECKED } else { 0 },
+                );
+                menu.action(
                     ToggleSyntax,
                     "Syntax highlighting",
                     if window.syntax_highlight {
@@ -4331,6 +4945,40 @@ impl App {
                         0
                     },
                 );
+                menu.action(
+                    ToggleAlwaysOnTop,
+                    "Always on top",
+                    if window.always_on_top { MF_CHECKED } else { 0 },
+                );
+                let theme_menu = Popup::new();
+                theme_menu.action(
+                    ThemeSystem,
+                    "Follow Windows theme",
+                    if self.settings.theme == ThemeMode::System {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
+                );
+                theme_menu.action(
+                    ThemeLight,
+                    "Light (Warm Paper)",
+                    if self.settings.theme == ThemeMode::Light {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
+                );
+                theme_menu.action(
+                    ThemeDark,
+                    "Dark (Charcoal)",
+                    if self.settings.theme == ThemeMode::Dark {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
+                );
+                menu.submenu("Theme", theme_menu);
                 menu.separator();
                 menu.action(ZoomIn, "Zoom in\tCtrl++", 0);
                 menu.action(ZoomOut, "Zoom out\tCtrl+-", 0);
@@ -4474,6 +5122,17 @@ impl App {
                 tab.validation_seq += 1;
             }
             self.run_validation_for_active(index);
+        } else if result == RECENT_CLEAR {
+            self.settings.clear_recent();
+            self.save_settings();
+            self.windows[index].notice = "Recent files cleared".into();
+            refresh(self.windows[index].hwnd);
+        } else if let Some(path_str) = result
+            .checked_sub(RECENT_FIRST)
+            .and_then(|idx| self.settings.recent_files.get(idx as usize))
+            .cloned()
+        {
+            self.open_paths(index, vec![PathBuf::from(path_str)]);
         }
     }
 
@@ -4508,6 +5167,32 @@ impl App {
                 }
             }
             CloseTab => self.queue_close_tab(index, active),
+            CloseOtherTabs => self.close_other_tabs(index),
+            CloseTabsRight => self.close_tabs_right(index),
+            ReopenClosedTab => self.reopen_closed_tab(index),
+            CopyPath => {
+                let hwnd = self.windows[index].hwnd;
+                if let Some(path) = self.windows[index]
+                    .selected()
+                    .and_then(|t| t.path.as_ref())
+                    .map(|p| p.to_string_lossy().into_owned())
+                {
+                    if copy_to_clipboard(hwnd, &path) {
+                        self.windows[index].notice = "File path copied to clipboard".into();
+                        refresh(hwnd);
+                    }
+                }
+            }
+            RevealInExplorer => {
+                if let Some(path) = self.windows[index]
+                    .selected()
+                    .and_then(|t| t.path.as_ref())
+                    .cloned()
+                {
+                    let arg = format!("/select,\"{}\"", path.display());
+                    let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+                }
+            }
             Exit => self.queue_close_window(index),
             Detach => {
                 if self.windows[index].selected().is_some() {
@@ -4557,6 +5242,120 @@ impl App {
                     self.find_all(index);
                 }
             }
+            FindAllTabs => {
+                if self.windows[index].panel == Panel::Hidden
+                    || ui_text(self.windows[index].controls.query).is_empty()
+                {
+                    self.windows[index].show_panel(Panel::Find);
+                }
+                if !ui_text(self.windows[index].controls.query).is_empty() {
+                    self.find_all_tabs(index);
+                }
+            }
+            DuplicateLine
+            | MoveLineUp
+            | MoveLineDown
+            | ToggleComment
+            | SortLinesAsc
+            | SortLinesDesc
+            | DeduplicateLines
+            | TrimTrailingWhitespace
+            | ToUppercase
+            | ToLowercase => {
+                let Some((edit, lang, viewing)) = self.windows[index]
+                    .selected()
+                    .map(|t| (t.edit, t.language, t.viewing()))
+                else {
+                    return;
+                };
+                if viewing {
+                    return;
+                }
+                let text = editor::text(edit);
+                let sel = editor::selection(edit);
+                let s = search::utf16_to_byte(&text, sel.start);
+                let e = search::utf16_to_byte(&text, sel.end);
+                match action {
+                    DuplicateLine => {
+                        let (out, ns, ne) = edit_ops::duplicate_line_or_selection(&text, s, e);
+                        self.apply_edit_transform(index, None, out, ns, ne);
+                    }
+                    MoveLineUp | MoveLineDown => {
+                        if let Some((out, ns, ne)) =
+                            edit_ops::move_lines(&text, s, e, matches!(action, MoveLineUp))
+                        {
+                            self.apply_edit_transform(index, None, out, ns, ne);
+                        }
+                    }
+                    ToggleComment => {
+                        if let Some((out, ns, ne)) = edit_ops::toggle_comment(&text, s, e, lang) {
+                            self.apply_edit_transform(index, None, out, ns, ne);
+                        } else {
+                            self.windows[index].notice =
+                                format!("Line comments are not defined for {}", lang.label());
+                            refresh(self.windows[index].hwnd);
+                        }
+                    }
+                    SortLinesAsc | SortLinesDesc => {
+                        let desc = matches!(action, SortLinesDesc);
+                        let (out, ns, ne) = edit_ops::sort_lines(&text, s, e, desc);
+                        self.apply_edit_transform(
+                            index,
+                            Some(if desc {
+                                "Sorted lines (Z → A)".into()
+                            } else {
+                                "Sorted lines (A → Z)".into()
+                            }),
+                            out,
+                            ns,
+                            ne,
+                        );
+                    }
+                    DeduplicateLines => {
+                        let (out, removed, ns, ne) = edit_ops::deduplicate_lines(&text, s, e);
+                        if removed == 0 {
+                            self.windows[index].notice = "No duplicate lines found".into();
+                            refresh(self.windows[index].hwnd);
+                        } else {
+                            self.apply_edit_transform(
+                                index,
+                                Some(format!(
+                                    "Removed {removed} duplicate line{}",
+                                    if removed == 1 { "" } else { "s" }
+                                )),
+                                out,
+                                ns,
+                                ne,
+                            );
+                        }
+                    }
+                    TrimTrailingWhitespace => {
+                        let (out, count) = edit_ops::trim_trailing_whitespace(&text);
+                        if count == 0 {
+                            self.windows[index].notice = "No trailing whitespace found".into();
+                            refresh(self.windows[index].hwnd);
+                        } else {
+                            let clamped = s.min(out.len());
+                            self.apply_edit_transform(
+                                index,
+                                Some(format!(
+                                    "Trimmed trailing whitespace on {count} line{}",
+                                    if count == 1 { "" } else { "s" }
+                                )),
+                                out,
+                                clamped,
+                                clamped,
+                            );
+                        }
+                    }
+                    ToUppercase | ToLowercase => {
+                        let upper = matches!(action, ToUppercase);
+                        let (out, ns, ne) = edit_ops::transform_case(&text, s, e, upper);
+                        self.apply_edit_transform(index, None, out, ns, ne);
+                    }
+                    _ => {}
+                }
+            }
             Reload => {
                 let hwnd = self.windows[index].hwnd;
                 let mut reload_target = None;
@@ -4581,16 +5380,19 @@ impl App {
             IndentSpaces2 => {
                 self.format_options.indent = Indent::Spaces2;
                 self.windows[index].notice = "Indent set to 2 spaces".into();
+                self.save_settings();
                 refresh(self.windows[index].hwnd);
             }
             IndentSpaces4 => {
                 self.format_options.indent = Indent::Spaces4;
                 self.windows[index].notice = "Indent set to 4 spaces".into();
+                self.save_settings();
                 refresh(self.windows[index].hwnd);
             }
             IndentTabs => {
                 self.format_options.indent = Indent::Tabs;
                 self.windows[index].notice = "Indent set to tabs".into();
+                self.save_settings();
                 refresh(self.windows[index].hwnd);
             }
             FormatOnSave => {
@@ -4600,6 +5402,22 @@ impl App {
                 } else {
                     "Format on save disabled".into()
                 };
+                self.save_settings();
+                refresh(self.windows[index].hwnd);
+            }
+            ThemeSystem => {
+                self.set_theme_mode(ThemeMode::System);
+                self.windows[index].notice = "Theme set to Follow Windows".into();
+                refresh(self.windows[index].hwnd);
+            }
+            ThemeLight => {
+                self.set_theme_mode(ThemeMode::Light);
+                self.windows[index].notice = "Theme set to Light (Warm Paper)".into();
+                refresh(self.windows[index].hwnd);
+            }
+            ThemeDark => {
+                self.set_theme_mode(ThemeMode::Dark);
+                self.windows[index].notice = "Theme set to Dark (Charcoal)".into();
                 refresh(self.windows[index].hwnd);
             }
             CheckUpdates => {
@@ -4691,24 +5509,52 @@ impl App {
                         for tab in &window.tabs {
                             editor::set_view(tab.edit, window.wrap, window.zoom);
                         }
-                        refresh(window.hwnd);
+                        let hwnd = window.hwnd;
+                        self.save_settings();
+                        refresh(hwnd);
+                    }
+                    ToggleLineNumbers => {
+                        window.line_numbers = !window.line_numbers;
+                        window.notice = if window.line_numbers {
+                            "Line numbers enabled".into()
+                        } else {
+                            "Line numbers hidden".into()
+                        };
+                        window.layout();
+                        self.save_settings();
+                    }
+                    ToggleAlwaysOnTop => {
+                        window.always_on_top = !window.always_on_top;
+                        window.apply_always_on_top();
+                        window.notice = if window.always_on_top {
+                            "Always on top enabled".into()
+                        } else {
+                            "Always on top disabled".into()
+                        };
+                        let hwnd = window.hwnd;
+                        self.save_settings();
+                        refresh(hwnd);
                     }
                     ToggleSyntax => {
                         window.syntax_highlight = !window.syntax_highlight;
                         let enabled = window.syntax_highlight;
+                        let dark = window.dark;
                         for tab in &window.tabs {
-                            highlight_tab_now(tab, enabled);
+                            highlight_tab_now(tab, enabled, dark);
                         }
                         window.notice = if enabled {
                             "Syntax highlighting enabled".into()
                         } else {
                             "Syntax highlighting disabled".into()
                         };
-                        refresh(window.hwnd);
+                        let hwnd = window.hwnd;
+                        self.save_settings();
+                        refresh(hwnd);
                     }
                     NextPage | PrevPage => {
                         let indent = self.format_options.indent;
                         let syntax_highlight = window.syntax_highlight;
+                        let dark = window.dark;
                         let hwnd = window.hwnd;
                         let mut page_err = None;
                         let tab = window.selected_mut().unwrap();
@@ -4736,7 +5582,14 @@ impl App {
                                 } else {
                                     PageMove::Previous
                                 };
-                                match show_page(tab, next, direction, indent, syntax_highlight) {
+                                match show_page(
+                                    tab,
+                                    next,
+                                    direction,
+                                    indent,
+                                    syntax_highlight,
+                                    dark,
+                                ) {
                                     Ok(()) => {
                                         window.notice.clear();
                                     }
@@ -4917,9 +5770,15 @@ impl App {
             (true, false, false, VK_S) => Save,
             (true, true, false, VK_S) => SaveAs,
             (true, false, false, VK_W) => CloseTab,
+            (true, true, false, VK_T) => ReopenClosedTab,
+            (true, false, false, VK_D) if !in_panel_input => DuplicateLine,
             (true, true, false, VK_D) => Detach,
+            (true, false, false, VK_OEM_2) if !in_panel_input => ToggleComment,
+            (false, false, true, VK_UP) if !in_panel_input => MoveLineUp,
+            (false, false, true, VK_DOWN) if !in_panel_input => MoveLineDown,
             (true, false, false, VK_F) => Find,
             (true, true, false, VK_F) => FindAll,
+            (true, false, true, VK_F) => FindAllTabs,
             (true, false, false, VK_H) => Replace,
             (true, false, false, VK_G) => GoTo,
             (true, _, false, VK_Z) if !in_panel_input => {
@@ -4999,15 +5858,28 @@ impl App {
                 self.windows[index].paint(update_label.as_deref(), updating);
             }
             WM_ERASEBKGND => return Some(1),
+            WM_SETTINGCHANGE => {
+                self.refresh_system_theme();
+            }
+            WM_CTLCOLOREDIT => {
+                let hdc = w as HDC;
+                let p = Palette::for_theme(self.windows[index].dark);
+                unsafe {
+                    SetBkColor(hdc, p.input_bg);
+                    SetTextColor(hdc, p.ink);
+                }
+                return Some(self.windows[index].input_brush as LRESULT);
+            }
             WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => {
                 let hdc = w as HDC;
+                let p = Palette::for_theme(self.windows[index].dark);
                 let text_color = if l as HWND == self.windows[index].controls.panel_hint {
-                    chrome::MUTED
+                    p.muted
                 } else {
-                    chrome::INK
+                    p.ink
                 };
                 unsafe {
-                    SetBkColor(hdc, chrome::PAPER);
+                    SetBkColor(hdc, p.paper);
                     SetTextColor(hdc, text_color);
                 }
                 return Some(self.windows[index].paper_brush as LRESULT);
@@ -5127,6 +5999,34 @@ impl App {
                         self.windows[index].activate(tab);
                         self.queue_menu(index, POINT { x, y }, MenuKind::TabContext);
                     }
+                    (WM_LBUTTONDOWN, Hit::None) => {
+                        let win = &self.windows[index];
+                        if win.gutter_width > 0 && x < win.gutter_width {
+                            let editor_top =
+                                win.chrome.top() + win.banner_height() + win.panel_height();
+                            let status_top =
+                                (client(hwnd).bottom - win.chrome.bottom()).max(editor_top);
+                            let editor_h = (status_top - editor_top - win.results_height()).max(0);
+                            if y >= editor_top && y < editor_top + editor_h {
+                                if let Some(tab) = win.selected() {
+                                    if !tab.viewing() {
+                                        let local_y = y - editor_top;
+                                        let (lines, _) =
+                                            editor::visible_lines(tab.edit, win.wrap, editor_h);
+                                        let line_h =
+                                            win.chrome.scale((19 * win.zoom as i32 + 50) / 100);
+                                        if let Some(hit_line) = lines.iter().find(|gl| {
+                                            local_y >= gl.y && local_y < gl.y + line_h.max(12)
+                                        }) {
+                                            editor::select_line(tab.edit, win.wrap, hit_line.line);
+                                            unsafe { SetFocus(tab.edit) };
+                                            refresh(hwnd);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -5183,12 +6083,22 @@ impl App {
                             }
                         }
                     }
+                    _ if code == EN_VSCROLL
+                        && self.windows[index]
+                            .selected()
+                            .is_some_and(|tab| tab.edit as isize == l) =>
+                    {
+                        refresh(hwnd);
+                    }
                     _ if code == EN_CHANGE => {
                         let window = &mut self.windows[index];
                         if window.selected().is_some_and(|tab| tab.edit as isize == l) {
                             window.notice.clear();
                             if let Some(tab) = window.selected_mut() {
                                 tab.validation_seq += 1;
+                            }
+                            if window.active_gutter_width() != window.gutter_width {
+                                window.layout();
                             }
                             window.schedule_validation();
                             window.update_title();
@@ -5273,7 +6183,7 @@ mod tests {
 
         // Syntax highlighting does not mark the document dirty or pollute Undo/Redo.
         assert!(!editor::dirty(edit));
-        highlight_tab_now(app.windows[main].selected().unwrap(), true);
+        highlight_tab_now(app.windows[main].selected().unwrap(), true, false);
         assert!(!editor::dirty(edit));
 
         let found = editor::find(edit, "42", 0, -1, true, true).unwrap();
@@ -5288,7 +6198,7 @@ mod tests {
         editor::select(edit, found.start, found.end, true);
         editor::replace(edit, "43");
         assert!(editor::dirty(edit));
-        highlight_tab_now(app.windows[main].selected().unwrap(), true);
+        highlight_tab_now(app.windows[main].selected().unwrap(), true, false);
         assert!(editor::dirty(edit));
         let changed = editor::text(edit);
         let selection = editor::selection(edit);
@@ -5447,13 +6357,55 @@ mod tests {
         assert_eq!(app.windows[main].tabs[0].memory_bytes(), 0);
         assert!(process_memory_bytes().is_some_and(|bytes| bytes > 0));
         app.action(main, Action::NextPage);
-        let tab = app.windows[main].selected_mut().unwrap();
-        show_page(tab, 200, PageMove::Jump, Indent::Spaces2, true).unwrap();
+        {
+            let tab = app.windows[main].selected_mut().unwrap();
+            show_page(tab, 200, PageMove::Jump, Indent::Spaces2, true, false).unwrap();
+        }
         app.action(main, Action::PrevPage);
         assert!(matches!(
             app.windows[main].selected().unwrap().mode,
             Mode::View { start: 0, .. }
         ));
+
+        // Theme switching, line numbers gutter, line editing actions, cross-tab search, and reopen closed tab.
+        app.windows[main].activate(1);
+        app.action(main, Action::ThemeDark);
+        assert!(app.windows[main].dark);
+        app.action(main, Action::ThemeLight);
+        assert!(!app.windows[main].dark);
+        assert!(app.windows[main].gutter_width > 0);
+        app.action(main, Action::ToggleLineNumbers);
+        assert_eq!(app.windows[main].gutter_width, 0);
+        app.action(main, Action::ToggleLineNumbers);
+        assert!(app.windows[main].gutter_width > 0);
+
+        assert!(app.new_tab(main, None));
+        let ops_edit = app.windows[main].selected().unwrap().edit;
+        editor::load(ops_edit, "beta\nalpha", false);
+        editor::select(ops_edit, 0, 0, false);
+        app.action(main, Action::DuplicateLine);
+        assert_eq!(editor::text(ops_edit), "beta\nbeta\nalpha");
+        app.action(main, Action::DeduplicateLines);
+        assert_eq!(editor::text(ops_edit), "beta\nalpha");
+        app.action(main, Action::SortLinesAsc);
+        assert_eq!(editor::text(ops_edit), "alpha\nbeta");
+
+        // Cross-tab Find all finds hits across multiple open tabs.
+        unsafe { SetWindowTextW(app.windows[main].controls.query, w!("alpha")) };
+        app.find_all_tabs(main);
+        assert_eq!(app.windows[main].results.as_ref().unwrap().hits.len(), 1);
+        app.windows[main].set_results(None, None, &[]);
+
+        // Closing a scratchpad tab and reopening via Ctrl+Shift+T restores its contents.
+        let closed_id = app.windows[main].selected().unwrap().id;
+        app.remove_tab_by_id(app.windows[main].id, closed_id);
+        app.action(main, Action::ReopenClosedTab);
+        assert_eq!(
+            editor::text(app.windows[main].selected().unwrap().edit),
+            "alpha\nbeta"
+        );
+        let restored_id = app.windows[main].selected().unwrap().id;
+        app.remove_tab_by_id(app.windows[main].id, restored_id);
 
         app.destroy_window(main);
         if !app.notify_hwnd.is_null() {

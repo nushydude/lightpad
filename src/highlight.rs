@@ -6,6 +6,7 @@ pub const MAX_HIGHLIGHT_BYTES: usize = 512 * 1024;
 const MAX_SPANS: usize = 12_000;
 
 pub const COLOR_DEFAULT: u32 = crate::chrome::INK;
+pub const COLOR_DEFAULT_DARK: u32 = rgb(228, 232, 226);
 pub const COLOR_COMMENT: u32 = rgb(115, 126, 117);
 pub const COLOR_KEYWORD: u32 = rgb(142, 46, 112);
 pub const COLOR_STRING: u32 = rgb(42, 118, 68);
@@ -13,6 +14,30 @@ pub const COLOR_NUMBER: u32 = rgb(176, 86, 18);
 pub const COLOR_PROPERTY: u32 = rgb(30, 92, 148);
 pub const COLOR_TAG: u32 = rgb(23, 112, 102);
 pub const COLOR_PUNCT: u32 = rgb(112, 118, 112);
+
+pub fn default_color(dark: bool) -> u32 {
+    if dark {
+        COLOR_DEFAULT_DARK
+    } else {
+        COLOR_DEFAULT
+    }
+}
+
+fn themed_color(color: u32, dark: bool) -> u32 {
+    if !dark {
+        return color;
+    }
+    match color {
+        COLOR_COMMENT => rgb(122, 138, 126),
+        COLOR_KEYWORD => rgb(214, 148, 206),
+        COLOR_STRING => rgb(138, 206, 152),
+        COLOR_NUMBER => rgb(236, 178, 108),
+        COLOR_PROPERTY => rgb(126, 186, 238),
+        COLOR_TAG => rgb(104, 204, 190),
+        COLOR_PUNCT => rgb(154, 164, 156),
+        _ => COLOR_DEFAULT_DARK,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HighlightSpan {
@@ -30,7 +55,7 @@ struct ByteSpan {
 
 /// Tokenizes `text` for `language` and returns merged UTF-16 color spans.
 /// Returns an empty list for `Language::Plain` or texts exceeding `MAX_HIGHLIGHT_BYTES`.
-pub fn tokenize(language: Language, text: &str) -> Vec<HighlightSpan> {
+pub fn tokenize(language: Language, text: &str, dark: bool) -> Vec<HighlightSpan> {
     if language == Language::Plain || text.is_empty() || text.len() > MAX_HIGHLIGHT_BYTES {
         return Vec::new();
     }
@@ -93,7 +118,7 @@ pub fn tokenize(language: Language, text: &str) -> Vec<HighlightSpan> {
             out.push(HighlightSpan {
                 start_u16,
                 end_u16,
-                color: span.color,
+                color: themed_color(span.color, dark),
             });
         }
     }
@@ -1123,10 +1148,13 @@ mod tests {
     #[test]
     fn highlights_json_keys_strings_numbers_and_booleans() {
         let doc = "{\"name\": \"Lightpad\", \"count\": 42, \"ok\": true}";
-        let spans = tokenize(Language::Json, doc);
+        let spans = tokenize(Language::Json, doc, false);
         assert!(spans.iter().any(|s| s.color == COLOR_PROPERTY));
         assert!(spans.iter().any(|s| s.color == COLOR_STRING));
         assert!(spans.iter().any(|s| s.color == COLOR_NUMBER));
+        let dark_spans = tokenize(Language::Json, doc, true);
+        assert_eq!(dark_spans.len(), spans.len());
+        assert_ne!(dark_spans[0].color, spans[0].color);
         // UTF-16 offsets stay within document length and are strictly ordered.
         let total_u16 = doc.encode_utf16().count() as i32;
         for w in spans.windows(2) {
@@ -1139,7 +1167,7 @@ mod tests {
     #[test]
     fn highlights_xml_tags_attributes_values_and_entities() {
         let doc = "<?xml version=\"1.0\"?><rss xmlns:g=\"http://example.com\"><!-- note --><g:title>A &amp; B</g:title></rss>";
-        let spans = tokenize(Language::Xml, doc);
+        let spans = tokenize(Language::Xml, doc, false);
         assert!(spans.iter().any(|s| s.color == COLOR_TAG));
         assert!(spans.iter().any(|s| s.color == COLOR_PROPERTY));
         assert!(spans.iter().any(|s| s.color == COLOR_STRING));
@@ -1150,7 +1178,7 @@ mod tests {
     #[test]
     fn highlights_code_and_handles_emojis_accurately() {
         let doc = "// 😀 comment\nfn main() {\n    let x = \"hi\";\n    let n = 123;\n}\n";
-        let spans = tokenize(Language::Rust, doc);
+        let spans = tokenize(Language::Rust, doc, false);
         assert!(spans.iter().any(|s| s.color == COLOR_COMMENT));
         assert!(spans.iter().any(|s| s.color == COLOR_KEYWORD));
         assert!(spans.iter().any(|s| s.color == COLOR_STRING));
@@ -1163,8 +1191,8 @@ mod tests {
 
     #[test]
     fn plain_text_and_oversized_buffers_return_empty() {
-        assert!(tokenize(Language::Plain, "hello world").is_empty());
+        assert!(tokenize(Language::Plain, "hello world", false).is_empty());
         let big = "a".repeat(MAX_HIGHLIGHT_BYTES + 1);
-        assert!(tokenize(Language::Json, &big).is_empty());
+        assert!(tokenize(Language::Json, &big, false).is_empty());
     }
 }

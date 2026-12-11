@@ -2,10 +2,12 @@
 
 mod chrome;
 mod document;
+mod edit_ops;
 mod editor;
 mod format;
 mod highlight;
 mod search;
+mod settings;
 mod update;
 mod window;
 

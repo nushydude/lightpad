@@ -45,7 +45,9 @@ const CF_UNICODETEXT: usize = 13;
 const TOM_SUSPEND: i32 = -9_999_995;
 const TOM_RESUME: i32 = -9_999_994;
 const ENM_CHANGE: isize = 0x0000_0001;
+const ENM_SCROLL: isize = 0x0000_0004;
 const ENM_SELCHANGE: isize = 0x0008_0000;
+const BASE_EVENT_MASK: isize = ENM_CHANGE | ENM_SCROLL | ENM_SELCHANGE;
 const GTL_PRECISE: u32 = 0x0002;
 const GTL_NUMCHARS: u32 = 0x0008;
 #[cfg(test)]
@@ -198,6 +200,34 @@ pub fn message(window: HWND, id: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { SendMessageW(window, id, w, l) }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GutterLine {
+    pub line: i32,
+    pub y: i32,
+    pub active: bool,
+}
+
+#[link(name = "uxtheme")]
+unsafe extern "system" {
+    fn SetWindowTheme(hwnd: HWND, sub_app: *const u16, sub_id: *const u16) -> i32;
+}
+
+pub fn set_control_dark_theme(control: HWND, dark: bool) {
+    unsafe {
+        if dark {
+            SetWindowTheme(control, windows_sys::w!("DarkMode_Explorer"), null());
+        } else {
+            SetWindowTheme(control, windows_sys::w!("Explorer"), null());
+        }
+    }
+}
+
+pub fn set_background(control: HWND, color: u32, dark: bool) {
+    message(control, SET_BACKGROUND, 0, color as isize);
+    set_control_dark_theme(control, dark);
+    unsafe { InvalidateRect(control, null(), 1) };
+}
+
 pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
     let control = unsafe {
         CreateWindowExW(
@@ -227,7 +257,7 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
         message(control, EX_LIMIT_TEXT, 0, EDIT_LIMIT as isize);
         message(control, SET_UNDO_LIMIT, 256, 0);
         message(control, SET_BACKGROUND, 0, crate::chrome::PAPER as isize);
-        message(control, SET_EVENT_MASK, 0, ENM_CHANGE | ENM_SELCHANGE);
+        message(control, SET_EVENT_MASK, 0, BASE_EVENT_MASK);
         set_font(control, font);
     }
     control
@@ -347,7 +377,7 @@ pub fn apply_highlights(
         message(control, EM_SETREADONLY, 1, 0);
     }
     message(control, EM_SETMODIFY, usize::from(was_dirty), 0);
-    message(control, SET_EVENT_MASK, 0, ENM_CHANGE | ENM_SELCHANGE);
+    message(control, SET_EVENT_MASK, 0, BASE_EVENT_MASK);
     message(control, WM_SETREDRAW, 1, 0);
     unsafe { InvalidateRect(control, null(), 0) };
 }
@@ -492,6 +522,115 @@ pub fn line_offset(control: HWND, wrap: bool, line_1based: i32) -> Option<i32> {
     logical_line_offset_utf16(&units, line_1based as usize)
 }
 
+pub fn select_line(control: HWND, wrap: bool, line_1based: i32) {
+    let Some(start) = line_offset(control, wrap, line_1based) else {
+        return;
+    };
+    let end = line_offset(control, wrap, line_1based + 1).unwrap_or_else(|| length(control));
+    select(control, start, end, true);
+}
+
+pub fn visible_lines(control: HWND, wrap: bool, max_height: i32) -> (Vec<GutterLine>, i32) {
+    if max_height <= 0 {
+        return (Vec::new(), 1);
+    }
+    let first_vis = message(control, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize;
+    let vis_count = message(control, EM_GETLINECOUNT, 0, 0).max(1) as usize;
+    let (active_line, _) = caret(control, wrap);
+    let active_line = active_line as i32;
+
+    let pos_y = |char_idx: i32| -> i32 {
+        let mut pt = POINT { x: 0, y: 0 };
+        message(
+            control,
+            EM_POSFROMCHAR,
+            &mut pt as *mut POINT as usize,
+            char_idx as isize,
+        );
+        pt.y
+    };
+
+    if !wrap {
+        let mut out = Vec::with_capacity(48);
+        for v in first_vis..vis_count {
+            let char_idx = message(control, EM_LINEINDEX, v, 0) as i32;
+            if char_idx < 0 {
+                break;
+            }
+            let y = pos_y(char_idx);
+            if y >= max_height {
+                break;
+            }
+            let line = (v + 1) as i32;
+            out.push(GutterLine {
+                line,
+                y,
+                active: line == active_line,
+            });
+        }
+        if out.is_empty() {
+            out.push(GutterLine {
+                line: 1,
+                y: pos_y(0),
+                active: active_line == 1,
+            });
+        }
+        return (out, vis_count as i32);
+    }
+
+    // Word-wrap mode: show logical line numbers only on the first visual row of each logical line.
+    let units = raw_utf16(control);
+    let total_logical = units
+        .iter()
+        .filter(|&&u| u == b'\r' as u16 || u == b'\n' as u16)
+        .count() as i32
+        + 1;
+    let first_char = message(control, EM_LINEINDEX, first_vis, 0).max(0) as usize;
+    let (logical, _) = logical_caret_utf16(&units, first_char);
+    let mut logical = logical as i32;
+    let mut out = Vec::with_capacity(48);
+    let mut seen_first_logical = false;
+
+    for v in first_vis..vis_count {
+        let char_idx = message(control, EM_LINEINDEX, v, 0);
+        if char_idx < 0 {
+            break;
+        }
+        let ci = char_idx as usize;
+        let y = pos_y(ci as i32);
+        if y >= max_height {
+            break;
+        }
+        let starts_logical = ci == 0
+            || units
+                .get(ci - 1)
+                .is_some_and(|&u| u == b'\r' as u16 || u == b'\n' as u16);
+        if starts_logical {
+            if seen_first_logical {
+                logical += 1;
+            }
+            seen_first_logical = true;
+            out.push(GutterLine {
+                line: logical,
+                y,
+                active: logical == active_line,
+            });
+        } else if !seen_first_logical {
+            // Wrapped continuation scrolled to top: don't emit a duplicate number,
+            // and advance `logical` when the next real line begins.
+            seen_first_logical = true;
+        }
+    }
+    if out.is_empty() && first_vis == 0 {
+        out.push(GutterLine {
+            line: 1,
+            y: pos_y(0),
+            active: active_line == 1,
+        });
+    }
+    (out, total_logical)
+}
+
 fn logical_caret_utf16(units: &[u16], pos: usize) -> (isize, isize) {
     let clamped = pos.min(units.len());
     let mut line: isize = 1;
@@ -562,7 +701,8 @@ mod tests {
         select(edit, 6, 8, false);
         replace(edit, "43");
         assert_eq!(text(edit), "{\"a\": 43}");
-        let spans = crate::highlight::tokenize(crate::document::Language::Json, "{\"a\": 43}");
+        let spans =
+            crate::highlight::tokenize(crate::document::Language::Json, "{\"a\": 43}", false);
         assert!(!spans.is_empty());
         apply_highlights(edit, &spans, crate::highlight::COLOR_DEFAULT);
         assert!(dirty(edit));
