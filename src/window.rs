@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     ffi::OsString,
     io,
@@ -1371,14 +1371,9 @@ fn drain_deferred() {
 fn run_modal_task(task: ModalTask) {
     match task {
         ModalTask::Alert { hwnd, text } => alert(hwnd, &text),
-        ModalTask::Info { hwnd, title, text } => unsafe {
-            MessageBoxW(
-                hwnd,
-                wide(text).as_ptr(),
-                wide(title).as_ptr(),
-                MB_OK | MB_ICONINFORMATION,
-            );
-        },
+        ModalTask::Info { hwnd, title, text } => {
+            centered_message_box(hwnd, &text, &title, MB_OK | MB_ICONINFORMATION);
+        }
         ModalTask::OpenDialog { window_id, hwnd } => {
             let paths = file_dialog(hwnd, false, None);
             with_app(|app| {
@@ -1544,14 +1539,12 @@ fn run_modal_task(task: ModalTask) {
                 update::CURRENT_VERSION,
                 notes
             );
-            let answer = unsafe {
-                MessageBoxW(
-                    hwnd,
-                    wide(prompt).as_ptr(),
-                    w!("Update Lightpad"),
-                    MB_YESNO | MB_ICONINFORMATION,
-                )
-            };
+            let answer = centered_message_box(
+                hwnd,
+                &prompt,
+                "Update Lightpad",
+                MB_YESNO | MB_ICONINFORMATION,
+            );
             if answer == IDYES {
                 with_app(|app| {
                     app.deferred
@@ -1607,15 +1600,12 @@ fn run_modal_task(task: ModalTask) {
 }
 
 fn confirm_save_prompt(hwnd: HWND, label: &str) -> i32 {
-    let prompt = wide(format!("Save changes to {label}?"));
-    unsafe {
-        MessageBoxW(
-            hwnd,
-            prompt.as_ptr(),
-            w!("Lightpad"),
-            MB_YESNOCANCEL | MB_ICONQUESTION,
-        )
-    }
+    centered_message_box(
+        hwnd,
+        &format!("Save changes to {label}?"),
+        "Lightpad",
+        MB_YESNOCANCEL | MB_ICONQUESTION,
+    )
 }
 
 enum SavePrep {
@@ -1636,15 +1626,93 @@ fn ui_text(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buffer[..len.max(0) as usize])
 }
 
+thread_local! {
+    static CENTER_DIALOG_HOOK: Cell<Option<(HHOOK, HWND)>> = const { Cell::new(None) };
+}
+
+fn centered_origin(owner: RECT, dialog: RECT, work: Option<RECT>) -> (i32, i32) {
+    let owner_w = owner.right - owner.left;
+    let owner_h = owner.bottom - owner.top;
+    let dlg_w = (dialog.right - dialog.left).max(0);
+    let dlg_h = (dialog.bottom - dialog.top).max(0);
+    let mut x = owner.left + (owner_w - dlg_w) / 2;
+    let mut y = owner.top + (owner_h - dlg_h) / 2;
+    if let Some(work) = work {
+        let max_x = (work.right - dlg_w).max(work.left);
+        let max_y = (work.bottom - dlg_h).max(work.top);
+        x = x.clamp(work.left, max_x);
+        y = y.clamp(work.top, max_y);
+    }
+    (x, y)
+}
+
+unsafe extern "system" fn center_dialog_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HCBT_ACTIVATE as i32 {
+        if let Some((hook, owner)) = CENTER_DIALOG_HOOK.with(Cell::take) {
+            unsafe { UnhookWindowsHookEx(hook) };
+            let dlg = wparam as HWND;
+            let mut owner_rect: RECT = unsafe { zeroed() };
+            let mut dlg_rect: RECT = unsafe { zeroed() };
+            if !dlg.is_null()
+                && unsafe { GetWindowRect(owner, &mut owner_rect) } != 0
+                && unsafe { GetWindowRect(dlg, &mut dlg_rect) } != 0
+            {
+                let work = unsafe {
+                    let monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+                    if monitor.is_null() {
+                        None
+                    } else {
+                        let mut info: MONITORINFO = zeroed();
+                        info.cbSize = size_of::<MONITORINFO>() as u32;
+                        (GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcWork)
+                    }
+                };
+                let (x, y) = centered_origin(owner_rect, dlg_rect, work);
+                unsafe {
+                    SetWindowPos(
+                        dlg,
+                        null_mut(),
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+fn centered_message_box(hwnd: HWND, text: &str, title: &str, flags: u32) -> i32 {
+    let can_center = !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 && IsIconic(hwnd) == 0 };
+    if can_center {
+        let hook = unsafe {
+            SetWindowsHookExW(
+                WH_CBT,
+                Some(center_dialog_hook),
+                null_mut(),
+                GetCurrentThreadId(),
+            )
+        };
+        if !hook.is_null() {
+            if let Some((prev, _)) =
+                CENTER_DIALOG_HOOK.with(|cell| cell.replace(Some((hook, hwnd))))
+            {
+                unsafe { UnhookWindowsHookEx(prev) };
+            }
+        }
+    }
+    let result = unsafe { MessageBoxW(hwnd, wide(text).as_ptr(), wide(title).as_ptr(), flags) };
+    if let Some((hook, _)) = CENTER_DIALOG_HOOK.with(Cell::take) {
+        unsafe { UnhookWindowsHookEx(hook) };
+    }
+    result
+}
+
 fn alert(hwnd: HWND, text: &str) {
-    unsafe {
-        MessageBoxW(
-            hwnd,
-            wide(text).as_ptr(),
-            w!("Lightpad"),
-            MB_OK | MB_ICONWARNING,
-        )
-    };
+    centered_message_box(hwnd, text, "Lightpad", MB_OK | MB_ICONWARNING);
 }
 
 fn refresh(hwnd: HWND) {
@@ -5391,6 +5459,38 @@ mod tests {
         if !app.notify_hwnd.is_null() {
             unsafe { DestroyWindow(app.notify_hwnd) };
         }
+    }
+
+    #[test]
+    fn centered_dialog_origin_centers_and_clamps_to_work_area() {
+        let owner = RECT {
+            left: 200,
+            top: 100,
+            right: 1200,
+            bottom: 800,
+        };
+        let dlg = RECT {
+            left: 0,
+            top: 0,
+            right: 300,
+            bottom: 160,
+        };
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(centered_origin(owner, dlg, Some(work)), (550, 370));
+
+        // Owner partially off the left/bottom edge still keeps dialog fully inside work area.
+        let edge_owner = RECT {
+            left: -200,
+            top: 900,
+            right: 200,
+            bottom: 1200,
+        };
+        assert_eq!(centered_origin(edge_owner, dlg, Some(work)), (0, 880));
     }
 
     #[test]
