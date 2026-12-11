@@ -324,7 +324,13 @@ impl Tab {
     }
 
     fn dirty(&self) -> bool {
-        !self.viewing() && editor::dirty(self.edit)
+        if self.viewing() {
+            return false;
+        }
+        if self.path.is_none() && editor::length(self.edit) == 0 {
+            return false;
+        }
+        editor::dirty(self.edit)
     }
 
     fn extension(&self) -> Option<String> {
@@ -2395,7 +2401,7 @@ impl App {
                         }
                     }
                     Mode::Edit { stamp } => {
-                        let is_dirty = editor::dirty(tab.edit);
+                        let is_dirty = tab.dirty();
                         let text_len = editor::length(tab.edit);
                         let needs_draft = is_dirty || (tab.path.is_none() && text_len > 0);
                         let sel = editor::selection(tab.edit);
@@ -3984,9 +3990,18 @@ impl App {
             }
         }
         unsafe { DestroyWindow(removed.edit) };
-        if window.tabs.is_empty() {
-            self.new_tab(index, None);
+        if self.windows[index].tabs.is_empty() {
+            if let Some(batch) = &self.windows[index].open_batch {
+                batch.cancelled.store(true, Ordering::Relaxed);
+            }
+            if self.windows.len() == 1 {
+                if let Some(dir) = &self.session_dir {
+                    session::clear_session(dir);
+                }
+            }
+            self.destroy_window(index);
         } else {
+            let window = &mut self.windows[index];
             let next = window
                 .active
                 .saturating_sub(usize::from(tab_index < window.active))
@@ -7276,6 +7291,62 @@ mod tests {
             untitled_tab_label("😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀extra");
         assert_eq!(utf8.chars().count(), 30);
         assert!(utf8.ends_with('…'));
+    }
+
+    #[test]
+    fn empty_untitled_tab_not_dirty_and_closing_last_tab_closes_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        let win = app.new_window(true, None).unwrap();
+
+        // Typing into an untitled tab marks it dirty and writes a session snapshot.
+        let edit = app.windows[win].tabs[0].edit;
+        editor::select(edit, 0, 0, false);
+        editor::replace(edit, "temporary text");
+        assert!(editor::dirty(edit));
+        assert!(app.windows[win].tabs[0].dirty());
+        app.snapshot_session(true);
+        assert!(session::load_session(&session_dir).is_some());
+
+        // Emptying an untitled tab clears Tab::dirty() even though RichEdit's modify bit is set.
+        editor::select(edit, 0, -1, false);
+        editor::replace(edit, "");
+        assert!(editor::dirty(edit));
+        assert!(!app.windows[win].tabs[0].dirty());
+
+        // Closing the last tab does not prompt, closes the app, and clears session.json.
+        app.queue_close_tab(win, 0);
+        assert!(app.deferred.is_empty());
+        assert!(app.windows.is_empty());
+        assert!(session::load_session(&session_dir).is_none());
+        if !app.notify_hwnd.is_null() {
+            unsafe { DestroyWindow(app.notify_hwnd) };
+        }
+
+        // Clearing a saved file to empty still counts as dirty and prompts before closing.
+        let file_path = dir.path().join("saved.txt");
+        fs::write(&file_path, "original").unwrap();
+        let mut app2 = App::new().unwrap();
+        let win2 = app2.new_window(false, None).unwrap();
+        let loaded = load(&file_path).unwrap();
+        assert!(app2.new_tab(win2, Some((file_path, loaded))));
+        let saved_edit = app2.windows[win2].tabs[0].edit;
+        editor::select(saved_edit, 0, -1, false);
+        editor::replace(saved_edit, "");
+        assert!(app2.windows[win2].tabs[0].dirty());
+        app2.queue_close_tab(win2, 0);
+        assert!(matches!(
+            app2.deferred.back(),
+            Some(ModalTask::CloseTabFlow { .. })
+        ));
+        assert_eq!(app2.windows.len(), 1);
+        app2.destroy_window(win2);
+        if !app2.notify_hwnd.is_null() {
+            unsafe { DestroyWindow(app2.notify_hwnd) };
+        }
     }
 
     #[test]
