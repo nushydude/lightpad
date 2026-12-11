@@ -35,6 +35,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -84,6 +86,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -114,13 +118,13 @@ jobs:
       - name: Generate release notes
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.detect-release.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
-          if ! gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
-            -f tag_name="${RELEASE_TAG}" \
-            -f target_commitish="${GITHUB_SHA}" \
-            --jq .body > release-notes.md; then
+          if ! node scripts/generate-release-notes.mjs \
+            --tag "${RELEASE_TAG}" \
+            --repo "${REPO}" \
+            --out release-notes.md; then
             printf 'Release %s.\n' "${RELEASE_TAG}" > release-notes.md
           fi
 

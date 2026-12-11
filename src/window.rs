@@ -1761,26 +1761,12 @@ fn run_modal_task(task: ModalTask) {
             hwnd,
             info,
         } => {
-            let notes = if info.notes.is_empty() {
-                String::new()
-            } else {
-                let clipped: String = info.notes.chars().take(420).collect();
-                format!("\n\nRelease notes:\n{clipped}")
-            };
-            let prompt = format!(
-                "Lightpad v{} ({} channel) is available. You are running v{}.{}\n\nDownload, verify SHA-256, and relaunch now?",
-                info.version,
-                info.channel.label(),
-                update::CURRENT_VERSION,
-                notes
-            );
-            let answer = centered_message_box(
-                hwnd,
-                &prompt,
-                "Update Lightpad",
-                MB_YESNO | MB_ICONINFORMATION,
-            );
-            if answer == IDYES {
+            let dark = with_app(|app| {
+                app.index_by_id(window_id)
+                    .is_some_and(|i| app.windows[i].dark)
+            })
+            .unwrap_or(false);
+            if show_update_dialog(hwnd, &info, dark) {
                 with_app(|app| {
                     app.deferred
                         .push_front(ModalTask::InstallAfterSaves { window_id, info });
@@ -1954,6 +1940,433 @@ fn centered_message_box(hwnd: HWND, text: &str, title: &str, flags: u32) -> i32 
 
 fn alert(hwnd: HWND, text: &str) {
     centered_message_box(hwnd, text, "Lightpad", MB_OK | MB_ICONWARNING);
+}
+
+const UPDATE_DLG_SUBTITLE_ID: i32 = 902;
+const UPDATE_DLG_GITHUB_ID: u16 = 903;
+
+struct UpdateDialogState {
+    palette: Palette,
+    paper_brush: HBRUSH,
+    input_brush: HBRUSH,
+    notes_edit: HWND,
+    compare_url: String,
+    done: Cell<bool>,
+    accepted: Cell<bool>,
+}
+
+unsafe extern "system" fn update_dialog_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const UpdateDialogState;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+    }
+    let state = unsafe { &*ptr };
+    match msg {
+        WM_ERASEBKGND => {
+            let mut rc = RECT::default();
+            unsafe {
+                GetClientRect(hwnd, &mut rc);
+                FillRect(w as HDC, &rc, state.paper_brush);
+            }
+            1
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            let hdc = w as HDC;
+            let ctrl = l as HWND;
+            if ctrl == state.notes_edit {
+                unsafe {
+                    SetTextColor(hdc, state.palette.ink);
+                    SetBkColor(hdc, state.palette.input_bg);
+                }
+                state.input_brush as LRESULT
+            } else {
+                let id = unsafe { GetDlgCtrlID(ctrl) };
+                let color = if id == UPDATE_DLG_SUBTITLE_ID {
+                    state.palette.muted
+                } else {
+                    state.palette.ink
+                };
+                unsafe {
+                    SetTextColor(hdc, color);
+                    SetBkColor(hdc, state.palette.paper);
+                }
+                state.paper_brush as LRESULT
+            }
+        }
+        WM_CTLCOLORBTN => {
+            unsafe { SetBkColor(w as HDC, state.palette.paper) };
+            state.paper_brush as LRESULT
+        }
+        WM_COMMAND => {
+            let id = w as u16;
+            if id == IDOK as u16 {
+                state.accepted.set(true);
+                state.done.set(true);
+                return 0;
+            } else if id == IDCANCEL as u16 {
+                state.accepted.set(false);
+                state.done.set(true);
+                return 0;
+            } else if id == UPDATE_DLG_GITHUB_ID && !state.compare_url.is_empty() {
+                unsafe {
+                    ShellExecuteW(
+                        hwnd,
+                        w!("open"),
+                        wide(&state.compare_url).as_ptr(),
+                        null(),
+                        null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+        WM_CLOSE => {
+            state.accepted.set(false);
+            state.done.set(true);
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+}
+
+fn create_dialog_font(face: *const u16, height: i32, weight: i32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            face,
+        )
+    }
+}
+
+fn show_update_dialog(owner: HWND, info: &UpdateInfo, dark: bool) -> bool {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    let instance = unsafe { GetModuleHandleW(null()) };
+    REGISTER.call_once(|| {
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(update_dialog_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance,
+            hIcon: null_mut(),
+            hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: w!("LightpadUpdateDialog"),
+            hIconSm: null_mut(),
+        };
+        unsafe { RegisterClassExW(&wc) };
+    });
+
+    let dpi = if !owner.is_null() {
+        let d = unsafe { GetDpiForWindow(owner) };
+        if d > 0 { d } else { 96 }
+    } else {
+        96
+    };
+    let s = |v: i32| ((v * dpi as i32 + 48) / 96).max(1);
+    let win_w = s(540);
+    let win_h = s(440);
+
+    let (x, y) = if !owner.is_null() && unsafe { IsWindow(owner) != 0 } {
+        let mut owner_rect: RECT = unsafe { zeroed() };
+        if unsafe { GetWindowRect(owner, &mut owner_rect) } != 0 {
+            let work = unsafe {
+                let monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+                if monitor.is_null() {
+                    None
+                } else {
+                    let mut mi: MONITORINFO = zeroed();
+                    mi.cbSize = size_of::<MONITORINFO>() as u32;
+                    (GetMonitorInfoW(monitor, &mut mi) != 0).then_some(mi.rcWork)
+                }
+            };
+            centered_origin(
+                owner_rect,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: win_w,
+                    bottom: win_h,
+                },
+                work,
+            )
+        } else {
+            (CW_USEDEFAULT, CW_USEDEFAULT)
+        }
+    } else {
+        (CW_USEDEFAULT, CW_USEDEFAULT)
+    };
+
+    let dlg = unsafe {
+        CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            w!("LightpadUpdateDialog"),
+            w!("Update Lightpad"),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            x,
+            y,
+            win_w,
+            win_h,
+            owner,
+            null_mut(),
+            instance,
+            null(),
+        )
+    };
+    if dlg.is_null() {
+        return false;
+    }
+
+    let palette = Palette::for_theme(dark);
+    let paper_brush = unsafe { CreateSolidBrush(palette.paper) };
+    let input_brush = unsafe { CreateSolidBrush(palette.input_bg) };
+    let title_font = create_dialog_font(w!("Segoe UI"), s(18), FW_SEMIBOLD as i32);
+    let body_font = create_dialog_font(w!("Segoe UI"), s(13), FW_NORMAL as i32);
+
+    unsafe {
+        let dark_flag = u32::from(dark);
+        DwmSetWindowAttribute(
+            dlg,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_flag as *const _ as _,
+            size_of::<u32>() as u32,
+        );
+        let caption = palette.bar;
+        DwmSetWindowAttribute(
+            dlg,
+            DWMWA_CAPTION_COLOR,
+            &caption as *const _ as _,
+            size_of::<u32>() as u32,
+        );
+    }
+
+    let mut client = RECT::default();
+    unsafe { GetClientRect(dlg, &mut client) };
+    let cw = client.right - client.left;
+    let ch = client.bottom - client.top;
+    let margin = s(18);
+    let inner_w = (cw - margin * 2).max(1);
+
+    let title_text = format!("Lightpad v{} is available", info.version);
+    let subtitle_text = format!(
+        "You are running v{} · {} channel · SHA-256 verified",
+        update::CURRENT_VERSION,
+        info.channel.label()
+    );
+    const SS_NOPREFIX_STYLE: u32 = 0x0080;
+    let title_lbl = unsafe {
+        CreateWindowExW(
+            0,
+            w!("STATIC"),
+            wide(&title_text).as_ptr(),
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX_STYLE,
+            margin,
+            s(14),
+            inner_w,
+            s(24),
+            dlg,
+            901 as HMENU,
+            instance,
+            null(),
+        )
+    };
+    let subtitle_lbl = unsafe {
+        CreateWindowExW(
+            0,
+            w!("STATIC"),
+            wide(&subtitle_text).as_ptr(),
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX_STYLE,
+            margin,
+            s(40),
+            inner_w,
+            s(20),
+            dlg,
+            UPDATE_DLG_SUBTITLE_ID as HMENU,
+            instance,
+            null(),
+        )
+    };
+    let notes_top = s(68);
+    let notes_h = (ch - notes_top - s(56)).max(s(80));
+    let body_crlf = crate::search::to_crlf(&info.changelog);
+    let notes_edit = unsafe {
+        CreateWindowExW(
+            0,
+            w!("EDIT"),
+            wide(&body_crlf).as_ptr(),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_VSCROLL
+                | WS_TABSTOP
+                | WS_BORDER
+                | ES_MULTILINE as u32
+                | ES_AUTOVSCROLL as u32
+                | ES_READONLY as u32,
+            margin,
+            notes_top,
+            inner_w,
+            notes_h,
+            dlg,
+            904 as HMENU,
+            instance,
+            null(),
+        )
+    };
+    let btn_y = ch - s(42);
+    let btn_h = s(28);
+    let github_w = s(126);
+    let later_w = s(86);
+    let update_w = s(152);
+    let gap = s(8);
+    let update_x = cw - margin - update_w;
+    let later_x = update_x - gap - later_w;
+
+    let github_btn = unsafe {
+        CreateWindowExW(
+            0,
+            w!("BUTTON"),
+            w!("View on GitHub"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+            margin,
+            btn_y,
+            github_w,
+            btn_h,
+            dlg,
+            UPDATE_DLG_GITHUB_ID as usize as HMENU,
+            instance,
+            null(),
+        )
+    };
+    let later_btn = unsafe {
+        CreateWindowExW(
+            0,
+            w!("BUTTON"),
+            w!("Later"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+            later_x,
+            btn_y,
+            later_w,
+            btn_h,
+            dlg,
+            IDCANCEL as usize as HMENU,
+            instance,
+            null(),
+        )
+    };
+    let accept_btn = unsafe {
+        CreateWindowExW(
+            0,
+            w!("BUTTON"),
+            w!("Update && Relaunch"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+            update_x,
+            btn_y,
+            update_w,
+            btn_h,
+            dlg,
+            IDOK as usize as HMENU,
+            instance,
+            null(),
+        )
+    };
+
+    message(title_lbl, WM_SETFONT, title_font as usize, 0);
+    for ctrl in [subtitle_lbl, notes_edit, github_btn, later_btn, accept_btn] {
+        message(ctrl, WM_SETFONT, body_font as usize, 0);
+        editor::set_control_dark_theme(ctrl, dark);
+    }
+    let h_pad = s(8) & 0xFFFF;
+    message(
+        notes_edit,
+        EM_SETMARGINS,
+        (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize,
+        ((h_pad << 16) | h_pad) as isize,
+    );
+
+    let state = Box::new(UpdateDialogState {
+        palette,
+        paper_brush,
+        input_brush,
+        notes_edit,
+        compare_url: info.compare_url.clone(),
+        done: Cell::new(false),
+        accepted: Cell::new(false),
+    });
+    unsafe {
+        SetWindowLongPtrW(
+            dlg,
+            GWLP_USERDATA,
+            &*state as *const UpdateDialogState as isize,
+        )
+    };
+
+    let was_enabled = !owner.is_null() && unsafe { IsWindowEnabled(owner) != 0 };
+    if !owner.is_null() {
+        unsafe { EnableWindow(owner, 0) };
+    }
+    unsafe {
+        ShowWindow(dlg, SW_SHOWNORMAL);
+        SetForegroundWindow(dlg);
+    }
+    message(notes_edit, EM_SETSEL, 0, 0);
+    if !accept_btn.is_null() {
+        unsafe { SetFocus(accept_btn) };
+    }
+
+    let mut msg: MSG = unsafe { zeroed() };
+    while !state.done.get() {
+        let ret = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
+        if ret <= 0 {
+            if ret == 0 {
+                unsafe { PostQuitMessage(msg.wParam as i32) };
+            }
+            break;
+        }
+        if unsafe { IsDialogMessageW(dlg, &msg) } == 0 {
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    let accepted = state.accepted.get();
+    if was_enabled {
+        unsafe { EnableWindow(owner, 1) };
+    }
+    if !owner.is_null() && unsafe { IsWindow(owner) != 0 } {
+        unsafe { SetActiveWindow(owner) };
+    }
+    unsafe {
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
+        DestroyWindow(dlg);
+        DeleteObject(paper_brush);
+        DeleteObject(input_brush);
+        DeleteObject(title_font);
+        DeleteObject(body_font);
+    }
+    accepted
 }
 
 fn refresh(hwnd: HWND) {

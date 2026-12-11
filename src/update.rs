@@ -29,8 +29,13 @@ pub const PREVIEW_UPDATE_ENDPOINT: &str =
 pub const INITIAL_CHECK_DELAY_MS: u64 = 8_000;
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+const MAX_API_BYTES: usize = 512 * 1024;
 const MAX_BINARY_BYTES: usize = 64 * 1024 * 1024;
 const USER_AGENT: &str = concat!("Lightpad/", env!("CARGO_PKG_VERSION"));
+const GITHUB_RELEASES_API: &str =
+    "https://api.github.com/repos/nushydude/lightpad/releases?per_page=20";
+const GITHUB_COMPARE_BASE: &str = "https://github.com/nushydude/lightpad/compare";
+const GITHUB_COMPARE_API_BASE: &str = "https://api.github.com/repos/nushydude/lightpad/compare";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateChannel {
@@ -51,6 +56,8 @@ impl UpdateChannel {
 pub struct UpdateInfo {
     pub version: String,
     pub notes: String,
+    pub changelog: String,
+    pub compare_url: String,
     pub url: String,
     pub sha256: String,
     pub channel: UpdateChannel,
@@ -247,13 +254,356 @@ fn parse_manifest(bytes: &[u8], channel: UpdateChannel) -> Result<UpdateInfo, St
         .unwrap_or("")
         .trim()
         .to_owned();
+    let changelog = {
+        let formatted = format_markdown_notes(&notes);
+        if formatted.is_empty() {
+            "No release notes available for this version.".to_owned()
+        } else {
+            formatted
+        }
+    };
+    let compare_url = compare_web_url(CURRENT_VERSION, &version);
     Ok(UpdateInfo {
         version,
         notes,
+        changelog,
+        compare_url,
         url,
         sha256,
         channel,
     })
+}
+
+fn compare_web_url(from_version: &str, to_version: &str) -> String {
+    let from = from_version
+        .trim()
+        .strip_prefix('v')
+        .unwrap_or(from_version.trim());
+    let to = to_version
+        .trim()
+        .strip_prefix('v')
+        .unwrap_or(to_version.trim());
+    format!("{GITHUB_COMPARE_BASE}/v{from}...v{to}")
+}
+
+fn strip_markdown_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open_bracket) = rest.find('[') {
+        let after_bracket = &rest[open_bracket + 1..];
+        let Some(mid) = after_bracket.find("](") else {
+            out.push_str(&rest[..open_bracket + 1]);
+            rest = after_bracket;
+            continue;
+        };
+        let label = &after_bracket[..mid];
+        let after_mid = &after_bracket[mid + 2..];
+        let Some(close_paren) = after_mid.find(')') else {
+            out.push_str(&rest[..open_bracket + 1]);
+            rest = after_bracket;
+            continue;
+        };
+        out.push_str(&rest[..open_bracket]);
+        out.push_str(label);
+        rest = &after_mid[close_paren + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_paired_marker(input: &str, marker: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(marker) {
+        let after_start = &rest[start + marker.len()..];
+        let Some(end) = after_start.find(marker) else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..start]);
+        out.push_str(&after_start[..end]);
+        rest = &after_start[end + marker.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_inline_markdown(input: &str) -> String {
+    let no_links = strip_markdown_links(input);
+    let no_bold_star = strip_paired_marker(&no_links, "**");
+    let no_bold_under = strip_paired_marker(&no_bold_star, "__");
+    strip_paired_marker(&no_bold_under, "`")
+}
+
+/// Converts GitHub release-note Markdown into clean, readable plain text for the
+/// native update dialog while dropping redundant `Full Changelog` footer links.
+pub fn format_markdown_notes(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = Vec::new();
+    let mut prev_blank = true;
+
+    for raw_line in normalized.lines() {
+        let trimmed_end = raw_line.trim_end();
+        let trimmed = trimmed_end.trim_start();
+        if trimmed.is_empty() {
+            if !prev_blank {
+                lines.push(String::new());
+                prev_blank = true;
+            }
+            continue;
+        }
+
+        let lower_plain = strip_inline_markdown(trimmed).to_ascii_lowercase();
+        if lower_plain.starts_with("full changelog:") {
+            continue;
+        }
+
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with([' ', '\t']) {
+            let heading = strip_inline_markdown(trimmed[hashes..].trim());
+            if heading.is_empty() || heading.eq_ignore_ascii_case("What's Changed") {
+                continue;
+            }
+            if !lines.is_empty() && !prev_blank {
+                lines.push(String::new());
+            }
+            lines.push(heading);
+            prev_blank = false;
+            continue;
+        }
+
+        let indent = &trimmed_end[..trimmed_end.len() - trimmed.len()];
+        let formatted_line = if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            let item = strip_inline_markdown(rest.trim());
+            if item.is_empty() {
+                continue;
+            }
+            format!("{indent}• {item}")
+        } else {
+            let plain = strip_inline_markdown(trimmed);
+            if plain.is_empty() {
+                continue;
+            }
+            format!("{indent}{plain}")
+        };
+        lines.push(formatted_line);
+        prev_blank = false;
+    }
+
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn capitalize_first(input: &str) -> String {
+    let mut chars = input.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out: String = first.to_uppercase().collect();
+    out.push_str(chars.as_str());
+    out
+}
+
+fn strip_trailing_version_tag(input: &str) -> &str {
+    let trimmed = input.trim();
+    if let Some(open) = trimmed.rfind(" (v") {
+        if trimmed.ends_with(')') {
+            let inner = &trimmed[open + 2..trimmed.len() - 1];
+            if SemVer::parse(inner).is_ok() {
+                return trimmed[..open].trim_end();
+            }
+        }
+    }
+    trimmed
+}
+
+fn format_commit_subject(subject: &str) -> Option<String> {
+    let first_line = subject.lines().next().unwrap_or("").trim();
+    if first_line.is_empty()
+        || first_line.starts_with("Merge pull request")
+        || first_line.starts_with("Merge branch")
+    {
+        return None;
+    }
+    let clean = strip_trailing_version_tag(first_line);
+    if let Some((prefix, rest)) = clean.split_once(':') {
+        let prefix = prefix.trim().strip_suffix('!').unwrap_or(prefix.trim());
+        let (kind, scope) = match prefix.split_once('(') {
+            Some((k, s)) if s.ends_with(')') => (k.trim(), Some(s[..s.len() - 1].trim())),
+            _ => (prefix, None),
+        };
+        if !kind.is_empty() && kind.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let desc = capitalize_first(rest.trim());
+            if desc.is_empty() {
+                return None;
+            }
+            return Some(match scope {
+                Some(s) if !s.is_empty() => format!("• {s}: {desc}"),
+                _ => format!("• {desc}"),
+            });
+        }
+    }
+    let desc = capitalize_first(clean);
+    (!desc.is_empty()).then(|| format!("• {desc}"))
+}
+
+fn parse_compare_commits(compare_json: &[u8]) -> Vec<String> {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(compare_json) else {
+        return Vec::new();
+    };
+    let Some(commits) = val.get("commits").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    commits
+        .iter()
+        .rev()
+        .filter_map(|entry| entry.pointer("/commit/message").and_then(|v| v.as_str()))
+        .filter_map(format_commit_subject)
+        .collect()
+}
+
+fn build_combined_changelog(
+    current_version: &str,
+    target: &UpdateInfo,
+    releases_json: Option<&[u8]>,
+    compare_json: Option<&[u8]>,
+) -> (String, bool) {
+    let cur = SemVer::parse(current_version).ok();
+    let tgt = SemVer::parse(&target.version).ok();
+
+    let mut matched: Vec<(SemVer, String, String)> = Vec::new();
+    let mut has_empty_release = false;
+
+    if let (Some(cur), Some(tgt), Some(bytes)) = (cur, tgt, releases_json) {
+        if let Ok(serde_json::Value::Array(items)) =
+            serde_json::from_slice::<serde_json::Value>(bytes)
+        {
+            for item in items {
+                if item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let is_pre = item
+                    .get("prerelease")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if target.channel == UpdateChannel::Stable && is_pre {
+                    continue;
+                }
+                let Some(tag) = item.get("tag_name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Ok(ver) = SemVer::parse(tag) else {
+                    continue;
+                };
+                if ver.cmp_precedence(&cur) == Ordering::Greater
+                    && ver.cmp_precedence(&tgt) != Ordering::Greater
+                {
+                    let ver_label = tag
+                        .trim()
+                        .strip_prefix('v')
+                        .unwrap_or(tag.trim())
+                        .to_owned();
+                    let body = item.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                    let formatted = format_markdown_notes(body);
+                    if formatted.is_empty() {
+                        has_empty_release = true;
+                    }
+                    matched.push((ver, ver_label, formatted));
+                }
+            }
+        }
+    }
+
+    matched.sort_by(|a, b| b.0.cmp_precedence(&a.0));
+
+    let non_empty: Vec<&(SemVer, String, String)> = matched
+        .iter()
+        .filter(|(_, _, body)| !body.is_empty())
+        .collect();
+
+    if matched.is_empty() || has_empty_release {
+        let commits = compare_json.map(parse_compare_commits).unwrap_or_default();
+        if !commits.is_empty() {
+            if non_empty.is_empty() {
+                return (commits.join("\n"), has_empty_release);
+            }
+            let mut parts: Vec<String> = non_empty
+                .iter()
+                .map(|(_, ver, body)| format!("v{ver}\n{body}"))
+                .collect();
+            parts.push(format!(
+                "Changes since v{current_version}\n{}",
+                commits.join("\n")
+            ));
+            return (parts.join("\n\n"), has_empty_release);
+        }
+    }
+
+    if !non_empty.is_empty() {
+        let rendered = if non_empty.len() == 1 {
+            non_empty[0].2.clone()
+        } else {
+            non_empty
+                .iter()
+                .map(|(_, ver, body)| format!("v{ver}\n{body}"))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        return (rendered, has_empty_release);
+    }
+
+    let fallback = format_markdown_notes(&target.notes);
+    let text = if fallback.is_empty() {
+        "No release notes available for this version.".to_owned()
+    } else {
+        fallback
+    };
+    (text, has_empty_release)
+}
+
+fn enrich_update_changelog(info: &mut UpdateInfo) {
+    info.compare_url = compare_web_url(CURRENT_VERSION, &info.version);
+    let releases = http_get_with_accept(
+        GITHUB_RELEASES_API,
+        MAX_API_BYTES,
+        Some("Accept: application/vnd.github+json\r\n"),
+    )
+    .ok();
+    let (_, needs_compare) =
+        build_combined_changelog(CURRENT_VERSION, info, releases.as_deref(), None);
+    let compare = if releases.is_none() || needs_compare {
+        let url = format!(
+            "{GITHUB_COMPARE_API_BASE}/v{}...v{}",
+            CURRENT_VERSION
+                .trim()
+                .strip_prefix('v')
+                .unwrap_or(CURRENT_VERSION.trim()),
+            info.version
+                .trim()
+                .strip_prefix('v')
+                .unwrap_or(info.version.trim())
+        );
+        http_get_with_accept(
+            &url,
+            MAX_API_BYTES,
+            Some("Accept: application/vnd.github+json\r\n"),
+        )
+        .ok()
+    } else {
+        None
+    };
+    let (changelog, _) = build_combined_changelog(
+        CURRENT_VERSION,
+        info,
+        releases.as_deref(),
+        compare.as_deref(),
+    );
+    info.changelog = changelog;
 }
 
 fn fetch_manifest(
@@ -266,10 +616,10 @@ fn fetch_manifest(
 }
 
 pub fn check_for_update(channel: UpdateChannel) -> Result<Option<UpdateInfo>, String> {
-    match channel {
+    let mut found = match channel {
         UpdateChannel::Stable => {
             let stable = fetch_manifest(STABLE_UPDATE_ENDPOINT, UpdateChannel::Stable)?;
-            select_newest_update(CURRENT_VERSION, stable)
+            select_newest_update(CURRENT_VERSION, stable)?
         }
         UpdateChannel::Preview => {
             let preview_handle =
@@ -278,9 +628,13 @@ pub fn check_for_update(channel: UpdateChannel) -> Result<Option<UpdateInfo>, St
             let preview = preview_handle
                 .join()
                 .unwrap_or_else(|_| Err("Preview feed thread panicked".into()));
-            combine_preview_candidates(CURRENT_VERSION, stable, preview)
+            combine_preview_candidates(CURRENT_VERSION, stable, preview)?
         }
+    };
+    if let Some(info) = found.as_mut() {
+        enrich_update_changelog(info);
     }
+    Ok(found)
 }
 
 pub fn install_update(info: &UpdateInfo) -> Result<PathBuf, String> {
@@ -356,6 +710,14 @@ impl Drop for InternetHandle {
 const INTERNET_SCHEME_HTTPS: i32 = 2;
 
 fn http_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    http_get_with_accept(url, max_bytes, None)
+}
+
+fn http_get_with_accept(
+    url: &str,
+    max_bytes: usize,
+    accept_header: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let url_wide = wide(url);
     let mut host_buf = vec![0u16; 256];
     let mut path_buf = vec![0u16; 2048];
@@ -426,7 +788,12 @@ fn http_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
         return Err("Couldn't open HTTPS request".into());
     }
 
-    if unsafe { WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) } == 0 {
+    let header_wide = accept_header.map(wide);
+    let (header_ptr, header_len) = match &header_wide {
+        Some(buf) => (buf.as_ptr(), (buf.len().saturating_sub(1)) as u32),
+        None => (null(), 0),
+    };
+    if unsafe { WinHttpSendRequest(request.0, header_ptr, header_len, null(), 0, 0, 0) } == 0 {
         return Err("Couldn't reach GitHub releases".into());
     }
     if unsafe { WinHttpReceiveResponse(request.0, null_mut()) } == 0 {
@@ -636,5 +1003,66 @@ mod tests {
         assert!(validate_download_url("http://github.com/nushydude/lightpad/releases/x").is_err());
         assert!(validate_download_url("https://evil.example/lightpad.exe").is_err());
         assert!(validate_download_url("https://github.com/other/repo/releases/x").is_err());
+    }
+
+    #[test]
+    fn formats_markdown_notes_into_clean_text() {
+        let md = "## What's Changed\r\n\r\n### Features\r\n- **tabs:** Add `Ctrl+W` exit ([abc](https://github.com/nushydude/lightpad/pull/1))\r\n* __Bold__ item\r\n\r\n**Full Changelog**: https://github.com/nushydude/lightpad/compare/v0.8.1...v0.8.2\r\n";
+        let formatted = format_markdown_notes(md);
+        assert_eq!(
+            formatted,
+            "Features\n• tabs: Add Ctrl+W exit (abc)\n• Bold item"
+        );
+    }
+
+    #[test]
+    fn combines_multi_version_releases_and_falls_back_to_compare_commits() {
+        let target = UpdateInfo {
+            version: "0.8.3".into(),
+            notes: "**Full Changelog**: https://github.com/nushydude/lightpad/compare/v0.8.2...v0.8.3".into(),
+            changelog: String::new(),
+            compare_url: String::new(),
+            url: "https://github.com/nushydude/lightpad/releases/download/v0.8.3/lightpad-windows-x64.exe".into(),
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+            channel: UpdateChannel::Stable,
+        };
+
+        // Multi-version releases with rich bodies combine descending, excluding current, prereleases, and drafts.
+        let releases = br####"[
+            { "tag_name": "v0.8.4-rc.1", "draft": false, "prerelease": true, "body": "### Features\n- Preview only" },
+            { "tag_name": "v0.8.3", "draft": false, "prerelease": false, "body": "### Features\n- Update dialog" },
+            { "tag_name": "v0.8.2", "draft": false, "prerelease": false, "body": "### Improvements\n- Empty tab UX" },
+            { "tag_name": "v0.8.1", "draft": false, "prerelease": false, "body": "### Bug Fixes\n- Live search" },
+            { "tag_name": "v0.8.0", "draft": false, "prerelease": false, "body": "### Features\n- Hot Exit" },
+            { "tag_name": "v0.8.3", "draft": true, "prerelease": false, "body": "### Draft\n- Should ignore" }
+        ]"####;
+        let (combined, has_empty) =
+            build_combined_changelog("0.8.0", &target, Some(releases), None);
+        assert!(!has_empty);
+        assert!(combined.contains("v0.8.3\nFeatures\n• Update dialog"));
+        assert!(combined.contains("v0.8.2\nImprovements\n• Empty tab UX"));
+        assert!(combined.contains("v0.8.1\nBug Fixes\n• Live search"));
+        assert!(!combined.contains("Hot Exit"));
+        assert!(!combined.contains("Preview only"));
+        assert!(!combined.contains("Should ignore"));
+
+        // Older releases containing only Full Changelog links fall back to compare commits (newest first).
+        let sparse_releases = br#"[
+            { "tag_name": "v0.8.2", "draft": false, "prerelease": false, "body": "**Full Changelog**: https://github.com/nushydude/lightpad/compare/v0.8.1...v0.8.2" },
+            { "tag_name": "v0.8.1", "draft": false, "prerelease": false, "body": "**Full Changelog**: https://github.com/nushydude/lightpad/compare/v0.8.0...v0.8.1" }
+        ]"#;
+        let compare = br#"{
+            "commits": [
+                { "commit": { "message": "feat(ux): add live search (v0.8.1)" } },
+                { "commit": { "message": "feat(tabs): close app on last tab (v0.8.2)\n\nExtra details" } }
+            ]
+        }"#;
+        let (fallback_text, had_empty) =
+            build_combined_changelog("0.8.0", &target, Some(sparse_releases), Some(compare));
+        assert!(had_empty);
+        assert_eq!(
+            fallback_text,
+            "• tabs: Close app on last tab\n• ux: Add live search"
+        );
     }
 }
