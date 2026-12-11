@@ -874,6 +874,11 @@ mod tests {
 
     #[test]
     fn text_prefix_reads_bounded_utf16_range() {
+        unsafe {
+            windows_sys::Win32::System::LibraryLoader::LoadLibraryW(windows_sys::w!(
+                "Msftedit.dll"
+            ));
+        }
         let host = unsafe {
             CreateWindowExW(
                 0,
