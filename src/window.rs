@@ -53,6 +53,7 @@ const MATCH_CASE_BUTTON: u32 = 705;
 const FIND_ALL_BUTTON: u32 = 706;
 const HIDE_RESULTS_BUTTON: u32 = 707;
 const RESULTS_LIST: u32 = 708;
+const CLEAR_FIND_BUTTON: u32 = 709;
 const MAX_SEARCH_ALL_HITS: usize = 2_000;
 const SS_CENTERIMAGE: u32 = 0x0200;
 const MOVE_FIRST: u32 = 1000;
@@ -335,6 +336,7 @@ struct Controls {
     replacement_label: HWND,
     query: HWND,
     replacement: HWND,
+    clear_query: HWND,
     match_case: HWND,
     find: HWND,
     find_all: HWND,
@@ -406,6 +408,7 @@ impl Controls {
             replacement_label: create(w!("STATIC"), w!("Replace"), SS_CENTERIMAGE, 0, 0),
             query: edit(w!("Find text")),
             replacement: edit(w!("Replace with")),
+            clear_query: button(w!("Clear"), CLEAR_FIND_BUTTON),
             match_case: checkbox(w!("Aa"), MATCH_CASE_BUTTON),
             find: button(w!("Find next"), FIND_BUTTON),
             find_all: button(w!("Find all"), FIND_ALL_BUTTON),
@@ -418,12 +421,13 @@ impl Controls {
         }
     }
 
-    fn ui_handles(&self) -> [HWND; 12] {
+    fn ui_handles(&self) -> [HWND; 13] {
         [
             self.query_label,
             self.replacement_label,
             self.query,
             self.replacement,
+            self.clear_query,
             self.match_case,
             self.find,
             self.find_all,
@@ -435,12 +439,13 @@ impl Controls {
         ]
     }
 
-    fn panel_handles(&self) -> [HWND; 10] {
+    fn panel_handles(&self) -> [HWND; 11] {
         [
             self.query_label,
             self.replacement_label,
             self.query,
             self.replacement,
+            self.clear_query,
             self.match_case,
             self.find,
             self.find_all,
@@ -456,6 +461,7 @@ impl Controls {
             Panel::GoTo => vec![self.query, self.find, self.hide],
             Panel::Find => vec![
                 self.query,
+                self.clear_query,
                 self.match_case,
                 self.find,
                 self.find_all,
@@ -463,6 +469,7 @@ impl Controls {
             ],
             Panel::Replace => vec![
                 self.query,
+                self.clear_query,
                 self.match_case,
                 self.find,
                 self.find_all,
@@ -673,18 +680,20 @@ impl Window {
         let label_w = s(74);
         let text_x = s(14) + label_w + s(8);
         let close_x = client.right - s(42);
-        let find_all_w = if show_find_opts { s(74) } else { 0 };
+        let find_all_w = if show_find_opts { s(70) } else { 0 };
         let find_all_x = close_x - find_all_w - if show_find_opts { s(6) } else { 0 };
         let button_x = if show_find_opts {
-            find_all_x - s(88) - s(6)
+            find_all_x - s(84) - s(6)
         } else {
             close_x - s(100)
         };
-        let find_btn_w = if show_find_opts { s(88) } else { s(92) };
-        let case_w = if show_find_opts { s(42) } else { 0 };
+        let find_btn_w = if show_find_opts { s(84) } else { s(92) };
+        let case_w = if show_find_opts { s(40) } else { 0 };
         let case_x = button_x - case_w - if show_find_opts { s(6) } else { 0 };
+        let clear_w = if show_find_opts { s(48) } else { 0 };
+        let clear_x = case_x - clear_w - if show_find_opts { s(6) } else { 0 };
         let query_right = if show_find_opts {
-            case_x - s(6)
+            clear_x - s(6)
         } else {
             button_x - s(8)
         };
@@ -711,6 +720,7 @@ impl Window {
             replace,
         );
         place(c.query, text_x, row, query_width, s(28), panel);
+        place(c.clear_query, clear_x, row, clear_w, s(28), show_find_opts);
         place(c.match_case, case_x, row, case_w, s(28), show_find_opts);
         place(c.find, button_x, row, find_btn_w, s(28), panel);
         place(
@@ -774,6 +784,22 @@ impl Window {
             show_results,
         );
         refresh(self.hwnd);
+    }
+
+    fn clear_search_inputs(&mut self) {
+        unsafe {
+            SetWindowTextW(self.controls.query, w!(""));
+            if self.panel == Panel::Replace {
+                SetWindowTextW(self.controls.replacement, w!(""));
+            }
+            SetFocus(self.controls.query);
+        }
+        self.notice.clear();
+        if self.results.is_some() {
+            self.set_results(None, None, &[]);
+        } else {
+            refresh(self.hwnd);
+        }
     }
 
     fn set_results(
@@ -4457,6 +4483,8 @@ impl App {
         if key == VK_RETURN && in_panel {
             if msg.hwnd == window.controls.hide {
                 window.show_panel(Panel::Hidden);
+            } else if msg.hwnd == window.controls.clear_query {
+                window.clear_search_inputs();
             } else if msg.hwnd == window.controls.find_all {
                 self.find_all(index);
             } else if msg.hwnd == window.controls.replace {
@@ -4740,6 +4768,7 @@ impl App {
                     FIND_BUTTON if self.windows[index].panel == Panel::GoTo => self.go_to(index),
                     FIND_BUTTON => self.find(index, true),
                     FIND_ALL_BUTTON => self.find_all(index),
+                    CLEAR_FIND_BUTTON => self.windows[index].clear_search_inputs(),
                     REPLACE_BUTTON => self.replace_query(index, false),
                     REPLACE_ALL_BUTTON => self.replace_query(index, true),
                     HIDE_PANEL => self.windows[index].show_panel(Panel::Hidden),
@@ -4884,6 +4913,23 @@ mod tests {
         app.find(main, true);
         let front = editor::selection(edit);
         assert_eq!(front.end - front.start, 5);
+
+        // Find all populates the results drawer and Clear resets query and results.
+        app.find_all(main);
+        assert!(app.windows[main].results.is_some());
+        app.windows[main].clear_search_inputs();
+        assert_eq!(ui_text(app.windows[main].controls.query), "");
+        assert!(app.windows[main].results.is_none());
+
+        // Clear in Replace mode also clears the replacement field.
+        app.windows[main].show_panel(Panel::Replace);
+        unsafe {
+            SetWindowTextW(app.windows[main].controls.query, w!("emoji"));
+            SetWindowTextW(app.windows[main].controls.replacement, w!("icon"));
+        }
+        app.windows[main].clear_search_inputs();
+        assert_eq!(ui_text(app.windows[main].controls.query), "");
+        assert_eq!(ui_text(app.windows[main].controls.replacement), "");
 
         // Go to line works accurately even when word wrap is enabled.
         app.action(main, Action::Wrap);
