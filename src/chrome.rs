@@ -19,7 +19,7 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 pub const PAPER: u32 = rgb(250, 249, 245);
 pub const BAR: u32 = rgb(242, 241, 235);
 pub const INK: u32 = rgb(43, 49, 44);
-const MUTED: u32 = rgb(107, 114, 105);
+pub const MUTED: u32 = rgb(107, 114, 105);
 const LINE: u32 = rgb(220, 221, 212);
 const GREEN: u32 = rgb(58, 97, 74);
 const GREEN_BORDER: u32 = rgb(186, 207, 189);

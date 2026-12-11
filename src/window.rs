@@ -35,6 +35,7 @@ use crate::{
     document::{self, FileFormat, Language, LargeFile, Opened, PAGE_BYTES, Page, Stamp},
     editor::{self, message, wide},
     format::{self, Diagnostic, FormatOptions, Indent},
+    search::{self, CompiledQuery, SearchOptions, TextMatch},
     update::{self, UpdateChannel, UpdateInfo},
 };
 
@@ -54,6 +55,10 @@ const FIND_ALL_BUTTON: u32 = 706;
 const HIDE_RESULTS_BUTTON: u32 = 707;
 const RESULTS_LIST: u32 = 708;
 const CLEAR_FIND_BUTTON: u32 = 709;
+const REGEX_BUTTON: u32 = 710;
+const MULTILINE_BUTTON: u32 = 711;
+const QUERY_EDIT: u32 = 712;
+const REPLACE_EDIT: u32 = 713;
 const MAX_SEARCH_ALL_HITS: usize = 2_000;
 const SS_CENTERIMAGE: u32 = 0x0200;
 const MOVE_FIRST: u32 = 1000;
@@ -101,6 +106,8 @@ enum Action {
     Replace,
     NextMatch,
     PrevMatch,
+    ToggleRegex,
+    ToggleMultiline,
     GoTo,
     Format,
     MinifyJson,
@@ -143,6 +150,8 @@ impl Action {
         Self::Replace,
         Self::NextMatch,
         Self::PrevMatch,
+        Self::ToggleRegex,
+        Self::ToggleMultiline,
         Self::GoTo,
         Self::Format,
         Self::MinifyJson,
@@ -185,7 +194,7 @@ enum Mode {
         raw_text: String,
         pretty: bool,
         back: VecDeque<u64>,
-        match_end: Option<(String, u64)>,
+        match_end: Option<(String, SearchOptions, u64)>,
         search_done: Arc<AtomicU64>,
         search_hits: Arc<AtomicU64>,
         cancelled: Arc<AtomicBool>,
@@ -205,7 +214,7 @@ struct SearchHit {
 
 struct SearchResults {
     query: String,
-    match_case: bool,
+    options: SearchOptions,
     hits: Vec<SearchHit>,
 }
 
@@ -287,16 +296,16 @@ enum Job {
     Searched {
         tab: u64,
         file: LargeFile,
-        result: io::Result<Option<u64>>,
+        result: io::Result<Option<(u64, usize)>>,
         query: String,
-        match_case: bool,
+        options: SearchOptions,
     },
     SearchedAll {
         tab: u64,
         file: LargeFile,
         result: io::Result<document::LargeSearchAll>,
         query: String,
-        match_case: bool,
+        options: SearchOptions,
     },
     Formatted {
         tab: u64,
@@ -338,6 +347,9 @@ struct Controls {
     replacement: HWND,
     clear_query: HWND,
     match_case: HWND,
+    regex: HWND,
+    multiline: HWND,
+    panel_hint: HWND,
     find: HWND,
     find_all: HWND,
     replace: HWND,
@@ -366,16 +378,20 @@ impl Controls {
                 null(),
             )
         };
-        let edit = |cue| {
+        let edit = |id| {
             let handle = create(
                 w!("EDIT"),
                 w!(""),
-                WS_TABSTOP | ES_AUTOHSCROLL as u32,
-                0,
+                WS_TABSTOP
+                    | WS_VSCROLL
+                    | ES_MULTILINE as u32
+                    | ES_AUTOHSCROLL as u32
+                    | ES_AUTOVSCROLL as u32
+                    | ES_WANTRETURN as u32,
+                id,
                 WS_EX_CLIENTEDGE,
             );
-            message(handle, EM_SETCUEBANNER, 1, cue as isize);
-            message(handle, EM_SETLIMITTEXT, 16_384, 0);
+            message(handle, EM_SETLIMITTEXT, 65_536, 0);
             handle
         };
         let button = |label, id| {
@@ -406,10 +422,13 @@ impl Controls {
         Self {
             query_label: create(w!("STATIC"), w!("Find"), SS_CENTERIMAGE, 0, 0),
             replacement_label: create(w!("STATIC"), w!("Replace"), SS_CENTERIMAGE, 0, 0),
-            query: edit(w!("Find text")),
-            replacement: edit(w!("Replace with")),
+            query: edit(QUERY_EDIT),
+            replacement: edit(REPLACE_EDIT),
             clear_query: button(w!("Clear"), CLEAR_FIND_BUTTON),
             match_case: checkbox(w!("Aa"), MATCH_CASE_BUTTON),
+            regex: checkbox(w!(".*"), REGEX_BUTTON),
+            multiline: checkbox(w!("Multi"), MULTILINE_BUTTON),
+            panel_hint: create(w!("STATIC"), w!(""), SS_CENTERIMAGE, 0, 0),
             find: button(w!("Find next"), FIND_BUTTON),
             find_all: button(w!("Find all"), FIND_ALL_BUTTON),
             replace: button(w!("Replace"), REPLACE_BUTTON),
@@ -421,14 +440,15 @@ impl Controls {
         }
     }
 
-    fn ui_handles(&self) -> [HWND; 13] {
+    fn ui_handles(&self) -> [HWND; 14] {
         [
             self.query_label,
             self.replacement_label,
-            self.query,
-            self.replacement,
             self.clear_query,
             self.match_case,
+            self.regex,
+            self.multiline,
+            self.panel_hint,
             self.find,
             self.find_all,
             self.replace,
@@ -439,7 +459,11 @@ impl Controls {
         ]
     }
 
-    fn panel_handles(&self) -> [HWND; 11] {
+    fn mono_handles(&self) -> [HWND; 3] {
+        [self.query, self.replacement, self.results_list]
+    }
+
+    fn panel_handles(&self) -> [HWND; 14] {
         [
             self.query_label,
             self.replacement_label,
@@ -447,6 +471,9 @@ impl Controls {
             self.replacement,
             self.clear_query,
             self.match_case,
+            self.regex,
+            self.multiline,
+            self.panel_hint,
             self.find,
             self.find_all,
             self.replace,
@@ -463,6 +490,8 @@ impl Controls {
                 self.query,
                 self.clear_query,
                 self.match_case,
+                self.regex,
+                self.multiline,
                 self.find,
                 self.find_all,
                 self.hide,
@@ -471,6 +500,8 @@ impl Controls {
                 self.query,
                 self.clear_query,
                 self.match_case,
+                self.regex,
+                self.multiline,
                 self.find,
                 self.find_all,
                 self.hide,
@@ -504,6 +535,8 @@ struct Window {
     panel: Panel,
     results: Option<SearchResults>,
     match_case: bool,
+    use_regex: bool,
+    multiline_search: bool,
     notice: String,
     pending: usize,
     open_batch: Option<OpenBatch>,
@@ -535,10 +568,41 @@ impl Window {
         self.tabs.get_mut(self.active)
     }
 
+    fn search_options(&self) -> SearchOptions {
+        SearchOptions {
+            match_case: self.match_case,
+            regex: self.use_regex,
+        }
+    }
+
+    fn is_multiline_panel(&self) -> bool {
+        self.multiline_search && matches!(self.panel, Panel::Find | Panel::Replace)
+    }
+
+    fn query_text(&self) -> String {
+        search::normalize_newlines(&ui_text(self.controls.query))
+    }
+
+    fn replacement_text(&self) -> String {
+        search::normalize_newlines(&ui_text(self.controls.replacement))
+    }
+
+    fn update_panel_hint(&self) {
+        let hint = if self.use_regex {
+            "Ctrl+Enter: new line · Replace supports $1, \\n, \\t"
+        } else {
+            "Ctrl+Enter: new line · Enter: Find next"
+        };
+        unsafe { SetWindowTextW(self.controls.panel_hint, wide(hint).as_ptr()) };
+    }
+
     fn panel_height(&self) -> i32 {
         self.chrome.scale(match self.panel {
             Panel::Hidden => 0,
-            Panel::Find | Panel::GoTo => 42,
+            Panel::GoTo => 42,
+            Panel::Find if self.multiline_search => 88,
+            Panel::Find => 42,
+            Panel::Replace if self.multiline_search => 168,
             Panel::Replace => 78,
         })
     }
@@ -675,22 +739,28 @@ impl Window {
         let panel = self.panel != Panel::Hidden;
         let replace = self.panel == Panel::Replace;
         let show_find_opts = matches!(self.panel, Panel::Find | Panel::Replace);
+        let multiline = self.is_multiline_panel();
+        let input_h = if multiline { s(74) } else { s(28) };
         let bar = self.chrome.top() + self.banner_height();
         let panel_height = self.panel_height();
-        let label_w = s(74);
+        let label_w = s(64);
         let text_x = s(14) + label_w + s(8);
         let close_x = client.right - s(42);
-        let find_all_w = if show_find_opts { s(70) } else { 0 };
+        let find_all_w = if show_find_opts { s(68) } else { 0 };
         let find_all_x = close_x - find_all_w - if show_find_opts { s(6) } else { 0 };
+        let find_btn_w = if show_find_opts { s(80) } else { s(92) };
         let button_x = if show_find_opts {
-            find_all_x - s(84) - s(6)
+            find_all_x - find_btn_w - s(6)
         } else {
             close_x - s(100)
         };
-        let find_btn_w = if show_find_opts { s(84) } else { s(92) };
-        let case_w = if show_find_opts { s(40) } else { 0 };
-        let case_x = button_x - case_w - if show_find_opts { s(6) } else { 0 };
-        let clear_w = if show_find_opts { s(48) } else { 0 };
+        let multi_w = if show_find_opts { s(52) } else { 0 };
+        let multi_x = button_x - multi_w - if show_find_opts { s(6) } else { 0 };
+        let regex_w = if show_find_opts { s(36) } else { 0 };
+        let regex_x = multi_x - regex_w - if show_find_opts { s(6) } else { 0 };
+        let case_w = if show_find_opts { s(38) } else { 0 };
+        let case_x = regex_x - case_w - if show_find_opts { s(6) } else { 0 };
+        let clear_w = if show_find_opts { s(46) } else { 0 };
         let clear_x = case_x - clear_w - if show_find_opts { s(6) } else { 0 };
         let query_right = if show_find_opts {
             clear_x - s(6)
@@ -707,8 +777,21 @@ impl Window {
             }
             ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
         };
+        let set_edit_chrome = |hwnd: HWND, visible: bool| unsafe {
+            if !visible {
+                return;
+            }
+            ShowScrollBar(hwnd, SB_VERT, i32::from(multiline));
+            let mut rc: RECT = zeroed();
+            GetClientRect(hwnd, &mut rc);
+            rc.left = (rc.left + s(6)).min(rc.right);
+            rc.top = (rc.top + s(4)).min(rc.bottom);
+            rc.right = (rc.right - s(6)).max(rc.left);
+            rc.bottom = (rc.bottom - s(2)).max(rc.top);
+            message(hwnd, EM_SETRECT, 0, &rc as *const RECT as isize);
+        };
         let row = bar + s(7);
-        let second_row = row + s(35);
+        let second_row = row + input_h + s(7);
         let c = &self.controls;
         place(c.query_label, s(14), row, label_w, s(28), panel);
         place(
@@ -719,9 +802,12 @@ impl Window {
             s(28),
             replace,
         );
-        place(c.query, text_x, row, query_width, s(28), panel);
+        place(c.query, text_x, row, query_width, input_h, panel);
+        set_edit_chrome(c.query, panel);
         place(c.clear_query, clear_x, row, clear_w, s(28), show_find_opts);
         place(c.match_case, case_x, row, case_w, s(28), show_find_opts);
+        place(c.regex, regex_x, row, regex_w, s(28), show_find_opts);
+        place(c.multiline, multi_x, row, multi_w, s(28), show_find_opts);
         place(c.find, button_x, row, find_btn_w, s(28), panel);
         place(
             c.find_all,
@@ -733,13 +819,22 @@ impl Window {
         );
         place(c.hide, close_x, row, s(28), s(28), panel);
         place(
+            c.panel_hint,
+            clear_x,
+            row + s(34),
+            (client.right - s(14) - clear_x).max(1),
+            s(24),
+            multiline,
+        );
+        place(
             c.replacement,
             text_x,
             second_row,
             replace_width,
-            s(28),
+            input_h,
             replace,
         );
+        set_edit_chrome(c.replacement, replace);
         place(c.replace, replace_btn_x, second_row, s(86), s(28), replace);
         place(c.all, replace_all_x, second_row, s(92), s(28), replace);
 
@@ -1030,20 +1125,16 @@ impl Window {
 
     fn apply_panel_labels(&self, panel: Panel) {
         let large = self.selected().is_some_and(Tab::viewing);
-        let (label, cue, button) = match panel {
-            Panel::GoTo if large => (
-                w!("Jump to"),
-                w!("Byte offset, % (e.g. 25%), or size (e.g. 100MB)"),
-                w!("Go to"),
-            ),
-            Panel::GoTo => (w!("Line"), w!("Line number (1-based)"), w!("Go to line")),
-            _ => (w!("Find"), w!("Find text"), w!("Find next")),
+        let (label, button) = match panel {
+            Panel::GoTo if large => (w!("Jump to"), w!("Go to")),
+            Panel::GoTo => (w!("Line"), w!("Go to line")),
+            _ => (w!("Find"), w!("Find next")),
         };
-        message(self.controls.query, EM_SETCUEBANNER, 1, cue as isize);
         unsafe {
             SetWindowTextW(self.controls.query_label, label);
             SetWindowTextW(self.controls.find, button);
         }
+        self.update_panel_hint();
     }
 
     fn show_panel(&mut self, panel: Panel) {
@@ -1051,13 +1142,17 @@ impl Window {
         if matches!(panel, Panel::Find | Panel::Replace) {
             if let Some(tab) = self.selected() {
                 let selected = editor::selected_text(tab.edit);
-                if !selected.is_empty()
-                    && !selected.contains('\n')
-                    && !selected.contains('\r')
-                    && selected.chars().count() <= 512
-                {
-                    unsafe { SetWindowTextW(self.controls.query, wide(&selected).as_ptr()) };
-                    prefilled_from_selection = true;
+                if !selected.is_empty() && selected.chars().count() <= 8_192 {
+                    let has_breaks = selected.contains('\n') || selected.contains('\r');
+                    if has_breaks {
+                        self.multiline_search = true;
+                        let crlf = search::to_crlf(&selected);
+                        unsafe { SetWindowTextW(self.controls.query, wide(&crlf).as_ptr()) };
+                        prefilled_from_selection = true;
+                    } else if selected.chars().count() <= 512 {
+                        unsafe { SetWindowTextW(self.controls.query, wide(&selected).as_ptr()) };
+                        prefilled_from_selection = true;
+                    }
                 }
             }
         }
@@ -1072,7 +1167,22 @@ impl Window {
             usize::from(self.match_case),
             0,
         );
+        message(
+            self.controls.regex,
+            BM_SETCHECK,
+            usize::from(self.use_regex),
+            0,
+        );
+        message(
+            self.controls.multiline,
+            BM_SETCHECK,
+            usize::from(self.multiline_search),
+            0,
+        );
         self.notice.clear();
+        if panel == Panel::GoTo && self.selected().is_some_and(Tab::viewing) {
+            self.notice = "Tip: enter a byte offset, % (e.g. 25%), or size (e.g. 100MB)".into();
+        }
         self.layout();
         if panel == Panel::Hidden {
             self.focus_editor();
@@ -1698,60 +1808,6 @@ fn file_dialog(hwnd: HWND, save: bool, initial: Option<&str>) -> Vec<PathBuf> {
     }
 }
 
-fn count_and_replace_case_insensitive(
-    source: &str,
-    query: &str,
-    replacement: &str,
-) -> (usize, String) {
-    let source_lower = source.to_ascii_lowercase();
-    let query_lower = query.to_ascii_lowercase();
-    if query_lower.is_empty() {
-        return (0, source.to_owned());
-    }
-    let mut count = 0usize;
-    let mut out = String::with_capacity(source.len());
-    let mut cursor = 0usize;
-    while let Some(rel) = source_lower[cursor..].find(&query_lower) {
-        let start = cursor + rel;
-        let end = start + query_lower.len();
-        if source.is_char_boundary(start) && source.is_char_boundary(end) {
-            out.push_str(&source[cursor..start]);
-            out.push_str(replacement);
-            count += 1;
-            cursor = end;
-        } else {
-            cursor = start + 1;
-        }
-    }
-    out.push_str(&source[cursor..]);
-    (count, out)
-}
-
-fn match_position(
-    edit: HWND,
-    query: &str,
-    current: editor::Selection,
-    match_case: bool,
-) -> (usize, usize) {
-    let mut total = 0usize;
-    let mut index = 0usize;
-    let mut pos = 0i32;
-    while let Some(found) = editor::find(edit, query, pos, -1, true, match_case) {
-        total += 1;
-        if found == current {
-            index = total;
-        }
-        if found.end <= pos {
-            break;
-        }
-        pos = found.end;
-        if total >= 10_000 {
-            break;
-        }
-    }
-    (index, total)
-}
-
 impl App {
     fn new() -> Result<Self, &'static str> {
         let (instance, main_thread, notify_hwnd) = unsafe {
@@ -2117,7 +2173,9 @@ impl App {
         for control in controls.ui_handles() {
             message(control, WM_SETFONT, ui_font as usize, 1);
         }
-        message(controls.results_list, WM_SETFONT, list_font as usize, 1);
+        for control in controls.mono_handles() {
+            message(control, WM_SETFONT, list_font as usize, 1);
+        }
         let id = self.id();
         let index = self.windows.len();
         self.windows.push(Window {
@@ -2134,6 +2192,8 @@ impl App {
             panel: Panel::Hidden,
             results: None,
             match_case: false,
+            use_regex: false,
+            multiline_search: false,
             notice: String::new(),
             pending: 0,
             open_batch: None,
@@ -2481,7 +2541,7 @@ impl App {
                     file,
                     result,
                     query,
-                    match_case,
+                    options,
                 } => {
                     let mut search_err: Option<(HWND, String)> = None;
                     for window in &mut self.windows {
@@ -2503,19 +2563,16 @@ impl App {
                         cancelled.store(false, Ordering::Relaxed);
                         let indent = self.format_options.indent;
                         match result {
-                            Ok(Some(offset)) => {
-                                match jump_and_highlight_large(
-                                    tab, offset, &query, match_case, indent,
-                                ) {
+                            Ok(Some((offset, matched_bytes))) => {
+                                match jump_and_highlight_large(tab, offset, &query, options, indent)
+                                {
                                     Ok(()) => {
                                         if let Mode::View { match_end, .. } = &mut tab.mode {
-                                            let bytes = if tab.format.label().starts_with("UTF-16")
-                                            {
-                                                query.encode_utf16().count() * 2
-                                            } else {
-                                                query.len()
-                                            };
-                                            *match_end = Some((query, offset + bytes as u64));
+                                            *match_end = Some((
+                                                query,
+                                                options,
+                                                offset + matched_bytes.max(1) as u64,
+                                            ));
                                         }
                                         window.notice = format!("Match at byte {offset}");
                                     }
@@ -2527,6 +2584,9 @@ impl App {
                             Ok(None) => window.notice = "No matches".into(),
                             Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                                 window.notice = "Search cancelled".into();
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                                window.notice = error.to_string();
                             }
                             Err(error) => {
                                 search_err = Some((window.hwnd, error.to_string()));
@@ -2545,7 +2605,7 @@ impl App {
                     file,
                     result,
                     query,
-                    match_case,
+                    options,
                 } => {
                     let mut search_err: Option<(HWND, String)> = None;
                     for window in &mut self.windows {
@@ -2567,11 +2627,12 @@ impl App {
                         *slot = Some(file);
                         cancelled.store(false, Ordering::Relaxed);
                         let file_len = *file_total;
+                        let query_preview = search::compact_preview(&query, 60);
                         match result {
                             Ok(all) => {
                                 if all.matches.is_empty() {
                                     window.set_results(None, None, &[]);
-                                    window.notice = format!("No matches for \"{query}\"");
+                                    window.notice = format!("No matches for \"{query_preview}\"");
                                 } else {
                                     let mut rows = Vec::with_capacity(all.matches.len());
                                     let mut hits = Vec::with_capacity(all.matches.len());
@@ -2592,15 +2653,16 @@ impl App {
                                             target: MatchTarget::Large { offset: m.offset },
                                         });
                                     }
+                                    let mode_tag = if options.regex { " (regex)" } else { "" };
                                     let header = if all.truncated {
                                         format!(
-                                            "Find all: \"{query}\" — {} matches (showing first {}) · click a result to jump",
+                                            "Find all{mode_tag}: \"{query_preview}\" — {} matches (showing first {}) · click a result to jump",
                                             all.total,
                                             hits.len()
                                         )
                                     } else {
                                         format!(
-                                            "Find all: \"{query}\" — {} match{} · click a result to jump",
+                                            "Find all{mode_tag}: \"{query_preview}\" — {} match{} · click a result to jump",
                                             all.total,
                                             if all.total == 1 { "" } else { "es" }
                                         )
@@ -2613,7 +2675,7 @@ impl App {
                                     window.set_results(
                                         Some(SearchResults {
                                             query,
-                                            match_case,
+                                            options,
                                             hits,
                                         }),
                                         Some(&header),
@@ -2623,6 +2685,10 @@ impl App {
                             }
                             Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                                 window.notice = "Search cancelled".into();
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                                window.set_results(None, None, &[]);
+                                window.notice = error.to_string();
                             }
                             Err(error) => {
                                 search_err = Some((window.hwnd, error.to_string()));
@@ -3198,12 +3264,20 @@ impl App {
 
     fn find(&mut self, index: usize, forward: bool) {
         let window = &mut self.windows[index];
-        let query = ui_text(window.controls.query);
+        let query = window.query_text();
         if query.is_empty() {
             window.show_panel(Panel::Find);
             return;
         }
-        let match_case = window.match_case;
+        let options = window.search_options();
+        let compiled = match CompiledQuery::compile(&query, options) {
+            Ok(c) => c,
+            Err(err) => {
+                window.notice = err;
+                refresh(window.hwnd);
+                return;
+            }
+        };
         let Some(tab) = window.selected_mut() else {
             return;
         };
@@ -3228,8 +3302,8 @@ impl App {
             };
             let offset = match_end
                 .as_ref()
-                .filter(|(last, _)| *last == query)
-                .map_or(*start, |(_, end)| *end);
+                .filter(|(last, last_opts, _)| *last == query && *last_opts == options)
+                .map_or(*start, |(_, _, end)| *end);
             cancelled.store(false, Ordering::Relaxed);
             search_done.store(offset, Ordering::Relaxed);
             search_hits.store(0, Ordering::Relaxed);
@@ -3244,12 +3318,12 @@ impl App {
             thread::spawn(move || {
                 let stopped = || cancelled.load(Ordering::Relaxed);
                 let result = source
-                    .find_with_progress(&query, offset, match_case, stopped, |pos, _| {
+                    .find_with_progress(&query, offset, options, stopped, |pos, _| {
                         progress.store(pos, Ordering::Relaxed);
                     })
                     .and_then(|result| {
                         if result.is_none() && offset > 0 {
-                            source.find_with_progress(&query, 0, match_case, stopped, |pos, _| {
+                            source.find_with_progress(&query, 0, options, stopped, |pos, _| {
                                 progress.store(pos, Ordering::Relaxed);
                             })
                         } else {
@@ -3262,7 +3336,7 @@ impl App {
                         file: source,
                         result,
                         query,
-                        match_case,
+                        options,
                     })
                     .is_ok()
                 {
@@ -3273,23 +3347,18 @@ impl App {
         }
 
         let edit = tab.edit;
+        let text = editor::text(edit);
         let caret = editor::selection(edit);
-        let found = if forward {
-            editor::find(edit, &query, caret.end, -1, true, match_case)
-                .or_else(|| editor::find(edit, &query, 0, -1, true, match_case))
-        } else {
-            editor::find(edit, &query, caret.start, 0, false, match_case)
-                .or_else(|| editor::find(edit, &query, editor::length(edit), 0, false, match_case))
-        };
-        if let Some(found) = found {
-            editor::select(edit, found.start, found.end, true);
+        let caret_start = search::utf16_to_byte(&text, caret.start);
+        let caret_end = search::utf16_to_byte(&text, caret.end);
+        if let Some((found, current, total)) =
+            compiled.find_relative(&text, caret_start, caret_end, forward)
+        {
+            let start_u16 = search::byte_to_utf16(&text, found.byte_start);
+            let end_u16 = search::byte_to_utf16(&text, found.byte_end);
+            editor::select(edit, start_u16, end_u16, true);
             unsafe { SetFocus(edit) };
-            let (current, total) = match_position(edit, &query, found, match_case);
-            window.notice = if total > 0 && current > 0 {
-                format!("Match {current} of {total}")
-            } else {
-                "Match selected".into()
-            };
+            window.notice = format!("Match {current} of {total}");
         } else {
             window.notice = "No matches".into();
         }
@@ -3298,12 +3367,21 @@ impl App {
 
     fn find_all(&mut self, index: usize) {
         let window = &mut self.windows[index];
-        let query = ui_text(window.controls.query);
+        let query = window.query_text();
         if query.is_empty() {
             window.show_panel(Panel::Find);
             return;
         }
-        let match_case = window.match_case;
+        let options = window.search_options();
+        let compiled = match CompiledQuery::compile(&query, options) {
+            Ok(c) => c,
+            Err(err) => {
+                window.set_results(None, None, &[]);
+                window.notice = err;
+                refresh(window.hwnd);
+                return;
+            }
+        };
         let Some(tab) = window.selected_mut() else {
             return;
         };
@@ -3335,7 +3413,7 @@ impl App {
                 let stopped = || cancelled.load(Ordering::Relaxed);
                 let result = source.find_all_with_progress(
                     &query,
-                    match_case,
+                    options,
                     MAX_SEARCH_ALL_HITS,
                     stopped,
                     |pos, count| {
@@ -3349,7 +3427,7 @@ impl App {
                         file: source,
                         result,
                         query,
-                        match_case,
+                        options,
                     })
                     .is_ok()
                 {
@@ -3361,28 +3439,55 @@ impl App {
 
         let edit = tab.edit;
         let text = editor::text(edit);
-        let lines: Vec<&str> = text.split('\n').collect();
-        let mut line_starts_u16 = Vec::with_capacity(lines.len());
-        let mut acc_u16 = 0i32;
-        for line in &lines {
-            line_starts_u16.push(acc_u16);
-            acc_u16 += line.encode_utf16().count() as i32 + 1;
+        let all_matches = compiled.find_all(&text);
+        let total = all_matches.len();
+        let query_preview = search::compact_preview(&query, 60);
+        if total == 0 {
+            window.set_results(None, None, &[]);
+            window.notice = format!("No matches for \"{query_preview}\"");
+            refresh(window.hwnd);
+            return;
         }
 
-        let mut hits = Vec::new();
-        let mut rows = Vec::new();
-        let mut total = 0usize;
-        let mut pos = 0i32;
-        while let Some(found) = editor::find(edit, &query, pos, -1, true, match_case) {
-            total += 1;
-            if hits.len() < MAX_SEARCH_ALL_HITS {
-                let line_idx = match line_starts_u16.binary_search(&found.start) {
-                    Ok(i) => i,
-                    Err(i) => i.saturating_sub(1),
-                };
-                let col = (found.start - line_starts_u16[line_idx]) + 1;
+        let lines: Vec<&str> = text.split('\n').collect();
+        let mut line_starts_byte = Vec::with_capacity(lines.len());
+        let mut acc_byte = 0usize;
+        for line in &lines {
+            line_starts_byte.push(acc_byte);
+            acc_byte += line.len() + 1;
+        }
+
+        let shown = &all_matches[..total.min(MAX_SEARCH_ALL_HITS)];
+        let u16_ranges = search::matches_to_utf16(&text, shown);
+        let mut hits = Vec::with_capacity(shown.len());
+        let mut rows = Vec::with_capacity(shown.len());
+
+        for (m, &(start_u16, end_u16)) in shown.iter().zip(u16_ranges.iter()) {
+            let start_line = match line_starts_byte.binary_search(&m.byte_start) {
+                Ok(i) => i,
+                Err(i) => i.saturating_sub(1),
+            };
+            let end_probe = m
+                .byte_end
+                .saturating_sub(usize::from(m.byte_end > m.byte_start));
+            let end_line = match line_starts_byte.binary_search(&end_probe) {
+                Ok(i) => i,
+                Err(i) => i.saturating_sub(1),
+            };
+            if end_line > start_line {
+                let preview = search::compact_preview(&text[m.byte_start..m.byte_end], 140);
+                rows.push(format!(
+                    "Ln {:>4}–{:<4}     |  {preview}",
+                    start_line + 1,
+                    end_line + 1
+                ));
+            } else {
+                let col = text[line_starts_byte[start_line]..m.byte_start]
+                    .chars()
+                    .count()
+                    + 1;
                 let snippet: String = lines
-                    .get(line_idx)
+                    .get(start_line)
                     .copied()
                     .unwrap_or("")
                     .trim()
@@ -3391,50 +3496,42 @@ impl App {
                     .collect();
                 rows.push(format!(
                     "Ln {:>4}, Col {:<3} |  {snippet}",
-                    line_idx + 1,
+                    start_line + 1,
                     col
                 ));
-                hits.push(SearchHit {
-                    tab_id: id,
-                    target: MatchTarget::Edit {
-                        start: found.start,
-                        end: found.end,
-                    },
-                });
             }
-            if found.end <= pos {
-                break;
-            }
-            pos = found.end;
+            hits.push(SearchHit {
+                tab_id: id,
+                target: MatchTarget::Edit {
+                    start: start_u16,
+                    end: end_u16,
+                },
+            });
         }
-        if hits.is_empty() {
-            window.set_results(None, None, &[]);
-            window.notice = format!("No matches for \"{query}\"");
-            refresh(window.hwnd);
+
+        let truncated = total > hits.len();
+        let mode_tag = if options.regex { " (regex)" } else { "" };
+        let header = if truncated {
+            format!(
+                "Find all{mode_tag}: \"{query_preview}\" — {total} matches (showing first {}) · click a result to jump",
+                hits.len()
+            )
         } else {
-            let truncated = total > hits.len();
-            let header = if truncated {
-                format!(
-                    "Find all: \"{query}\" — {total} matches (showing first {}) · click a result to jump",
-                    hits.len()
-                )
-            } else {
-                format!(
-                    "Find all: \"{query}\" — {total} match{} · click a result to jump",
-                    if total == 1 { "" } else { "es" }
-                )
-            };
-            window.notice = format!("Found {total} match{}", if total == 1 { "" } else { "es" });
-            window.set_results(
-                Some(SearchResults {
-                    query,
-                    match_case,
-                    hits,
-                }),
-                Some(&header),
-                &rows,
-            );
-        }
+            format!(
+                "Find all{mode_tag}: \"{query_preview}\" — {total} match{} · click a result to jump",
+                if total == 1 { "" } else { "es" }
+            )
+        };
+        window.notice = format!("Found {total} match{}", if total == 1 { "" } else { "es" });
+        window.set_results(
+            Some(SearchResults {
+                query,
+                options,
+                hits,
+            }),
+            Some(&header),
+            &rows,
+        );
     }
 
     fn jump_to_result(&mut self, index: usize) {
@@ -3448,11 +3545,11 @@ impl App {
         if sel < 0 {
             return;
         }
-        let Some((tab_id, target, query, match_case)) =
+        let Some((tab_id, target, query, options)) =
             self.windows[index].results.as_ref().and_then(|res| {
                 res.hits
                     .get(sel as usize)
-                    .map(|hit| (hit.tab_id, hit.target, res.query.clone(), res.match_case))
+                    .map(|hit| (hit.tab_id, hit.target, res.query.clone(), res.options))
             })
         else {
             return;
@@ -3474,7 +3571,7 @@ impl App {
                 unsafe { SetFocus(tab.edit) };
             }
             MatchTarget::Large { offset } => {
-                match jump_and_highlight_large(tab, offset, &query, match_case, indent) {
+                match jump_and_highlight_large(tab, offset, &query, options, indent) {
                     Ok(()) => {
                         self.windows[index].notice = format!("Match at byte {offset}");
                     }
@@ -3550,48 +3647,35 @@ impl App {
 
     fn replace_query(&mut self, index: usize, all: bool) {
         let hwnd = self.windows[index].hwnd;
-        let match_case = self.windows[index].match_case;
-        let query = ui_text(self.windows[index].controls.query);
-        let replacement = ui_text(self.windows[index].controls.replacement);
+        let options = self.windows[index].search_options();
+        let query = self.windows[index].query_text();
+        let replacement = self.windows[index].replacement_text();
         let Some(tab) = self.windows[index].selected() else {
             return;
         };
         if query.is_empty() || tab.viewing() {
             return;
         }
+        let compiled = match CompiledQuery::compile(&query, options) {
+            Ok(c) => c,
+            Err(err) => {
+                self.windows[index].notice = err;
+                refresh(hwnd);
+                return;
+            }
+        };
         let edit = tab.edit;
+        let source = editor::text(edit);
         if all {
-            let source = editor::text(edit);
-            let (count, output) = if match_case {
-                let count = source.matches(&query).count();
-                if count > 0 && query != replacement {
-                    let expansion = replacement.len().saturating_sub(query.len());
-                    if source.len().saturating_add(count.saturating_mul(expansion))
-                        > editor::EDIT_LIMIT
-                    {
-                        self.push_alert(
-                            hwnd,
-                            "The replacement would exceed Lightpad's editable buffer limit.",
-                        );
-                        return;
-                    }
-                    (count, source.replace(&query, &replacement))
-                } else {
-                    (count, source)
-                }
-            } else {
-                let (count, replaced) =
-                    count_and_replace_case_insensitive(&source, &query, &replacement);
-                if replaced.encode_utf16().count() > editor::EDIT_LIMIT {
+            let (count, output) = compiled.replace_all(&source, &replacement);
+            if count > 0 && output != source {
+                if output.encode_utf16().count() > editor::EDIT_LIMIT {
                     self.push_alert(
                         hwnd,
                         "The replacement would exceed Lightpad's editable buffer limit.",
                     );
                     return;
                 }
-                (count, replaced)
-            };
-            if count > 0 && !(match_case && query == replacement) {
                 let caret = editor::selection(edit);
                 editor::select(edit, 0, -1, false);
                 editor::replace(edit, &output);
@@ -3606,11 +3690,15 @@ impl App {
             self.windows[index].schedule_validation();
         } else {
             let selected = editor::selection(edit);
-            if selected.start < selected.end
-                && editor::find(edit, &query, selected.start, selected.end, true, match_case)
-                    == Some(selected)
-            {
-                editor::replace(edit, &replacement);
+            let sel_range = TextMatch {
+                byte_start: search::utf16_to_byte(&source, selected.start),
+                byte_end: search::utf16_to_byte(&source, selected.end),
+            };
+            let matches_current = (selected.start < selected.end || compiled.is_regex())
+                && compiled.matches_range(&source, sel_range);
+            if matches_current {
+                let expanded = compiled.expand_replacement(&source, sel_range, &replacement);
+                editor::replace(edit, &expanded);
                 self.windows[index].update_title();
                 self.windows[index].schedule_validation();
             }
@@ -3745,12 +3833,16 @@ fn jump_and_highlight_large(
     tab: &mut Tab,
     offset: u64,
     query: &str,
-    match_case: bool,
+    options: SearchOptions,
     indent: Indent,
 ) -> io::Result<()> {
     // Load ~1 KiB of leading context so the match isn't cramped on line 1.
     let target_start = offset.saturating_sub(1024);
     show_page(tab, target_start, PageMove::Jump, indent)?;
+
+    let Ok(compiled) = CompiledQuery::compile(query, options) else {
+        return Ok(());
+    };
 
     // Count how many times `query` appears in the raw text before `offset` so we highlight
     // the exact occurrence (even when `Pretty` view added indentation/newlines).
@@ -3779,35 +3871,19 @@ fn jump_and_highlight_large(
             }
             b
         };
-        let prefix = &raw_text[..prefix_len];
-        if match_case {
-            prefix.matches(query).count()
-        } else {
-            prefix
-                .to_ascii_lowercase()
-                .matches(&query.to_ascii_lowercase())
-                .count()
-        }
+        compiled.find_all(&raw_text[..prefix_len]).len()
     } else {
         0
     };
 
     let find_nth = |edit: HWND, nth: usize| -> Option<editor::Selection> {
-        let mut pos = 0i32;
-        let mut seen = 0usize;
-        let mut last = None;
-        while let Some(found) = editor::find(edit, query, pos, -1, true, match_case) {
-            last = Some(found);
-            if seen == nth {
-                return Some(found);
-            }
-            seen += 1;
-            if found.end <= pos {
-                break;
-            }
-            pos = found.end;
-        }
-        last
+        let displayed = editor::text(edit);
+        let hits = compiled.find_all(&displayed);
+        let chosen = hits.get(nth).or_else(|| hits.last())?;
+        Some(editor::Selection {
+            start: search::byte_to_utf16(&displayed, chosen.byte_start),
+            end: search::byte_to_utf16(&displayed, chosen.byte_end),
+        })
     };
 
     let mut found = find_nth(tab.edit, occurrence_index);
@@ -3985,6 +4061,21 @@ impl App {
                 menu.separator();
                 menu.action(NextMatch, "Find next\tF3", 0);
                 menu.action(PrevMatch, "Find previous\tShift+F3", editable);
+                menu.separator();
+                menu.action(
+                    ToggleRegex,
+                    "Use regular expression (.*)",
+                    if window.use_regex { MF_CHECKED } else { 0 },
+                );
+                menu.action(
+                    ToggleMultiline,
+                    "Multi-line / Block search",
+                    if window.multiline_search {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
+                );
                 menu.separator();
                 menu.action(
                     GoTo,
@@ -4228,6 +4319,38 @@ impl App {
                 }
             }
             NextMatch | PrevMatch => self.find(index, matches!(action, NextMatch)),
+            ToggleRegex => {
+                let win = &mut self.windows[index];
+                win.use_regex = !win.use_regex;
+                message(
+                    win.controls.regex,
+                    BM_SETCHECK,
+                    usize::from(win.use_regex),
+                    0,
+                );
+                win.update_panel_hint();
+                if win.panel == Panel::Hidden {
+                    win.show_panel(Panel::Find);
+                } else {
+                    refresh(win.hwnd);
+                }
+            }
+            ToggleMultiline => {
+                let win = &mut self.windows[index];
+                win.multiline_search = !win.multiline_search;
+                message(
+                    win.controls.multiline,
+                    BM_SETCHECK,
+                    usize::from(win.multiline_search),
+                    0,
+                );
+                win.update_panel_hint();
+                if win.panel == Panel::Hidden {
+                    win.show_panel(Panel::Find);
+                } else {
+                    win.layout();
+                }
+            }
             FindAll => {
                 if self.windows[index].panel == Panel::Hidden
                     || ui_text(self.windows[index].controls.query).is_empty()
@@ -4481,6 +4604,20 @@ impl App {
             return true;
         }
         if key == VK_RETURN && in_panel {
+            if control
+                && !alt
+                && in_panel_input
+                && matches!(window.panel, Panel::Find | Panel::Replace)
+            {
+                message(msg.hwnd, EM_REPLACESEL, 1, w!("\r\n") as isize);
+                if !window.multiline_search {
+                    window.multiline_search = true;
+                    message(window.controls.multiline, BM_SETCHECK, 1, 0);
+                    window.update_panel_hint();
+                    window.layout();
+                }
+                return true;
+            }
             if msg.hwnd == window.controls.hide {
                 window.show_panel(Panel::Hidden);
             } else if msg.hwnd == window.controls.clear_query {
@@ -4499,6 +4636,25 @@ impl App {
                     usize::from(window.match_case),
                     0,
                 );
+            } else if msg.hwnd == window.controls.regex {
+                window.use_regex = !window.use_regex;
+                message(
+                    window.controls.regex,
+                    BM_SETCHECK,
+                    usize::from(window.use_regex),
+                    0,
+                );
+                window.update_panel_hint();
+            } else if msg.hwnd == window.controls.multiline {
+                window.multiline_search = !window.multiline_search;
+                message(
+                    window.controls.multiline,
+                    BM_SETCHECK,
+                    usize::from(window.multiline_search),
+                    0,
+                );
+                window.update_panel_hint();
+                window.layout();
             } else {
                 match window.panel {
                     Panel::GoTo => self.go_to(index),
@@ -4601,12 +4757,9 @@ impl App {
         for control in window.controls.ui_handles() {
             message(control, WM_SETFONT, ui_font as usize, 1);
         }
-        message(
-            window.controls.results_list,
-            WM_SETFONT,
-            list_font as usize,
-            1,
-        );
+        for control in window.controls.mono_handles() {
+            message(control, WM_SETFONT, list_font as usize, 1);
+        }
         unsafe {
             DeleteObject(std::mem::replace(&mut window.edit_font, edit_font));
             DeleteObject(std::mem::replace(&mut window.ui_font, ui_font));
@@ -4637,9 +4790,14 @@ impl App {
             WM_ERASEBKGND => return Some(1),
             WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => {
                 let hdc = w as HDC;
+                let text_color = if l as HWND == self.windows[index].controls.panel_hint {
+                    chrome::MUTED
+                } else {
+                    chrome::INK
+                };
                 unsafe {
                     SetBkColor(hdc, chrome::PAPER);
-                    SetTextColor(hdc, chrome::INK);
+                    SetTextColor(hdc, text_color);
                 }
                 return Some(self.windows[index].paper_brush as LRESULT);
             }
@@ -4784,6 +4942,35 @@ impl App {
                             message(self.windows[index].controls.match_case, BM_GETCHECK, 0, 0)
                                 == BST_CHECKED as isize;
                         self.windows[index].match_case = checked;
+                    }
+                    REGEX_BUTTON => {
+                        let checked =
+                            message(self.windows[index].controls.regex, BM_GETCHECK, 0, 0)
+                                == BST_CHECKED as isize;
+                        self.windows[index].use_regex = checked;
+                        self.windows[index].update_panel_hint();
+                    }
+                    MULTILINE_BUTTON => {
+                        let checked =
+                            message(self.windows[index].controls.multiline, BM_GETCHECK, 0, 0)
+                                == BST_CHECKED as isize;
+                        self.windows[index].multiline_search = checked;
+                        self.windows[index].update_panel_hint();
+                        self.windows[index].layout();
+                    }
+                    QUERY_EDIT | REPLACE_EDIT if code == EN_CHANGE => {
+                        let window = &mut self.windows[index];
+                        if matches!(window.panel, Panel::Find | Panel::Replace)
+                            && !window.multiline_search
+                        {
+                            let val = ui_text(l as HWND);
+                            if val.contains('\n') || val.contains('\r') {
+                                window.multiline_search = true;
+                                message(window.controls.multiline, BM_SETCHECK, 1, 0);
+                                window.update_panel_hint();
+                                window.layout();
+                            }
+                        }
                     }
                     _ if code == EN_CHANGE => {
                         let window = &mut self.windows[index];
@@ -4930,6 +5117,64 @@ mod tests {
         app.windows[main].clear_search_inputs();
         assert_eq!(ui_text(app.windows[main].controls.query), "");
         assert_eq!(ui_text(app.windows[main].controls.replacement), "");
+
+        // Multi-line block selection auto-expands Multi mode and supports block Find all + Replace all.
+        assert!(app.new_tab(main, None));
+        let block_edit = app.windows[main].selected().unwrap().edit;
+        let block_doc = "[\n  {\n    \"a\": 1\n  }\n]\n\n[\n  {\n    \"b\": 2\n  }\n]\n\n[\n  {\n    \"c\": 3\n  }\n]\n";
+        editor::load(block_edit, block_doc, false);
+        let block_pat = "  }\n]\n\n[\n  {";
+        let start_byte = block_doc.find(block_pat).unwrap();
+        let start_u16 = search::byte_to_utf16(block_doc, start_byte);
+        let end_u16 = search::byte_to_utf16(block_doc, start_byte + block_pat.len());
+        editor::select(block_edit, start_u16, end_u16, false);
+        app.windows[main].multiline_search = false;
+        app.windows[main].use_regex = false;
+        app.windows[main].show_panel(Panel::Replace);
+        assert!(app.windows[main].multiline_search);
+        assert_eq!(app.windows[main].query_text(), block_pat);
+        app.find_all(main);
+        assert_eq!(app.windows[main].results.as_ref().unwrap().hits.len(), 2);
+        unsafe {
+            SetWindowTextW(
+                app.windows[main].controls.replacement,
+                wide(search::to_crlf("  },\n  {")).as_ptr(),
+            );
+        }
+        app.replace_query(main, true);
+        assert_eq!(
+            editor::text(block_edit),
+            "[\n  {\n    \"a\": 1\n  },\n  {\n    \"b\": 2\n  },\n  {\n    \"c\": 3\n  }\n]\n"
+        );
+
+        // Regex search & replace with capture groups and invalid-regex handling.
+        app.windows[main].use_regex = true;
+        unsafe {
+            SetWindowTextW(app.windows[main].controls.query, w!("\"([a-z])\": (\\d+)"));
+            SetWindowTextW(
+                app.windows[main].controls.replacement,
+                w!("\"${1}_id\": ${2}0"),
+            );
+        }
+        app.find_all(main);
+        assert_eq!(app.windows[main].results.as_ref().unwrap().hits.len(), 3);
+        app.replace_query(main, true);
+        assert!(editor::text(block_edit).contains("\"a_id\": 10"));
+        assert!(editor::text(block_edit).contains("\"b_id\": 20"));
+        assert!(editor::text(block_edit).contains("\"c_id\": 30"));
+
+        unsafe {
+            SetWindowTextW(app.windows[main].controls.query, w!("(unclosed"));
+        }
+        app.find(main, true);
+        assert!(app.windows[main].notice.starts_with("Invalid regex:"));
+        app.windows[main].use_regex = false;
+        app.windows[main].multiline_search = false;
+        app.windows[main].set_results(None, None, &[]);
+        app.remove_tab_by_id(
+            app.windows[main].id,
+            app.windows[main].selected().unwrap().id,
+        );
 
         // Go to line works accurately even when word wrap is enabled.
         app.action(main, Action::Wrap);

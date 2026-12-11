@@ -4,6 +4,7 @@ mod chrome;
 mod document;
 mod editor;
 mod format;
+mod search;
 mod update;
 mod window;
 

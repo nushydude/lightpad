@@ -753,11 +753,11 @@ impl LargeFile {
             text,
         })
     }
-    fn encode_pattern(&self, needle: &str, match_case: bool) -> Vec<u8> {
+    fn encode_single_pattern(&self, text: &str, match_case: bool) -> Vec<u8> {
         let needle_cow: std::borrow::Cow<'_, str> = if match_case {
-            std::borrow::Cow::Borrowed(needle)
+            std::borrow::Cow::Borrowed(text)
         } else {
-            std::borrow::Cow::Owned(needle.to_ascii_lowercase())
+            std::borrow::Cow::Owned(text.to_ascii_lowercase())
         };
         match self.encoding {
             Encoding::Utf8 | Encoding::Utf8Bom => needle_cow.as_bytes().to_vec(),
@@ -774,6 +774,30 @@ impl LargeFile {
                 .flat_map(u16::to_be_bytes)
                 .collect(),
         }
+    }
+
+    fn encode_patterns(&self, needle: &str, match_case: bool) -> Vec<Vec<u8>> {
+        let normalized = crate::search::normalize_newlines(needle);
+        if !normalized.contains('\n') {
+            let p = self.encode_single_pattern(&normalized, match_case);
+            return if p.is_empty() { Vec::new() } else { vec![p] };
+        }
+        let mut variants = Vec::with_capacity(3);
+        let lf = self.encode_single_pattern(&normalized, match_case);
+        let crlf = self.encode_single_pattern(&normalized.replace('\n', "\r\n"), match_case);
+        if !crlf.is_empty() {
+            variants.push(crlf);
+        }
+        if !lf.is_empty() {
+            variants.push(lf);
+        }
+        if self.format.eol == Eol::Cr {
+            let cr = self.encode_single_pattern(&normalized.replace('\n', "\r"), match_case);
+            if !cr.is_empty() {
+                variants.push(cr);
+            }
+        }
+        variants
     }
 
     fn lower_search_buf(&self, src: &[u8], dst: &mut Vec<u8>) {
@@ -834,32 +858,50 @@ impl LargeFile {
         start: u64,
         cancelled: impl Fn() -> bool,
     ) -> io::Result<Option<u64>> {
-        self.find_with_progress(needle, start, true, cancelled, |_, _| {})
+        self.find_with_progress(
+            needle,
+            start,
+            crate::search::SearchOptions {
+                match_case: true,
+                regex: false,
+            },
+            cancelled,
+            |_, _| {},
+        )
+        .map(|hit| hit.map(|(offset, _)| offset))
     }
 
     pub fn find_with_progress(
         &mut self,
         needle: &str,
         start: u64,
-        match_case: bool,
+        options: crate::search::SearchOptions,
         cancelled: impl Fn() -> bool,
         mut on_progress: impl FnMut(u64, u64),
-    ) -> io::Result<Option<u64>> {
+    ) -> io::Result<Option<(u64, usize)>> {
         if needle.is_empty() {
-            return Ok(Some(start.max(self.bom).min(self.len)));
+            return Ok(Some((start.max(self.bom).min(self.len), 0)));
         }
-        let pattern = self.encode_pattern(needle, match_case);
-        if pattern.is_empty() {
+        if options.regex {
+            return self.find_regex_with_progress(needle, start, options, cancelled, on_progress);
+        }
+        let patterns = self.encode_patterns(needle, options.match_case);
+        if patterns.is_empty() {
             return Ok(None);
         }
+        let max_pat_len = patterns.iter().map(Vec::len).max().unwrap_or(1);
+        let finders: Vec<_> = patterns
+            .iter()
+            .map(|p| (memchr::memmem::Finder::new(p), p.len()))
+            .collect();
         let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
         let mut pos = start.max(self.bom).min(self.len);
         if utf16 && (pos - self.bom) % 2 != 0 {
             pos += 1;
         }
-        let finder = memchr::memmem::Finder::new(&pattern);
         let chunk_bytes: u64 = 1024 * 1024;
-        let mut buffer = Vec::with_capacity(chunk_bytes as usize + pattern.len() - 1);
+        let carry_len = max_pat_len.saturating_sub(1);
+        let mut buffer = Vec::with_capacity(chunk_bytes as usize + carry_len);
         let mut scratch = Vec::new();
         self.file.seek(SeekFrom::Start(pos))?;
         while pos < self.len {
@@ -876,7 +918,7 @@ impl LargeFile {
             if read == 0 {
                 break;
             }
-            let haystack: &[u8] = if match_case {
+            let haystack: &[u8] = if options.match_case {
                 &buffer
             } else {
                 self.lower_search_buf(&buffer, &mut scratch);
@@ -884,16 +926,16 @@ impl LargeFile {
             };
             let base = pos - carried as u64;
             let mut cursor = 0;
-            while let Some(found) = finder.find(&haystack[cursor..]) {
+            while let Some((found, pat_len)) = find_earliest(&finders, &haystack[cursor..]) {
                 let candidate = base + (cursor + found) as u64;
                 if !utf16 || (candidate - self.bom) % 2 == 0 {
-                    return Ok(Some(candidate));
+                    return Ok(Some((candidate, pat_len)));
                 }
                 cursor += found + 1;
             }
             pos += read as u64;
             on_progress(pos, self.len);
-            let first = buffer.len().saturating_sub(pattern.len() - 1);
+            let first = buffer.len().saturating_sub(carry_len);
             buffer.copy_within(first.., 0);
             buffer.truncate(buffer.len() - first);
         }
@@ -903,7 +945,7 @@ impl LargeFile {
     pub fn find_all_with_progress(
         &mut self,
         needle: &str,
-        match_case: bool,
+        options: crate::search::SearchOptions,
         max_results: usize,
         cancelled: impl Fn() -> bool,
         mut on_progress: impl FnMut(u64, usize),
@@ -915,19 +957,32 @@ impl LargeFile {
                 truncated: false,
             });
         }
-        let pattern = self.encode_pattern(needle, match_case);
-        if pattern.is_empty() {
+        if options.regex {
+            return self.find_all_regex_with_progress(
+                needle,
+                options,
+                max_results,
+                cancelled,
+                on_progress,
+            );
+        }
+        let patterns = self.encode_patterns(needle, options.match_case);
+        if patterns.is_empty() {
             return Ok(LargeSearchAll {
                 matches: Vec::new(),
                 total: 0,
                 truncated: false,
             });
         }
+        let max_pat_len = patterns.iter().map(Vec::len).max().unwrap_or(1);
+        let finders: Vec<_> = patterns
+            .iter()
+            .map(|p| (memchr::memmem::Finder::new(p), p.len()))
+            .collect();
         let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
         let mut pos = self.bom.min(self.len);
-        let finder = memchr::memmem::Finder::new(&pattern);
         let chunk_bytes: u64 = 1024 * 1024;
-        let carry_len = pattern.len().saturating_sub(1);
+        let carry_len = max_pat_len.saturating_sub(1);
         let mut buffer = Vec::with_capacity(chunk_bytes as usize + carry_len);
         let mut scratch = Vec::new();
         let mut matches = Vec::new();
@@ -949,7 +1004,7 @@ impl LargeFile {
             if read == 0 {
                 break;
             }
-            let haystack: &[u8] = if match_case {
+            let haystack: &[u8] = if options.match_case {
                 &buffer
             } else {
                 self.lower_search_buf(&buffer, &mut scratch);
@@ -957,20 +1012,20 @@ impl LargeFile {
             };
             let base = pos - carried as u64;
             let mut cursor = 0;
-            while let Some(found) = finder.find(&haystack[cursor..]) {
+            while let Some((found, pat_len)) = find_earliest(&finders, &haystack[cursor..]) {
                 let rel = cursor + found;
                 let candidate = base + rel as u64;
                 if (!utf16 || (candidate - self.bom) % 2 == 0) && candidate >= last_match_end {
                     total += 1;
-                    last_match_end = candidate + pattern.len() as u64;
+                    last_match_end = candidate + pat_len as u64;
                     if matches.len() < max_results {
-                        let snippet = self.snippet_from_buffer(&buffer, rel, pattern.len());
+                        let snippet = self.snippet_from_buffer(&buffer, rel, pat_len);
                         matches.push(LargeMatch {
                             offset: candidate,
                             snippet,
                         });
                     }
-                    cursor = rel + pattern.len();
+                    cursor = rel + pat_len;
                 } else {
                     cursor = rel + 1;
                 }
@@ -988,6 +1043,391 @@ impl LargeFile {
             total,
         })
     }
+
+    fn trim_chunk_end(&self, data: &[u8], at_eof: bool) -> usize {
+        if at_eof || data.is_empty() {
+            return data.len();
+        }
+        let mut end = data.len();
+        match self.encoding {
+            Encoding::Utf16Le | Encoding::Utf16Be => {
+                end -= end % 2;
+                if end >= 2 {
+                    let word = if self.encoding == Encoding::Utf16Le {
+                        u16::from_le_bytes([data[end - 2], data[end - 1]])
+                    } else {
+                        u16::from_be_bytes([data[end - 2], data[end - 1]])
+                    };
+                    if (0xd800..=0xdbff).contains(&word) || word == 13 {
+                        end -= 2;
+                    }
+                }
+            }
+            Encoding::Utf8 | Encoding::Utf8Bom => {
+                // Keep incomplete trailing UTF-8 sequence or lone CR for the next chunk.
+                let mut back = 0usize;
+                while back < 4 && end > 0 && (data[end - 1] & 0xc0) == 0x80 {
+                    end -= 1;
+                    back += 1;
+                }
+                if end > 0 && data[end - 1] >= 0xc0 {
+                    let lead = data[end - 1];
+                    let expected = if lead & 0xe0 == 0xc0 {
+                        2
+                    } else if lead & 0xf0 == 0xe0 {
+                        3
+                    } else if lead & 0xf8 == 0xf0 {
+                        4
+                    } else {
+                        1
+                    };
+                    if back + 1 < expected {
+                        end -= 1;
+                    } else {
+                        end += back;
+                    }
+                } else {
+                    end += back;
+                }
+                if end > 0 && data[end - 1] == b'\r' {
+                    end -= 1;
+                }
+            }
+            Encoding::Latin1 => {
+                if end > 0 && data[end - 1] == b'\r' {
+                    end -= 1;
+                }
+            }
+        }
+        end
+    }
+
+    fn align_carry_start(&self, data: &[u8], requested: usize) -> usize {
+        let mut start = requested.min(data.len());
+        match self.encoding {
+            Encoding::Utf16Le | Encoding::Utf16Be => {
+                start -= start % 2;
+                if start + 1 < data.len() {
+                    let word = if self.encoding == Encoding::Utf16Le {
+                        u16::from_le_bytes([data[start], data[start + 1]])
+                    } else {
+                        u16::from_be_bytes([data[start], data[start + 1]])
+                    };
+                    if (0xdc00..=0xdfff).contains(&word) {
+                        start = (start + 2).min(data.len());
+                    }
+                }
+            }
+            Encoding::Utf8 | Encoding::Utf8Bom => {
+                while start < data.len() && (data[start] & 0xc0) == 0x80 {
+                    start += 1;
+                }
+            }
+            Encoding::Latin1 => {}
+        }
+        start
+    }
+
+    fn find_regex_with_progress(
+        &mut self,
+        pattern: &str,
+        start: u64,
+        options: crate::search::SearchOptions,
+        cancelled: impl Fn() -> bool,
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> io::Result<Option<(u64, usize)>> {
+        let compiled = crate::search::CompiledQuery::compile(pattern, options)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
+        let mut pos = start.max(self.bom).min(self.len);
+        if utf16 && (pos - self.bom) % 2 != 0 {
+            pos += 1;
+        }
+        let chunk_bytes: u64 = 1024 * 1024;
+        let carry_bytes: usize = 64 * 1024;
+        let mut buffer = Vec::with_capacity(chunk_bytes as usize + carry_bytes);
+        self.file.seek(SeekFrom::Start(pos))?;
+
+        while pos < self.len {
+            if cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Search cancelled",
+                ));
+            }
+            let carried = buffer.len();
+            let read = (&mut self.file)
+                .take((self.len - pos).min(chunk_bytes))
+                .read_to_end(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            let next_pos = pos + read as u64;
+            let at_eof = next_pos >= self.len;
+            let valid_len = self.trim_chunk_end(&buffer, at_eof);
+            let slice = &buffer[..valid_len];
+            let base = pos - carried as u64;
+
+            let (norm_cow, identity) = decode_chunk_for_regex(slice, self.encoding)?;
+            let hits = compiled.find_all(&norm_cow);
+            if let Some(first_hit) = hits.first() {
+                let (raw_start, raw_end) = if identity {
+                    (first_hit.byte_start, first_hit.byte_end)
+                } else {
+                    let mapped = map_norm_offsets_to_raw(
+                        slice,
+                        self.encoding,
+                        &[first_hit.byte_start, first_hit.byte_end],
+                    );
+                    (mapped[0], mapped[1])
+                };
+                return Ok(Some((
+                    base + raw_start as u64,
+                    raw_end.saturating_sub(raw_start).max(1),
+                )));
+            }
+
+            pos = next_pos;
+            on_progress(pos, self.len);
+            let keep_from = if valid_len < buffer.len() {
+                let target = valid_len.saturating_sub(carry_bytes);
+                self.align_carry_start(&buffer[..valid_len], target)
+            } else {
+                let target = buffer.len().saturating_sub(carry_bytes);
+                self.align_carry_start(&buffer, target)
+            };
+            buffer.copy_within(keep_from.., 0);
+            buffer.truncate(buffer.len() - keep_from);
+        }
+        Ok(None)
+    }
+
+    fn find_all_regex_with_progress(
+        &mut self,
+        pattern: &str,
+        options: crate::search::SearchOptions,
+        max_results: usize,
+        cancelled: impl Fn() -> bool,
+        mut on_progress: impl FnMut(u64, usize),
+    ) -> io::Result<LargeSearchAll> {
+        let compiled = crate::search::CompiledQuery::compile(pattern, options)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        let mut pos = self.bom.min(self.len);
+        let chunk_bytes: u64 = 1024 * 1024;
+        let carry_bytes: usize = 64 * 1024;
+        let mut buffer = Vec::with_capacity(chunk_bytes as usize + carry_bytes);
+        let mut matches = Vec::new();
+        let mut total = 0usize;
+        let mut last_match_end: u64 = 0;
+        self.file.seek(SeekFrom::Start(pos))?;
+
+        while pos < self.len {
+            if cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Search cancelled",
+                ));
+            }
+            let carried = buffer.len();
+            let read = (&mut self.file)
+                .take((self.len - pos).min(chunk_bytes))
+                .read_to_end(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            let next_pos = pos + read as u64;
+            let at_eof = next_pos >= self.len;
+            let valid_len = self.trim_chunk_end(&buffer, at_eof);
+            let slice = &buffer[..valid_len];
+            let base = pos - carried as u64;
+
+            let (norm_cow, identity) = decode_chunk_for_regex(slice, self.encoding)?;
+            let hits = compiled.find_all(&norm_cow);
+            if !hits.is_empty() {
+                let raw_pairs: Vec<(usize, usize)> = if identity {
+                    hits.iter().map(|m| (m.byte_start, m.byte_end)).collect()
+                } else {
+                    let mut targets = Vec::with_capacity(hits.len() * 2);
+                    for m in &hits {
+                        targets.push(m.byte_start);
+                        targets.push(m.byte_end);
+                    }
+                    let mapped = map_norm_offsets_to_raw(slice, self.encoding, &targets);
+                    mapped.chunks_exact(2).map(|c| (c[0], c[1])).collect()
+                };
+                for (raw_start, raw_end) in raw_pairs {
+                    let candidate = base + raw_start as u64;
+                    let raw_len = raw_end.saturating_sub(raw_start);
+                    if candidate >= last_match_end {
+                        total += 1;
+                        last_match_end = candidate + raw_len.max(1) as u64;
+                        if matches.len() < max_results {
+                            let snippet =
+                                self.snippet_from_buffer(slice, raw_start, raw_len.min(120));
+                            matches.push(LargeMatch {
+                                offset: candidate,
+                                snippet,
+                            });
+                        }
+                    }
+                }
+            }
+
+            pos = next_pos;
+            on_progress(pos, total);
+            let keep_from = if valid_len < buffer.len() {
+                let target = valid_len.saturating_sub(carry_bytes);
+                self.align_carry_start(&buffer[..valid_len], target)
+            } else {
+                let target = buffer.len().saturating_sub(carry_bytes);
+                self.align_carry_start(&buffer, target)
+            };
+            buffer.copy_within(keep_from.., 0);
+            buffer.truncate(buffer.len() - keep_from);
+        }
+
+        Ok(LargeSearchAll {
+            truncated: total > matches.len(),
+            matches,
+            total,
+        })
+    }
+}
+
+fn find_earliest(
+    finders: &[(memchr::memmem::Finder<'_>, usize)],
+    haystack: &[u8],
+) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for &(ref finder, pat_len) in finders {
+        if let Some(pos) = finder.find(haystack) {
+            if best.is_none_or(|(best_pos, _)| pos < best_pos) {
+                best = Some((pos, pat_len));
+            }
+        }
+    }
+    best
+}
+
+fn decode_chunk_for_regex(
+    raw: &[u8],
+    enc: Encoding,
+) -> io::Result<(std::borrow::Cow<'_, str>, bool)> {
+    if matches!(enc, Encoding::Utf8 | Encoding::Utf8Bom) && !raw.contains(&b'\r') {
+        if let Ok(valid) = std::str::from_utf8(raw) {
+            return Ok((std::borrow::Cow::Borrowed(valid), true));
+        }
+    }
+    let decoded = normalize(decode_large_slice(raw, enc)?);
+    Ok((std::borrow::Cow::Owned(decoded), false))
+}
+
+fn map_norm_offsets_to_raw(raw: &[u8], enc: Encoding, targets: &[usize]) -> Vec<usize> {
+    let mut out = vec![raw.len(); targets.len()];
+    if targets.is_empty() {
+        return out;
+    }
+    let mut t_idx = 0usize;
+    let mut ri = 0usize;
+    let mut ni = 0usize;
+
+    let flush = |t_idx: &mut usize, ni: usize, ri: usize, out: &mut [usize]| {
+        while *t_idx < targets.len() && targets[*t_idx] <= ni {
+            out[*t_idx] = ri;
+            *t_idx += 1;
+        }
+    };
+
+    flush(&mut t_idx, 0, 0, &mut out);
+    match enc {
+        Encoding::Utf8 | Encoding::Utf8Bom => {
+            while ri < raw.len() && t_idx < targets.len() {
+                let (step_raw, step_norm) = match std::str::from_utf8(&raw[ri..]) {
+                    Ok(valid) => {
+                        let ch = valid.chars().next().unwrap();
+                        if ch == '\r' {
+                            let step = 1 + usize::from(raw.get(ri + 1) == Some(&b'\n'));
+                            (step, 1)
+                        } else {
+                            (ch.len_utf8(), ch.len_utf8())
+                        }
+                    }
+                    Err(err) => {
+                        let ok = err.valid_up_to();
+                        if ok > 0 {
+                            let ch = std::str::from_utf8(&raw[ri..ri + ok])
+                                .unwrap()
+                                .chars()
+                                .next()
+                                .unwrap();
+                            if ch == '\r' {
+                                let step = 1 + usize::from(raw.get(ri + 1) == Some(&b'\n'));
+                                (step, 1)
+                            } else {
+                                (ch.len_utf8(), ch.len_utf8())
+                            }
+                        } else {
+                            let ch = raw[ri] as char;
+                            if ch == '\r' {
+                                let step = 1 + usize::from(raw.get(ri + 1) == Some(&b'\n'));
+                                (step, 1)
+                            } else {
+                                (1, ch.len_utf8())
+                            }
+                        }
+                    }
+                };
+                ri += step_raw;
+                ni += step_norm;
+                flush(&mut t_idx, ni, ri, &mut out);
+            }
+        }
+        Encoding::Latin1 => {
+            while ri < raw.len() && t_idx < targets.len() {
+                let b = raw[ri];
+                if b == b'\r' {
+                    ri += 1 + usize::from(raw.get(ri + 1) == Some(&b'\n'));
+                    ni += 1;
+                } else {
+                    ri += 1;
+                    ni += (b as char).len_utf8();
+                }
+                flush(&mut t_idx, ni, ri, &mut out);
+            }
+        }
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            let word = |slice: &[u8]| {
+                if enc == Encoding::Utf16Le {
+                    u16::from_le_bytes([slice[0], slice[1]])
+                } else {
+                    u16::from_be_bytes([slice[0], slice[1]])
+                }
+            };
+            while ri + 1 < raw.len() && t_idx < targets.len() {
+                let w0 = word(&raw[ri..ri + 2]);
+                if w0 == 13 {
+                    let is_crlf = ri + 3 < raw.len() && word(&raw[ri + 2..ri + 4]) == 10;
+                    ri += if is_crlf { 4 } else { 2 };
+                    ni += 1;
+                } else if (0xd800..=0xdbff).contains(&w0) && ri + 3 < raw.len() {
+                    let w1 = word(&raw[ri + 2..ri + 4]);
+                    if (0xdc00..=0xdfff).contains(&w1) {
+                        ri += 4;
+                        ni += 4; // Supplementary plane UTF-8 is always 4 bytes.
+                    } else {
+                        ri += 2;
+                        ni += 3; // U+FFFD
+                    }
+                } else {
+                    let ch = char::from_u32(u32::from(w0)).unwrap_or('\u{FFFD}');
+                    ri += 2;
+                    ni += ch.len_utf8();
+                }
+                flush(&mut t_idx, ni, ri, &mut out);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1097,7 +1537,16 @@ mod tests {
             panic!()
         };
         let insensitive = file
-            .find_all_with_progress("alpha", false, 10, || false, |_, _| {})
+            .find_all_with_progress(
+                "alpha",
+                crate::search::SearchOptions {
+                    match_case: false,
+                    regex: false,
+                },
+                10,
+                || false,
+                |_, _| {},
+            )
             .unwrap();
         assert_eq!(insensitive.total, 2);
         assert_eq!(insensitive.matches.len(), 2);
@@ -1106,9 +1555,80 @@ mod tests {
         assert!(insensitive.matches[0].snippet.contains("Alpha"));
 
         let sensitive = file
-            .find_all_with_progress("ALPHA", true, 10, || false, |_, _| {})
+            .find_all_with_progress(
+                "ALPHA",
+                crate::search::SearchOptions {
+                    match_case: true,
+                    regex: false,
+                },
+                10,
+                || false,
+                |_, _| {},
+            )
             .unwrap();
         assert_eq!(sensitive.total, 1);
         assert_eq!(sensitive.matches[0].offset, mid as u64 + 6);
+
+        let regex_all = file
+            .find_all_with_progress(
+                r"<item>alpha</item>",
+                crate::search::SearchOptions {
+                    match_case: false,
+                    regex: true,
+                },
+                10,
+                || false,
+                |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(regex_all.total, 2);
+        assert_eq!(regex_all.matches[0].offset, 100);
+        assert_eq!(regex_all.matches[1].offset, mid as u64);
+    }
+
+    #[test]
+    fn large_file_supports_multiline_block_and_regex_across_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blocks.json");
+        let mut bytes = vec![b' '; LARGE_FILE_BYTES as usize + 128];
+        // Put CRLF early so file EOL is detected as CRLF.
+        bytes[0..2].copy_from_slice(b"\r\n");
+        let block_crlf = b"  }\r\n]\r\n\r\n[\r\n  {";
+        // Place a block right across the 1 MiB chunk boundary!
+        let cross = 1024 * 1024 - 6;
+        bytes[cross..cross + block_crlf.len()].copy_from_slice(block_crlf);
+        fs::write(&path, bytes).unwrap();
+
+        let Opened::Large(mut file) = open(&path).unwrap() else {
+            panic!()
+        };
+        let block_lf = "  }\n]\n\n[\n  {";
+        let lit = file
+            .find_with_progress(
+                block_lf,
+                0,
+                crate::search::SearchOptions {
+                    match_case: true,
+                    regex: false,
+                },
+                || false,
+                |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(lit, Some((cross as u64, block_crlf.len())));
+
+        let re = file
+            .find_with_progress(
+                r"\}\n\]\n\n\[\n\s+\{",
+                0,
+                crate::search::SearchOptions {
+                    match_case: true,
+                    regex: true,
+                },
+                || false,
+                |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(re, Some(((cross + 2) as u64, block_crlf.len() - 2)));
     }
 }

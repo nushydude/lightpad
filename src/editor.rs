@@ -21,6 +21,7 @@ const SET_TEXT_MODE: u32 = WM_USER + 89;
 const GET_TEXT: u32 = WM_USER + 94;
 const GET_TEXT_LENGTH: u32 = WM_USER + 95;
 const SET_TEXT: u32 = WM_USER + 97;
+#[cfg(test)]
 const FIND_TEXT: u32 = WM_USER + 124;
 const GET_ZOOM: u32 = WM_USER + 224;
 const SET_ZOOM: u32 = WM_USER + 225;
@@ -31,7 +32,9 @@ const ENM_CHANGE: isize = 0x0000_0001;
 const ENM_SELCHANGE: isize = 0x0008_0000;
 const GTL_PRECISE: u32 = 0x0002;
 const GTL_NUMCHARS: u32 = 0x0008;
+#[cfg(test)]
 const FR_DOWN: usize = 0x0001;
+#[cfg(test)]
 const FR_MATCHCASE: usize = 0x0004;
 const UTF16_CODEPAGE: u32 = 1200;
 
@@ -50,6 +53,7 @@ struct TextRange {
     text: *mut u16,
 }
 
+#[cfg(test)]
 #[repr(C)]
 struct FindText {
     range: Selection,
@@ -238,6 +242,7 @@ pub fn replace(control: HWND, text: &str) {
     message(control, STOP_GROUP_TYPING, 0, 0);
 }
 
+#[cfg(test)]
 pub fn find(
     control: HWND,
     needle: &str,
