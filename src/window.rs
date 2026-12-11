@@ -20,13 +20,17 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
     System::{
-        DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+        DataExchange::{
+            COPYDATASTRUCT, CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        },
         LibraryLoader::*,
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
         ProcessStatus::{
             K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
         },
-        Threading::{GetCurrentProcess, GetCurrentThreadId},
+        Threading::{
+            CreateMutexW, GetCurrentProcess, GetCurrentThreadId, ReleaseMutex, WaitForSingleObject,
+        },
     },
     UI::{
         Controls::{Dialogs::*, *},
@@ -60,6 +64,168 @@ const VALIDATE_DEBOUNCE_MS: u32 = 250;
 const PROGRESS_REFRESH_MS: u32 = 120;
 const AUTOSAVE_DEBOUNCE_MS: u32 = 5_000;
 const SEARCH_DEBOUNCE_MS: u32 = 80;
+const SINGLE_INSTANCE_MUTEX: *const u16 = w!("Local\\Lightpad.SingleInstance");
+const NOTIFY_CLASS_NAME: *const u16 = w!("Lightpad.Notify");
+const NOTIFY_WINDOW_TITLE: *const u16 = w!("Lightpad.SingleInstance");
+const IPC_ACTIVATE_MAGIC: usize = 0x4C50_4143; // "LPAC"
+
+struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                ReleaseMutex(self.0);
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct LaunchArgs {
+    relaunch: bool,
+    paths: Vec<PathBuf>,
+}
+
+fn parse_launch_args(args: impl IntoIterator<Item = OsString>, cwd: Option<&Path>) -> LaunchArgs {
+    let mut relaunch = false;
+    let mut paths = Vec::new();
+    for raw in args {
+        if raw.to_string_lossy() == "--relaunch" {
+            relaunch = true;
+            continue;
+        }
+        if raw.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(raw);
+        if path.is_relative() {
+            if let Some(dir) = cwd {
+                paths.push(dir.join(&path));
+                continue;
+            }
+        }
+        paths.push(path);
+    }
+    LaunchArgs { relaunch, paths }
+}
+
+fn encode_handoff_paths(paths: &[PathBuf]) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let mut units: Vec<u16> = Vec::new();
+    for (idx, path) in paths.iter().enumerate() {
+        if idx > 0 {
+            units.push(0);
+        }
+        units.extend(path.as_os_str().encode_wide());
+    }
+    let mut bytes = Vec::with_capacity(units.len() * 2);
+    for u in units {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    bytes
+}
+
+fn decode_handoff_paths(bytes: &[u8]) -> Vec<PathBuf> {
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
+        return Vec::new();
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    units
+        .split(|&u| u == 0)
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| PathBuf::from(OsString::from_wide(seg)))
+        .collect()
+}
+
+fn try_send_handoff(paths: &[PathBuf]) -> bool {
+    let payload = encode_handoff_paths(paths);
+    let cds = COPYDATASTRUCT {
+        dwData: IPC_ACTIVATE_MAGIC,
+        cbData: payload.len() as u32,
+        lpData: if payload.is_empty() {
+            null_mut()
+        } else {
+            payload.as_ptr() as *mut _
+        },
+    };
+    for attempt in 0..20 {
+        let target = unsafe {
+            FindWindowExW(
+                HWND_MESSAGE,
+                null_mut(),
+                NOTIFY_CLASS_NAME,
+                NOTIFY_WINDOW_TITLE,
+            )
+        };
+        if !target.is_null() {
+            let mut pid: u32 = 0;
+            unsafe { GetWindowThreadProcessId(target, &mut pid) };
+            if pid != 0 {
+                unsafe { AllowSetForegroundWindow(pid) };
+            }
+            let mut result: usize = 0;
+            let sent = unsafe {
+                SendMessageTimeoutW(
+                    target,
+                    WM_COPYDATA,
+                    0,
+                    &cds as *const COPYDATASTRUCT as isize,
+                    SMTO_ABORTIFHUNG,
+                    3_000,
+                    &mut result,
+                )
+            };
+            if sent != 0 && result == 1 {
+                return true;
+            }
+            return false;
+        }
+        if attempt < 19 {
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    false
+}
+
+fn acquire_or_handoff(launch: &LaunchArgs) -> Option<SingleInstanceGuard> {
+    let mutex = unsafe { CreateMutexW(null(), 1, SINGLE_INSTANCE_MUTEX) };
+    if mutex.is_null() {
+        return Some(SingleInstanceGuard(null_mut()));
+    }
+    let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if !already_exists {
+        return Some(SingleInstanceGuard(mutex));
+    }
+    if launch.relaunch {
+        let waited = unsafe { WaitForSingleObject(mutex, 5_000) };
+        if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
+            return Some(SingleInstanceGuard(mutex));
+        }
+        unsafe { CloseHandle(mutex) };
+        return Some(SingleInstanceGuard(null_mut()));
+    }
+    if try_send_handoff(&launch.paths) {
+        unsafe { CloseHandle(mutex) };
+        return None;
+    }
+    let waited = unsafe { WaitForSingleObject(mutex, 500) };
+    if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
+        return Some(SingleInstanceGuard(mutex));
+    }
+    if try_send_handoff(&launch.paths) {
+        unsafe { CloseHandle(mutex) };
+        return None;
+    }
+    unsafe { CloseHandle(mutex) };
+    Some(SingleInstanceGuard(null_mut()))
+}
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_CAPTION_COLOR: u32 = 35;
 const APP_ICON_ID: usize = 1;
@@ -1526,6 +1692,8 @@ enum AfterSave {
 struct App {
     instance: HINSTANCE,
     notify_hwnd: HWND,
+    instance_guard: Option<SingleInstanceGuard>,
+    last_active_window: Option<u64>,
     windows: Vec<Window>,
     next_id: u64,
     main_thread: u32,
@@ -1547,16 +1715,25 @@ thread_local! {
 }
 
 pub fn run() {
+    let launch = parse_launch_args(
+        std::env::args_os().skip(1),
+        std::env::current_dir().ok().as_deref(),
+    );
+    let Some(guard) = acquire_or_handoff(&launch) else {
+        return;
+    };
     let mut app = match App::new() {
-        Ok(app) => app,
+        Ok(mut app) => {
+            app.instance_guard = Some(guard);
+            app
+        }
         Err(error) => {
             alert(null_mut(), error);
             return;
         }
     };
     unsafe {
-        let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-        if app.restore_session(paths).is_none() {
+        if app.restore_session(launch.paths).is_none() {
             alert(null_mut(), "Lightpad couldn't open its main window.");
             return;
         }
@@ -2649,17 +2826,21 @@ impl App {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(notify_proc),
                 hInstance: instance,
-                lpszClassName: w!("Lightpad.Notify"),
+                lpszClassName: NOTIFY_CLASS_NAME,
                 ..zeroed()
             };
             if RegisterClassExW(&notify_class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS
             {
                 return Err("Lightpad couldn't register its notification window.");
             }
+            #[cfg(test)]
+            let notify_title = w!("");
+            #[cfg(not(test))]
+            let notify_title = NOTIFY_WINDOW_TITLE;
             let notify_hwnd = CreateWindowExW(
                 0,
-                w!("Lightpad.Notify"),
-                w!(""),
+                NOTIFY_CLASS_NAME,
+                notify_title,
                 0,
                 0,
                 0,
@@ -2685,6 +2866,8 @@ impl App {
         Ok(Self {
             instance,
             notify_hwnd,
+            instance_guard: None,
+            last_active_window: None,
             windows: Vec::new(),
             next_id: 1,
             main_thread,
@@ -2700,6 +2883,30 @@ impl App {
             installing_update: false,
             deferred: VecDeque::new(),
         })
+    }
+
+    fn handle_handoff(&mut self, paths: Vec<PathBuf>) {
+        let Some(win_idx) = self
+            .last_active_window
+            .and_then(|id| self.index_by_id(id))
+            .or_else(|| (!self.windows.is_empty()).then_some(0))
+        else {
+            return;
+        };
+        let hwnd = self.windows[win_idx].hwnd;
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            SetForegroundWindow(hwnd);
+        }
+        if !paths.is_empty() {
+            self.open_paths(win_idx, paths);
+        } else {
+            self.windows[win_idx].focus_editor();
+        }
     }
 
     fn save_settings(&mut self) {
@@ -4168,19 +4375,26 @@ impl App {
                         .index_by_id(window)
                         .or_else(|| (!self.windows.is_empty()).then_some(0));
                     match result {
-                        Ok(exe) => match update::relaunch(&exe) {
-                            Ok(()) => {
-                                while !self.windows.is_empty() {
-                                    self.destroy_window(0);
+                        Ok(exe) => {
+                            if !self.notify_hwnd.is_null() {
+                                unsafe { DestroyWindow(self.notify_hwnd) };
+                                self.notify_hwnd = null_mut();
+                            }
+                            self.instance_guard = None;
+                            match update::relaunch(&exe) {
+                                Ok(()) => {
+                                    while !self.windows.is_empty() {
+                                        self.destroy_window(0);
+                                    }
+                                }
+                                Err(error) => {
+                                    if let Some(idx) = target {
+                                        let hwnd = self.windows[idx].hwnd;
+                                        self.push_alert(hwnd, error);
+                                    }
                                 }
                             }
-                            Err(error) => {
-                                if let Some(idx) = target {
-                                    let hwnd = self.windows[idx].hwnd;
-                                    self.push_alert(hwnd, error);
-                                }
-                            }
-                        },
+                        }
                         Err(error) => {
                             if let Some(idx) = target {
                                 let hwnd = self.windows[idx].hwnd;
@@ -6997,7 +7211,13 @@ impl App {
                 unsafe { KillTimer(hwnd, SEARCH_TIMER) };
                 self.live_search(index);
             }
-            WM_SETFOCUS => self.windows[index].focus_editor(),
+            WM_ACTIVATE if (w as u16) as u32 != WA_INACTIVE => {
+                self.last_active_window = Some(self.windows[index].id);
+            }
+            WM_SETFOCUS => {
+                self.last_active_window = Some(self.windows[index].id);
+                self.windows[index].focus_editor();
+            }
             WM_CLOSE => self.queue_close_window(index),
             WM_DESTROY => {
                 self.windows.remove(index);
@@ -7264,6 +7484,19 @@ unsafe extern "system" fn notify_proc(hwnd: HWND, id: u32, w: WPARAM, l: LPARAM)
     if id == WORK_READY {
         with_app(App::finish_jobs);
         return 0;
+    }
+    if id == WM_COPYDATA && l != 0 {
+        let cds = unsafe { &*(l as *const COPYDATASTRUCT) };
+        if cds.dwData == IPC_ACTIVATE_MAGIC {
+            let bytes = if cds.cbData == 0 || cds.lpData.is_null() {
+                &[][..]
+            } else {
+                unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) }
+            };
+            let paths = decode_handoff_paths(bytes);
+            with_app(|app| app.handle_handoff(paths));
+            return 1;
+        }
     }
     unsafe { DefWindowProcW(hwnd, id, w, l) }
 }
@@ -7760,6 +7993,46 @@ mod tests {
         if !app2.notify_hwnd.is_null() {
             unsafe { DestroyWindow(app2.notify_hwnd) };
         }
+    }
+
+    #[test]
+    fn parse_launch_args_strips_relaunch_and_resolves_relative_paths() {
+        let cwd = Path::new(r"C:\Projects\demo");
+        let parsed = parse_launch_args(
+            [
+                OsString::from("--relaunch"),
+                OsString::from(""),
+                OsString::from("notes.txt"),
+                OsString::from(r"D:\Abs\config.json"),
+            ],
+            Some(cwd),
+        );
+        assert!(parsed.relaunch);
+        assert_eq!(
+            parsed.paths,
+            vec![
+                PathBuf::from(r"C:\Projects\demo\notes.txt"),
+                PathBuf::from(r"D:\Abs\config.json"),
+            ]
+        );
+
+        let plain = parse_launch_args([OsString::from("sub\\file.md")], None);
+        assert!(!plain.relaunch);
+        assert_eq!(plain.paths, vec![PathBuf::from("sub\\file.md")]);
+    }
+
+    #[test]
+    fn handoff_paths_round_trip_unicode_and_reject_malformed_bytes() {
+        assert!(encode_handoff_paths(&[]).is_empty());
+        assert!(decode_handoff_paths(&[]).is_empty());
+        assert!(decode_handoff_paths(&[1, 2, 3]).is_empty());
+
+        let original = vec![
+            PathBuf::from(r"C:\Docs\hello 😀.txt"),
+            PathBuf::from(r"D:\folder\file two.json"),
+        ];
+        let encoded = encode_handoff_paths(&original);
+        assert_eq!(decode_handoff_paths(&encoded), original);
     }
 
     #[test]

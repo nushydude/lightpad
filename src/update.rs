@@ -679,6 +679,7 @@ pub fn install_update(info: &UpdateInfo) -> Result<PathBuf, String> {
 
 pub fn relaunch(exe: &std::path::Path) -> Result<(), String> {
     Command::new(exe)
+        .arg("--relaunch")
         .spawn()
         .map_err(|e| format!("Update installed, but couldn't relaunch Lightpad: {e}"))?;
     Ok(())
