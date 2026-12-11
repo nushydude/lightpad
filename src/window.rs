@@ -19,7 +19,13 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
-    System::{LibraryLoader::*, Threading::GetCurrentThreadId},
+    System::{
+        LibraryLoader::*,
+        ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        },
+        Threading::{GetCurrentProcess, GetCurrentThreadId},
+    },
     UI::{
         Controls::{Dialogs::*, *},
         HiDpi::*,
@@ -263,6 +269,18 @@ impl Tab {
             .and_then(Path::extension)
             .and_then(|ext| ext.to_str())
             .map(str::to_owned)
+    }
+
+    fn memory_bytes(&self) -> u64 {
+        // RichEdit stores text internally as UTF-16 (2 bytes per code unit).
+        let edit_utf16_bytes = (editor::length(self.edit).max(0) as u64) * 2;
+        let mode_bytes = match &self.mode {
+            Mode::Edit { .. } => 0,
+            Mode::View { raw_text, back, .. } => {
+                raw_text.capacity() as u64 + (back.capacity() * size_of::<u64>()) as u64
+            }
+        };
+        edit_utf16_bytes + mode_bytes
     }
 }
 
@@ -1061,13 +1079,18 @@ impl Window {
                     ),
                 };
             }
+            let tab_mem = byte_size(tab.memory_bytes());
+            let ram_label = match process_memory_bytes() {
+                Some(app_mem) => format!("Tab {tab_mem} (App {})", byte_size(app_mem)),
+                None => format!("Tab {tab_mem}"),
+            };
             let auto_tag = if !tab.language_locked && tab.language != Language::Plain {
                 " (Auto)"
             } else {
                 ""
             };
             detail = format!(
-                "{}{}  ·  {}  ·  {}  ·  {}%",
+                "{ram_label}  ·  {}{}  ·  {}  ·  {}  ·  {}%",
                 tab.language.label(),
                 auto_tag,
                 tab.format.label(),
@@ -1643,6 +1666,19 @@ fn byte_size(bytes: u64) -> String {
     } else {
         format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
     }
+}
+
+fn process_memory_bytes() -> Option<u64> {
+    let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { zeroed() };
+    counters.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut counters as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS,
+            counters.cb,
+        )
+    };
+    (ok != 0).then_some(counters.PrivateUsage as u64)
 }
 
 fn font(chrome: &Chrome, face: *const u16, size: i32) -> HFONT {
@@ -3999,7 +4035,11 @@ impl App {
                 {
                     menu.item(
                         TAB_FIRST + i as u32,
-                        &tab.label.replace('&', "&&"),
+                        &format!(
+                            "{}\t{}",
+                            tab.label.replace('&', "&&"),
+                            byte_size(tab.memory_bytes())
+                        ),
                         if window.active == i { MF_CHECKED } else { 0 },
                     );
                 }
@@ -4177,7 +4217,11 @@ impl App {
                 {
                     menu.item(
                         TAB_FIRST + i as u32,
-                        &tab.label.replace('&', "&&"),
+                        &format!(
+                            "{}\t{}",
+                            tab.label.replace('&', "&&"),
+                            byte_size(tab.memory_bytes())
+                        ),
                         if window.active == i { MF_CHECKED } else { 0 },
                     );
                 }
@@ -5222,6 +5266,12 @@ mod tests {
         let big = output.path().join("large.txt");
         fs::write(&big, vec![b'x'; document::LARGE_FILE_BYTES as usize + 1]).unwrap();
         assert!(app.new_tab(main, Some((big.clone(), load(&big).unwrap()))));
+        // Per-tab RAM reports active buffer size (~768 KiB for 256 KiB page), not the full >8 MiB file.
+        let large_mem = app.windows[main].selected().unwrap().memory_bytes();
+        assert!((PAGE_BYTES..document::LARGE_FILE_BYTES).contains(&large_mem));
+        // Empty initial tab uses 0 B of document buffers; process memory query succeeds.
+        assert_eq!(app.windows[main].tabs[0].memory_bytes(), 0);
+        assert!(process_memory_bytes().is_some_and(|bytes| bytes > 0));
         app.action(main, Action::NextPage);
         let tab = app.windows[main].selected_mut().unwrap();
         show_page(tab, 200, PageMove::Jump, Indent::Spaces2).unwrap();

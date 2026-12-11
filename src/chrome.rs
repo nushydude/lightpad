@@ -3,11 +3,11 @@ use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::{
         BeginPaint, BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC,
-        CreateFontW, DC_BRUSH, DC_PEN, DEFAULT_CHARSET, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-        DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-        EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect, GetStockObject, HDC, HFONT, NULL_PEN,
-        PAINTSTRUCT, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetDCBrushColor, SetDCPenColor,
-        SetTextColor, TRANSPARENT,
+        CreateFontW, DC_BRUSH, DC_PEN, DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
+        DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
+        DrawTextW, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect, GetStockObject, HDC, HFONT,
+        NULL_PEN, PAINTSTRUCT, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetDCBrushColor,
+        SetDCPenColor, SetTextColor, TRANSPARENT,
     },
     UI::WindowsAndMessaging::GetClientRect,
 };
@@ -1232,7 +1232,8 @@ impl Chrome {
             if !self.small.is_null() {
                 SelectObject(dc, self.small as _);
             }
-            let detail_width = s(360).min(width / 2);
+            let detail_measured = measure_text_width(dc, view.detail) + s(20);
+            let detail_width = detail_measured.min((width * 62) / 100).max(s(160));
             text(
                 dc,
                 view.status,
@@ -1316,7 +1317,30 @@ unsafe fn round_rect(dc: HDC, rect: RECT, radius: i32, fill_color: u32, border: 
     }
 }
 
-unsafe fn text(dc: HDC, value: &str, mut rect: RECT, color: u32, align: u32) {
+fn measure_text_width(dc: HDC, value: &str) -> i32 {
+    if value.is_empty() {
+        return 0;
+    }
+    let wide: Vec<u16> = value.encode_utf16().collect();
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe {
+        DrawTextW(
+            dc,
+            wide.as_ptr(),
+            wide.len() as i32,
+            &mut rect,
+            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
+    rect.right - rect.left
+}
+
+fn text(dc: HDC, value: &str, mut rect: RECT, color: u32, align: u32) {
     let wide: Vec<u16> = value.encode_utf16().collect();
     unsafe {
         SetTextColor(dc, color);
