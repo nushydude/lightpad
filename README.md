@@ -50,6 +50,12 @@ Drag tabs along the strip to reorder them, click `+` inline to open a new tab, d
 - **Formatting & Options**: Click **Format** in the top bar (or press **Alt+Shift+F**) for Markdown, JSON, XML, HTML, CSS, JavaScript (including JSX), and TypeScript (including TSX). Configure **Indent: 2 spaces / 4 spaces / Tabs**, **Minify JSON**, and **Format on save** under the **Format** menu. Formatting can be undone in one step.
 - **Live Parse Diagnostics**: JSON, XML, HTML, CSS, JavaScript, and TypeScript buffers are validated asynchronously as you type. Valid buffers display a green `✓ Valid <Language>` badge; syntax errors display a clickable `✕ Error Ln X, Col Y` badge and status bar message that jumps straight to the error location.
 
+### File Icons & Windows Integration
+
+- **In-app tab badges & Windows Explorer icons**: Every supported language has its own badge in the tab strip and its own embedded multi-resolution document icon inside `lightpad.exe`.
+- **No-admin Windows registration**: Open **File → Windows integration → Register supported file types** to register Lightpad per-user (`HKEY_CURRENT_USER`) across all 15 supported file types (`.txt`, `.log`, `.ini`, `.cfg`, `.conf`, `.env`, `.csv`, `.md`, `.markdown`, `.json`, `.jsonc`, `.xml`, `.svg`, `.html`, `.htm`, `.css`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`, `.rs`, `.py`, `.toml`, `.yaml`, `.yml`, `.sh`, `.bash`, `.zsh`, `.sql`). Windows Settings → **Default apps** opens directly to Lightpad so you can choose which extensions open in Lightpad by default without touching existing defaults.
+- **Explorer right-click & clean removal**: Toggle **File → Windows integration → Add "Open with Lightpad" to right-click menu** to open any file from Explorer, or choose **Remove file type registration** at any time to cleanly remove Lightpad's registry entries. If you move `lightpad.exe` after registering, it automatically updates its registered path on launch.
+
 ## Files and Limits
 
 - UTF-8, UTF-8 with BOM, BOM-marked UTF-16, and ISO-8859-1 / Latin-1 large files are supported. Saves preserve encoding and apply the first detected line ending consistently.
@@ -76,6 +82,11 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
+
+## Documentation
+
+- [Architecture & Diagrams](docs/ARCHITECTURE.md)
+- [Architecture Decision Records (ADRs)](docs/adr/README.md)
 
 ## License
 

@@ -9,6 +9,7 @@ mod highlight;
 mod search;
 mod session;
 mod settings;
+mod shell_assoc;
 mod update;
 mod window;
 

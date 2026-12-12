@@ -52,6 +52,7 @@ use crate::{
     search::{self, CompiledQuery, SearchOptions, TextMatch},
     session::{self, SavedStamp, SavedTab, SavedWindow, Session},
     settings::{Settings, ThemeMode},
+    shell_assoc::{self, RegistrationState},
     update::{self, UpdateChannel, UpdateInfo},
 };
 
@@ -228,7 +229,7 @@ fn acquire_or_handoff(launch: &LaunchArgs) -> Option<SingleInstanceGuard> {
 }
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_CAPTION_COLOR: u32 = 35;
-const APP_ICON_ID: usize = 1;
+const APP_ICON_ID: usize = shell_assoc::APP_ICON_ID as usize;
 const CF_UNICODETEXT_CLIP: u32 = 13;
 const FIND_BUTTON: u32 = 701;
 const REPLACE_BUTTON: u32 = 702;
@@ -336,6 +337,10 @@ enum Action {
     ChannelPreview,
     About,
     Reload,
+    RegisterFileTypes,
+    OpenDefaultApps,
+    ToggleContextMenu,
+    UnregisterFileTypes,
 }
 
 impl Action {
@@ -403,6 +408,10 @@ impl Action {
         Self::ChannelPreview,
         Self::About,
         Self::Reload,
+        Self::RegisterFileTypes,
+        Self::OpenDefaultApps,
+        Self::ToggleContextMenu,
+        Self::UnregisterFileTypes,
     ];
 
     fn from_id(id: u32) -> Option<Self> {
@@ -1397,6 +1406,7 @@ impl Window {
             .map(|tab| crate::chrome::Tab {
                 label: &tab.label,
                 dirty: tab.dirty(),
+                language: tab.language,
             })
             .collect();
         let mut status = self.notice.clone();
@@ -1736,6 +1746,10 @@ pub fn run() {
         if app.restore_session(launch.paths).is_none() {
             alert(null_mut(), "Lightpad couldn't open its main window.");
             return;
+        }
+        #[cfg(all(not(test), not(debug_assertions)))]
+        if let Ok(exe) = std::env::current_exe() {
+            shell_assoc::heal_registration_if_moved(&exe);
         }
         app.spawn_startup_update_check();
         APP.with(|slot| slot.replace(Some(app)));
@@ -2700,7 +2714,9 @@ fn file_dialog(hwnd: HWND, save: bool, initial: Option<&str>) -> Vec<PathBuf> {
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
-        lpstrFilter: w!("All files (*.*)\0*.*\0Text files (*.txt)\0*.txt\0\0"),
+        lpstrFilter: w!(
+            "All files (*.*)\0*.*\0Supported files\0*.txt;*.log;*.ini;*.cfg;*.conf;*.env;*.csv;*.md;*.markdown;*.json;*.jsonc;*.xml;*.svg;*.html;*.htm;*.css;*.js;*.jsx;*.mjs;*.cjs;*.ts;*.tsx;*.mts;*.cts;*.rs;*.py;*.toml;*.yaml;*.yml;*.sh;*.bash;*.zsh;*.sql\0Text & Markdown (*.txt, *.md, *.log)\0*.txt;*.log;*.md;*.markdown\0Data & Config (*.json, *.toml, *.yaml, *.xml, *.ini)\0*.json;*.jsonc;*.toml;*.yaml;*.yml;*.xml;*.ini;*.cfg;*.conf;*.env;*.csv\0Web & Code (*.html, *.css, *.js, *.ts, *.rs, *.py, *.sh, *.sql)\0*.html;*.htm;*.css;*.js;*.jsx;*.mjs;*.cjs;*.ts;*.tsx;*.mts;*.cts;*.rs;*.py;*.sh;*.bash;*.zsh;*.sql;*.svg\0\0"
+        ),
         nFilterIndex: 1,
         lpstrFile: buffer.as_mut_ptr(),
         nMaxFile: buffer.len() as u32,
@@ -6088,6 +6104,46 @@ impl App {
                     if tab.path.is_none() { MF_GRAYED } else { 0 },
                 );
                 menu.separator();
+                let win_int = Popup::new();
+                let reg_state = std::env::current_exe()
+                    .ok()
+                    .map(|exe| shell_assoc::registration_state(&exe))
+                    .unwrap_or(RegistrationState::Unregistered);
+                let reg_label = match reg_state {
+                    RegistrationState::RegisteredElsewhere(_) => "Update file type registration",
+                    _ => "Register supported file types",
+                };
+                win_int.action(
+                    RegisterFileTypes,
+                    reg_label,
+                    if matches!(reg_state, RegistrationState::RegisteredCurrent) {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
+                );
+                win_int.action(OpenDefaultApps, "Open Windows Default Apps…", 0);
+                win_int.action(
+                    ToggleContextMenu,
+                    "Add \"Open with Lightpad\" to right-click menu",
+                    if shell_assoc::is_context_menu_enabled() {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
+                );
+                win_int.separator();
+                win_int.action(
+                    UnregisterFileTypes,
+                    "Remove file type registration",
+                    if matches!(reg_state, RegistrationState::Unregistered) {
+                        MF_GRAYED
+                    } else {
+                        0
+                    },
+                );
+                menu.submenu("Windows integration", win_int);
+                menu.separator();
                 menu.action(CloseTab, "Close tab\tCtrl+W", 0);
                 menu.action(Exit, "Exit\tAlt+F4", 0);
             }
@@ -6494,6 +6550,77 @@ impl App {
                     self.windows[index].notice = "Session & draft restore disabled".into();
                 }
                 refresh(self.windows[index].hwnd);
+            }
+            RegisterFileTypes => {
+                let hwnd = self.windows[index].hwnd;
+                match std::env::current_exe() {
+                    Ok(exe) => match shell_assoc::register_file_types(&exe) {
+                        Ok(()) => {
+                            let opened = shell_assoc::open_default_apps_settings(hwnd);
+                            self.windows[index].notice = if opened {
+                                "Registered 15 file types & icons — choose defaults in Windows Settings".into()
+                            } else {
+                                "Registered 15 file types & icons in Windows (open Settings → Default apps to set defaults)".into()
+                            };
+                            refresh(hwnd);
+                        }
+                        Err(err) => alert(hwnd, &err),
+                    },
+                    Err(err) => alert(hwnd, &format!("Couldn't locate lightpad.exe: {err}")),
+                }
+            }
+            OpenDefaultApps => {
+                let hwnd = self.windows[index].hwnd;
+                if let Ok(exe) = std::env::current_exe() {
+                    if matches!(
+                        shell_assoc::registration_state(&exe),
+                        RegistrationState::Unregistered
+                    ) {
+                        if let Err(err) = shell_assoc::register_file_types(&exe) {
+                            alert(hwnd, &err);
+                            return;
+                        }
+                    }
+                }
+                if shell_assoc::open_default_apps_settings(hwnd) {
+                    self.windows[index].notice = "Opened Windows Default Apps for Lightpad".into();
+                } else {
+                    alert(
+                        hwnd,
+                        "Couldn't open Windows Default Apps. Open Settings → Apps → Default apps manually.",
+                    );
+                }
+                refresh(hwnd);
+            }
+            ToggleContextMenu => {
+                let hwnd = self.windows[index].hwnd;
+                let enable = !shell_assoc::is_context_menu_enabled();
+                match std::env::current_exe() {
+                    Ok(exe) => match shell_assoc::set_context_menu(enable, &exe) {
+                        Ok(()) => {
+                            self.windows[index].notice = if enable {
+                                "Added \"Open with Lightpad\" to Explorer right-click menu".into()
+                            } else {
+                                "Removed \"Open with Lightpad\" from Explorer right-click menu"
+                                    .into()
+                            };
+                            refresh(hwnd);
+                        }
+                        Err(err) => alert(hwnd, &err),
+                    },
+                    Err(err) => alert(hwnd, &format!("Couldn't locate lightpad.exe: {err}")),
+                }
+            }
+            UnregisterFileTypes => {
+                let hwnd = self.windows[index].hwnd;
+                match shell_assoc::unregister_file_types() {
+                    Ok(()) => {
+                        self.windows[index].notice =
+                            "Removed Lightpad file type registrations".into();
+                        refresh(hwnd);
+                    }
+                    Err(err) => alert(hwnd, &err),
+                }
             }
             Detach => {
                 if self.windows[index].selected().is_some() {
