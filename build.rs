@@ -1,7 +1,28 @@
 fn main() {
+    const FILE_ICONS: &[(&str, &str)] = &[
+        ("assets/icons/file_txt.ico", "101"),
+        ("assets/icons/file_md.ico", "102"),
+        ("assets/icons/file_json.ico", "103"),
+        ("assets/icons/file_jsonc.ico", "104"),
+        ("assets/icons/file_xml.ico", "105"),
+        ("assets/icons/file_html.ico", "106"),
+        ("assets/icons/file_css.ico", "107"),
+        ("assets/icons/file_js.ico", "108"),
+        ("assets/icons/file_ts.ico", "109"),
+        ("assets/icons/file_rs.ico", "110"),
+        ("assets/icons/file_py.ico", "111"),
+        ("assets/icons/file_toml.ico", "112"),
+        ("assets/icons/file_yaml.ico", "113"),
+        ("assets/icons/file_sh.ico", "114"),
+        ("assets/icons/file_sql.ico", "115"),
+    ];
+
     println!("cargo:rerun-if-changed=assets/lightpad.ico");
     println!("cargo:rerun-if-changed=assets/lightpad.manifest");
     println!("cargo:rerun-if-changed=Cargo.toml");
+    for &(path, _) in FILE_ICONS {
+        println!("cargo:rerun-if-changed={path}");
+    }
 
     #[cfg(windows)]
     {
@@ -14,6 +35,9 @@ fn main() {
 
         let mut res = winresource::WindowsResource::new();
         res.set_icon_with_id("assets/lightpad.ico", "1");
+        for &(path, id) in FILE_ICONS {
+            res.set_icon_with_id(path, id);
+        }
         res.set_manifest(&manifest);
         res.set("ProductName", "Lightpad");
         res.set("FileDescription", "Lightpad — Native Windows Text Editor");
