@@ -33,29 +33,30 @@ Open files through **File → Open…**, by dragging them from Explorer onto a L
 | Ctrl+W | Close tab |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+1 through Ctrl+8 / Ctrl+9 | Select a numbered tab / select the last tab |
-| Ctrl+Shift+D | Detach the active tab |
+| Ctrl+Shift+D | Insert date/time (`YYYY-MM-DD HH:MM`) |
 | Ctrl+D / Ctrl+K Ctrl+D | Add next occurrence (multi-cursor) / skip to next occurrence |
 | Ctrl+Shift+L / Ctrl+U | Select all occurrences / remove last cursor |
 | Shift+Alt+Down | Duplicate line or selection |
 | Ctrl+K V | Toggle side-by-side Markdown preview |
 | Ctrl+F / Ctrl+Shift+F / Ctrl+H | Find / Find all / Replace (independent per tab; new tabs start hidden) |
 | F3 / Shift+F3 | Next / previous match |
-| Ctrl+G | Go to line or byte |
+| Ctrl+G | Go to line or offset |
 | Alt+Shift+F | Format the active document |
 | Ctrl++ / Ctrl+- / Ctrl+0 | Zoom in / zoom out / reset |
-| F5 | Reload a clean document from disk |
+| F5 | Reload document from disk |
 | F10 / Alt+F,E,S,O,V,T,H | Open top menu bar dropdowns |
 
-Drag tabs along the strip to reorder them, click `+` inline to open a new tab, drag a tab out of the strip to detach it, or drop it onto another Lightpad window to attach it there.
+Drag tabs along the strip to reorder them, click `+` inline to open a new tab, drag a tab out of the strip (or use **Tabs → Detach tab** / the tab context menu) to detach it, or drop it onto another Lightpad window to attach it there.
 
-### Language Detection, Formatting & Live Diagnostics
+### Plain-Text Defaults, Language Detection & Live Diagnostics
 
-- **Auto-detection**: Lightpad detects the language by file extension, and automatically infers the language from content for untitled or plain buffers (JSON, JSONC, XML, HTML, CSS, JavaScript, TypeScript, Markdown, SQL, Rust, Python, TOML, YAML, Shell). Click the top-right language pill (`JSON ▾`) or open **Format → Language** to switch manually or return to **Auto-detect**.
-- **Formatting & Options**: Click **Format** in the top bar (or press **Alt+Shift+F**) for Markdown, JSON, XML, HTML, CSS, JavaScript (including JSX), and TypeScript (including TSX). Configure **Indent: 2 spaces / 4 spaces / Tabs**, **Minify JSON**, and **Format on save** under the **Format** menu. Formatting can be undone in one step.
-- **Live Parse Diagnostics**: JSON, XML, HTML, CSS, JavaScript, and TypeScript buffers are validated asynchronously as you type. Valid buffers display a green `✓ Valid <Language>` badge; syntax errors display a clickable `✕ Error Ln X, Col Y` badge and status bar message that jumps straight to the error location.
+- **Plain-text & `.txt` defaults**: New untitled tabs default to **Plain Text** and suggest `Untitled.txt` when saving. Language is detected from file extension (`Language::detect`) on open/save or chosen explicitly via **Format → Language** (`Auto-detect` uses `Plain Text` for untitled buffers, and `detect_content` is test-only).
+- **Quiet default chrome & clickable status bar**: Plain-text buffers keep the top bar uncluttered by hiding the language/format pills until a structured file or explicit language is chosen (click the language pill or **Format → Language** to switch manually or return to **Auto-detect**). The status bar shows `Ln, Col`, selection/multi-cursor counts, and clickable **Encoding**, **EOL**, and **Zoom** segments; clicking `Ln, Col` (or choosing **File → Document info…**) opens a dialog with language, encoding, EOL, word/character/line stats, tab buffer estimate, and process private memory (`PrivateUsage`).
+- **Formatting & Optional Live Diagnostics**: Click **Format** in the top bar (or press **Alt+Shift+F**) for Markdown, JSON, XML, HTML, CSS, JavaScript (including JSX), and TypeScript (including TSX). Configure **Indent: 2 spaces / 4 spaces / Tabs**, **Minify JSON**, and **Format on save** under **Format** (atomic on save so formatting is staged in memory before writing to disk and only applied to the editor buffer after saving succeeds—leaving text, selection, and undo intact if saving fails). **Format → Live syntax diagnostics** is off by default (persisted in `settings.json`); when enabled—or when triggered on demand via **Format → Validate syntax**—valid buffers show a green `✓ Valid <Language>` badge and syntax errors show a clickable `✕ Error Ln X, Col Y` badge that jumps to the error.
+- **Word Count & Insert Date/Time**: **Edit → Word count…** reports words, characters, non-whitespace characters, UTF-16 units, and lines for the active selection or full document (and current page vs whole-file size in large-file mode). **Edit → Insert date/time** (`Ctrl+Shift+D`) inserts the local timestamp as a single undoable edit while leaving `F5` mapped to **Reload from disk**.
 - **Side-by-Side Markdown Preview**: Press **Ctrl+K V** (or choose **View → Markdown preview (side by side)**) to open a live, scroll-synced preview beside Markdown tabs. Headings, emphasis, strikethrough, task lists, accent-bordered blockquotes, fenced code blocks with language headers, native styled tables with column alignment, horizontal rules, emoji/Unicode glyphs, clickable web/relative file links, and in-document `#heading` links render natively without a browser engine (drag the split divider to resize or double-click it to reset; documents over 2 MiB pause live preview).
-- **VS Code-Style Multi-Cursor Editing**: Press **Ctrl+D** to select the word under the caret and add each next match as an additional cursor (`Ctrl+Shift+L` selects all occurrences, `Ctrl+K Ctrl+D` skips a match, `Ctrl+U` removes the last cursor, and `Esc` or clicking returns to one cursor). Typing, deletion, line breaks, navigation, copy/cut, and line-matched multi-cursor paste apply across every cursor as a single undoable step.
-- **Per-Tab Find & Replace**: Each open tab maintains its own Find/Replace panel visibility, query, replacement text, search flags (`Aa`, `.*`, `Multi`), and Find All results drawer. Switching tabs restores that file's search state, and newly opened files always start with the Find UI hidden.
+- **VS Code-Style Multi-Cursor Editing**: Press **Ctrl+D** to select the word under the caret and add each next match as an additional cursor (`Ctrl+Shift+L` selects all occurrences, `Ctrl+K Ctrl+D` skips a match, `Ctrl+U` removes the last cursor, and `Esc` or clicking returns to one cursor). Typing, deletion, line breaks, navigation, copy/cut (preserving text if the clipboard is busy), and line-matched multi-cursor paste apply across every cursor as a single undoable step.
+- **Per-Tab Find & Replace**: Each open tab maintains its own Find/Replace panel visibility, query, replacement text, search flags (`Aa`, `.*`, `Multi`), and Find All results drawer (bounded to 2,000 displayed hits with exact total match count, and revision-checked on jump). Switching tabs restores that file's search state, and newly opened files always start with the Find UI hidden.
 
 ### File Icons & Windows Integration
 
@@ -65,10 +66,11 @@ Drag tabs along the strip to reorder them, click `+` inline to open a new tab, d
 
 ## Files and Limits
 
-- UTF-8, UTF-8 with BOM, BOM-marked UTF-16, and ISO-8859-1 / Latin-1 large files are supported. Saves preserve encoding and apply the first detected line ending consistently.
-- Saves write a temporary file alongside the destination, flush to disk, and replace the destination after a size and modification-time check catches outside edits.
-- Files above 8 MiB open instantly in a read-only paged viewer with 256 KiB per page and a dedicated navigation bar (`◀ Prev`, `Next ▶`, `Jump…`, `Pretty`, `Wrap`). Minified large XML/HTML/JSON feeds automatically open in tolerant **Pretty** view with word wrap enabled. Press **Ctrl+G** to jump by byte offset, percentage (e.g. `25%`), or size (e.g. `100MB`).
-- File opening and full-file searches show live progress bars and can be cancelled at any time via the **Cancel** button or **Escape**.
+- **Encoding & Line Endings**: Supports `UTF-8`, `UTF-8 BOM`, `UTF-16 LE`, `UTF-16 BE`, `Windows-1252`, and `ISO-8859-1` across both editable buffers and paged large files. Use **File → Reopen with Encoding**, **File → Save with Encoding** (warns if characters cannot be represented losslessly), or **File → Line Endings** (`CRLF`, `LF`, `CR`)—or click the status bar **Encoding** / **EOL** pills.
+- **External Change Detection**: Activating a window checks the active tab against its on-disk size and timestamp. Clean files show a non-destructive banner to **Reload** (preserving caret/scroll position) or **Keep Current**; dirty files show a **Conflict** banner with **Reload from disk**, **Save a Copy**, and **Keep Editing** (all also available under **File** for keyboard access).
+- **Atomic Saves & Reliable Hot Exit**: Saves write a temporary file alongside the destination, flush to disk, and replace the destination after a size and modification-time check catches outside edits. Hot Exit commits drafts before updating `session.json` atomically, quarantines malformed/unsupported manifests to `session.recovered-backup.json` without deleting drafts, and offers **Retry**, **Save As…**, or **Discard** if recovery persistence fails during close or update restart.
+- **Large-File Paged Viewer & Limits**: Editable buffers support up to 64M UTF-16 code units (128 MiB; syntax highlighting up to 512 KiB, live parse validation up to 1 MiB, Markdown preview up to 2 MiB, Replace All output pre-checked against the 64M UTF-16 code-unit limit). Files above 8 MiB open instantly in a read-only paged viewer with 256 KiB per page (`◀ Prev`, `Next ▶`, `Jump…`, `Pretty`, `Wrap`), full-file regex boundary context, exact byte-to-UTF-16 jump mapping, and single-byte forward paging. Press **Ctrl+G** to jump by byte offset, percentage (e.g. `25%`), or size (e.g. `100MB`).
+- **Cancellable Progress**: File opening and full-file searches show live progress bars and can be cancelled at any time via **Cancel** or **Escape** (tracked by request ID so stale/cancelled jobs cannot overwrite newer tabs or lose paged file handles).
 
 ## Releasing
 

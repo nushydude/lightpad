@@ -95,6 +95,7 @@ pub struct Settings {
     pub indent: IndentSetting,
     pub format_on_save: bool,
     pub restore_session: bool,
+    pub live_diagnostics: bool,
     pub update_channel: ChannelSetting,
     pub window_width: i32,
     pub window_height: i32,
@@ -115,6 +116,7 @@ impl Default for Settings {
             indent: IndentSetting::Spaces2,
             format_on_save: false,
             restore_session: true,
+            live_diagnostics: false,
             update_channel: ChannelSetting::Stable,
             window_width: 980,
             window_height: 680,
@@ -150,11 +152,8 @@ impl Settings {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let body = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        fs::write(path, body)
+        crate::session::atomic_write(path, body.as_bytes())
     }
 
     pub fn push_recent(&mut self, path: &Path) {
@@ -234,5 +233,46 @@ mod tests {
         cfg.save_to(&path).unwrap();
         let loaded = Settings::load_from(&path);
         assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn live_diagnostics_defaults_false_including_legacy_json() {
+        assert!(!Settings::default().live_diagnostics);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let legacy_json = r#"{
+            "theme": "dark",
+            "wrap": true,
+            "zoom": 110,
+            "restore_session": true
+        }"#;
+        fs::write(&path, legacy_json).unwrap();
+
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert!(loaded.wrap);
+        assert_eq!(loaded.zoom, 110);
+        assert!(!loaded.live_diagnostics);
+    }
+
+    #[test]
+    fn save_to_writes_atomically_and_preserves_existing_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested").join("settings.json");
+
+        let cfg = Settings {
+            live_diagnostics: true,
+            ..Settings::default()
+        };
+        cfg.save_to(&nested).unwrap();
+        assert!(!nested.with_extension("tmp").exists());
+        assert!(Settings::load_from(&nested).live_diagnostics);
+
+        // If target is a directory, atomic replacement fails without leaving a stray .tmp file.
+        let blocked = dir.path().join("blocked.json");
+        fs::create_dir(&blocked).unwrap();
+        assert!(cfg.save_to(&blocked).is_err());
+        assert!(!blocked.with_extension("tmp").exists());
     }
 }

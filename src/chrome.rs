@@ -205,6 +205,53 @@ pub enum Banner<'a> {
     Conflict {
         label: &'a str,
     },
+    #[allow(dead_code)]
+    ExternalChanged {
+        message: &'a str,
+    },
+    #[allow(dead_code)]
+    RecoveryFailed {
+        message: &'a str,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusSegments<'a> {
+    pub encoding: &'a str,
+    pub eol: &'a str,
+    pub zoom: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChromeOptions<'a> {
+    pub show_language: bool,
+    pub status_segments: Option<StatusSegments<'a>>,
+}
+
+impl Default for ChromeOptions<'_> {
+    fn default() -> Self {
+        Self {
+            show_language: true,
+            status_segments: None,
+        }
+    }
+}
+
+pub struct HitInput<'a> {
+    pub width: i32,
+    pub height: i32,
+    pub x: i32,
+    pub y: i32,
+    pub tab_count: usize,
+    pub active: usize,
+    pub can_format: bool,
+    pub has_parse: bool,
+    pub has_update: bool,
+    pub show_language: bool,
+    pub banner: &'a Banner<'a>,
+    pub status: &'a str,
+    pub status_is_error: bool,
+    pub status_segments: Option<StatusSegments<'a>>,
 }
 
 pub struct Gutter<'a> {
@@ -262,7 +309,16 @@ pub enum Hit {
     ViewPretty,
     ViewWrap,
     ConflictReload,
+    ConflictSaveCopy,
     ConflictKeep,
+    ExternalReload,
+    ExternalKeep,
+    RecoveryDismiss,
+    RecoveryDiscard,
+    StatusInfo,
+    StatusEncoding,
+    StatusEol,
+    StatusZoom,
     PreviewDivider,
 }
 
@@ -379,12 +435,24 @@ impl Chrome {
         }
     }
 
+    fn banner_h(&self, banner: &Banner<'_>) -> i32 {
+        match banner {
+            Banner::None => 0,
+            Banner::Progress { .. }
+            | Banner::LargeFile { .. }
+            | Banner::Conflict { .. }
+            | Banner::ExternalChanged { .. }
+            | Banner::RecoveryFailed { .. } => self.banner_height(),
+        }
+    }
+
     fn right_controls(
         &self,
         width: i32,
         can_format: bool,
         has_parse: bool,
         has_update: bool,
+        show_language: bool,
     ) -> (Option<RECT>, Option<RECT>, Option<RECT>, Option<RECT>) {
         let s = |v| self.scale(v);
         let min_left = self.menu_right_edge();
@@ -393,7 +461,7 @@ impl Chrome {
         let mut right = width - s(10);
 
         let lang_w = s(96);
-        let lang = if right - lang_w >= min_left {
+        let lang = if show_language && right - lang_w >= min_left {
             let r = RECT {
                 left: right - lang_w,
                 top,
@@ -451,7 +519,7 @@ impl Chrome {
     }
 
     pub fn language_anchor(&self, width: i32) -> POINT {
-        let (_, _, _, lang) = self.right_controls(width, false, false, false);
+        let (_, _, _, lang) = self.right_controls(width, false, false, false, true);
         if let Some(r) = lang {
             POINT {
                 x: r.left,
@@ -586,29 +654,317 @@ impl Chrome {
         (prev, next, jump, pretty, wrap)
     }
 
-    fn conflict_buttons(&self, width: i32) -> (RECT, RECT) {
+    fn banner_button_right(&self, right: &mut i32, width: i32, top: i32, bottom: i32) -> RECT {
+        let r = (*right).max(0);
+        let l = (r - width).max(0);
+        *right = (l - self.scale(6)).max(0);
+        RECT {
+            left: l,
+            top,
+            right: r,
+            bottom,
+        }
+    }
+
+    fn conflict_buttons(&self, width: i32) -> (RECT, RECT, RECT) {
         let s = |v| self.scale(v);
         let top = self.top() + s(5);
         let bottom = self.top() + self.banner_height() - s(5);
-        let mut right = width - s(12);
+        let mut right = (width - s(12)).max(0);
 
-        let keep = RECT {
-            left: (right - s(84)).max(0),
-            top,
-            right,
-            bottom,
-        };
-        right = keep.left - s(6);
+        let keep = self.banner_button_right(&mut right, s(92), top, bottom);
+        let save_copy = self.banner_button_right(&mut right, s(92), top, bottom);
+        let reload = self.banner_button_right(&mut right, s(116), top, bottom);
+        (reload, save_copy, keep)
+    }
 
-        let reload = RECT {
-            left: (right - s(116)).max(0),
-            top,
-            right,
-            bottom,
-        };
+    fn external_changed_buttons(&self, width: i32) -> (RECT, RECT) {
+        let s = |v| self.scale(v);
+        let top = self.top() + s(5);
+        let bottom = self.top() + self.banner_height() - s(5);
+        let mut right = (width - s(12)).max(0);
+
+        let keep = self.banner_button_right(&mut right, s(96), top, bottom);
+        let reload = self.banner_button_right(&mut right, s(72), top, bottom);
         (reload, keep)
     }
 
+    fn recovery_failed_buttons(&self, width: i32) -> (RECT, RECT) {
+        let s = |v| self.scale(v);
+        let top = self.top() + s(5);
+        let bottom = self.top() + self.banner_height() - s(5);
+        let mut right = (width - s(12)).max(0);
+
+        let dismiss = self.banner_button_right(&mut right, s(76), top, bottom);
+        let discard = self.banner_button_right(&mut right, s(92), top, bottom);
+        (discard, dismiss)
+    }
+
+    fn measure_small_width(&self, dc: Option<HDC>, value: &str) -> i32 {
+        if value.is_empty() {
+            return 0;
+        }
+        if let Some(hdc) = dc {
+            let w = measure_text_width(hdc, value);
+            if w > 0 {
+                return w;
+            }
+        }
+        if !self.small.is_null() {
+            unsafe {
+                let mem = CreateCompatibleDC(null_mut());
+                if !mem.is_null() {
+                    let old = SelectObject(mem, self.small as _);
+                    let w = measure_text_width(mem, value);
+                    SelectObject(mem, old);
+                    DeleteDC(mem);
+                    if w > 0 {
+                        return w;
+                    }
+                }
+            }
+        }
+        value.chars().count() as i32 * self.scale(7)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn status_layout(
+        &self,
+        dc: Option<HDC>,
+        width: i32,
+        status_top: i32,
+        height: i32,
+        status: &str,
+        status_is_error: bool,
+        segments: Option<StatusSegments<'_>>,
+    ) -> StatusLayout {
+        let s = |v| self.scale(v);
+        let Some(seg) = segments else {
+            return StatusLayout {
+                info: None,
+                encoding: None,
+                eol: None,
+                zoom: None,
+                left_text_right: (width - s(14)).max(s(14)),
+            };
+        };
+
+        let pill_top = (status_top + s(3)).min(height);
+        let pill_bottom = (height - s(2)).max(pill_top);
+        let pad = s(6);
+        let gap = s(4);
+        let min_w = s(32);
+        let min_left = if width < s(220) { s(14) } else { s(80) };
+        let mut right = width - s(10);
+
+        let mut place_seg = |label: &str| -> Option<RECT> {
+            if label.is_empty() || pill_bottom <= pill_top {
+                return None;
+            }
+            let w = (self.measure_small_width(dc, label) + pad * 2).max(min_w);
+            if right - w < min_left {
+                return None;
+            }
+            let r = RECT {
+                left: right - w,
+                top: pill_top,
+                right,
+                bottom: pill_bottom,
+            };
+            right = r.left - gap;
+            Some(r)
+        };
+
+        let zoom = place_seg(seg.zoom);
+        let eol = if zoom.is_some() {
+            place_seg(seg.eol)
+        } else {
+            None
+        };
+        let encoding = if eol.is_some() {
+            place_seg(seg.encoding)
+        } else {
+            None
+        };
+
+        let rightmost_left = encoding.or(eol).or(zoom).map_or(width - s(10), |r| r.left);
+        let left_text_right = (rightmost_left - s(8)).max(s(14));
+        let info = if !status_is_error
+            && !status.is_empty()
+            && left_text_right > s(14)
+            && pill_bottom > pill_top
+        {
+            let text_w = self.measure_small_width(dc, status);
+            let info_right = (s(14) + text_w + s(6)).min(left_text_right);
+            (info_right > s(14)).then_some(RECT {
+                left: s(8),
+                top: pill_top,
+                right: info_right,
+                bottom: pill_bottom,
+            })
+        } else {
+            None
+        };
+
+        StatusLayout {
+            info,
+            encoding,
+            eol,
+            zoom,
+            left_text_right,
+        }
+    }
+
+    pub fn hit_test(&self, input: &HitInput<'_>) -> Hit {
+        fn contains(r: &RECT, x: i32, y: i32) -> bool {
+            x >= r.left && x < r.right && y >= r.top && y < r.bottom
+        }
+        if input.y < self.menu_bar_height() {
+            for (menu, rect) in self.menu_rects() {
+                if contains(&rect, input.x, input.y) {
+                    return Hit::Menu(menu);
+                }
+            }
+            let (upd, parse, fmt, lang) = self.right_controls(
+                input.width,
+                input.can_format,
+                input.has_parse,
+                input.has_update,
+                input.show_language,
+            );
+            if lang.is_some_and(|r| contains(&r, input.x, input.y)) {
+                return Hit::LanguageBtn;
+            }
+            if fmt.is_some_and(|r| contains(&r, input.x, input.y)) {
+                return Hit::FormatBtn;
+            }
+            if parse.is_some_and(|r| contains(&r, input.x, input.y)) {
+                return Hit::ParseBadge;
+            }
+            if upd.is_some_and(|r| contains(&r, input.x, input.y)) {
+                return Hit::Update;
+            }
+            return Hit::None;
+        }
+        if input.y < self.top() {
+            let (start, shown, tab_width, overflow) =
+                self.visible_tabs(input.width, input.tab_count, input.active);
+            if overflow && contains(&self.overflow_rect(input.width), input.x, input.y) {
+                return Hit::TabsOverflow;
+            }
+            if contains(&self.new_tab_rect(shown, tab_width), input.x, input.y) {
+                return Hit::New;
+            }
+            for i in start..start + shown {
+                let r = self.tab_rect(i, start, tab_width);
+                if contains(&r, input.x, input.y) {
+                    if input.x >= r.right - self.scale(30) {
+                        return Hit::Close(i);
+                    }
+                    return Hit::Tab(i);
+                }
+            }
+            return Hit::None;
+        }
+        let banner_h = self.banner_h(input.banner);
+        if banner_h > 0 && input.y < self.top() + banner_h {
+            match input.banner {
+                Banner::Progress { .. } => {
+                    if contains(&self.banner_cancel_rect(input.width), input.x, input.y) {
+                        return Hit::CancelOp;
+                    }
+                }
+                Banner::LargeFile {
+                    can_prev,
+                    can_next,
+                    can_pretty,
+                    ..
+                } => {
+                    let (prev, next, jump, pretty, wrap) =
+                        self.large_file_buttons(input.width, *can_pretty);
+                    if *can_prev && contains(&prev, input.x, input.y) {
+                        return Hit::ViewPrev;
+                    }
+                    if *can_next && contains(&next, input.x, input.y) {
+                        return Hit::ViewNext;
+                    }
+                    if contains(&jump, input.x, input.y) {
+                        return Hit::ViewJump;
+                    }
+                    if pretty.is_some_and(|r| contains(&r, input.x, input.y)) {
+                        return Hit::ViewPretty;
+                    }
+                    if contains(&wrap, input.x, input.y) {
+                        return Hit::ViewWrap;
+                    }
+                }
+                Banner::Conflict { .. } => {
+                    let (reload, save_copy, keep) = self.conflict_buttons(input.width);
+                    if contains(&reload, input.x, input.y) {
+                        return Hit::ConflictReload;
+                    }
+                    if contains(&save_copy, input.x, input.y) {
+                        return Hit::ConflictSaveCopy;
+                    }
+                    if contains(&keep, input.x, input.y) {
+                        return Hit::ConflictKeep;
+                    }
+                }
+                Banner::ExternalChanged { .. } => {
+                    let (reload, keep) = self.external_changed_buttons(input.width);
+                    if contains(&reload, input.x, input.y) {
+                        return Hit::ExternalReload;
+                    }
+                    if contains(&keep, input.x, input.y) {
+                        return Hit::ExternalKeep;
+                    }
+                }
+                Banner::RecoveryFailed { .. } => {
+                    let (discard, dismiss) = self.recovery_failed_buttons(input.width);
+                    if contains(&discard, input.x, input.y) {
+                        return Hit::RecoveryDiscard;
+                    }
+                    if contains(&dismiss, input.x, input.y) {
+                        return Hit::RecoveryDismiss;
+                    }
+                }
+                Banner::None => {}
+            }
+            return Hit::None;
+        }
+        if input.status_segments.is_some() && input.height > 0 {
+            let status_top = (input.height - self.bottom()).max(self.top() + banner_h);
+            if input.y >= status_top && input.y < input.height {
+                let layout = self.status_layout(
+                    None,
+                    input.width,
+                    status_top,
+                    input.height,
+                    input.status,
+                    input.status_is_error,
+                    input.status_segments,
+                );
+                if layout.zoom.is_some_and(|r| contains(&r, input.x, input.y)) {
+                    return Hit::StatusZoom;
+                }
+                if layout.eol.is_some_and(|r| contains(&r, input.x, input.y)) {
+                    return Hit::StatusEol;
+                }
+                if layout
+                    .encoding
+                    .is_some_and(|r| contains(&r, input.x, input.y))
+                {
+                    return Hit::StatusEncoding;
+                }
+                if layout.info.is_some_and(|r| contains(&r, input.x, input.y)) {
+                    return Hit::StatusInfo;
+                }
+            }
+        }
+        Hit::None
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn hit(
         &self,
@@ -622,103 +978,25 @@ impl Chrome {
         has_update: bool,
         banner: &Banner<'_>,
     ) -> Hit {
-        fn contains(r: &RECT, x: i32, y: i32) -> bool {
-            x >= r.left && x < r.right && y >= r.top && y < r.bottom
-        }
-        if y < self.menu_bar_height() {
-            for (menu, rect) in self.menu_rects() {
-                if contains(&rect, x, y) {
-                    return Hit::Menu(menu);
-                }
-            }
-            let (upd, parse, fmt, lang) =
-                self.right_controls(width, can_format, has_parse, has_update);
-            if lang.is_some_and(|r| contains(&r, x, y)) {
-                return Hit::LanguageBtn;
-            }
-            if fmt.is_some_and(|r| contains(&r, x, y)) {
-                return Hit::FormatBtn;
-            }
-            if parse.is_some_and(|r| contains(&r, x, y)) {
-                return Hit::ParseBadge;
-            }
-            if upd.is_some_and(|r| contains(&r, x, y)) {
-                return Hit::Update;
-            }
-            return Hit::None;
-        }
-        if y < self.top() {
-            let (start, shown, tab_width, overflow) = self.visible_tabs(width, tab_count, active);
-            if overflow && contains(&self.overflow_rect(width), x, y) {
-                return Hit::TabsOverflow;
-            }
-            if contains(&self.new_tab_rect(shown, tab_width), x, y) {
-                return Hit::New;
-            }
-            for i in start..start + shown {
-                let r = self.tab_rect(i, start, tab_width);
-                if contains(&r, x, y) {
-                    if x >= r.right - self.scale(30) {
-                        return Hit::Close(i);
-                    }
-                    return Hit::Tab(i);
-                }
-            }
-            return Hit::None;
-        }
-        let banner_h = match banner {
-            Banner::None => 0,
-            Banner::Progress { .. } | Banner::LargeFile { .. } | Banner::Conflict { .. } => {
-                self.banner_height()
-            }
-        };
-        if banner_h > 0 && y < self.top() + banner_h {
-            match banner {
-                Banner::Progress { .. } => {
-                    if contains(&self.banner_cancel_rect(width), x, y) {
-                        return Hit::CancelOp;
-                    }
-                }
-                Banner::LargeFile {
-                    can_prev,
-                    can_next,
-                    can_pretty,
-                    ..
-                } => {
-                    let (prev, next, jump, pretty, wrap) =
-                        self.large_file_buttons(width, *can_pretty);
-                    if *can_prev && contains(&prev, x, y) {
-                        return Hit::ViewPrev;
-                    }
-                    if *can_next && contains(&next, x, y) {
-                        return Hit::ViewNext;
-                    }
-                    if contains(&jump, x, y) {
-                        return Hit::ViewJump;
-                    }
-                    if pretty.is_some_and(|r| contains(&r, x, y)) {
-                        return Hit::ViewPretty;
-                    }
-                    if contains(&wrap, x, y) {
-                        return Hit::ViewWrap;
-                    }
-                }
-                Banner::Conflict { .. } => {
-                    let (reload, keep) = self.conflict_buttons(width);
-                    if contains(&reload, x, y) {
-                        return Hit::ConflictReload;
-                    }
-                    if contains(&keep, x, y) {
-                        return Hit::ConflictKeep;
-                    }
-                }
-                Banner::None => {}
-            }
-        }
-        Hit::None
+        self.hit_test(&HitInput {
+            width,
+            height: 0,
+            x,
+            y,
+            tab_count,
+            active,
+            can_format,
+            has_parse,
+            has_update,
+            show_language: true,
+            banner,
+            status: "",
+            status_is_error: false,
+            status_segments: None,
+        })
     }
 
-    pub fn paint(&self, hwnd: HWND, view: &View<'_>) {
+    pub fn paint_with(&self, hwnd: HWND, view: &View<'_>, options: &ChromeOptions<'_>) {
         unsafe {
             let mut ps: PAINTSTRUCT = zeroed();
             let dc = BeginPaint(hwnd, &mut ps);
@@ -732,12 +1010,7 @@ impl Chrome {
             if width > 0 && height > 0 {
                 let p = Palette::for_theme(view.dark);
                 let bottom = self.bottom().min(height);
-                let banner_h = match view.banner {
-                    Banner::None => 0,
-                    Banner::Progress { .. }
-                    | Banner::LargeFile { .. }
-                    | Banner::Conflict { .. } => self.banner_height(),
-                };
+                let banner_h = self.banner_h(&view.banner);
                 let upper = self
                     .top()
                     .saturating_add(banner_h)
@@ -830,7 +1103,7 @@ impl Chrome {
                 let bitmap = CreateCompatibleBitmap(dc, width, (upper + bottom).max(1));
                 if !mem.is_null() && !bitmap.is_null() {
                     let old = SelectObject(mem, bitmap as _);
-                    self.draw(mem, width, upper, upper, view, &p);
+                    self.draw(mem, width, upper, upper, view, options, &p);
                     if upper > 0 {
                         BitBlt(dc, 0, 0, width, upper, mem, 0, 0, SRCCOPY);
                     }
@@ -849,7 +1122,7 @@ impl Chrome {
                     }
                     SelectObject(mem, old);
                 } else {
-                    self.draw(dc, width, upper, height - bottom, view, &p);
+                    self.draw(dc, width, upper, height - bottom, view, options, &p);
                 }
                 if !bitmap.is_null() {
                     DeleteObject(bitmap as _);
@@ -918,6 +1191,7 @@ impl Chrome {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw(
         &self,
         dc: HDC,
@@ -925,6 +1199,7 @@ impl Chrome {
         upper: i32,
         status_top: i32,
         view: &View<'_>,
+        options: &ChromeOptions<'_>,
         p: &Palette,
     ) {
         let s = |v| self.scale(v);
@@ -952,12 +1227,7 @@ impl Chrome {
                 p.line,
             );
             // Banner / Panel background below tab strip
-            let banner_h = match view.banner {
-                Banner::None => 0,
-                Banner::Progress { .. } | Banner::LargeFile { .. } | Banner::Conflict { .. } => {
-                    self.banner_height()
-                }
-            };
+            let banner_h = self.banner_h(&view.banner);
             let banner_bottom = (self.top() + banner_h).min(upper);
             if banner_h > 0 {
                 fill(
@@ -1050,6 +1320,7 @@ impl Chrome {
                 view.can_format,
                 has_parse,
                 view.update_label.is_some(),
+                options.show_language,
             );
             if !self.small.is_null() {
                 SelectObject(dc, self.small as _);
@@ -1399,7 +1670,7 @@ impl Chrome {
                         draw_btn(wrap_r, "Wrap", true, wrap, view.hover == Hit::ViewWrap);
                     }
                     Banner::Conflict { label } => {
-                        let (reload_r, keep_r) = self.conflict_buttons(width);
+                        let (reload_r, save_r, keep_r) = self.conflict_buttons(width);
                         text(
                             dc,
                             label,
@@ -1412,26 +1683,92 @@ impl Chrome {
                             p.err_ink,
                             DT_LEFT,
                         );
-                        let reload_bg = if view.hover == Hit::ConflictReload {
-                            p.err_hover
-                        } else {
-                            p.err_bg
-                        };
-                        round_rect(dc, reload_r, s(5), reload_bg, Some(p.err_border));
-                        if !self.semibold.is_null() {
-                            SelectObject(dc, self.semibold as _);
-                        }
-                        text(dc, "Reload from disk", reload_r, p.err_ink, DT_CENTER);
-                        if !self.small.is_null() {
-                            SelectObject(dc, self.small as _);
-                        }
-                        let keep_bg = if view.hover == Hit::ConflictKeep {
-                            p.pill_hover
-                        } else {
-                            p.pill_bg
-                        };
-                        round_rect(dc, keep_r, s(5), keep_bg, Some(p.line));
-                        text(dc, "Keep draft", keep_r, p.ink, DT_CENTER);
+                        self.draw_banner_button(
+                            dc,
+                            reload_r,
+                            "Reload from disk",
+                            view.hover == Hit::ConflictReload,
+                            BannerBtnStyle::Danger,
+                            p,
+                        );
+                        self.draw_banner_button(
+                            dc,
+                            save_r,
+                            "Save a Copy",
+                            view.hover == Hit::ConflictSaveCopy,
+                            BannerBtnStyle::Neutral,
+                            p,
+                        );
+                        self.draw_banner_button(
+                            dc,
+                            keep_r,
+                            "Keep Editing",
+                            view.hover == Hit::ConflictKeep,
+                            BannerBtnStyle::Neutral,
+                            p,
+                        );
+                    }
+                    Banner::ExternalChanged { message } => {
+                        let (reload_r, keep_r) = self.external_changed_buttons(width);
+                        text(
+                            dc,
+                            message,
+                            RECT {
+                                left: s(14),
+                                top: self.top(),
+                                right: (reload_r.left - s(10)).max(s(14)),
+                                bottom: banner_bottom - s(1),
+                            },
+                            p.ink,
+                            DT_LEFT,
+                        );
+                        self.draw_banner_button(
+                            dc,
+                            reload_r,
+                            "Reload",
+                            view.hover == Hit::ExternalReload,
+                            BannerBtnStyle::Primary,
+                            p,
+                        );
+                        self.draw_banner_button(
+                            dc,
+                            keep_r,
+                            "Keep Current",
+                            view.hover == Hit::ExternalKeep,
+                            BannerBtnStyle::Neutral,
+                            p,
+                        );
+                    }
+                    Banner::RecoveryFailed { message } => {
+                        let (discard_r, dismiss_r) = self.recovery_failed_buttons(width);
+                        text(
+                            dc,
+                            message,
+                            RECT {
+                                left: s(14),
+                                top: self.top(),
+                                right: (discard_r.left - s(10)).max(s(14)),
+                                bottom: banner_bottom - s(1),
+                            },
+                            p.err_ink,
+                            DT_LEFT,
+                        );
+                        self.draw_banner_button(
+                            dc,
+                            discard_r,
+                            "Discard Old",
+                            view.hover == Hit::RecoveryDiscard,
+                            BannerBtnStyle::Danger,
+                            p,
+                        );
+                        self.draw_banner_button(
+                            dc,
+                            dismiss_r,
+                            "Dismiss",
+                            view.hover == Hit::RecoveryDismiss,
+                            BannerBtnStyle::Neutral,
+                            p,
+                        );
                     }
                     Banner::None => {}
                 }
@@ -1441,41 +1778,153 @@ impl Chrome {
             if !self.small.is_null() {
                 SelectObject(dc, self.small as _);
             }
-            let detail_measured = measure_text_width(dc, view.detail) + s(20);
-            let detail_width = detail_measured.min((width * 62) / 100).max(s(160));
-            text(
-                dc,
-                view.status,
-                RECT {
-                    left: s(14),
-                    top: status_top + s(1),
-                    right: (width - detail_width - s(12)).max(s(14)),
-                    bottom: height,
-                },
-                if view.status_is_error {
-                    p.err_ink
-                } else {
-                    p.muted
-                },
-                DT_LEFT,
-            );
-            text(
-                dc,
-                view.detail,
-                RECT {
-                    left: (width - detail_width).max(s(14)),
-                    top: status_top + s(1),
-                    right: (width - s(14)).max(s(14)),
-                    bottom: height,
-                },
-                p.muted,
-                DT_RIGHT,
-            );
+            if let Some(seg) = options.status_segments {
+                let layout = self.status_layout(
+                    Some(dc),
+                    width,
+                    status_top,
+                    height,
+                    view.status,
+                    view.status_is_error,
+                    Some(seg),
+                );
+                let info_hovered = !view.status_is_error && view.hover == Hit::StatusInfo;
+                if info_hovered && let Some(r) = layout.info {
+                    round_rect(dc, r, s(4), p.menu_hover, None);
+                }
+                text(
+                    dc,
+                    view.status,
+                    RECT {
+                        left: s(14),
+                        top: status_top + s(1),
+                        right: layout.left_text_right,
+                        bottom: height,
+                    },
+                    if view.status_is_error {
+                        p.err_ink
+                    } else if info_hovered {
+                        p.ink
+                    } else {
+                        p.muted
+                    },
+                    DT_LEFT,
+                );
+                for (opt_rect, label, hit_kind) in [
+                    (layout.encoding, seg.encoding, Hit::StatusEncoding),
+                    (layout.eol, seg.eol, Hit::StatusEol),
+                    (layout.zoom, seg.zoom, Hit::StatusZoom),
+                ] {
+                    if let Some(r) = opt_rect {
+                        let hovered = view.hover == hit_kind;
+                        if hovered {
+                            round_rect(dc, r, s(4), p.menu_hover, None);
+                        }
+                        text(
+                            dc,
+                            label,
+                            r,
+                            if hovered { p.ink } else { p.muted },
+                            DT_CENTER,
+                        );
+                    }
+                }
+            } else {
+                let detail_measured = measure_text_width(dc, view.detail) + s(20);
+                let detail_width = detail_measured.min((width * 62) / 100).max(s(160));
+                text(
+                    dc,
+                    view.status,
+                    RECT {
+                        left: s(14),
+                        top: status_top + s(1),
+                        right: (width - detail_width - s(12)).max(s(14)),
+                        bottom: height,
+                    },
+                    if view.status_is_error {
+                        p.err_ink
+                    } else {
+                        p.muted
+                    },
+                    DT_LEFT,
+                );
+                text(
+                    dc,
+                    view.detail,
+                    RECT {
+                        left: (width - detail_width).max(s(14)),
+                        top: status_top + s(1),
+                        right: (width - s(14)).max(s(14)),
+                        bottom: height,
+                    },
+                    p.muted,
+                    DT_RIGHT,
+                );
+            }
             if !old.is_null() {
                 SelectObject(dc, old);
             }
         }
     }
+
+    unsafe fn draw_banner_button(
+        &self,
+        dc: HDC,
+        rect: RECT,
+        label: &str,
+        hovered: bool,
+        style: BannerBtnStyle,
+        p: &Palette,
+    ) {
+        if rect.right <= rect.left {
+            return;
+        }
+        let (bg, border, ink, bold) = match style {
+            BannerBtnStyle::Neutral => (
+                if hovered { p.pill_hover } else { p.pill_bg },
+                p.line,
+                p.ink,
+                false,
+            ),
+            BannerBtnStyle::Primary => (
+                if hovered { p.format_hover } else { p.format_bg },
+                p.green_border,
+                p.green,
+                true,
+            ),
+            BannerBtnStyle::Danger => (
+                if hovered { p.err_hover } else { p.err_bg },
+                p.err_border,
+                p.err_ink,
+                true,
+            ),
+        };
+        unsafe {
+            round_rect(dc, rect, self.scale(5), bg, Some(border));
+            if bold && !self.semibold.is_null() {
+                SelectObject(dc, self.semibold as _);
+            }
+            text(dc, label, rect, ink, DT_CENTER);
+            if bold && !self.small.is_null() {
+                SelectObject(dc, self.small as _);
+            }
+        }
+    }
+}
+
+struct StatusLayout {
+    info: Option<RECT>,
+    encoding: Option<RECT>,
+    eol: Option<RECT>,
+    zoom: Option<RECT>,
+    left_text_right: i32,
+}
+
+#[derive(Clone, Copy)]
+enum BannerBtnStyle {
+    Neutral,
+    Primary,
+    Danger,
 }
 
 impl Drop for Chrome {
@@ -1754,8 +2203,295 @@ mod tests {
         );
         assert_eq!(
             chrome.hit(900, 740, 82, 1, 0, false, false, false, &conflict),
+            Hit::ConflictSaveCopy
+        );
+        assert_eq!(
+            chrome.hit(900, 630, 82, 1, 0, false, false, false, &conflict),
             Hit::ConflictReload
         );
+    }
+
+    #[test]
+    fn new_banner_variants_hit_test_at_100_and_150_dpi_and_narrow_widths() {
+        fn center_x(r: RECT) -> i32 {
+            (r.left + r.right) / 2
+        }
+        fn center_y(r: RECT) -> i32 {
+            (r.top + r.bottom) / 2
+        }
+
+        for (dpi, width) in [(96, 900), (144, 900), (96, 380), (144, 520)] {
+            let chrome = Chrome::new(dpi);
+
+            let conflict = Banner::Conflict {
+                label: "notes.txt conflict",
+            };
+            let (reload, save_copy, keep) = chrome.conflict_buttons(width);
+            assert!(reload.right < save_copy.left && save_copy.right < keep.left);
+            assert_eq!(
+                chrome.hit(
+                    width,
+                    center_x(reload),
+                    center_y(reload),
+                    1,
+                    0,
+                    false,
+                    false,
+                    false,
+                    &conflict
+                ),
+                Hit::ConflictReload
+            );
+            assert_eq!(
+                chrome.hit(
+                    width,
+                    center_x(save_copy),
+                    center_y(save_copy),
+                    1,
+                    0,
+                    false,
+                    false,
+                    false,
+                    &conflict
+                ),
+                Hit::ConflictSaveCopy
+            );
+            assert_eq!(
+                chrome.hit(
+                    width,
+                    center_x(keep),
+                    center_y(keep),
+                    1,
+                    0,
+                    false,
+                    false,
+                    false,
+                    &conflict
+                ),
+                Hit::ConflictKeep
+            );
+
+            let ext = Banner::ExternalChanged {
+                message: "File changed on disk",
+            };
+            let (ext_reload, ext_keep) = chrome.external_changed_buttons(width);
+            assert!(ext_reload.right < ext_keep.left);
+            assert_eq!(
+                chrome.hit(
+                    width,
+                    center_x(ext_reload),
+                    center_y(ext_reload),
+                    1,
+                    0,
+                    false,
+                    false,
+                    false,
+                    &ext
+                ),
+                Hit::ExternalReload
+            );
+            assert_eq!(
+                chrome.hit(
+                    width,
+                    center_x(ext_keep),
+                    center_y(ext_keep),
+                    1,
+                    0,
+                    false,
+                    false,
+                    false,
+                    &ext
+                ),
+                Hit::ExternalKeep
+            );
+
+            let rec = Banner::RecoveryFailed {
+                message: "Previous recovery unreadable",
+            };
+            let (rec_discard, rec_dismiss) = chrome.recovery_failed_buttons(width);
+            assert!(rec_discard.right < rec_dismiss.left);
+            assert_eq!(
+                chrome.hit(
+                    width,
+                    center_x(rec_discard),
+                    center_y(rec_discard),
+                    1,
+                    0,
+                    false,
+                    false,
+                    false,
+                    &rec
+                ),
+                Hit::RecoveryDiscard
+            );
+            assert_eq!(
+                chrome.hit(
+                    width,
+                    center_x(rec_dismiss),
+                    center_y(rec_dismiss),
+                    1,
+                    0,
+                    false,
+                    false,
+                    false,
+                    &rec
+                ),
+                Hit::RecoveryDismiss
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_language_control_frees_right_top_bar_space() {
+        let chrome = Chrome::new(96);
+        let input = HitInput {
+            width: 900,
+            height: 600,
+            x: 860,
+            y: 16,
+            tab_count: 1,
+            active: 0,
+            can_format: false,
+            has_parse: false,
+            has_update: false,
+            show_language: false,
+            banner: &Banner::None,
+            status: "",
+            status_is_error: false,
+            status_segments: None,
+        };
+        assert_eq!(chrome.hit_test(&input), Hit::None);
+
+        let update_input = HitInput {
+            has_update: true,
+            ..input
+        };
+        assert_eq!(chrome.hit_test(&update_input), Hit::Update);
+    }
+
+    #[test]
+    fn status_bar_segments_and_info_hit_test_across_dpi_and_narrow_widths() {
+        fn center_x(r: RECT) -> i32 {
+            (r.left + r.right) / 2
+        }
+        fn center_y(r: RECT) -> i32 {
+            (r.top + r.bottom) / 2
+        }
+
+        let segs = StatusSegments {
+            encoding: "UTF-8",
+            eol: "CRLF",
+            zoom: "100%",
+        };
+
+        for (dpi, width, height) in [
+            (96, 900, 600),
+            (144, 900, 700),
+            (96, 360, 420),
+            (144, 420, 480),
+        ] {
+            let chrome = Chrome::new(dpi);
+            let status_top = height - chrome.bottom();
+            let layout = chrome.status_layout(
+                None,
+                width,
+                status_top,
+                height,
+                "Ln 12, Col 8",
+                false,
+                Some(segs),
+            );
+            let info = layout.info.expect("info rect");
+            let enc = layout.encoding.expect("encoding rect");
+            let eol = layout.eol.expect("eol rect");
+            let zoom = layout.zoom.expect("zoom rect");
+
+            assert!(info.right <= enc.left);
+            assert!(enc.right < eol.left);
+            assert!(eol.right < zoom.left);
+
+            let base = HitInput {
+                width,
+                height,
+                x: 0,
+                y: 0,
+                tab_count: 1,
+                active: 0,
+                can_format: false,
+                has_parse: false,
+                has_update: false,
+                show_language: false,
+                banner: &Banner::None,
+                status: "Ln 12, Col 8",
+                status_is_error: false,
+                status_segments: Some(segs),
+            };
+
+            assert_eq!(
+                chrome.hit_test(&HitInput {
+                    x: center_x(info),
+                    y: center_y(info),
+                    ..base
+                }),
+                Hit::StatusInfo
+            );
+            assert_eq!(
+                chrome.hit_test(&HitInput {
+                    x: center_x(enc),
+                    y: center_y(enc),
+                    ..base
+                }),
+                Hit::StatusEncoding
+            );
+            assert_eq!(
+                chrome.hit_test(&HitInput {
+                    x: center_x(eol),
+                    y: center_y(eol),
+                    ..base
+                }),
+                Hit::StatusEol
+            );
+            assert_eq!(
+                chrome.hit_test(&HitInput {
+                    x: center_x(zoom),
+                    y: center_y(zoom),
+                    ..base
+                }),
+                Hit::StatusZoom
+            );
+
+            // Empty gap between info and encoding should not trigger StatusInfo.
+            if info.right + 4 < enc.left {
+                assert_eq!(
+                    chrome.hit_test(&HitInput {
+                        x: (info.right + enc.left) / 2,
+                        y: center_y(info),
+                        ..base
+                    }),
+                    Hit::None
+                );
+            }
+
+            // Error status suppresses StatusInfo clickability while keeping right segments clickable.
+            assert_eq!(
+                chrome.hit_test(&HitInput {
+                    x: center_x(info),
+                    y: center_y(info),
+                    status_is_error: true,
+                    ..base
+                }),
+                Hit::None
+            );
+            assert_eq!(
+                chrome.hit_test(&HitInput {
+                    x: center_x(zoom),
+                    y: center_y(zoom),
+                    status_is_error: true,
+                    ..base
+                }),
+                Hit::StatusZoom
+            );
+        }
     }
 
     #[test]
