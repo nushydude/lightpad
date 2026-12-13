@@ -7,8 +7,10 @@ Lightpad is a native Windows text editor written in Rust that compiles into a si
 - **Native Win32 + RichEdit**: Uses Win32 windowing, GDI double-buffered custom chrome, and Windows Rich Edit (`Msftedit.dll`) for Unicode editing, IME, clipboard, selection, and undo. A tab preserves its underlying RichEdit HWND when detached or moved between windows, along with its per-tab Find/Replace state (`TabSearchState`).
 - **Multi-Cursor & Side-by-Side Markdown Preview**: Layered directly on RichEdit via an in-process UTF-16 multi-cursor model + GDI overlay + TOM `BeginEditCollection` atomic undo (`src/multi_cursor.rs`), and a side-by-side read-only RichEdit Markdown preview (`src/markdown_preview.rs`) powered by `pulldown-cmark` streaming themed RTF (`EM_STREAMIN` + `SF_RTF`) with no embedded browser runtime.
 - **Single-Instance Multi-Window UX**: Launching additional files hands command-line paths to the running instance via a single-instance mutex and `WM_COPYDATA`, opening them as tabs in the active window.
-- **Bounded Memory & Responsive UI**: Files up to 8 MiB open in RichEdit with syntax highlighting (up to 512 KiB) and asynchronous formatting/parse diagnostics; larger files open instantly in a read-only 256 KiB paged viewer.
-- **Zero-Admin OS Integration**: Settings, Hot Exit session drafts, and Windows file-type associations stay strictly per-user (`%APPDATA%\Lightpad` and `HKEY_CURRENT_USER`).
+- **Bounded Memory & Responsive UI**: Files up to 8 MiB open in RichEdit (64M UTF-16 code units / 128 MiB buffer limit, syntax highlighting up to 512 KiB, optional live parse validation up to 1 MiB, Markdown preview up to 2 MiB); larger files open instantly in a read-only 256 KiB paged viewer with full-file regex boundary context and exact `map_raw_range_to_utf16` jump mapping. Search streams in O(1) extra memory, bounds Find All results to 2,000 hits stamped with `doc_revision`, pre-bounds Replace All output against `EDIT_LIMIT`, and tracks async work via `active_requests` cancellation IDs.
+- **Cached Editor Line Index & Atomic Multi-Cursor Clipboard**: `src/editor.rs` maintains a generation-bound wrapped `LineIndex` rebuilt only on text mutations (reused across zoom/width/scroll/paint/navigation) and guards multi-cursor cut/paste against clipboard failures without losing text or selection state.
+- **Reliable Hot Exit & Recovery**: `src/session.rs` and `src/window.rs` perform two-phase draft writes (`save_session_preserving` commits `session.json` atomically before pruning unreferenced/unpreserved drafts), quarantine corrupt/unsupported manifests (`SessionLoad` + `quarantine_manifest`), track non-mutating close attempts (`CloseAttempt`), keep format-on-save atomic, and coordinate update restarts cleanly with `AfterSave::RestartUpdate` / `UpdateRecoveryFailed`.
+- **Plain-Text Defaults & Zero-Admin OS Integration**: New tabs default to `Plain Text` / `Untitled.txt` with quiet chrome (`show_language` hides top-bar language/format controls for plain buffers) and opt-in `live_diagnostics` (persisted atomically in `settings.json`). Settings, Hot Exit drafts, and Windows file-type associations stay strictly per-user (`%APPDATA%\Lightpad` and `HKEY_CURRENT_USER`).
 - **Verified Self-Updates**: Background and on-demand updates fetch `latest.json` over HTTPS via WinHTTP and verify SHA-256 checksums via Windows CNG (`BCrypt`) before swapping the executable.
 
 ## Component Architecture
@@ -17,27 +19,27 @@ Lightpad is a native Windows text editor written in Rust that compiles into a si
 flowchart TB
     subgraph Entry["Entry & Orchestration"]
         Main["src/main.rs (WinMain entry, old-binary cleanup)"]
-        Window["src/window.rs (App state, single-instance mutex, WM_COPYDATA, menus, worker jobs)"]
+        Window["src/window.rs (App state, WM_COPYDATA, request-ID jobs, Hot Exit, external change & menus)"]
     end
 
     subgraph UI["UI Chrome & Editor"]
-        Chrome["src/chrome.rs (GDI double-buffered top bar, tab strip + language badges, gutter, split divider, status bar, Palette)"]
-        Editor["src/editor.rs (RichEdit HWND wrapper, multi-cursor overlay, RTF preview RichEdit, DPI scaling)"]
+        Chrome["src/chrome.rs (GDI chrome, quiet top bar, banners, gutter, clickable status segments)"]
+        Editor["src/editor.rs (RichEdit wrapper, cached LineIndex, multi-cursor overlay & clipboard, RTF preview)"]
         EditOps["src/edit_ops.rs (Line tools, comment toggling, delimiter triple-click)"]
         MultiCursor["src/multi_cursor.rs (VS Code-style Ctrl+D selection & edit model)"]
         MdPreview["src/markdown_preview.rs (pulldown-cmark to themed RTF, links, heading targets, anchors)"]
     end
 
     subgraph Pipeline["Document Pipeline"]
-        Doc["src/document.rs (Encoding/EOL, Language detection, 8 MiB threshold, 256 KiB paged LargeFile)"]
+        Doc["src/document.rs (Encodings incl. Windows-1252, EOL, TextStats, 256 KiB paged LargeFile & regex scan)"]
         Fmt["src/format.rs (Conservative formatters & async diagnostics)"]
         Hl["src/highlight.rs (Lexer & UTF-16 highlight spans)"]
-        Search["src/search.rs (Literal, regex, multi-line & cross-tab search)"]
+        Search["src/search.rs (O(1) streaming find, find_all_bounded, replace_all_bounded)"]
     end
 
     subgraph Persistence["Persistence, OS Integration & Updates"]
-        Settings["src/settings.rs (%APPDATA% Lightpad settings.json & system theme)"]
-        Session["src/session.rs (Hot Exit session & unsaved drafts)"]
+        Settings["src/settings.rs (Atomic settings.json, live_diagnostics, recent files, theme)"]
+        Session["src/session.rs (Two-phase Hot Exit drafts, SessionLoad, manifest quarantine)"]
         Shell["src/shell_assoc.rs (HKCU ProgIDs, OpenWithProgids, Default Apps, context menu, path healing)"]
         Res["build.rs + assets/icons/ (Embedded app icon #1 & 15 file icons #101..#115)"]
         Update["src/update.rs (WinHTTP GitHub Releases + CNG SHA-256 self-updater)"]
@@ -93,22 +95,22 @@ sequenceDiagram
 | File | Responsibility |
 | --- | --- |
 | `src/main.rs` | Application entry point; cleans up `.old` update artifacts and starts `window::run()`. |
-| `src/window.rs` | Win32 message loop, single-instance handoff, multi-window/tab lifecycle, per-tab Find/Replace state sync, menus, dialogs, and background job dispatch. |
-| `src/chrome.rs` | Double-buffered GDI rendering and hit testing for menu bar, tab strip with per-language chips, banners, line-number gutter, draggable split divider, and status bar. |
-| `src/editor.rs` | RichEdit (`Msftedit.dll`) control management, multi-cursor overlay painting & TOM edit-collection dispatch, RTF Markdown preview streaming & heading scroll, UTF-16 helpers, DPI-aware font sizing, zoom, and theme application. |
+| `src/window.rs` | Win32 message loop, single-instance handoff, multi-window/tab lifecycle, per-tab Find/Replace state (`doc_revision`-stamped hits), request-ID async job cancellation (`active_requests`) with safe `LargeFile` handle return, non-mutating close tracking (`CloseAttempt`), atomic format-on-save, update-restart coordination, external file change checks on `WM_ACTIVATE`, Document Info / Word Count / DateTime dialogs & actions, menus, and background job dispatch. |
+| `src/chrome.rs` | Double-buffered GDI rendering and hit testing for menu bar, quiet top bar (`show_language`), tab strip with per-language chips, Conflict / ExternalChanged / RecoveryFailed / LargeView banners, line-number gutter, draggable split divider, and clickable status bar segments (`StatusInfo`, `StatusEncoding`, `StatusEol`, `StatusZoom`). |
+| `src/editor.rs` | RichEdit (`Msftedit.dll`) control management, generation-bound wrapped `LineIndex` cache (invalidated only on text mutations), multi-cursor overlay painting, bounded/failure-safe multi-cursor clipboard cut/paste (`WM_APP_CLIPBOARD_FAILED`), TOM edit-collection dispatch, RTF Markdown preview streaming & heading scroll, UTF-16 helpers, DPI-aware font sizing, zoom, and theme application. |
 | `src/edit_ops.rs` | Text transformations (duplicate/move lines, sort/deduplicate, case conversion, comment toggling, delimiter triple-click). |
 | `src/multi_cursor.rs` | Pure UTF-16 multi-cursor selection, occurrence matching (`Ctrl+D`, `Ctrl+Shift+L`, `Ctrl+K Ctrl+D`, `Ctrl+U`), movement, and multi-line paste model. |
-| `src/markdown_preview.rs` | Converts Markdown via `pulldown-cmark` into themed RTF (native tables, shaded code/quote cards, rules, task lists) with exact UTF-16 link ranges, `#heading` targets, and scroll anchors. |
-| `src/document.rs` | Encoding/EOL detection and preservation, `Language` detection (extension + content), and paged 256 KiB `LargeFile` reader for files > 8 MiB. |
+| `src/markdown_preview.rs` | Converts Markdown via `pulldown-cmark` into themed RTF (native tables, shaded code/quote cards, rules, task lists) with exact UTF-16 link ranges, `#heading` targets, and scroll anchors (bounded at `MAX_PREVIEW_BYTES` = 2 MiB). |
+| `src/document.rs` | Encoding (`UTF-8`, `UTF-8 BOM`, `UTF-16 LE/BE`, `Windows-1252` with `WIN1252_HIGH` & lossy counting, `ISO-8859-1`) and EOL (`CRLF`, `LF`, `CR`) detection/preservation, conservative `Language` detection, zero-allocation `TextStats`, and paged 256 KiB `LargeFile` reader (> 8 MiB) with single-byte forward paging, full-file regex boundary context (`scan_regex_chunks`), and exact `map_raw_range_to_utf16` jump mapping. |
 | `src/format.rs` | Conservative formatters (Markdown, JSON, XML, HTML, CSS, JS/TS) and live parse validation diagnostics. |
 | `src/highlight.rs` | Fast single-pass tokenizer producing merged UTF-16 color spans (up to 512 KiB). |
-| `src/search.rs` | Literal, case-insensitive, regex, multi-line, and cross-tab search compilation and scanning. |
-| `src/settings.rs` | Persistent user preferences (`settings.json`), recent files, and Windows light/dark theme detection. |
-| `src/session.rs` | Hot Exit window/tab session persistence and unsaved draft storage. |
+| `src/search.rs` | Streaming O(1)-memory literal/regex/multi-line search (`for_each_match`), 2,000-row capped `find_all_bounded`, pre-bounded `replace_all_bounded` checked against `EDIT_LIMIT`, and UTF-16 offset conversion helpers. |
+| `src/settings.rs` | Atomic `settings.json` persistence via `session::atomic_write`, `live_diagnostics` toggle (default `false`), recent files, and Windows light/dark theme detection. |
+| `src/session.rs` | Two-phase Hot Exit persistence (`save_session_preserving` commits `session.json` before pruning unpreserved drafts), monotonic `new_draft_id`, `SessionLoad` status classification, `list_draft_ids`, and `quarantine_manifest` (`session.recovered-backup.json`). |
 | `src/shell_assoc.rs` | Zero-admin `HKCU` file-type registration (15 `Lightpad.<type>` ProgIDs), `DefaultIcon` mapping, Explorer context menu toggle, Default Apps launch, and moved-EXE healing. |
 | `src/update.rs` | Stable/Preview GitHub Releases feed polling via WinHTTP, SemVer comparison, SHA-256 verification via Windows CNG, and atomic self-replacement. |
 | `build.rs` | Embeds manifest, version metadata, app icon (`#1`), and 15 document icons (`#101`–`#115`) into `lightpad.exe`. |
 | `scripts/generate-file-icons.py` | Deterministic Pillow/NumPy generator for the 15 multi-resolution `.ico` assets under `assets/icons/`. |
 | `scripts/bump-version.mjs` | Synchronizes and checks semantic versions across `Cargo.toml` and `Cargo.lock`. |
 | `scripts/generate-release-notes.mjs` | Generates structured Markdown release notes for GitHub Releases. |
-| `scripts/cleanup-generated.ps1` | Safely previews and cleans regenerable build caches (`target/`, `dist/`, `.agent/scratch/`). |
+| `scripts/cleanup-generated.ps1` | Safely previews and cleans regenerable build caches (`target/`, `dist/`, `.agent/scratch/`, aligned with `.gitignore`). |

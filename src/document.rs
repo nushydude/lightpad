@@ -77,6 +77,7 @@ impl Language {
         )
     }
     /// Infers a likely language from buffer contents for untitled/plain documents.
+    #[cfg(test)]
     pub fn detect_content(text: &str) -> Option<Self> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -153,10 +154,18 @@ impl Language {
             .take(40)
             .collect::<String>()
             .to_ascii_uppercase();
-        if (upper_start.starts_with("SELECT ") && trimmed.to_ascii_uppercase().contains(" FROM "))
+        if (upper_start.starts_with("SELECT ")
+            && trimmed
+                .split_ascii_whitespace()
+                .skip(1)
+                .any(|w| w.eq_ignore_ascii_case("FROM")))
             || upper_start.starts_with("CREATE TABLE")
             || upper_start.starts_with("INSERT INTO")
-            || upper_start.starts_with("UPDATE ")
+            || (upper_start.starts_with("UPDATE ")
+                && trimmed
+                    .split_ascii_whitespace()
+                    .skip(1)
+                    .any(|w| w.eq_ignore_ascii_case("SET")))
             || upper_start.starts_with("DELETE FROM")
             || upper_start.starts_with("ALTER TABLE")
         {
@@ -263,21 +272,56 @@ impl Language {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Encoding {
+pub enum Encoding {
     #[default]
     Utf8,
     Utf8Bom,
     Utf16Le,
     Utf16Be,
+    Windows1252,
     Latin1,
+}
+impl Encoding {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const ALL: [Self; 6] = [
+        Self::Utf8,
+        Self::Utf8Bom,
+        Self::Utf16Le,
+        Self::Utf16Be,
+        Self::Windows1252,
+        Self::Latin1,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Utf8 => "UTF-8",
+            Self::Utf8Bom => "UTF-8 BOM",
+            Self::Utf16Le => "UTF-16 LE",
+            Self::Utf16Be => "UTF-16 BE",
+            Self::Windows1252 => "Windows-1252",
+            Self::Latin1 => "ISO-8859-1",
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Eol {
+pub enum Eol {
     #[default]
     Lf,
     CrLf,
     Cr,
+}
+impl Eol {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const ALL: [Self; 3] = [Self::CrLf, Self::Lf, Self::Cr];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Lf => "LF",
+            Self::CrLf => "CRLF",
+            Self::Cr => "CR",
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct FileFormat {
@@ -285,21 +329,85 @@ pub struct FileFormat {
     eol: Eol,
 }
 impl FileFormat {
-    pub fn label(self) -> &'static str {
-        match self.encoding {
-            Encoding::Utf8 => "UTF-8",
-            Encoding::Utf8Bom => "UTF-8 BOM",
-            Encoding::Utf16Le => "UTF-16 LE",
-            Encoding::Utf16Be => "UTF-16 BE",
-            Encoding::Latin1 => "ISO-8859-1",
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn new(encoding: Encoding, eol: Eol) -> Self {
+        Self { encoding, eol }
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn encoding(self) -> Encoding {
+        self.encoding
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn eol(self) -> Eol {
+        self.eol
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn with_encoding(self, encoding: Encoding) -> Self {
+        Self { encoding, ..self }
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn with_eol(self, eol: Eol) -> Self {
+        Self { eol, ..self }
+    }
+    pub const fn label(self) -> &'static str {
+        self.encoding.label()
+    }
+    pub const fn eol_label(self) -> &'static str {
+        self.eol.label()
+    }
+}
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextStats {
+    pub words: usize,
+    pub chars: usize,
+    pub utf16_units: usize,
+    pub lines: usize,
+    pub non_whitespace_chars: usize,
+}
+/// Computes word, character, UTF-16 code-unit, and line counts in a single zero-allocation pass.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn count_text_stats(text: &str) -> TextStats {
+    if text.is_empty() {
+        return TextStats::default();
+    }
+    let mut words = 0usize;
+    let mut chars = 0usize;
+    let mut utf16_units = 0usize;
+    let mut lines = 1usize;
+    let mut non_whitespace_chars = 0usize;
+    let mut in_word = false;
+    let mut prev_cr = false;
+
+    for ch in text.chars() {
+        chars += 1;
+        utf16_units += ch.len_utf16();
+        if ch == '\r' {
+            lines += 1;
+            prev_cr = true;
+        } else {
+            if ch == '\n' && !prev_cr {
+                lines += 1;
+            }
+            prev_cr = false;
+        }
+        if ch.is_whitespace() {
+            in_word = false;
+        } else {
+            non_whitespace_chars += 1;
+            if !in_word {
+                words += 1;
+                in_word = true;
+            }
         }
     }
-    pub fn eol_label(self) -> &'static str {
-        match self.eol {
-            Eol::Lf => "LF",
-            Eol::CrLf => "CRLF",
-            Eol::Cr => "CR",
-        }
+
+    TextStats {
+        words,
+        chars,
+        utf16_units,
+        lines,
+        non_whitespace_chars,
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -383,6 +491,55 @@ fn encoding(bytes: &[u8]) -> (Encoding, usize) {
         (Encoding::Utf8, 0)
     }
 }
+const WIN1252_HIGH: [char; 32] = [
+    '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{FFFD}', '\u{017D}', '\u{FFFD}',
+    '\u{FFFD}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{FFFD}', '\u{017E}', '\u{0178}',
+];
+
+fn decode_windows1252_byte(b: u8) -> char {
+    if (0x80..=0x9f).contains(&b) {
+        WIN1252_HIGH[(b - 0x80) as usize]
+    } else {
+        b as char
+    }
+}
+
+fn encode_windows1252_char(ch: char) -> Option<u8> {
+    let code = ch as u32;
+    if code <= 0x7f || (0xa0..=0xff).contains(&code) {
+        return Some(code as u8);
+    }
+    if ch == '\u{FFFD}' {
+        return None;
+    }
+    WIN1252_HIGH
+        .iter()
+        .position(|&mapped| mapped == ch)
+        .map(|idx| 0x80 + idx as u8)
+}
+
+fn encode_latin1_char(ch: char) -> Option<u8> {
+    u8::try_from(ch as u32).ok()
+}
+
+/// Counts characters in `text` that cannot be represented losslessly in `encoding`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn count_unrepresentable_chars(text: &str, encoding: Encoding) -> usize {
+    match encoding {
+        Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Utf16Le | Encoding::Utf16Be => 0,
+        Encoding::Latin1 => text
+            .chars()
+            .filter(|&c| encode_latin1_char(c).is_none())
+            .count(),
+        Encoding::Windows1252 => text
+            .chars()
+            .filter(|&c| encode_windows1252_char(c).is_none())
+            .count(),
+    }
+}
+
 fn decode(bytes: &[u8], enc: Encoding) -> io::Result<String> {
     let text = match enc {
         Encoding::Utf8 | Encoding::Utf8Bom => std::str::from_utf8(bytes)
@@ -393,6 +550,12 @@ fn decode(bytes: &[u8], enc: Encoding) -> io::Result<String> {
                 return Err(invalid("Binary files are not supported"));
             }
             bytes.iter().map(|&b| b as char).collect()
+        }
+        Encoding::Windows1252 => {
+            if bytes.contains(&0) {
+                return Err(invalid("Binary files are not supported"));
+            }
+            bytes.iter().map(|&b| decode_windows1252_byte(b)).collect()
         }
         Encoding::Utf16Le | Encoding::Utf16Be => {
             if bytes.len() % 2 != 0 {
@@ -448,18 +611,34 @@ fn decode_large_slice(bytes: &[u8], enc: Encoding) -> io::Result<String> {
     }
 }
 
-fn declares_latin1(sample: &[u8]) -> bool {
+fn sniff_declared_encoding(sample: &[u8]) -> Option<Encoding> {
     let head = &sample[..sample.len().min(256)];
     let lower: String = head
         .iter()
         .map(|&b| (b as char).to_ascii_lowercase())
         .collect();
-    lower.contains("encoding=\"iso-8859-1\"")
-        || lower.contains("encoding='iso-8859-1'")
-        || lower.contains("encoding=\"windows-1252\"")
+    if lower.contains("encoding=\"windows-1252\"")
         || lower.contains("encoding='windows-1252'")
-        || lower.contains("charset=iso-8859-1")
         || lower.contains("charset=windows-1252")
+        || lower.contains("charset=\"windows-1252\"")
+        || lower.contains("charset='windows-1252'")
+        || lower.contains("encoding=\"cp1252\"")
+        || lower.contains("encoding='cp1252'")
+        || lower.contains("charset=cp1252")
+        || lower.contains("charset=\"cp1252\"")
+        || lower.contains("charset='cp1252'")
+    {
+        return Some(Encoding::Windows1252);
+    }
+    if lower.contains("encoding=\"iso-8859-1\"")
+        || lower.contains("encoding='iso-8859-1'")
+        || lower.contains("charset=iso-8859-1")
+        || lower.contains("charset=\"iso-8859-1\"")
+        || lower.contains("charset='iso-8859-1'")
+    {
+        return Some(Encoding::Latin1);
+    }
+    None
 }
 fn normalize(text: String) -> String {
     let mut breaks = memchr::memchr_iter(b'\r', text.as_bytes()).peekable();
@@ -495,8 +674,28 @@ pub fn open(path: &Path) -> io::Result<Opened> {
     open_with_progress(path, || false, |_, _| {})
 }
 
+#[cfg(test)]
 pub fn open_with_progress(
     path: &Path,
+    cancelled: impl Fn() -> bool,
+    on_progress: impl FnMut(u64, u64),
+) -> io::Result<Opened> {
+    open_with_encoding(path, None, cancelled, on_progress)
+}
+
+fn forced_encoding_and_bom(prefix: &[u8], forced: Encoding) -> (Encoding, usize) {
+    let bom = match forced {
+        Encoding::Utf8Bom if prefix.starts_with(&[0xef, 0xbb, 0xbf]) => 3,
+        Encoding::Utf16Le if prefix.starts_with(&[0xff, 0xfe]) => 2,
+        Encoding::Utf16Be if prefix.starts_with(&[0xfe, 0xff]) => 2,
+        _ => 0,
+    };
+    (forced, bom)
+}
+
+pub fn open_with_encoding(
+    path: &Path,
+    forced_encoding: Option<Encoding>,
     cancelled: impl Fn() -> bool,
     mut on_progress: impl FnMut(u64, u64),
 ) -> io::Result<Opened> {
@@ -524,7 +723,10 @@ pub fn open_with_progress(
         }
         n += read;
     }
-    let (enc, bom) = encoding(&prefix[..n]);
+    let (enc, bom) = match forced_encoding {
+        Some(forced) => forced_encoding_and_bom(&prefix[..n], forced),
+        None => encoding(&prefix[..n]),
+    };
     if stamp.len > LARGE_FILE_BYTES {
         if matches!(enc, Encoding::Utf16Le | Encoding::Utf16Be) && (stamp.len - bom as u64) % 2 != 0
         {
@@ -538,8 +740,10 @@ pub fn open_with_progress(
         }
         sample.truncate(n);
         let mut enc = enc;
-        if enc == Encoding::Utf8 && declares_latin1(&sample) {
-            enc = Encoding::Latin1;
+        if forced_encoding.is_none() && enc == Encoding::Utf8 {
+            if let Some(declared) = sniff_declared_encoding(&sample) {
+                enc = declared;
+            }
         }
         // A bounded sample can end inside a multi-byte character.
         let mut decoded = None;
@@ -549,7 +753,11 @@ pub fn open_with_progress(
                 break;
             }
         }
-        if decoded.is_none() && enc == Encoding::Utf8 && !sample.contains(&0) {
+        if forced_encoding.is_none()
+            && decoded.is_none()
+            && enc == Encoding::Utf8
+            && !sample.contains(&0)
+        {
             enc = Encoding::Latin1;
             decoded = decode(&sample, enc).ok();
         }
@@ -631,7 +839,14 @@ pub fn save(
         Encoding::Latin1 => {
             let bytes: Vec<u8> = contents
                 .chars()
-                .map(|c| u8::try_from(c as u32).unwrap_or(b'?'))
+                .map(|c| encode_latin1_char(c).unwrap_or(b'?'))
+                .collect();
+            tmp.write_all(&bytes)?;
+        }
+        Encoding::Windows1252 => {
+            let bytes: Vec<u8> = contents
+                .chars()
+                .map(|c| encode_windows1252_char(c).unwrap_or(b'?'))
                 .collect();
             tmp.write_all(&bytes)?;
         }
@@ -693,6 +908,7 @@ impl LargeFile {
     pub fn page(&mut self, requested: u64) -> io::Result<Page> {
         let mut start = requested.max(self.bom).min(self.len);
         let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
+        let utf8 = matches!(self.encoding, Encoding::Utf8 | Encoding::Utf8Bom);
         if utf16 {
             start -= (start - self.bom) % 2;
         }
@@ -700,33 +916,28 @@ impl LargeFile {
         let before = start.saturating_sub(4).max(self.bom);
         let data = self.read_at(before, ((self.len - before).min(PAGE_BYTES + 8)) as usize)?;
         let mut offset = (start - before) as usize;
-        if offset > data.len() {
+        if offset > data.len() || (start < self.len && offset == data.len()) {
             return Err(io::Error::other("File was truncated. Reload it from disk."));
         }
         if utf16 {
-            let word = |b: &[u8]| {
-                if self.encoding == Encoding::Utf16Le {
-                    u16::from_le_bytes([b[0], b[1]])
-                } else {
-                    u16::from_be_bytes([b[0], b[1]])
-                }
-            };
             if offset >= 2
                 && offset + 1 < data.len()
-                && (0xdc00..=0xdfff).contains(&word(&data[offset..offset + 2]))
+                && (0xdc00..=0xdfff).contains(&utf16_word(&data[offset..offset + 2], self.encoding))
             {
                 offset -= 2;
             }
             if offset >= 2
                 && offset + 1 < data.len()
-                && word(&data[offset..offset + 2]) == 10
-                && word(&data[offset - 2..offset]) == 13
+                && utf16_word(&data[offset..offset + 2], self.encoding) == 10
+                && utf16_word(&data[offset - 2..offset], self.encoding) == 13
             {
                 offset -= 2;
             }
         } else {
-            while offset > 0 && offset < data.len() && data[offset] & 0xc0 == 0x80 {
-                offset -= 1;
+            if utf8 {
+                while offset > 0 && offset < data.len() && data[offset] & 0xc0 == 0x80 {
+                    offset -= 1;
+                }
             }
             if offset > 0
                 && offset < data.len()
@@ -740,33 +951,50 @@ impl LargeFile {
         let mut end = (offset + PAGE_BYTES as usize).min(data.len());
         if utf16 {
             end -= (end - offset) % 2;
-            let word = |b: &[u8]| {
-                if self.encoding == Encoding::Utf16Le {
-                    u16::from_le_bytes([b[0], b[1]])
-                } else {
-                    u16::from_be_bytes([b[0], b[1]])
-                }
-            };
             if end < data.len()
-                && end >= offset + 2
-                && (0xd800..=0xdbff).contains(&word(&data[end - 2..end]))
+                && end > offset + 2
+                && (0xd800..=0xdbff).contains(&utf16_word(&data[end - 2..end], self.encoding))
             {
                 end -= 2;
             }
             if end + 1 < data.len()
-                && end >= offset + 2
-                && word(&data[end - 2..end]) == 13
-                && word(&data[end..end + 2]) == 10
+                && end > offset + 2
+                && utf16_word(&data[end - 2..end], self.encoding) == 13
+                && utf16_word(&data[end..end + 2], self.encoding) == 10
             {
                 end -= 2;
             }
         } else {
-            while end < data.len() && end > offset && data[end] & 0xc0 == 0x80 {
+            if utf8 && end < data.len() {
+                let mut probe = end;
+                let mut back = 0usize;
+                while back < 3 && probe > offset && (data[probe] & 0xc0) == 0x80 {
+                    probe -= 1;
+                    back += 1;
+                }
+                if probe < end && probe > offset {
+                    let lead = data[probe];
+                    let expected = if lead & 0xe0 == 0xc0 {
+                        2
+                    } else if lead & 0xf0 == 0xe0 {
+                        3
+                    } else if lead & 0xf8 == 0xf0 {
+                        4
+                    } else {
+                        0
+                    };
+                    if expected > 0 && (end - probe) < expected {
+                        end = probe;
+                    }
+                }
+            }
+            if end < data.len() && end > offset + 1 && data[end - 1] == b'\r' && data[end] == b'\n'
+            {
                 end -= 1;
             }
-            if end < data.len() && end > offset && data[end - 1] == b'\r' && data[end] == b'\n' {
-                end -= 1;
-            }
+        }
+        if start < self.len && end <= offset {
+            return Err(io::Error::other("File was truncated. Reload it from disk."));
         }
         let text = normalize(decode_large_slice(&data[offset..end], self.encoding)?);
         Ok(Page {
@@ -775,6 +1003,66 @@ impl LargeFile {
             text,
         })
     }
+
+    /// Maps a raw file byte range `[raw_start, raw_start + raw_len)` within `page`
+    /// to exact normalized UTF-16 `(start, end)` indices in `page.text`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn map_raw_range_to_utf16(
+        &mut self,
+        page: &Page,
+        raw_start: u64,
+        raw_len: usize,
+    ) -> io::Result<Option<(i32, i32)>> {
+        if page.end < page.start || page.end - page.start > PAGE_BYTES {
+            return Err(invalid("Page range exceeds PAGE_BYTES"));
+        }
+        let raw_end = raw_start.saturating_add(raw_len as u64);
+        if raw_start < page.start || raw_end > page.end {
+            return Ok(None);
+        }
+        let page_len = (page.end - page.start) as usize;
+        if page_len == 0 {
+            return Ok(Some((0, 0)));
+        }
+        let raw = self.read_at(page.start, page_len)?;
+        if raw.len() < page_len {
+            return Err(io::Error::other("File was truncated. Reload it from disk."));
+        }
+        let target_start = (raw_start - page.start) as usize;
+        let target_end = (raw_end - page.start) as usize;
+
+        let mut ri = 0usize;
+        let mut utf16_pos = 0usize;
+        let mut out_start = (target_start == 0).then_some(0usize);
+        let mut out_end = (target_end == 0).then_some(0usize);
+
+        while let Some((step_raw, _, step_u16)) = next_norm_step(&raw, ri, self.encoding) {
+            let next_ri = ri + step_raw;
+            let next_u16 = utf16_pos + step_u16;
+            if out_start.is_none() && target_start < next_ri {
+                out_start = Some(utf16_pos);
+            }
+            if out_end.is_none() && target_end <= next_ri {
+                out_end = Some(if target_end <= ri {
+                    utf16_pos
+                } else {
+                    next_u16
+                });
+            }
+            ri = next_ri;
+            utf16_pos = next_u16;
+            if out_start.is_some() && out_end.is_some() {
+                break;
+            }
+        }
+
+        let s = out_start.unwrap_or(utf16_pos);
+        let e = out_end.unwrap_or(utf16_pos);
+        let s_i32 = i32::try_from(s).map_err(|_| invalid("UTF-16 offset overflow"))?;
+        let e_i32 = i32::try_from(e).map_err(|_| invalid("UTF-16 offset overflow"))?;
+        Ok(Some((s_i32, e_i32)))
+    }
+
     fn encode_single_pattern(&self, text: &str, match_case: bool) -> Vec<u8> {
         let needle_cow: std::borrow::Cow<'_, str> = if match_case {
             std::borrow::Cow::Borrowed(text)
@@ -785,7 +1073,11 @@ impl LargeFile {
             Encoding::Utf8 | Encoding::Utf8Bom => needle_cow.as_bytes().to_vec(),
             Encoding::Latin1 => needle_cow
                 .chars()
-                .map(|c| u8::try_from(c as u32).unwrap_or(b'?'))
+                .map(|c| encode_latin1_char(c).unwrap_or(b'?'))
+                .collect(),
+            Encoding::Windows1252 => needle_cow
+                .chars()
+                .map(|c| encode_windows1252_char(c).unwrap_or(b'?'))
                 .collect(),
             Encoding::Utf16Le => needle_cow
                 .encode_utf16()
@@ -826,7 +1118,7 @@ impl LargeFile {
         dst.clear();
         dst.extend_from_slice(src);
         match self.encoding {
-            Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Latin1 => {
+            Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Latin1 | Encoding::Windows1252 => {
                 dst.make_ascii_lowercase();
             }
             Encoding::Utf16Le => {
@@ -847,30 +1139,7 @@ impl LargeFile {
     }
 
     fn snippet_from_buffer(&self, buffer: &[u8], at: usize, pat_len: usize) -> String {
-        let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
-        let pad = if utf16 { 96 } else { 48 };
-        let mut s = at.saturating_sub(pad);
-        let mut e = (at + pat_len + pad).min(buffer.len());
-        if utf16 {
-            s -= s % 2;
-            e -= (e - s) % 2;
-        } else {
-            while s < at && (buffer[s] & 0xc0) == 0x80 {
-                s += 1;
-            }
-            while e > at + pat_len && e < buffer.len() && (buffer[e] & 0xc0) == 0x80 {
-                e -= 1;
-            }
-        }
-        let raw = decode_large_slice(&buffer[s..e], self.encoding).unwrap_or_default();
-        raw.chars()
-            .map(|c| match c {
-                '\r' | '\n' | '\t' => ' ',
-                _ => c,
-            })
-            .collect::<String>()
-            .trim()
-            .to_owned()
+        snippet_from_buffer_with_encoding(buffer, self.encoding, at, pat_len)
     }
 
     #[cfg(test)]
@@ -1115,7 +1384,7 @@ impl LargeFile {
                     end -= 1;
                 }
             }
-            Encoding::Latin1 => {
+            Encoding::Latin1 | Encoding::Windows1252 => {
                 if end > 0 && data[end - 1] == b'\r' {
                     end -= 1;
                 }
@@ -1130,24 +1399,181 @@ impl LargeFile {
             Encoding::Utf16Le | Encoding::Utf16Be => {
                 start -= start % 2;
                 if start + 1 < data.len() {
-                    let word = if self.encoding == Encoding::Utf16Le {
-                        u16::from_le_bytes([data[start], data[start + 1]])
-                    } else {
-                        u16::from_be_bytes([data[start], data[start + 1]])
-                    };
+                    let word = utf16_word(&data[start..start + 2], self.encoding);
                     if (0xdc00..=0xdfff).contains(&word) {
                         start = (start + 2).min(data.len());
                     }
+                }
+                if start >= 2
+                    && start + 1 < data.len()
+                    && utf16_word(&data[start - 2..start], self.encoding) == 13
+                    && utf16_word(&data[start..start + 2], self.encoding) == 10
+                {
+                    start = (start + 2).min(data.len());
                 }
             }
             Encoding::Utf8 | Encoding::Utf8Bom => {
                 while start < data.len() && (data[start] & 0xc0) == 0x80 {
                     start += 1;
                 }
+                if start > 0
+                    && start < data.len()
+                    && data[start - 1] == b'\r'
+                    && data[start] == b'\n'
+                {
+                    start += 1;
+                }
             }
-            Encoding::Latin1 => {}
+            Encoding::Latin1 | Encoding::Windows1252 => {
+                if start > 0
+                    && start < data.len()
+                    && data[start - 1] == b'\r'
+                    && data[start] == b'\n'
+                {
+                    start += 1;
+                }
+            }
         }
         start
+    }
+
+    fn scan_regex_chunks(
+        &mut self,
+        pattern: &str,
+        start: u64,
+        options: crate::search::SearchOptions,
+        cancelled: impl Fn() -> bool,
+        mut on_event: impl FnMut(RegexScanEvent<'_>) -> bool,
+    ) -> io::Result<()> {
+        let compiled = crate::search::CompiledQuery::compile(pattern, options)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        let re = match &compiled {
+            crate::search::CompiledQuery::Regex(re) => re,
+            _ => unreachable!("regex compilation always yields Regex"),
+        };
+        let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
+        let mut pos = start.max(self.bom).min(self.len);
+        if utf16 && (pos - self.bom) % 2 != 0 {
+            pos += 1;
+        }
+        let search_origin = pos;
+        let chunk_bytes: u64 = 1024 * 1024;
+        let carry_bytes: usize = 64 * 1024;
+        let lookahead_bytes: usize = 4 * 1024;
+        let mut buffer = Vec::with_capacity(chunk_bytes as usize + carry_bytes);
+
+        // Seed real-file lookbehind context when starting past BOM so \A, ^, and \b see true context.
+        if pos > self.bom {
+            let mut read_from = pos.saturating_sub(16).max(self.bom);
+            if utf16 {
+                read_from -= (read_from - self.bom) % 2;
+            }
+            let pre_len = (pos - read_from) as usize;
+            buffer = self.read_at(read_from, pre_len)?;
+            let actual_pos = read_from + buffer.len() as u64;
+            if read_from > self.bom && !buffer.is_empty() {
+                let mut skip = self.align_carry_start(&buffer, 0);
+                if utf16 {
+                    if skip + 1 < buffer.len()
+                        && utf16_word(&buffer[skip..skip + 2], self.encoding) == 10
+                    {
+                        skip = (skip + 2).min(buffer.len());
+                    }
+                } else if skip < buffer.len() && buffer[skip] == b'\n' {
+                    skip += 1;
+                }
+                buffer.drain(..skip.min(buffer.len()));
+            }
+            buffer.reserve(chunk_bytes as usize + carry_bytes);
+            pos = actual_pos;
+        }
+        self.file.seek(SeekFrom::Start(pos))?;
+
+        while pos < self.len {
+            if cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Search cancelled",
+                ));
+            }
+            let carried = buffer.len();
+            let read = (&mut self.file)
+                .take((self.len - pos).min(chunk_bytes))
+                .read_to_end(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            let next_pos = pos + read as u64;
+            let at_eof = next_pos >= self.len;
+            let valid_len = self.trim_chunk_end(&buffer, at_eof);
+            let slice = &buffer[..valid_len];
+            let base = pos - carried as u64;
+            let has_lookbehind = base > self.bom;
+            let has_lookahead = !at_eof;
+            let max_raw_start = if has_lookahead {
+                valid_len.saturating_sub(lookahead_bytes)
+            } else {
+                valid_len
+            };
+
+            let (norm_cow, identity) = decode_chunk_for_regex(slice, self.encoding)?;
+            let mut mapper = NormToRawMapper::new(slice, self.encoding, identity);
+            let min_raw_start = search_origin.saturating_sub(base) as usize;
+            let mut scan_pos = if min_raw_start > 0 {
+                mapper.advance_to_raw(min_raw_start)
+            } else {
+                0
+            };
+            if has_lookbehind {
+                let first_char_len = norm_cow.chars().next().map_or(0, char::len_utf8);
+                scan_pos = scan_pos.max(first_char_len);
+            }
+
+            while scan_pos <= norm_cow.len() {
+                let Some(m) = re.find_at(&norm_cow, scan_pos) else {
+                    break;
+                };
+                let raw_start = mapper.advance_to_norm(m.start());
+                let raw_end = mapper.advance_to_norm(m.end());
+                if has_lookahead && (raw_start >= max_raw_start || m.end() == norm_cow.len()) {
+                    break;
+                }
+                let candidate = base + raw_start as u64;
+                if candidate >= search_origin
+                    && !on_event(RegexScanEvent::Match {
+                        candidate,
+                        raw_start,
+                        raw_len: raw_end.saturating_sub(raw_start),
+                        slice,
+                    })
+                {
+                    return Ok(());
+                }
+                if m.end() > m.start() {
+                    scan_pos = m.end();
+                } else if m.end() < norm_cow.len() {
+                    let next = norm_cow[m.end()..].chars().next().map_or(1, char::len_utf8);
+                    scan_pos = m.end() + next;
+                } else {
+                    break;
+                }
+            }
+
+            pos = next_pos;
+            if !on_event(RegexScanEvent::Progress(pos)) {
+                return Ok(());
+            }
+            let keep_from = if valid_len < buffer.len() {
+                let target = valid_len.saturating_sub(carry_bytes);
+                self.align_carry_start(&buffer[..valid_len], target)
+            } else {
+                let target = buffer.len().saturating_sub(carry_bytes);
+                self.align_carry_start(&buffer, target)
+            };
+            buffer.copy_within(keep_from.., 0);
+            buffer.truncate(buffer.len() - keep_from);
+        }
+        Ok(())
     }
 
     fn find_regex_with_progress(
@@ -1158,70 +1584,21 @@ impl LargeFile {
         cancelled: impl Fn() -> bool,
         mut on_progress: impl FnMut(u64, u64),
     ) -> io::Result<Option<(u64, usize)>> {
-        let compiled = crate::search::CompiledQuery::compile(pattern, options)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-        let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
-        let mut pos = start.max(self.bom).min(self.len);
-        if utf16 && (pos - self.bom) % 2 != 0 {
-            pos += 1;
-        }
-        let chunk_bytes: u64 = 1024 * 1024;
-        let carry_bytes: usize = 64 * 1024;
-        let mut buffer = Vec::with_capacity(chunk_bytes as usize + carry_bytes);
-        self.file.seek(SeekFrom::Start(pos))?;
-
-        while pos < self.len {
-            if cancelled() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "Search cancelled",
-                ));
+        let total_len = self.len;
+        let mut found = None;
+        self.scan_regex_chunks(pattern, start, options, cancelled, |event| match event {
+            RegexScanEvent::Match {
+                candidate, raw_len, ..
+            } => {
+                found = Some((candidate, raw_len.max(1)));
+                false
             }
-            let carried = buffer.len();
-            let read = (&mut self.file)
-                .take((self.len - pos).min(chunk_bytes))
-                .read_to_end(&mut buffer)?;
-            if read == 0 {
-                break;
+            RegexScanEvent::Progress(pos) => {
+                on_progress(pos, total_len);
+                true
             }
-            let next_pos = pos + read as u64;
-            let at_eof = next_pos >= self.len;
-            let valid_len = self.trim_chunk_end(&buffer, at_eof);
-            let slice = &buffer[..valid_len];
-            let base = pos - carried as u64;
-
-            let (norm_cow, identity) = decode_chunk_for_regex(slice, self.encoding)?;
-            let hits = compiled.find_all(&norm_cow);
-            if let Some(first_hit) = hits.first() {
-                let (raw_start, raw_end) = if identity {
-                    (first_hit.byte_start, first_hit.byte_end)
-                } else {
-                    let mapped = map_norm_offsets_to_raw(
-                        slice,
-                        self.encoding,
-                        &[first_hit.byte_start, first_hit.byte_end],
-                    );
-                    (mapped[0], mapped[1])
-                };
-                return Ok(Some((
-                    base + raw_start as u64,
-                    raw_end.saturating_sub(raw_start).max(1),
-                )));
-            }
-
-            pos = next_pos;
-            on_progress(pos, self.len);
-            let keep_from = if valid_len < buffer.len() {
-                let target = valid_len.saturating_sub(carry_bytes);
-                self.align_carry_start(&buffer[..valid_len], target)
-            } else {
-                let target = buffer.len().saturating_sub(carry_bytes);
-                self.align_carry_start(&buffer, target)
-            };
-            buffer.copy_within(keep_from.., 0);
-            buffer.truncate(buffer.len() - keep_from);
-        }
-        Ok(None)
+        })?;
+        Ok(found)
     }
 
     fn find_all_regex_with_progress(
@@ -1232,87 +1609,235 @@ impl LargeFile {
         cancelled: impl Fn() -> bool,
         mut on_progress: impl FnMut(u64, usize),
     ) -> io::Result<LargeSearchAll> {
-        let compiled = crate::search::CompiledQuery::compile(pattern, options)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-        let mut pos = self.bom.min(self.len);
-        let chunk_bytes: u64 = 1024 * 1024;
-        let carry_bytes: usize = 64 * 1024;
-        let mut buffer = Vec::with_capacity(chunk_bytes as usize + carry_bytes);
         let mut matches = Vec::new();
         let mut total = 0usize;
         let mut last_match_end: u64 = 0;
-        self.file.seek(SeekFrom::Start(pos))?;
-
-        while pos < self.len {
-            if cancelled() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "Search cancelled",
-                ));
-            }
-            let carried = buffer.len();
-            let read = (&mut self.file)
-                .take((self.len - pos).min(chunk_bytes))
-                .read_to_end(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            let next_pos = pos + read as u64;
-            let at_eof = next_pos >= self.len;
-            let valid_len = self.trim_chunk_end(&buffer, at_eof);
-            let slice = &buffer[..valid_len];
-            let base = pos - carried as u64;
-
-            let (norm_cow, identity) = decode_chunk_for_regex(slice, self.encoding)?;
-            let hits = compiled.find_all(&norm_cow);
-            if !hits.is_empty() {
-                let raw_pairs: Vec<(usize, usize)> = if identity {
-                    hits.iter().map(|m| (m.byte_start, m.byte_end)).collect()
-                } else {
-                    let mut targets = Vec::with_capacity(hits.len() * 2);
-                    for m in &hits {
-                        targets.push(m.byte_start);
-                        targets.push(m.byte_end);
-                    }
-                    let mapped = map_norm_offsets_to_raw(slice, self.encoding, &targets);
-                    mapped.chunks_exact(2).map(|c| (c[0], c[1])).collect()
-                };
-                for (raw_start, raw_end) in raw_pairs {
-                    let candidate = base + raw_start as u64;
-                    let raw_len = raw_end.saturating_sub(raw_start);
-                    if candidate >= last_match_end {
-                        total += 1;
-                        last_match_end = candidate + raw_len.max(1) as u64;
-                        if matches.len() < max_results {
-                            let snippet =
-                                self.snippet_from_buffer(slice, raw_start, raw_len.min(120));
-                            matches.push(LargeMatch {
-                                offset: candidate,
-                                snippet,
-                            });
-                        }
+        let encoding = self.encoding;
+        let bom = self.bom.min(self.len);
+        self.scan_regex_chunks(pattern, bom, options, cancelled, |event| match event {
+            RegexScanEvent::Match {
+                candidate,
+                raw_start,
+                raw_len,
+                slice,
+            } => {
+                if candidate >= last_match_end {
+                    total += 1;
+                    last_match_end = candidate + raw_len.max(1) as u64;
+                    if matches.len() < max_results {
+                        let snippet = snippet_from_buffer_with_encoding(
+                            slice,
+                            encoding,
+                            raw_start,
+                            raw_len.min(120),
+                        );
+                        matches.push(LargeMatch {
+                            offset: candidate,
+                            snippet,
+                        });
                     }
                 }
+                true
             }
-
-            pos = next_pos;
-            on_progress(pos, total);
-            let keep_from = if valid_len < buffer.len() {
-                let target = valid_len.saturating_sub(carry_bytes);
-                self.align_carry_start(&buffer[..valid_len], target)
-            } else {
-                let target = buffer.len().saturating_sub(carry_bytes);
-                self.align_carry_start(&buffer, target)
-            };
-            buffer.copy_within(keep_from.., 0);
-            buffer.truncate(buffer.len() - keep_from);
-        }
+            RegexScanEvent::Progress(pos) => {
+                on_progress(pos, total);
+                true
+            }
+        })?;
 
         Ok(LargeSearchAll {
             truncated: total > matches.len(),
             matches,
             total,
         })
+    }
+}
+
+enum RegexScanEvent<'a> {
+    Match {
+        candidate: u64,
+        raw_start: usize,
+        raw_len: usize,
+        slice: &'a [u8],
+    },
+    Progress(u64),
+}
+
+fn snippet_from_buffer_with_encoding(
+    buffer: &[u8],
+    enc: Encoding,
+    at: usize,
+    pat_len: usize,
+) -> String {
+    let utf16 = matches!(enc, Encoding::Utf16Le | Encoding::Utf16Be);
+    let pad = if utf16 { 96 } else { 48 };
+    let mut s = at.saturating_sub(pad);
+    let mut e = (at + pat_len + pad).min(buffer.len());
+    if utf16 {
+        s -= s % 2;
+        e -= (e - s) % 2;
+    } else if matches!(enc, Encoding::Utf8 | Encoding::Utf8Bom) {
+        while s < at && (buffer[s] & 0xc0) == 0x80 {
+            s += 1;
+        }
+        while e > at + pat_len && e < buffer.len() && (buffer[e] & 0xc0) == 0x80 {
+            e -= 1;
+        }
+    }
+    let raw = decode_large_slice(&buffer[s..e], enc).unwrap_or_default();
+    raw.chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\t' => ' ',
+            _ => c,
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn utf16_word(slice: &[u8], enc: Encoding) -> u16 {
+    if enc == Encoding::Utf16Le {
+        u16::from_le_bytes([slice[0], slice[1]])
+    } else {
+        u16::from_be_bytes([slice[0], slice[1]])
+    }
+}
+
+/// Returns `(step_raw_bytes, step_norm_utf8_bytes, step_norm_utf16_units)` at `raw[ri..]`.
+fn next_norm_step(raw: &[u8], ri: usize, enc: Encoding) -> Option<(usize, usize, usize)> {
+    match enc {
+        Encoding::Utf8 | Encoding::Utf8Bom => {
+            if ri >= raw.len() {
+                return None;
+            }
+            let (ch, ch_raw_len) = match std::str::from_utf8(&raw[ri..]) {
+                Ok(valid) => {
+                    let ch = valid.chars().next().unwrap();
+                    (ch, ch.len_utf8())
+                }
+                Err(err) => {
+                    let ok = err.valid_up_to();
+                    if ok > 0 {
+                        let ch = std::str::from_utf8(&raw[ri..ri + ok])
+                            .unwrap()
+                            .chars()
+                            .next()
+                            .unwrap();
+                        (ch, ch.len_utf8())
+                    } else {
+                        (raw[ri] as char, 1)
+                    }
+                }
+            };
+            if ch == '\r' {
+                let step = 1 + usize::from(raw.get(ri + 1) == Some(&b'\n'));
+                Some((step, 1, 1))
+            } else {
+                Some((ch_raw_len, ch.len_utf8(), ch.len_utf16()))
+            }
+        }
+        Encoding::Latin1 => {
+            if ri >= raw.len() {
+                return None;
+            }
+            let b = raw[ri];
+            if b == b'\r' {
+                Some((1 + usize::from(raw.get(ri + 1) == Some(&b'\n')), 1, 1))
+            } else {
+                let ch = b as char;
+                Some((1, ch.len_utf8(), ch.len_utf16()))
+            }
+        }
+        Encoding::Windows1252 => {
+            if ri >= raw.len() {
+                return None;
+            }
+            let b = raw[ri];
+            if b == b'\r' {
+                Some((1 + usize::from(raw.get(ri + 1) == Some(&b'\n')), 1, 1))
+            } else {
+                let ch = decode_windows1252_byte(b);
+                Some((1, ch.len_utf8(), ch.len_utf16()))
+            }
+        }
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            if ri + 1 >= raw.len() {
+                return None;
+            }
+            let w0 = utf16_word(&raw[ri..ri + 2], enc);
+            if w0 == 13 {
+                let is_crlf = ri + 3 < raw.len() && utf16_word(&raw[ri + 2..ri + 4], enc) == 10;
+                Some((if is_crlf { 4 } else { 2 }, 1, 1))
+            } else if (0xd800..=0xdbff).contains(&w0) && ri + 3 < raw.len() {
+                let w1 = utf16_word(&raw[ri + 2..ri + 4], enc);
+                if (0xdc00..=0xdfff).contains(&w1) {
+                    Some((4, 4, 2))
+                } else {
+                    Some((2, 3, 1))
+                }
+            } else {
+                let ch = char::from_u32(u32::from(w0)).unwrap_or('\u{FFFD}');
+                Some((2, ch.len_utf8(), ch.len_utf16()))
+            }
+        }
+    }
+}
+
+struct NormToRawMapper<'a> {
+    raw: &'a [u8],
+    enc: Encoding,
+    identity: bool,
+    ri: usize,
+    ni: usize,
+}
+
+impl<'a> NormToRawMapper<'a> {
+    fn new(raw: &'a [u8], enc: Encoding, identity: bool) -> Self {
+        Self {
+            raw,
+            enc,
+            identity,
+            ri: 0,
+            ni: 0,
+        }
+    }
+
+    fn advance_to_norm(&mut self, target_ni: usize) -> usize {
+        if self.identity {
+            return target_ni.min(self.raw.len());
+        }
+        while self.ni < target_ni {
+            let Some((step_raw, step_norm_utf8, _)) = next_norm_step(self.raw, self.ri, self.enc)
+            else {
+                return self.raw.len();
+            };
+            self.ri += step_raw;
+            self.ni += step_norm_utf8;
+        }
+        self.ri
+    }
+
+    fn advance_to_raw(&mut self, target_ri: usize) -> usize {
+        if self.identity {
+            if let Ok(s) = std::str::from_utf8(self.raw) {
+                let mut pos = target_ri.min(s.len());
+                while pos < s.len() && !s.is_char_boundary(pos) {
+                    pos += 1;
+                }
+                self.ri = pos;
+                self.ni = pos;
+                return pos;
+            }
+        }
+        while self.ri < target_ri {
+            let Some((step_raw, step_norm_utf8, _)) = next_norm_step(self.raw, self.ri, self.enc)
+            else {
+                break;
+            };
+            self.ri += step_raw;
+            self.ni += step_norm_utf8;
+        }
+        self.ni
     }
 }
 
@@ -1342,114 +1867,6 @@ fn decode_chunk_for_regex(
     }
     let decoded = normalize(decode_large_slice(raw, enc)?);
     Ok((std::borrow::Cow::Owned(decoded), false))
-}
-
-fn map_norm_offsets_to_raw(raw: &[u8], enc: Encoding, targets: &[usize]) -> Vec<usize> {
-    let mut out = vec![raw.len(); targets.len()];
-    if targets.is_empty() {
-        return out;
-    }
-    let mut t_idx = 0usize;
-    let mut ri = 0usize;
-    let mut ni = 0usize;
-
-    let flush = |t_idx: &mut usize, ni: usize, ri: usize, out: &mut [usize]| {
-        while *t_idx < targets.len() && targets[*t_idx] <= ni {
-            out[*t_idx] = ri;
-            *t_idx += 1;
-        }
-    };
-
-    flush(&mut t_idx, 0, 0, &mut out);
-    match enc {
-        Encoding::Utf8 | Encoding::Utf8Bom => {
-            while ri < raw.len() && t_idx < targets.len() {
-                let (step_raw, step_norm) = match std::str::from_utf8(&raw[ri..]) {
-                    Ok(valid) => {
-                        let ch = valid.chars().next().unwrap();
-                        if ch == '\r' {
-                            let step = 1 + usize::from(raw.get(ri + 1) == Some(&b'\n'));
-                            (step, 1)
-                        } else {
-                            (ch.len_utf8(), ch.len_utf8())
-                        }
-                    }
-                    Err(err) => {
-                        let ok = err.valid_up_to();
-                        if ok > 0 {
-                            let ch = std::str::from_utf8(&raw[ri..ri + ok])
-                                .unwrap()
-                                .chars()
-                                .next()
-                                .unwrap();
-                            if ch == '\r' {
-                                let step = 1 + usize::from(raw.get(ri + 1) == Some(&b'\n'));
-                                (step, 1)
-                            } else {
-                                (ch.len_utf8(), ch.len_utf8())
-                            }
-                        } else {
-                            let ch = raw[ri] as char;
-                            if ch == '\r' {
-                                let step = 1 + usize::from(raw.get(ri + 1) == Some(&b'\n'));
-                                (step, 1)
-                            } else {
-                                (1, ch.len_utf8())
-                            }
-                        }
-                    }
-                };
-                ri += step_raw;
-                ni += step_norm;
-                flush(&mut t_idx, ni, ri, &mut out);
-            }
-        }
-        Encoding::Latin1 => {
-            while ri < raw.len() && t_idx < targets.len() {
-                let b = raw[ri];
-                if b == b'\r' {
-                    ri += 1 + usize::from(raw.get(ri + 1) == Some(&b'\n'));
-                    ni += 1;
-                } else {
-                    ri += 1;
-                    ni += (b as char).len_utf8();
-                }
-                flush(&mut t_idx, ni, ri, &mut out);
-            }
-        }
-        Encoding::Utf16Le | Encoding::Utf16Be => {
-            let word = |slice: &[u8]| {
-                if enc == Encoding::Utf16Le {
-                    u16::from_le_bytes([slice[0], slice[1]])
-                } else {
-                    u16::from_be_bytes([slice[0], slice[1]])
-                }
-            };
-            while ri + 1 < raw.len() && t_idx < targets.len() {
-                let w0 = word(&raw[ri..ri + 2]);
-                if w0 == 13 {
-                    let is_crlf = ri + 3 < raw.len() && word(&raw[ri + 2..ri + 4]) == 10;
-                    ri += if is_crlf { 4 } else { 2 };
-                    ni += 1;
-                } else if (0xd800..=0xdbff).contains(&w0) && ri + 3 < raw.len() {
-                    let w1 = word(&raw[ri + 2..ri + 4]);
-                    if (0xdc00..=0xdfff).contains(&w1) {
-                        ri += 4;
-                        ni += 4; // Supplementary plane UTF-8 is always 4 bytes.
-                    } else {
-                        ri += 2;
-                        ni += 3; // U+FFFD
-                    }
-                } else {
-                    let ch = char::from_u32(u32::from(w0)).unwrap_or('\u{FFFD}');
-                    ri += 2;
-                    ni += ch.len_utf8();
-                }
-                flush(&mut t_idx, ni, ri, &mut out);
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1652,5 +2069,442 @@ mod tests {
             )
             .unwrap();
         assert_eq!(re, Some(((cross + 2) as u64, block_crlf.len() - 2)));
+    }
+
+    #[test]
+    fn aud015_latin1_and_win1252_paging_makes_strict_forward_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("latin1.txt");
+        let len = LARGE_FILE_BYTES as usize + 1;
+        let mut bytes = vec![0xa3; len];
+        // Mix CRLF right across the first PAGE_BYTES boundary.
+        bytes[PAGE_BYTES as usize - 1] = b'\r';
+        bytes[PAGE_BYTES as usize] = b'\n';
+        fs::write(&path, &bytes).unwrap();
+
+        let Opened::Large(mut file) = open(&path).unwrap() else {
+            panic!()
+        };
+        assert_eq!(file.format().encoding(), Encoding::Latin1);
+
+        let first = file.page(0).unwrap();
+        assert_eq!(first.start, 0);
+        assert_eq!(first.end, PAGE_BYTES - 1);
+        assert_eq!(first.text.chars().count(), PAGE_BYTES as usize - 1);
+        assert!(first.text.chars().all(|c| c == '£'));
+
+        let second = file.page(first.end).unwrap();
+        assert_eq!(second.start, first.end);
+        assert!(second.end > second.start);
+        assert!(second.text.starts_with("\n£"));
+
+        // Jumping inside a high-byte run starts at the exact requested offset without backtracking.
+        let jumped = file.page(12_345).unwrap();
+        assert_eq!(jumped.start, 12_345);
+        assert_eq!(jumped.end, 12_345 + PAGE_BYTES);
+        assert!(jumped.text.starts_with("£££"));
+
+        // Walk all pages to EOF verifying strict forward progress and complete coverage.
+        let mut cursor = 0u64;
+        let mut pages = 0usize;
+        while cursor < file.len() {
+            let p = file.page(cursor).unwrap();
+            assert!(p.end > p.start);
+            assert!(!p.text.is_empty());
+            cursor = p.end;
+            pages += 1;
+        }
+        assert_eq!(cursor, file.len());
+        assert!(pages >= 33);
+
+        // Windows-1252 forced open & paging over 0x80..=0x9F bytes.
+        let cp_path = dir.path().join("cp1252.txt");
+        let mut cp_bytes = vec![0x80; len];
+        cp_bytes[1] = 0x93;
+        cp_bytes[2] = 0x94;
+        fs::write(&cp_path, cp_bytes).unwrap();
+        let Opened::Large(mut cp_file) =
+            open_with_encoding(&cp_path, Some(Encoding::Windows1252), || false, |_, _| {}).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(cp_file.format().encoding(), Encoding::Windows1252);
+        let cp_page = cp_file.page(0).unwrap();
+        assert_eq!(cp_page.end, PAGE_BYTES);
+        assert!(cp_page.text.starts_with("€\u{201C}\u{201D}€"));
+    }
+
+    #[test]
+    fn aud015_truncated_large_file_errors_instead_of_zero_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trunc.txt");
+        fs::write(&path, vec![0xa3; LARGE_FILE_BYTES as usize + 1]).unwrap();
+        let Opened::Large(mut file) = open(&path).unwrap() else {
+            panic!()
+        };
+        fs::write(&path, b"tiny").unwrap();
+        let err = file
+            .page(PAGE_BYTES)
+            .err()
+            .expect("must error on truncation");
+        assert!(err.to_string().contains("truncated"));
+    }
+
+    #[test]
+    fn aud013_map_raw_range_to_utf16_handles_crlf_utf16_astral_and_single_byte() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. CRLF duplicate hits
+        let crlf_path = dir.path().join("crlf_jump.txt");
+        let mut bytes = Vec::new();
+        for _ in 0..100 {
+            bytes.extend_from_slice(b"x\r\n");
+        }
+        let first_hit_raw = bytes.len() as u64;
+        bytes.extend_from_slice(b"hit hit\r\n");
+        bytes.resize(LARGE_FILE_BYTES as usize + 64, b' ');
+        fs::write(&crlf_path, bytes).unwrap();
+        let Opened::Large(mut crlf_file) = open(&crlf_path).unwrap() else {
+            panic!()
+        };
+        let page = crlf_file.page(0).unwrap();
+        let found = crlf_file.find("hit", 0, || false).unwrap().unwrap();
+        assert_eq!(found, first_hit_raw);
+        assert_eq!(
+            crlf_file
+                .map_raw_range_to_utf16(&page, first_hit_raw, 3)
+                .unwrap(),
+            Some((200, 203))
+        );
+        assert_eq!(
+            crlf_file
+                .map_raw_range_to_utf16(&page, first_hit_raw + 4, 3)
+                .unwrap(),
+            Some((204, 207))
+        );
+        assert_eq!(
+            crlf_file
+                .map_raw_range_to_utf16(&page, page.end + 10, 3)
+                .unwrap(),
+            None
+        );
+
+        // 2. UTF-16 LE BOM + astral surrogate + CRLF
+        let u16_path = dir.path().join("u16_jump.txt");
+        let mut u16_bytes = vec![0xff, 0xfe];
+        let prefix = "😀\r\nx ";
+        for w in prefix.encode_utf16() {
+            u16_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let hit1_raw = u16_bytes.len() as u64;
+        for w in "hit hit".encode_utf16() {
+            u16_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        while u16_bytes.len() <= LARGE_FILE_BYTES as usize + 2 {
+            u16_bytes.extend_from_slice(&[b' ', 0]);
+        }
+        fs::write(&u16_path, u16_bytes).unwrap();
+        let Opened::Large(mut u16_file) = open(&u16_path).unwrap() else {
+            panic!()
+        };
+        let u16_page = u16_file.page(0).unwrap();
+        // "😀\nx " in UTF-16: 2 (😀) + 1 (\n) + 1 (x) + 1 (' ') = 5 code units.
+        assert_eq!(
+            u16_file
+                .map_raw_range_to_utf16(&u16_page, hit1_raw, 6)
+                .unwrap(),
+            Some((5, 8))
+        );
+        assert_eq!(
+            u16_file
+                .map_raw_range_to_utf16(&u16_page, hit1_raw + 8, 6)
+                .unwrap(),
+            Some((9, 12))
+        );
+
+        // 3. UTF-8 astral + CRLF
+        let u8_path = dir.path().join("u8_jump.txt");
+        let mut u8_bytes = Vec::new();
+        u8_bytes.extend_from_slice("😀\r\nhit".as_bytes());
+        u8_bytes.resize(LARGE_FILE_BYTES as usize + 64, b' ');
+        fs::write(&u8_path, u8_bytes).unwrap();
+        let Opened::Large(mut u8_file) = open(&u8_path).unwrap() else {
+            panic!()
+        };
+        let u8_page = u8_file.page(0).unwrap();
+        assert_eq!(
+            u8_file.map_raw_range_to_utf16(&u8_page, 6, 3).unwrap(),
+            Some((3, 6))
+        );
+
+        // 4. Latin-1 & Windows-1252 with CRLF
+        let cp_path = dir.path().join("cp_jump.txt");
+        let mut cp_bytes = vec![0x80, b'\r', b'\n', 0x93, b'h', b'i', b't', 0x94];
+        cp_bytes.resize(LARGE_FILE_BYTES as usize + 64, b' ');
+        fs::write(&cp_path, &cp_bytes).unwrap();
+        let Opened::Large(mut cp_file) =
+            open_with_encoding(&cp_path, Some(Encoding::Windows1252), || false, |_, _| {}).unwrap()
+        else {
+            panic!()
+        };
+        let cp_page = cp_file.page(0).unwrap();
+        assert_eq!(
+            cp_file.map_raw_range_to_utf16(&cp_page, 4, 3).unwrap(),
+            Some((3, 6))
+        );
+
+        let Opened::Large(mut l1_file) =
+            open_with_encoding(&cp_path, Some(Encoding::Latin1), || false, |_, _| {}).unwrap()
+        else {
+            panic!()
+        };
+        let l1_page = l1_file.page(0).unwrap();
+        assert_eq!(
+            l1_file.map_raw_range_to_utf16(&l1_page, 4, 3).unwrap(),
+            Some((3, 6))
+        );
+    }
+
+    #[test]
+    fn aud008_regex_respects_file_boundaries_anchors_and_long_cross_chunk_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("regex_bounds.txt");
+        let len = LARGE_FILE_BYTES as usize + 1;
+        let mut bytes = vec![b'a'; len];
+        // Put Q right at the first 1 MiB chunk edge (1,048,575) and 'x' at actual EOF.
+        bytes[1_048_575] = b'Q';
+        bytes[len - 1] = b'x';
+        fs::write(&path, &bytes).unwrap();
+
+        let Opened::Large(mut file) = open(&path).unwrap() else {
+            panic!()
+        };
+        let opts = crate::search::SearchOptions {
+            match_case: true,
+            regex: true,
+        };
+        // Q\z must NOT match at the internal 1 MiB edge!
+        assert_eq!(
+            file.find_with_progress(r"Q\z", 0, opts, || false, |_, _| {})
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            file.find_all_with_progress(r"Q\z", opts, 10, || false, |_, _| {})
+                .unwrap()
+                .total,
+            0
+        );
+        // x\z MUST match at actual EOF.
+        assert_eq!(
+            file.find_with_progress(r"x\z", 0, opts, || false, |_, _| {})
+                .unwrap(),
+            Some((len as u64 - 1, 1))
+        );
+
+        // \A must only match at file start, never at start > bom or internal chunk boundaries.
+        let path2 = dir.path().join("regex_anchors.txt");
+        let mut b2 = vec![b'z'; len];
+        b2[0..5].copy_from_slice(b"first");
+        b2[983_040..983_046].copy_from_slice(b"second"); // at 1 MiB - 64 KiB carry boundary
+        b2[1_048_575] = b'\n';
+        b2[1_048_576..1_048_582].copy_from_slice(b"lineup");
+        b2[2_097_150..2_097_157].copy_from_slice(b"tailend");
+        b2[2_097_157] = b'X';
+        b2[3_145_720..3_145_726].copy_from_slice(b"endlfX");
+        b2[3_145_725] = b'\n';
+        // Cross-boundary match longer than 64 KiB carry (80,000 bytes spanning 4 MiB edge)
+        let cross_start = 4 * 1024 * 1024 - 40_000;
+        let cross_end = 4 * 1024 * 1024 + 40_000;
+        b2[cross_start] = b'A';
+        for byte in &mut b2[cross_start + 1..cross_end] {
+            *byte = b'm';
+        }
+        b2[cross_end] = b'B';
+        fs::write(&path2, &b2).unwrap();
+
+        let Opened::Large(mut f2) = open(&path2).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            f2.find_with_progress(r"\Afirst", 0, opts, || false, |_, _| {})
+                .unwrap(),
+            Some((0, 5))
+        );
+        assert_eq!(
+            f2.find_with_progress(r"\Asecond", 0, opts, || false, |_, _| {})
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            f2.find_with_progress(r"\Asecond", 983_040, opts, || false, |_, _| {})
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            f2.find_with_progress(r"\Alineup", 1_048_576, opts, || false, |_, _| {})
+                .unwrap(),
+            None
+        );
+        // ^lineup is preceded by \n at 1,048,575 -> matches!
+        assert_eq!(
+            f2.find_with_progress(r"^lineup", 1_048_576, opts, || false, |_, _| {})
+                .unwrap(),
+            Some((1_048_576, 6))
+        );
+        // ^second is preceded by 'z' -> does not match!
+        assert_eq!(
+            f2.find_with_progress(r"^second", 983_040, opts, || false, |_, _| {})
+                .unwrap(),
+            None
+        );
+        // tailend$ followed by 'X' at 2 MiB boundary -> does NOT match!
+        assert_eq!(
+            f2.find_with_progress(r"tailend$", 0, opts, || false, |_, _| {})
+                .unwrap(),
+            None
+        );
+        // endlf$ followed by '\n' -> matches!
+        assert_eq!(
+            f2.find_with_progress(r"endlf$", 0, opts, || false, |_, _| {})
+                .unwrap(),
+            Some((3_145_720, 5))
+        );
+        // Cross-boundary match longer than 64 KiB carry (>80,000 bytes).
+        assert_eq!(
+            f2.find_with_progress(r"Am+B", 0, opts, || false, |_, _| {})
+                .unwrap(),
+            Some((cross_start as u64, cross_end - cross_start + 1))
+        );
+        let all_long = f2
+            .find_all_with_progress(r"Am+B", opts, 10, || false, |_, _| {})
+            .unwrap();
+        assert_eq!(all_long.total, 1);
+        assert_eq!(all_long.matches[0].offset, cross_start as u64);
+
+        // Empty matches (^ on newlines) do not stall or duplicate across chunks.
+        let empty_hits = f2
+            .find_all_with_progress(r"^", opts, 10, || false, |_, _| {})
+            .unwrap();
+        assert_eq!(empty_hits.total, 3);
+        assert_eq!(empty_hits.matches[0].offset, 0);
+        assert_eq!(empty_hits.matches[1].offset, 1_048_576);
+        assert_eq!(empty_hits.matches[2].offset, 3_145_726);
+    }
+
+    #[test]
+    fn windows1252_encoding_eol_and_unrepresentable_counts() {
+        assert_eq!(Encoding::ALL.len(), 6);
+        assert_eq!(Eol::ALL.len(), 3);
+        let fmt = FileFormat::new(Encoding::Windows1252, Eol::CrLf);
+        assert_eq!(fmt.encoding(), Encoding::Windows1252);
+        assert_eq!(fmt.eol(), Eol::CrLf);
+        assert_eq!(fmt.label(), "Windows-1252");
+        assert_eq!(fmt.eol_label(), "CRLF");
+        assert_eq!(fmt.with_encoding(Encoding::Latin1).label(), "ISO-8859-1");
+        assert_eq!(fmt.with_eol(Eol::Lf).eol_label(), "LF");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("win1252.txt");
+        // Test full CP1252 special range plus undefined 0x81,0x8D,0x8F,0x90,0x9D.
+        let raw = vec![
+            0x80, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8e, 0x91,
+            0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9e, 0x9f, b'\r',
+            b'\n', 0xa3, 0xff,
+        ];
+        fs::write(&path, &raw).unwrap();
+        let Opened::Text {
+            text,
+            format,
+            stamp,
+        } = open_with_encoding(&path, Some(Encoding::Windows1252), || false, |_, _| {}).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(format.encoding(), Encoding::Windows1252);
+        assert_eq!(format.eol(), Eol::CrLf);
+        assert_eq!(text, "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ\n£ÿ");
+        assert_eq!(count_unrepresentable_chars(&text, Encoding::Windows1252), 0);
+        // In ISO-8859-1, €..Ÿ (27 chars) are unrepresentable; £ and ÿ are representable.
+        assert_eq!(count_unrepresentable_chars(&text, Encoding::Latin1), 27);
+        assert_eq!(count_unrepresentable_chars("€😀", Encoding::Windows1252), 1);
+        assert_eq!(count_unrepresentable_chars("€😀", Encoding::Utf8), 0);
+
+        // Save back and verify exact byte round-trip.
+        save(&path, &text, format, Some(&stamp)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), raw);
+
+        // Undefined 0x81, 0x8D, 0x8F, 0x90, 0x9D consistently decode to U+FFFD and count as unrepresentable.
+        let undef_path = dir.path().join("undef.txt");
+        fs::write(&undef_path, [0x81, 0x8d, 0x8f, 0x90, 0x9d]).unwrap();
+        let Opened::Text { text: undef, .. } = open_with_encoding(
+            &undef_path,
+            Some(Encoding::Windows1252),
+            || false,
+            |_, _| {},
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(undef, "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}");
+        assert_eq!(
+            count_unrepresentable_chars(&undef, Encoding::Windows1252),
+            5
+        );
+
+        // Large-file declaration sniffing distinguishes Windows-1252 / CP1252 from ISO-8859-1.
+        let big_cp = dir.path().join("big_cp1252.html");
+        let mut big_bytes = b"<meta charset=windows-1252>\x80".to_vec();
+        big_bytes.resize(LARGE_FILE_BYTES as usize + 64, b' ');
+        fs::write(&big_cp, big_bytes).unwrap();
+        let Opened::Large(mut big_f) = open(&big_cp).unwrap() else {
+            panic!()
+        };
+        assert_eq!(big_f.format().encoding(), Encoding::Windows1252);
+        assert!(big_f.page(0).unwrap().text.contains('€'));
+
+        let big_cp2 = dir.path().join("big_cp1252_xml.xml");
+        let mut big_bytes2 = b"<?xml version='1.0' encoding='cp1252'?>\x80".to_vec();
+        big_bytes2.resize(LARGE_FILE_BYTES as usize + 64, b' ');
+        fs::write(&big_cp2, big_bytes2).unwrap();
+        let Opened::Large(big_f2) = open(&big_cp2).unwrap() else {
+            panic!()
+        };
+        assert_eq!(big_f2.format().encoding(), Encoding::Windows1252);
+    }
+
+    #[test]
+    fn text_stats_and_plain_text_sql_detection() {
+        assert_eq!(count_text_stats(""), TextStats::default());
+        assert_eq!(
+            count_text_stats("   \t\n  "),
+            TextStats {
+                words: 0,
+                chars: 7,
+                utf16_units: 7,
+                lines: 2,
+                non_whitespace_chars: 0,
+            }
+        );
+        assert_eq!(
+            count_text_stats("Hello, 😀!\r\nSecond\tline e\u{0301}"),
+            TextStats {
+                words: 5,
+                chars: 25,
+                utf16_units: 26,
+                lines: 2,
+                non_whitespace_chars: 20,
+            }
+        );
+
+        assert_eq!(Language::detect_content("UPDATE shopping list"), None);
+        assert_eq!(
+            Language::detect_content("UPDATE users SET active = 1"),
+            Some(Language::Sql)
+        );
+        assert_eq!(
+            Language::detect_content("UPDATE users\nSET active = 1"),
+            Some(Language::Sql)
+        );
     }
 }

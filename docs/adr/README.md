@@ -9,6 +9,7 @@ This directory records notable architectural, packaging, UX, and Windows OS-inte
 | [ADR-0001](0001-per-user-file-associations-and-embedded-icons.md) | Per-User File Associations and Embedded File-Type Icons | Accepted | 2026-12-12 |
 | [ADR-0002](0002-multi-cursor-markdown-preview-and-per-tab-search.md) | Multi-Cursor Editing, Side-by-Side Markdown Preview, and Per-Tab Search State | Accepted | 2026-12-13 |
 | [ADR-0003](0003-rtf-markdown-preview-rendering.md) | RTF Streaming for Native Side-by-Side Markdown Preview | Accepted | 2026-12-13 |
+| [ADR-0004](0004-reliability-bounded-performance-and-plain-text-defaults.md) | Reliability, Bounded Performance, and Plain-Text Defaults | Accepted | 2026-12-13 |
 
 ## Creating a New ADR
 

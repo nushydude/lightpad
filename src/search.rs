@@ -14,6 +14,38 @@ pub struct TextMatch {
     pub byte_end: usize,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundedMatches {
+    pub matches: Vec<TextMatch>,
+    pub total: usize,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplaceLimitError {
+    pub limit_utf16: usize,
+}
+
+impl std::fmt::Display for ReplaceLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Replacement output would exceed the limit of {} UTF-16 code units",
+            self.limit_utf16
+        )
+    }
+}
+
+impl std::error::Error for ReplaceLimitError {}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatchLineInfo {
+    pub line: usize,
+    pub snippet: String,
+}
+
 pub enum CompiledQuery {
     Literal {
         needle: String,
@@ -58,56 +90,97 @@ impl CompiledQuery {
         matches!(self, Self::Regex(_))
     }
 
-    pub fn find_all(&self, text: &str) -> Vec<TextMatch> {
+    /// Streams all non-overlapping matches in `text` without allocating a match vector.
+    /// Stops early if `on_match` returns `false`.
+    pub fn for_each_match(&self, text: &str, mut on_match: impl FnMut(TextMatch) -> bool) {
         match self {
-            Self::Regex(re) => regex_find_all(re, text),
+            Self::Regex(re) => regex_for_each(re, text, &mut on_match),
             Self::Literal {
                 ci_regex: Some(re), ..
-            } => regex_find_all(re, text),
+            } => regex_for_each(re, text, &mut on_match),
             Self::Literal {
                 needle,
                 match_case: true,
                 ..
             } => {
-                let mut hits = Vec::new();
+                if needle.is_empty() {
+                    return;
+                }
                 let finder = memchr::memmem::Finder::new(needle.as_bytes());
                 let bytes = text.as_bytes();
                 let mut pos = 0usize;
-                while pos <= bytes.len() {
+                while pos + needle.len() <= bytes.len() {
                     let Some(found) = finder.find(&bytes[pos..]) else {
                         break;
                     };
                     let start = pos + found;
                     let end = start + needle.len();
-                    hits.push(TextMatch {
+                    if !on_match(TextMatch {
                         byte_start: start,
                         byte_end: end,
-                    });
+                    }) {
+                        break;
+                    }
                     pos = end;
                 }
-                hits
             }
             Self::Literal {
                 needle,
                 match_case: false,
                 ci_regex: None,
-            } => ascii_ci_find_all(text, needle),
+            } => ascii_ci_for_each(text, needle, &mut on_match),
+        }
+    }
+
+    pub fn find_all(&self, text: &str) -> Vec<TextMatch> {
+        let mut hits = Vec::new();
+        self.for_each_match(text, |m| {
+            hits.push(m);
+            true
+        });
+        hits
+    }
+
+    /// Streams `text` in O(1) extra memory, retaining at most `max_retained` hits
+    /// while counting the exact `total` number of matches across the full document.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn find_all_bounded(&self, text: &str, max_retained: usize) -> BoundedMatches {
+        let mut matches = Vec::with_capacity(max_retained.min(2048));
+        let mut total = 0usize;
+        self.for_each_match(text, |m| {
+            total += 1;
+            if matches.len() < max_retained {
+                matches.push(m);
+            }
+            true
+        });
+        let truncated = total > matches.len();
+        BoundedMatches {
+            matches,
+            total,
+            truncated,
         }
     }
 
     /// Finds the first match at or after `from_byte`, wrapping to the start of `text`.
     /// Returns `(matched_range, 1_based_match_index, total_match_count)`.
     pub fn find_from(&self, text: &str, from_byte: usize) -> Option<(TextMatch, usize, usize)> {
-        let hits = self.find_all(text);
-        let total = hits.len();
-        if total == 0 {
-            return None;
-        }
-        let chosen_idx = hits
-            .iter()
-            .position(|m| m.byte_start >= from_byte)
-            .unwrap_or(0);
-        Some((hits[chosen_idx], chosen_idx + 1, total))
+        let mut total = 0usize;
+        let mut first: Option<TextMatch> = None;
+        let mut chosen: Option<(TextMatch, usize)> = None;
+        self.for_each_match(text, |m| {
+            total += 1;
+            if first.is_none() {
+                first = Some(m);
+            }
+            if chosen.is_none() && m.byte_start >= from_byte {
+                chosen = Some((m, total));
+            }
+            true
+        });
+        chosen
+            .or_else(|| first.map(|m| (m, 1)))
+            .map(|(m, idx)| (m, idx, total))
     }
 
     /// Finds the next (or previous) match relative to `caret_start..caret_end`.
@@ -119,24 +192,35 @@ impl CompiledQuery {
         caret_end: usize,
         forward: bool,
     ) -> Option<(TextMatch, usize, usize)> {
-        let hits = self.find_all(text);
-        let total = hits.len();
-        if total == 0 {
-            return None;
-        }
-        let chosen_idx = if forward {
-            hits.iter()
-                .position(|m| {
-                    m.byte_start >= caret_end
-                        && !(m.byte_start == m.byte_end && m.byte_start == caret_start)
-                })
-                .unwrap_or(0)
+        let mut total = 0usize;
+        let mut first: Option<TextMatch> = None;
+        let mut last: Option<TextMatch> = None;
+        let mut chosen: Option<(TextMatch, usize)> = None;
+        self.for_each_match(text, |m| {
+            total += 1;
+            if first.is_none() {
+                first = Some(m);
+            }
+            last = Some(m);
+            if forward {
+                if chosen.is_none()
+                    && m.byte_start >= caret_end
+                    && !(m.byte_start == m.byte_end && m.byte_start == caret_start)
+                {
+                    chosen = Some((m, total));
+                }
+            } else if m.byte_start < caret_start {
+                chosen = Some((m, total));
+            }
+            true
+        });
+        if let Some((m, idx)) = chosen {
+            Some((m, idx, total))
+        } else if forward {
+            first.map(|m| (m, 1, total))
         } else {
-            hits.iter()
-                .rposition(|m| m.byte_start < caret_start)
-                .unwrap_or(total - 1)
-        };
-        Some((hits[chosen_idx], chosen_idx + 1, total))
+            last.map(|m| (m, total, total))
+        }
     }
 
     /// Returns true if `range` is an exact match for this query in `text`.
@@ -188,58 +272,231 @@ impl CompiledQuery {
     }
 
     /// Replaces all non-overlapping occurrences in `text`, returning `(count, output)`.
+    #[cfg(test)]
     pub fn replace_all(&self, text: &str, replacement: &str) -> (usize, String) {
+        self.replace_all_impl(text, replacement, None)
+            .expect("unbounded replace_all cannot exceed UTF-16 limit")
+    }
+
+    /// Replaces all non-overlapping occurrences in `text`, checking cumulative UTF-16 code
+    /// units before appending each segment/expansion so oversized outputs fail fast without
+    /// allocating past `max_utf16_units`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn replace_all_bounded(
+        &self,
+        text: &str,
+        replacement: &str,
+        max_utf16_units: usize,
+    ) -> Result<(usize, String), ReplaceLimitError> {
+        self.replace_all_impl(text, replacement, Some(max_utf16_units))
+    }
+
+    fn replace_all_impl(
+        &self,
+        text: &str,
+        replacement: &str,
+        max_utf16_units: Option<usize>,
+    ) -> Result<(usize, String), ReplaceLimitError> {
+        let initial_cap = match max_utf16_units {
+            Some(limit) => text.len().min(limit.saturating_mul(3)),
+            None => text.len(),
+        };
+        let mut out: Option<String> = None;
+        let mut used_u16 = 0usize;
+        let mut count = 0usize;
+        let mut last_end = 0usize;
+
         match self {
             Self::Regex(re) => {
-                let template = prepare_regex_replacement(replacement);
-                let mut count = 0usize;
-                let mut out = String::with_capacity(text.len());
-                let mut last_end = 0usize;
+                let mut parsed_template: Option<(String, Vec<ReplSegment>)> = None;
                 for caps in re.captures_iter(text) {
                     let Some(m) = caps.get(0) else {
                         continue;
                     };
+                    let prefix = &text[last_end..m.start()];
                     count += 1;
-                    out.push_str(&text[last_end..m.start()]);
-                    caps.expand(&template, &mut out);
+                    if let Some(limit) = max_utf16_units {
+                        check_piece_u16(prefix, &mut used_u16, limit)?;
+                    }
+                    if parsed_template.is_none() {
+                        let template = prepare_regex_replacement(replacement);
+                        let segments = parse_replacement_segments(re, &template);
+                        parsed_template = Some((template, segments));
+                    }
+                    let buf = out.get_or_insert_with(|| String::with_capacity(initial_cap));
+                    buf.push_str(prefix);
+
+                    if let Some((template, segments)) = parsed_template.as_ref() {
+                        for seg in segments {
+                            let piece = match seg {
+                                ReplSegment::Literal(range) => &template[range.clone()],
+                                ReplSegment::Group(Some(idx)) => {
+                                    caps.get(*idx).map_or("", |g| g.as_str())
+                                }
+                                ReplSegment::Group(None) => "",
+                            };
+                            if piece.is_empty() {
+                                continue;
+                            }
+                            if let Some(limit) = max_utf16_units {
+                                check_piece_u16(piece, &mut used_u16, limit)?;
+                            }
+                            buf.push_str(piece);
+                        }
+                    }
                     last_end = m.end();
                 }
-                if count == 0 {
-                    return (0, text.to_owned());
-                }
-                out.push_str(&text[last_end..]);
-                (count, out)
             }
             Self::Literal { .. } => {
-                let hits = self.find_all(text);
-                if hits.is_empty() {
-                    return (0, text.to_owned());
-                }
-                let mut out = String::with_capacity(text.len());
-                let mut last_end = 0usize;
-                for m in &hits {
-                    out.push_str(&text[last_end..m.byte_start]);
-                    out.push_str(replacement);
+                let mut limit_err: Option<ReplaceLimitError> = None;
+                self.for_each_match(text, |m| {
+                    let prefix = &text[last_end..m.byte_start];
+                    if let Some(limit) = max_utf16_units {
+                        if let Err(err) = check_piece_u16(prefix, &mut used_u16, limit)
+                            .and_then(|()| check_piece_u16(replacement, &mut used_u16, limit))
+                        {
+                            limit_err = Some(err);
+                            return false;
+                        }
+                    }
+                    count += 1;
+                    let buf = out.get_or_insert_with(|| String::with_capacity(initial_cap));
+                    buf.push_str(prefix);
+                    buf.push_str(replacement);
                     last_end = m.byte_end;
+                    true
+                });
+                if let Some(err) = limit_err {
+                    return Err(err);
                 }
-                out.push_str(&text[last_end..]);
-                (hits.len(), out)
             }
         }
+
+        let tail = &text[last_end..];
+        if let Some(limit) = max_utf16_units {
+            check_piece_u16(tail, &mut used_u16, limit)?;
+        }
+        let Some(mut buf) = out else {
+            return Ok((0, text.to_owned()));
+        };
+        buf.push_str(tail);
+        Ok((count, buf))
     }
 }
 
-fn regex_find_all(re: &Regex, text: &str) -> Vec<TextMatch> {
-    let mut hits = Vec::new();
+fn check_piece_u16(
+    piece: &str,
+    used_u16: &mut usize,
+    limit_utf16: usize,
+) -> Result<(), ReplaceLimitError> {
+    let remaining = limit_utf16 - *used_u16;
+    let Some(piece_u16) = utf16_len_bounded(piece, remaining) else {
+        return Err(ReplaceLimitError { limit_utf16 });
+    };
+    *used_u16 += piece_u16;
+    Ok(())
+}
+
+fn utf16_len_bounded(s: &str, remaining_u16: usize) -> Option<usize> {
+    if s.len() <= remaining_u16 {
+        return Some(s.encode_utf16().count());
+    }
+    let mut count = 0usize;
+    for ch in s.chars() {
+        count += ch.len_utf16();
+        if count > remaining_u16 {
+            return None;
+        }
+    }
+    Some(count)
+}
+
+enum ReplSegment {
+    Literal(std::ops::Range<usize>),
+    Group(Option<usize>),
+}
+
+fn parse_replacement_segments(re: &Regex, template: &str) -> Vec<ReplSegment> {
+    let mut segments = Vec::new();
+    let bytes = template.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(rel) = memchr::memchr(b'$', &bytes[pos..]) else {
+            segments.push(ReplSegment::Literal(pos..bytes.len()));
+            break;
+        };
+        if rel > 0 {
+            segments.push(ReplSegment::Literal(pos..pos + rel));
+            pos += rel;
+        }
+        if bytes.get(pos + 1) == Some(&b'$') {
+            segments.push(ReplSegment::Literal(pos..pos + 1));
+            pos += 2;
+            continue;
+        }
+        if let Some((group, end_rel)) = find_cap_ref(re, &bytes[pos..]) {
+            segments.push(ReplSegment::Group(group));
+            pos += end_rel;
+        } else {
+            segments.push(ReplSegment::Literal(pos..pos + 1));
+            pos += 1;
+        }
+    }
+    segments
+}
+
+fn find_cap_ref(re: &Regex, rep: &[u8]) -> Option<(Option<usize>, usize)> {
+    if rep.len() <= 1 || rep[0] != b'$' {
+        return None;
+    }
+    if rep[1] == b'{' {
+        let mut i = 2usize;
+        while i < rep.len() && rep[i] != b'}' {
+            i += 1;
+        }
+        if i >= rep.len() {
+            return None;
+        }
+        let cap = std::str::from_utf8(&rep[2..i]).ok()?;
+        let group = resolve_capture_ref(re, cap);
+        return Some((group, i + 1));
+    }
+    let mut cap_end = 1usize;
+    while rep
+        .get(cap_end)
+        .is_some_and(|&b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_'))
+    {
+        cap_end += 1;
+    }
+    if cap_end == 1 {
+        return None;
+    }
+    let cap = std::str::from_utf8(&rep[1..cap_end]).ok()?;
+    Some((resolve_capture_ref(re, cap), cap_end))
+}
+
+fn resolve_capture_ref(re: &Regex, cap: &str) -> Option<usize> {
+    if let Ok(idx) = cap.parse::<usize>() {
+        Some(idx)
+    } else {
+        re.capture_names()
+            .enumerate()
+            .find_map(|(idx, name)| (name == Some(cap)).then_some(idx))
+    }
+}
+
+fn regex_for_each(re: &Regex, text: &str, on_match: &mut impl FnMut(TextMatch) -> bool) {
     let mut pos = 0usize;
     while pos <= text.len() {
         let Some(m) = re.find_at(text, pos) else {
             break;
         };
-        hits.push(TextMatch {
+        if !on_match(TextMatch {
             byte_start: m.start(),
             byte_end: m.end(),
-        });
+        }) {
+            break;
+        }
         if m.end() > m.start() {
             pos = m.end();
         } else if m.end() < text.len() {
@@ -249,36 +506,46 @@ fn regex_find_all(re: &Regex, text: &str) -> Vec<TextMatch> {
             break;
         }
     }
-    hits
 }
 
-fn ascii_ci_find_all(text: &str, needle: &str) -> Vec<TextMatch> {
-    let needle_lower = needle.to_ascii_lowercase();
-    if needle_lower.is_empty() {
-        return Vec::new();
+fn ascii_ci_for_each(text: &str, needle: &str, on_match: &mut impl FnMut(TextMatch) -> bool) {
+    let needle_bytes = needle.as_bytes();
+    let bytes = text.as_bytes();
+    if needle_bytes.is_empty() || bytes.len() < needle_bytes.len() {
+        return;
     }
-    let text_lower = text.to_ascii_lowercase();
-    let finder = memchr::memmem::Finder::new(needle_lower.as_bytes());
-    let bytes = text_lower.as_bytes();
-    let mut hits = Vec::new();
+    let first = needle_bytes[0];
+    let first_is_alpha = first.is_ascii_alphabetic();
+    let lower = first.to_ascii_lowercase();
+    let upper = first.to_ascii_uppercase();
     let mut pos = 0usize;
-    while pos <= bytes.len() {
-        let Some(found) = finder.find(&bytes[pos..]) else {
+    while pos + needle_bytes.len() <= bytes.len() {
+        let search_limit = bytes.len() - needle_bytes.len() + 1;
+        let found = if first_is_alpha {
+            memchr::memchr2(lower, upper, &bytes[pos..search_limit])
+        } else {
+            memchr::memchr(first, &bytes[pos..search_limit])
+        };
+        let Some(rel) = found else {
             break;
         };
-        let start = pos + found;
-        let end = start + needle_lower.len();
-        if text.is_char_boundary(start) && text.is_char_boundary(end) {
-            hits.push(TextMatch {
+        let start = pos + rel;
+        let end = start + needle_bytes.len();
+        if bytes[start..end].eq_ignore_ascii_case(needle_bytes)
+            && text.is_char_boundary(start)
+            && text.is_char_boundary(end)
+        {
+            if !on_match(TextMatch {
                 byte_start: start,
                 byte_end: end,
-            });
+            }) {
+                break;
+            }
             pos = end;
         } else {
             pos = start + 1;
         }
     }
-    hits
 }
 
 /// Converts `\n`, `\r`, `\t`, `\\`, and `\$` escapes in a regex replacement string
@@ -368,13 +635,17 @@ pub fn utf16_to_byte(text: &str, utf16_pos: i32) -> usize {
     text.len()
 }
 
+fn floor_char_boundary(text: &str, idx: usize) -> usize {
+    let mut pos = idx.min(text.len());
+    while pos > 0 && !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
 /// Converts a UTF-8 byte offset in `text` to a UTF-16 code unit offset (as used by RichEdit).
 pub fn byte_to_utf16(text: &str, byte_pos: usize) -> i32 {
-    let clamped = byte_pos.min(text.len());
-    let mut boundary = clamped;
-    while boundary > 0 && !text.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
+    let boundary = floor_char_boundary(text, byte_pos);
     text[..boundary].encode_utf16().count() as i32
 }
 
@@ -395,6 +666,71 @@ pub fn matches_to_utf16(text: &str, matches: &[TextMatch]) -> Vec<(i32, i32)> {
         let start = advance(m.byte_start, &mut byte_cursor, &mut u16_cursor);
         let end = advance(m.byte_end, &mut byte_cursor, &mut u16_cursor);
         out.push((start, end));
+    }
+    out
+}
+
+/// Extracts 1-based line numbers and trimmed snippets for sorted `matches` in a single
+/// monotonic O(text.len()) pass without allocating a per-line `Vec` for the whole file.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn extract_match_line_infos(
+    text: &str,
+    matches: &[TextMatch],
+    max_snippet_chars: usize,
+) -> Vec<MatchLineInfo> {
+    if matches.is_empty() {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(matches.len());
+    let mut cursor = 0usize;
+    let mut line_num = 1usize;
+    let mut line_start = 0usize;
+    let mut cached_line_end: Option<usize> = None;
+
+    for m in matches {
+        let m_start = floor_char_boundary(text, m.byte_start);
+        let m_end = floor_char_boundary(text, m.byte_end).max(m_start);
+        if m_start < line_start {
+            cursor = 0;
+            line_num = 1;
+            line_start = 0;
+            cached_line_end = None;
+        }
+        while cursor < m_start {
+            if let Some(rel) = memchr::memchr(b'\n', &bytes[cursor..m_start]) {
+                cursor += rel + 1;
+                line_num += 1;
+                line_start = cursor;
+                cached_line_end = None;
+            } else {
+                cursor = m_start;
+                break;
+            }
+        }
+        let end_probe = m_end.saturating_sub(usize::from(m_end > m_start));
+        let snippet = if bytes[m_start..end_probe].contains(&b'\n') {
+            compact_preview(&text[m_start..m_end], max_snippet_chars)
+        } else {
+            let line_end = match cached_line_end {
+                Some(end) => end,
+                None => {
+                    let end = memchr::memchr(b'\n', &bytes[line_start..])
+                        .map_or(bytes.len(), |rel| line_start + rel);
+                    cached_line_end = Some(end);
+                    end
+                }
+            };
+            text[line_start..line_end]
+                .trim()
+                .chars()
+                .take(max_snippet_chars)
+                .collect()
+        };
+        out.push(MatchLineInfo {
+            line: line_num,
+            snippet,
+        });
     }
     out
 }
@@ -590,6 +926,398 @@ mod tests {
                 1,
                 3
             ))
+        );
+    }
+
+    #[test]
+    fn find_all_bounded_1mib_and_8mib_dense_matches() {
+        let q = CompiledQuery::compile(
+            "a",
+            SearchOptions {
+                match_case: true,
+                regex: false,
+            },
+        )
+        .unwrap();
+
+        let one_mib = "a".repeat(1024 * 1024);
+        let bounded_1m = q.find_all_bounded(&one_mib, 2000);
+        assert_eq!(bounded_1m.matches.len(), 2000);
+        assert!(bounded_1m.matches.capacity() <= 2048);
+        assert_eq!(bounded_1m.total, 1_048_576);
+        assert!(bounded_1m.truncated);
+        assert_eq!(
+            bounded_1m.matches[0],
+            TextMatch {
+                byte_start: 0,
+                byte_end: 1
+            }
+        );
+        assert_eq!(
+            bounded_1m.matches[1999],
+            TextMatch {
+                byte_start: 1999,
+                byte_end: 2000
+            }
+        );
+
+        let eight_mib = "a".repeat(8 * 1024 * 1024);
+        let bounded_8m = q.find_all_bounded(&eight_mib, 2000);
+        assert_eq!(bounded_8m.matches.len(), 2000);
+        assert!(bounded_8m.matches.capacity() <= 2048);
+        assert_eq!(bounded_8m.total, 8_388_608);
+        assert!(bounded_8m.truncated);
+
+        // Zero retention still counts exact total without allocation.
+        let bounded_zero = q.find_all_bounded(&one_mib, 0);
+        assert!(bounded_zero.matches.is_empty());
+        assert_eq!(bounded_zero.matches.capacity(), 0);
+        assert_eq!(bounded_zero.total, 1_048_576);
+        assert!(bounded_zero.truncated);
+
+        // Non-truncated case.
+        let small = q.find_all_bounded("aba", 2000);
+        assert_eq!(small.matches.len(), 2);
+        assert_eq!(small.total, 2);
+        assert!(!small.truncated);
+    }
+
+    #[test]
+    fn for_each_match_covers_all_modes_and_ascii_ci_fallback() {
+        let text = "Alpha café ALPHA 😀 alpha";
+        // Explicit ASCII CI fallback (ci_regex: None)
+        let ascii_ci = CompiledQuery::Literal {
+            needle: "alpha".to_owned(),
+            match_case: false,
+            ci_regex: None,
+        };
+        let mut collected = Vec::new();
+        ascii_ci.for_each_match(text, |m| {
+            collected.push(m);
+            true
+        });
+        assert_eq!(collected.len(), 3);
+        assert_eq!(
+            &text[collected[0].byte_start..collected[0].byte_end],
+            "Alpha"
+        );
+        assert_eq!(
+            &text[collected[1].byte_start..collected[1].byte_end],
+            "ALPHA"
+        );
+        assert_eq!(
+            &text[collected[2].byte_start..collected[2].byte_end],
+            "alpha"
+        );
+
+        // Early stop after 2 matches
+        let mut early = Vec::new();
+        ascii_ci.for_each_match(text, |m| {
+            early.push(m);
+            early.len() < 2
+        });
+        assert_eq!(early.len(), 2);
+
+        // Non-alpha first byte in ASCII CI fallback & multi-byte boundary safety
+        let punct_ci = CompiledQuery::Literal {
+            needle: "1a".to_owned(),
+            match_case: false,
+            ci_regex: None,
+        };
+        assert_eq!(punct_ci.find_all("1A 1a 2a").len(), 2);
+
+        // Compiled CI regex mode
+        let ci_re = CompiledQuery::compile(
+            "alpha",
+            SearchOptions {
+                match_case: false,
+                regex: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(ci_re.find_all(text), collected);
+    }
+
+    #[test]
+    fn find_from_and_find_relative_wraparound_zero_length_and_unicode() {
+        // Unicode + wraparound forward & backward
+        let doc = "😀 alpha βeta 😀 alpha";
+        let q = CompiledQuery::compile(
+            "alpha",
+            SearchOptions {
+                match_case: true,
+                regex: false,
+            },
+        )
+        .unwrap();
+        let first_alpha = doc.find("alpha").unwrap();
+        let second_alpha = doc.rfind("alpha").unwrap();
+
+        assert_eq!(
+            q.find_relative(doc, 0, 0, true),
+            Some((
+                TextMatch {
+                    byte_start: first_alpha,
+                    byte_end: first_alpha + 5,
+                },
+                1,
+                2
+            ))
+        );
+        // Forward from end of first match finds second match.
+        assert_eq!(
+            q.find_relative(doc, first_alpha, first_alpha + 5, true),
+            Some((
+                TextMatch {
+                    byte_start: second_alpha,
+                    byte_end: second_alpha + 5,
+                },
+                2,
+                2
+            ))
+        );
+        // Forward from end of second match wraps to first match.
+        assert_eq!(
+            q.find_relative(doc, second_alpha, second_alpha + 5, true),
+            Some((
+                TextMatch {
+                    byte_start: first_alpha,
+                    byte_end: first_alpha + 5,
+                },
+                1,
+                2
+            ))
+        );
+        // Backward from start wraps to last match.
+        assert_eq!(
+            q.find_relative(doc, first_alpha, first_alpha, false),
+            Some((
+                TextMatch {
+                    byte_start: second_alpha,
+                    byte_end: second_alpha + 5,
+                },
+                2,
+                2
+            ))
+        );
+        // Backward from second match finds first match.
+        assert_eq!(
+            q.find_relative(doc, second_alpha, second_alpha + 5, false),
+            Some((
+                TextMatch {
+                    byte_start: first_alpha,
+                    byte_end: first_alpha + 5,
+                },
+                1,
+                2
+            ))
+        );
+
+        // Zero-length regex (`^`) with Unicode lines
+        let zq = CompiledQuery::compile(
+            r"^",
+            SearchOptions {
+                match_case: true,
+                regex: true,
+            },
+        )
+        .unwrap();
+        let zdoc = "😀\nβ\nc";
+        let line2 = zdoc.find('β').unwrap();
+        let line3 = zdoc.find('c').unwrap();
+        assert_eq!(
+            zq.find_from(zdoc, line2),
+            Some((
+                TextMatch {
+                    byte_start: line2,
+                    byte_end: line2,
+                },
+                2,
+                3
+            ))
+        );
+        // Forward relative at zero-length match skips current position and advances to line 3.
+        assert_eq!(
+            zq.find_relative(zdoc, line2, line2, true),
+            Some((
+                TextMatch {
+                    byte_start: line3,
+                    byte_end: line3,
+                },
+                3,
+                3
+            ))
+        );
+        // Forward relative from last zero-length match wraps to match 1.
+        assert_eq!(
+            zq.find_relative(zdoc, line3, line3, true),
+            Some((
+                TextMatch {
+                    byte_start: 0,
+                    byte_end: 0,
+                },
+                1,
+                3
+            ))
+        );
+    }
+
+    #[test]
+    fn replace_all_bounded_enforces_limit_and_expands_regex_captures() {
+        // Literal expansion exceeding small limit
+        let lit = CompiledQuery::compile(
+            "x",
+            SearchOptions {
+                match_case: true,
+                regex: false,
+            },
+        )
+        .unwrap();
+        let huge_rep = "y".repeat(1000);
+        assert_eq!(
+            lit.replace_all_bounded("x x", &huge_rep, 64),
+            Err(ReplaceLimitError { limit_utf16: 64 })
+        );
+        // Surrogate pairs count 2 UTF-16 code units each: "😀😀" = 4 units.
+        assert_eq!(
+            lit.replace_all_bounded("x", "😀😀", 3),
+            Err(ReplaceLimitError { limit_utf16: 3 })
+        );
+        assert_eq!(
+            lit.replace_all_bounded("x", "😀😀", 4),
+            Ok((1, "😀😀".to_owned()))
+        );
+        // Zero matches still respects output UTF-16 limit.
+        assert_eq!(
+            lit.replace_all_bounded("abcdef", "z", 5),
+            Err(ReplaceLimitError { limit_utf16: 5 })
+        );
+        assert_eq!(
+            lit.replace_all_bounded("abcdef", "z", 6),
+            Ok((0, "abcdef".to_owned()))
+        );
+
+        // Regex captures: $0, $1, ${name}, $$, escapes \n \r \t \\ \$
+        let re = CompiledQuery::compile(
+            r"(?P<key>\w+)=(\d+)",
+            SearchOptions {
+                match_case: true,
+                regex: true,
+            },
+        )
+        .unwrap();
+        let src = "foo=12 bar=34";
+        let tpl = r"$0 -> ${key}:$2\t$$\n\\\$";
+        let hits = re.find_all(src);
+        let expected_first = re.expand_replacement(src, hits[0], tpl);
+        assert_eq!(expected_first, "foo=12 -> foo:12\t$\n\\$");
+
+        let (count, out) = re.replace_all_bounded(src, tpl, 200).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(out, "foo=12 -> foo:12\t$\n\\$ bar=34 -> bar:34\t$\n\\$");
+        assert_eq!(re.replace_all(src, tpl), (count, out.clone()));
+
+        // Oversized regex capture expansion rejected before exceeding limit.
+        let out_u16 = out.encode_utf16().count();
+        assert_eq!(
+            re.replace_all_bounded(src, tpl, out_u16 - 1),
+            Err(ReplaceLimitError {
+                limit_utf16: out_u16 - 1
+            })
+        );
+        // Huge $0 capture rejected even with tiny template
+        let big_src = "a".repeat(5000);
+        let big_re = CompiledQuery::compile(
+            r"a+",
+            SearchOptions {
+                match_case: true,
+                regex: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            big_re.replace_all_bounded(&big_src, "$0", 100),
+            Err(ReplaceLimitError { limit_utf16: 100 })
+        );
+    }
+
+    #[test]
+    fn extract_match_line_infos_handles_lf_crlf_and_multiline_matches() {
+        assert!(extract_match_line_infos("hello", &[], 120).is_empty());
+
+        let crlf_doc = "  first line  \r\nsecond hit one hit two\r\n  third 😀 line\r\n";
+        let q = CompiledQuery::compile(
+            "hit",
+            SearchOptions {
+                match_case: true,
+                regex: false,
+            },
+        )
+        .unwrap();
+        let hits = q.find_all(crlf_doc);
+        assert_eq!(hits.len(), 2);
+        let infos = extract_match_line_infos(crlf_doc, &hits, 140);
+        assert_eq!(
+            infos,
+            vec![
+                MatchLineInfo {
+                    line: 2,
+                    snippet: "second hit one hit two".to_owned(),
+                },
+                MatchLineInfo {
+                    line: 2,
+                    snippet: "second hit one hit two".to_owned(),
+                },
+            ]
+        );
+
+        // Multi-line LF doc with trimming, truncation, multi-line match, and trailing EOF match.
+        let lf_doc = "   alpha   \n  beta match\n  gamma match  \n";
+        let multi_q = CompiledQuery::compile(
+            r"match\n  gamma",
+            SearchOptions {
+                match_case: true,
+                regex: true,
+            },
+        )
+        .unwrap();
+        let multi_hits = multi_q.find_all(lf_doc);
+        assert_eq!(multi_hits.len(), 1);
+        let multi_infos = extract_match_line_infos(lf_doc, &multi_hits, 40);
+        assert_eq!(
+            multi_infos,
+            vec![MatchLineInfo {
+                line: 2,
+                snippet: "match ↵   gamma".to_owned(),
+            }]
+        );
+
+        let line_q = CompiledQuery::compile(
+            r"(alpha|gamma|^\z)",
+            SearchOptions {
+                match_case: true,
+                regex: true,
+            },
+        )
+        .unwrap();
+        let line_hits = line_q.find_all(lf_doc);
+        let trunc_infos = extract_match_line_infos(lf_doc, &line_hits, 5);
+        assert_eq!(
+            trunc_infos,
+            vec![
+                MatchLineInfo {
+                    line: 1,
+                    snippet: "alpha".to_owned(),
+                },
+                MatchLineInfo {
+                    line: 3,
+                    snippet: "gamma".to_owned(),
+                },
+                MatchLineInfo {
+                    line: 4,
+                    snippet: String::new(),
+                },
+            ]
         );
     }
 }

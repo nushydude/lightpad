@@ -16,7 +16,7 @@ use windows_sys::Win32::{
         DataExchange::{
             CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
         },
-        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
     },
     UI::{
         Controls::*,
@@ -57,7 +57,55 @@ const SET_SCROLL_POS: u32 = WM_USER + 222;
 const GET_ZOOM: u32 = WM_USER + 224;
 const SET_ZOOM: u32 = WM_USER + 225;
 pub const SEL_CHANGE: u32 = 0x0702;
+pub const WM_APP_CLIPBOARD_FAILED: u32 = WM_APP + 0x55;
 const SUBCLASS_PROP: *const u16 = windows_sys::w!("LightpadEditSubclass");
+
+#[derive(Debug, Clone)]
+struct LineIndex {
+    starts: Vec<u32>,
+    len: u32,
+}
+
+impl LineIndex {
+    fn from_utf16(units: &[u16]) -> Self {
+        let mut starts = vec![0u32];
+        for (idx, &unit) in units.iter().enumerate() {
+            if unit == CR || unit == LF {
+                if let Ok(next) = u32::try_from(idx + 1) {
+                    starts.push(next);
+                }
+            }
+        }
+        Self {
+            starts,
+            len: u32::try_from(units.len()).unwrap_or(u32::MAX),
+        }
+    }
+
+    fn logical_line_count(&self) -> i32 {
+        i32::try_from(self.starts.len()).unwrap_or(i32::MAX)
+    }
+
+    fn logical_caret(&self, pos: usize) -> (isize, isize) {
+        let clamped = pos.min(self.len as usize) as u32;
+        let line = self.starts.partition_point(|&start| start <= clamped);
+        let line_start = self.starts[line - 1] as usize;
+        (line as isize, (clamped as usize - line_start) as isize + 1)
+    }
+
+    fn logical_line_offset(&self, line_1based: usize) -> Option<i32> {
+        if line_1based == 0 {
+            return None;
+        }
+        self.starts
+            .get(line_1based - 1)
+            .and_then(|&off| i32::try_from(off).ok())
+    }
+
+    fn is_logical_line_start(&self, char_idx: usize) -> bool {
+        u32::try_from(char_idx).is_ok_and(|idx| self.starts.binary_search(&idx).is_ok())
+    }
+}
 
 struct EditSubclassState {
     orig_proc: WNDPROC,
@@ -73,6 +121,9 @@ struct EditSubclassState {
     swallow_char: bool,
     paper: u32,
     dark: bool,
+    line_index: Option<LineIndex>,
+    line_index_dirty: bool,
+    line_index_builds: u64,
 }
 
 unsafe extern "system" fn edit_subclass_proc(
@@ -102,6 +153,10 @@ unsafe extern "system" fn edit_subclass_proc(
     }
     if let Some(result) = handle_multi_cursor(hwnd, msg, w) {
         return result;
+    }
+    let mutates_text = is_mutating_message(msg, w);
+    if mutates_text {
+        invalidate_line_index(hwnd);
     }
     match msg {
         WM_LBUTTONDBLCLK => {
@@ -184,7 +239,11 @@ unsafe extern "system" fn edit_subclass_proc(
         _ => {}
     }
 
-    unsafe { CallWindowProcW(orig_proc, hwnd, msg, w, l) }
+    let result = unsafe { CallWindowProcW(orig_proc, hwnd, msg, w, l) };
+    if mutates_text {
+        invalidate_line_index(hwnd);
+    }
+    result
 }
 
 const TM_RICHTEXT: usize = 2;
@@ -464,6 +523,9 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
             swallow_char: false,
             paper: crate::chrome::PAPER,
             dark: false,
+            line_index: None,
+            line_index_dirty: true,
+            line_index_builds: 0,
         });
         let state_ptr = Box::into_raw(state);
         unsafe { SetPropW(control, SUBCLASS_PROP, state_ptr as HANDLE) };
@@ -591,6 +653,7 @@ pub fn apply_highlights(
 }
 
 pub fn load(control: HWND, text: &str, read_only: bool) {
+    invalidate_line_index(control);
     message(control, EM_SETREADONLY, 0, 0);
     let options = TextOptions {
         flags: 0,
@@ -603,6 +666,7 @@ pub fn load(control: HWND, text: &str, read_only: bool) {
         &options as *const _ as usize,
         buffer.as_ptr() as isize,
     );
+    invalidate_line_index(control);
     let base_cf = CharFormatW::color(crate::highlight::COLOR_DEFAULT);
     message(
         control,
@@ -692,10 +756,12 @@ pub fn select(control: HWND, start: i32, end: i32, scroll: bool) {
 
 pub fn replace(control: HWND, text: &str) {
     clear_cursors(control);
+    invalidate_line_index(control);
     let buffer = wide(text);
     message(control, STOP_GROUP_TYPING, 0, 0);
     message(control, EM_REPLACESEL, 1, buffer.as_ptr() as isize);
     message(control, STOP_GROUP_TYPING, 0, 0);
+    invalidate_line_index(control);
 }
 
 // Multi-cursor (VS Code style Ctrl+D) glue. RichEdit keeps the primary selection; the extra
@@ -709,6 +775,74 @@ fn subclass_state<'a>(control: HWND) -> Option<&'a mut EditSubclassState> {
     let ptr = unsafe { GetPropW(control, SUBCLASS_PROP) } as *mut EditSubclassState;
     // Callers keep this borrow short and never send messages while holding it.
     (!ptr.is_null()).then(|| unsafe { &mut *ptr })
+}
+
+pub fn invalidate_line_index(control: HWND) {
+    if let Some(state) = subclass_state(control) {
+        state.line_index_dirty = true;
+    }
+}
+
+fn ensure_line_index(control: HWND) {
+    let needs_rebuild = subclass_state(control)
+        .is_some_and(|state| state.line_index_dirty || state.line_index.is_none());
+    if needs_rebuild {
+        let units = raw_utf16(control);
+        let index = LineIndex::from_utf16(&units);
+        if let Some(state) = subclass_state(control) {
+            state.line_index = Some(index);
+            state.line_index_dirty = false;
+            state.line_index_builds += 1;
+        }
+    }
+}
+
+fn with_line_index<R>(control: HWND, f: impl FnOnce(&LineIndex) -> R) -> R {
+    ensure_line_index(control);
+    if let Some(state) = subclass_state(control) {
+        if let Some(index) = state.line_index.as_ref() {
+            return f(index);
+        }
+    }
+    let units = raw_utf16(control);
+    let index = LineIndex::from_utf16(&units);
+    f(&index)
+}
+
+fn is_mutating_keydown(w: WPARAM) -> bool {
+    let key = w as u16;
+    let down = |k: u16| unsafe { GetKeyState(k as i32) } < 0;
+    let ctrl = down(VK_CONTROL);
+    let shift = down(VK_SHIFT);
+    let alt = down(VK_MENU);
+    if alt {
+        return false;
+    }
+    matches!(key, VK_BACK | VK_DELETE)
+        || (!ctrl && matches!(key, VK_RETURN | VK_TAB))
+        || (key == VK_INSERT && shift && !ctrl)
+        || (ctrl && matches!(key as u8, b'V' | b'X' | b'Z' | b'Y'))
+}
+
+fn is_mutating_message(msg: u32, w: WPARAM) -> bool {
+    matches!(
+        msg,
+        WM_SETTEXT
+            | SET_TEXT
+            | WM_PASTE
+            | PASTE_SPECIAL
+            | WM_CUT
+            | WM_CLEAR
+            | EM_UNDO
+            | WM_UNDO
+            | REDO
+            | EM_REPLACESEL
+            | STREAM_IN
+            | WM_IME_CHAR
+            | WM_IME_COMPOSITION
+    ) || (msg == WM_CHAR && (w >= 0x20 || matches!(w as u16, 0x08 | 0x09 | 0x0D)))
+        || (msg == WM_KEYDOWN && is_mutating_keydown(w))
+        || (msg == WM_SYSKEYDOWN && w as u16 == VK_BACK)
 }
 
 fn cursors_match_control(control: HWND, cursors: &Cursors, expected_len: i32) -> bool {
@@ -850,6 +984,7 @@ fn apply_cursor_ops(control: HWND, cursors: Cursors, ops: Vec<Op>) {
         store_cursors(control, cursors);
         return;
     }
+    invalidate_line_index(control);
     let mask = message(control, GET_EVENT_MASK, 0, 0);
     message(control, WM_SETREDRAW, 0, 0);
     message(control, SET_EVENT_MASK, 0, 0);
@@ -868,9 +1003,15 @@ fn apply_cursor_ops(control: HWND, cursors: Cursors, ops: Vec<Op>) {
     }
     message(control, SET_EVENT_MASK, 0, mask);
     message(control, WM_SETREDRAW, 1, 0);
+    invalidate_line_index(control);
     show_primary(control, &cursors, true);
     store_cursors(control, cursors);
     notify_change(control);
+}
+
+fn extract_nul_terminated_utf16(units: &[u16]) -> Option<Vec<u16>> {
+    let nul_pos = units.iter().position(|&u| u == 0)?;
+    Some(units[..nul_pos].to_vec())
 }
 
 fn clipboard_text(owner: HWND) -> Option<Vec<u16>> {
@@ -881,14 +1022,15 @@ fn clipboard_text(owner: HWND) -> Option<Vec<u16>> {
         let handle = GetClipboardData(CF_UNICODETEXT as u32);
         let mut out = None;
         if !handle.is_null() {
-            let ptr = GlobalLock(handle) as *const u16;
-            if !ptr.is_null() {
-                let mut len = 0;
-                while *ptr.add(len) != 0 {
-                    len += 1;
+            let global_size = GlobalSize(handle);
+            let max_units = global_size / size_of::<u16>();
+            if max_units > 0 {
+                let ptr = GlobalLock(handle) as *const u16;
+                if !ptr.is_null() {
+                    let units = std::slice::from_raw_parts(ptr, max_units);
+                    out = extract_nul_terminated_utf16(units);
+                    GlobalUnlock(handle);
                 }
-                out = Some(std::slice::from_raw_parts(ptr, len).to_vec());
-                GlobalUnlock(handle);
             }
         }
         CloseClipboard();
@@ -919,10 +1061,19 @@ fn set_clipboard_text(owner: HWND, units: &[u16]) -> bool {
     }
 }
 
-fn copy_cursors(control: HWND, cursors: &Cursors, text: &[u16]) {
+fn notify_clipboard_failed(control: HWND) {
+    unsafe {
+        let parent = GetParent(control);
+        if !parent.is_null() {
+            PostMessageW(parent, WM_APP_CLIPBOARD_FAILED, 0, 0);
+        }
+    }
+}
+
+fn format_copied_cursors(cursors: &Cursors, text: &[u16]) -> Option<Vec<u16>> {
     let pieces = cursors.selected_texts(text);
     if pieces.is_empty() {
-        return;
+        return None;
     }
     let mut out = Vec::new();
     for (index, piece) in pieces.iter().enumerate() {
@@ -937,7 +1088,53 @@ fn copy_cursors(control: HWND, cursors: &Cursors, text: &[u16]) {
             }
         }
     }
-    set_clipboard_text(control, &out);
+    Some(out)
+}
+
+fn copy_cursors_with(
+    cursors: &Cursors,
+    text: &[u16],
+    write_clipboard: impl FnOnce(&[u16]) -> bool,
+) -> Option<bool> {
+    let out = format_copied_cursors(cursors, text)?;
+    Some(write_clipboard(&out))
+}
+
+fn copy_cursors(control: HWND, cursors: &Cursors, text: &[u16]) -> bool {
+    match copy_cursors_with(cursors, text, |units| set_clipboard_text(control, units)) {
+        Some(true) => true,
+        Some(false) => {
+            notify_clipboard_failed(control);
+            false
+        }
+        None => false,
+    }
+}
+
+struct CutOutcome {
+    ops: Vec<Op>,
+    clipboard_failed: bool,
+}
+
+fn cut_cursors_with(
+    cursors: &mut Cursors,
+    text: &[u16],
+    write_clipboard: impl FnOnce(&[u16]) -> bool,
+) -> CutOutcome {
+    match copy_cursors_with(cursors, text, write_clipboard) {
+        Some(true) => CutOutcome {
+            ops: cursors.insert(&[]),
+            clipboard_failed: false,
+        },
+        Some(false) => CutOutcome {
+            ops: Vec::new(),
+            clipboard_failed: true,
+        },
+        None => CutOutcome {
+            ops: Vec::new(),
+            clipboard_failed: false,
+        },
+    }
 }
 
 fn normalize_breaks(units: &[u16]) -> Vec<u16> {
@@ -958,14 +1155,118 @@ fn normalize_breaks(units: &[u16]) -> Vec<u16> {
     out
 }
 
-fn paste_cursors(control: HWND, cursors: &mut Cursors) -> Vec<Op> {
-    let Some(clip) = clipboard_text(control) else {
+fn paste_cursors_with(
+    cursors: &mut Cursors,
+    read_clipboard: impl FnOnce() -> Option<Vec<u16>>,
+) -> Vec<Op> {
+    let Some(clip) = read_clipboard() else {
         return Vec::new();
     };
     let clip = normalize_breaks(&clip);
+    if clip.is_empty() {
+        return Vec::new();
+    }
     match multi_cursor::split_paste(&clip, cursors.sels.len()) {
         Some(pieces) => cursors.insert_each(&pieces),
         None => cursors.insert(&clip),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MultiCursorClipboardCmd {
+    Copy { swallow_char: bool },
+    Cut { swallow_char: bool },
+    Paste { swallow_char: bool },
+}
+
+fn classify_clipboard_cmd(
+    msg: u32,
+    w: WPARAM,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+) -> Option<MultiCursorClipboardCmd> {
+    match msg {
+        WM_COPY => Some(MultiCursorClipboardCmd::Copy {
+            swallow_char: false,
+        }),
+        WM_CUT => Some(MultiCursorClipboardCmd::Cut {
+            swallow_char: false,
+        }),
+        WM_PASTE | PASTE_SPECIAL => Some(MultiCursorClipboardCmd::Paste {
+            swallow_char: false,
+        }),
+        WM_KEYDOWN => {
+            let key = w as u16;
+            if key == VK_DELETE && shift && !ctrl && !alt {
+                Some(MultiCursorClipboardCmd::Cut {
+                    swallow_char: false,
+                })
+            } else if key == VK_INSERT && ctrl && !shift && !alt {
+                Some(MultiCursorClipboardCmd::Copy {
+                    swallow_char: false,
+                })
+            } else if key == VK_INSERT && shift && !ctrl && !alt {
+                Some(MultiCursorClipboardCmd::Paste {
+                    swallow_char: false,
+                })
+            } else if ctrl && !shift && !alt && key == b'C' as u16 {
+                Some(MultiCursorClipboardCmd::Copy { swallow_char: true })
+            } else if ctrl && !shift && !alt && key == b'X' as u16 {
+                Some(MultiCursorClipboardCmd::Cut { swallow_char: true })
+            } else if ctrl && !shift && !alt && key == b'V' as u16 {
+                Some(MultiCursorClipboardCmd::Paste { swallow_char: true })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+struct ClipboardExecResult {
+    ops: Vec<Op>,
+    swallow_next: bool,
+    clipboard_failed: bool,
+}
+
+fn execute_clipboard_cmd(
+    cmd: MultiCursorClipboardCmd,
+    cursors: &mut Cursors,
+    text: &[u16],
+    read_clipboard: impl FnOnce() -> Option<Vec<u16>>,
+    write_clipboard: impl FnOnce(&[u16]) -> bool,
+) -> ClipboardExecResult {
+    match cmd {
+        MultiCursorClipboardCmd::Copy { swallow_char } => ClipboardExecResult {
+            ops: Vec::new(),
+            swallow_next: swallow_char,
+            clipboard_failed: matches!(
+                copy_cursors_with(cursors, text, write_clipboard),
+                Some(false)
+            ),
+        },
+        MultiCursorClipboardCmd::Cut { swallow_char } => {
+            let cut = cut_cursors_with(cursors, text, write_clipboard);
+            ClipboardExecResult {
+                ops: cut.ops,
+                swallow_next: swallow_char,
+                clipboard_failed: cut.clipboard_failed,
+            }
+        }
+        MultiCursorClipboardCmd::Paste { swallow_char } => ClipboardExecResult {
+            ops: paste_cursors_with(cursors, read_clipboard),
+            swallow_next: swallow_char,
+            clipboard_failed: false,
+        },
+    }
+}
+
+fn cut_cursors(control: HWND, cursors: &mut Cursors, text: &[u16]) -> Vec<Op> {
+    if copy_cursors(control, cursors, text) {
+        cursors.insert(&[])
+    } else {
+        Vec::new()
     }
 }
 
@@ -1004,95 +1305,89 @@ fn handle_multi_cursor(hwnd: HWND, msg: u32, w: WPARAM) -> Option<LRESULT> {
     let units = raw_utf16(hwnd);
     let down = |key: u16| unsafe { GetKeyState(key as i32) } < 0;
     let mut swallow_next = false;
-    let ops = match msg {
-        WM_CHAR => {
-            let unit = w as u16;
-            if unit < 0x20 || unit == 0x7F {
-                Some(Vec::new())
-            } else {
-                Some(cursors.insert(&[unit]))
+    let (ctrl, shift, alt) = if msg == WM_KEYDOWN {
+        (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU))
+    } else {
+        (false, false, false)
+    };
+    let ops = if let Some(cmd) = classify_clipboard_cmd(msg, w, ctrl, shift, alt) {
+        match cmd {
+            MultiCursorClipboardCmd::Cut { swallow_char } => {
+                swallow_next = swallow_char;
+                Some(cut_cursors(hwnd, &mut cursors, &units))
+            }
+            _ => {
+                let res = execute_clipboard_cmd(
+                    cmd,
+                    &mut cursors,
+                    &units,
+                    || clipboard_text(hwnd),
+                    |clip| set_clipboard_text(hwnd, clip),
+                );
+                swallow_next = res.swallow_next;
+                if res.clipboard_failed {
+                    notify_clipboard_failed(hwnd);
+                }
+                Some(res.ops)
             }
         }
-        WM_COPY => {
-            copy_cursors(hwnd, &cursors, &units);
-            Some(Vec::new())
-        }
-        WM_CUT => {
-            copy_cursors(hwnd, &cursors, &units);
-            Some(cursors.insert(&[]))
-        }
-        WM_PASTE | PASTE_SPECIAL => Some(paste_cursors(hwnd, &mut cursors)),
-        _ => {
-            let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
-            let key = w as u16;
-            let letter = |ch: u8| ctrl && !shift && !alt && key == ch as u16;
-            match key {
-                VK_CONTROL | VK_SHIFT | VK_MENU | VK_LWIN | VK_RWIN => None,
-                VK_ESCAPE => {
-                    cursors.collapse();
-                    swallow_next = true;
+    } else {
+        match msg {
+            WM_CHAR => {
+                let unit = w as u16;
+                if unit < 0x20 || unit == 0x7F {
                     Some(Vec::new())
+                } else {
+                    Some(cursors.insert(&[unit]))
                 }
-                VK_BACK if !alt => {
-                    swallow_next = true;
-                    Some(cursors.backspace(&units, ctrl))
-                }
-                VK_DELETE if shift && !ctrl && !alt => {
-                    copy_cursors(hwnd, &cursors, &units);
-                    Some(cursors.insert(&[]))
-                }
-                VK_DELETE if !alt => Some(cursors.delete(&units, ctrl)),
-                VK_LEFT | VK_RIGHT if !alt => {
-                    cursors.move_horizontal(&units, key == VK_RIGHT, ctrl, shift);
-                    Some(Vec::new())
-                }
-                VK_HOME | VK_END if !ctrl && !alt => {
-                    cursors.move_home_end(&units, key == VK_END, shift);
-                    Some(Vec::new())
-                }
-                VK_RETURN if !ctrl && !alt => {
-                    swallow_next = true;
-                    Some(cursors.insert(&[CR]))
-                }
-                VK_TAB if !ctrl && !alt => {
-                    swallow_next = true;
-                    Some(if shift {
-                        Vec::new()
-                    } else {
-                        cursors.insert(&[b'\t' as u16])
-                    })
-                }
-                VK_INSERT if ctrl && !shift && !alt => {
-                    copy_cursors(hwnd, &cursors, &units);
-                    Some(Vec::new())
-                }
-                VK_INSERT if shift && !ctrl && !alt => Some(paste_cursors(hwnd, &mut cursors)),
-                _ if letter(b'C') => {
-                    copy_cursors(hwnd, &cursors, &units);
-                    swallow_next = true;
-                    Some(Vec::new())
-                }
-                _ if letter(b'X') => {
-                    copy_cursors(hwnd, &cursors, &units);
-                    swallow_next = true;
-                    Some(cursors.insert(&[]))
-                }
-                _ if letter(b'V') => {
-                    swallow_next = true;
-                    Some(paste_cursors(hwnd, &mut cursors))
-                }
-                _ if ctrl || alt || matches!(key, VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT) => {
-                    // Vertical moves, Ctrl+A, Ctrl+Home, ... fall back to a single cursor.
-                    cursors.collapse();
-                    show_primary(hwnd, &cursors, false);
-                    store_cursors(hwnd, cursors);
-                    let parent = unsafe { GetParent(hwnd) };
-                    if !parent.is_null() {
-                        unsafe { InvalidateRect(parent, null(), 0) };
+            }
+            _ => {
+                let key = w as u16;
+                match key {
+                    VK_CONTROL | VK_SHIFT | VK_MENU | VK_LWIN | VK_RWIN => None,
+                    VK_ESCAPE => {
+                        cursors.collapse();
+                        swallow_next = true;
+                        Some(Vec::new())
                     }
-                    return None;
+                    VK_BACK if !alt => {
+                        swallow_next = true;
+                        Some(cursors.backspace(&units, ctrl))
+                    }
+                    VK_DELETE if !alt => Some(cursors.delete(&units, ctrl)),
+                    VK_LEFT | VK_RIGHT if !alt => {
+                        cursors.move_horizontal(&units, key == VK_RIGHT, ctrl, shift);
+                        Some(Vec::new())
+                    }
+                    VK_HOME | VK_END if !ctrl && !alt => {
+                        cursors.move_home_end(&units, key == VK_END, shift);
+                        Some(Vec::new())
+                    }
+                    VK_RETURN if !ctrl && !alt => {
+                        swallow_next = true;
+                        Some(cursors.insert(&[CR]))
+                    }
+                    VK_TAB if !ctrl && !alt => {
+                        swallow_next = true;
+                        Some(if shift {
+                            Vec::new()
+                        } else {
+                            cursors.insert(&[b'\t' as u16])
+                        })
+                    }
+                    _ if ctrl || alt || matches!(key, VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT) => {
+                        // Vertical moves, Ctrl+A, Ctrl+Home, ... fall back to a single cursor.
+                        cursors.collapse();
+                        show_primary(hwnd, &cursors, false);
+                        store_cursors(hwnd, cursors);
+                        let parent = unsafe { GetParent(hwnd) };
+                        if !parent.is_null() {
+                            unsafe { InvalidateRect(parent, null(), 0) };
+                        }
+                        return None;
+                    }
+                    _ => None,
                 }
-                _ => None,
             }
         }
     };
@@ -1487,6 +1782,11 @@ pub fn dirty(control: HWND) -> bool {
     message(control, EM_GETMODIFY, 0, 0) != 0
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn logical_line_count(control: HWND) -> i32 {
+    with_line_index(control, LineIndex::logical_line_count)
+}
+
 pub fn caret(control: HWND, wrap: bool) -> (isize, isize) {
     if !wrap {
         let line = message(control, EX_LINE_FROM_CHAR, 0, -1);
@@ -1494,8 +1794,7 @@ pub fn caret(control: HWND, wrap: bool) -> (isize, isize) {
         return (line + 1, selection(control).start as isize - start + 1);
     }
     let pos = selection(control).start.max(0) as usize;
-    let units = raw_utf16(control);
-    logical_caret_utf16(&units, pos)
+    with_line_index(control, |index| index.logical_caret(pos))
 }
 
 pub fn line_offset(control: HWND, wrap: bool, line_1based: i32) -> Option<i32> {
@@ -1506,8 +1805,9 @@ pub fn line_offset(control: HWND, wrap: bool, line_1based: i32) -> Option<i32> {
         let offset = message(control, EM_LINEINDEX, (line_1based - 1) as usize, 0) as i32;
         return (offset >= 0).then_some(offset);
     }
-    let units = raw_utf16(control);
-    logical_line_offset_utf16(&units, line_1based as usize)
+    with_line_index(control, |index| {
+        index.logical_line_offset(line_1based as usize)
+    })
 }
 
 pub fn select_line(control: HWND, wrap: bool, line_1based: i32) {
@@ -1567,15 +1867,26 @@ pub fn visible_lines(control: HWND, wrap: bool, max_height: i32) -> (Vec<GutterL
     }
 
     // Word-wrap mode: show logical line numbers only on the first visual row of each logical line.
-    let units = raw_utf16(control);
-    let total_logical = units
-        .iter()
-        .filter(|&&u| u == b'\r' as u16 || u == b'\n' as u16)
-        .count() as i32
-        + 1;
+    let fallback_index = if subclass_state(control).is_none() {
+        Some(LineIndex::from_utf16(&raw_utf16(control)))
+    } else {
+        ensure_line_index(control);
+        None
+    };
+    let query_index = |f: &dyn Fn(&LineIndex) -> (i32, i32)| -> (i32, i32) {
+        if let Some(ref index) = fallback_index {
+            f(index)
+        } else {
+            with_line_index(control, f)
+        }
+    };
     let first_char = message(control, EM_LINEINDEX, first_vis, 0).max(0) as usize;
-    let (logical, _) = logical_caret_utf16(&units, first_char);
-    let mut logical = logical as i32;
+    let (total_logical, mut logical) = query_index(&|index| {
+        (
+            index.logical_line_count(),
+            index.logical_caret(first_char).0 as i32,
+        )
+    });
     let mut out = Vec::with_capacity(48);
     let mut seen_first_logical = false;
 
@@ -1589,10 +1900,11 @@ pub fn visible_lines(control: HWND, wrap: bool, max_height: i32) -> (Vec<GutterL
         if y >= max_height {
             break;
         }
-        let starts_logical = ci == 0
-            || units
-                .get(ci - 1)
-                .is_some_and(|&u| u == b'\r' as u16 || u == b'\n' as u16);
+        let starts_logical = if let Some(ref index) = fallback_index {
+            index.is_logical_line_start(ci)
+        } else {
+            with_line_index(control, |index| index.is_logical_line_start(ci))
+        };
         if starts_logical {
             if seen_first_logical {
                 logical += 1;
@@ -1619,6 +1931,7 @@ pub fn visible_lines(control: HWND, wrap: bool, max_height: i32) -> (Vec<GutterL
     (out, total_logical)
 }
 
+#[cfg(test)]
 fn logical_caret_utf16(units: &[u16], pos: usize) -> (isize, isize) {
     let clamped = pos.min(units.len());
     let mut line: isize = 1;
@@ -1632,6 +1945,7 @@ fn logical_caret_utf16(units: &[u16], pos: usize) -> (isize, isize) {
     (line, (clamped - line_start) as isize + 1)
 }
 
+#[cfg(test)]
 fn logical_line_offset_utf16(units: &[u16], line_1based: usize) -> Option<i32> {
     if line_1based == 0 {
         return None;
@@ -1878,6 +2192,398 @@ mod tests {
         load(edit, "hello 😀\nworld", false);
         assert_eq!(text_prefix(edit, 5), "hello");
         assert_eq!(text_prefix(edit, 64), "hello 😀\nworld");
+        unsafe { DestroyWindow(host) };
+    }
+
+    fn line_index_build_count(control: HWND) -> u64 {
+        subclass_state(control).map_or(0, |state| state.line_index_builds)
+    }
+
+    #[test]
+    fn line_index_matches_utf16_semantics_for_prose_lf_dense_and_emoji() {
+        // Empty
+        let empty = LineIndex::from_utf16(&[]);
+        assert_eq!(empty.logical_line_count(), 1);
+        assert_eq!(empty.logical_caret(0), (1, 1));
+        assert_eq!(empty.logical_line_offset(0), None);
+        assert_eq!(empty.logical_line_offset(1), Some(0));
+        assert_eq!(empty.logical_line_offset(2), None);
+        assert!(empty.is_logical_line_start(0));
+        assert!(!empty.is_logical_line_start(1));
+
+        // Prose with mixed CR, LF, CRLF, trailing break, and surrogate-pair emoji
+        let prose: Vec<u16> = "first\r😀second\nthird\r\nfourth\r"
+            .encode_utf16()
+            .collect();
+        let prose_idx = LineIndex::from_utf16(&prose);
+        let expected_breaks = prose.iter().filter(|&&u| u == CR || u == LF).count() as i32 + 1;
+        assert_eq!(prose_idx.logical_line_count(), expected_breaks);
+        for pos in 0..=prose.len() + 2 {
+            assert_eq!(
+                prose_idx.logical_caret(pos),
+                logical_caret_utf16(&prose, pos),
+                "caret mismatch at pos {pos}"
+            );
+        }
+        for line in 0..=(expected_breaks as usize + 2) {
+            assert_eq!(
+                prose_idx.logical_line_offset(line),
+                logical_line_offset_utf16(&prose, line),
+                "line offset mismatch at line {line}"
+            );
+        }
+        for ci in 0..=prose.len() + 1 {
+            let expected = ci == 0 || prose.get(ci - 1).is_some_and(|&u| u == CR || u == LF);
+            assert_eq!(
+                prose_idx.is_logical_line_start(ci),
+                expected,
+                "line start mismatch at {ci}"
+            );
+        }
+
+        // LF-dense document
+        let lf_dense: Vec<u16> = "a\n".repeat(4096).encode_utf16().collect();
+        let dense_idx = LineIndex::from_utf16(&lf_dense);
+        assert_eq!(dense_idx.logical_line_count(), 4097);
+        assert_eq!(dense_idx.logical_line_offset(4097), Some(8192));
+        assert_eq!(dense_idx.logical_caret(8192), (4097, 1));
+        assert!(dense_idx.is_logical_line_start(4000));
+        assert!(!dense_idx.is_logical_line_start(4001));
+
+        // Long single line containing emoji
+        let mut long_emoji_str = "word ".repeat(300);
+        long_emoji_str.push_str("😀🎉");
+        long_emoji_str.push_str(&" tail".repeat(200));
+        long_emoji_str.push('\r');
+        long_emoji_str.push_str("line2 😀");
+        let long_emoji: Vec<u16> = long_emoji_str.encode_utf16().collect();
+        let long_idx = LineIndex::from_utf16(&long_emoji);
+        assert_eq!(long_idx.logical_line_count(), 2);
+        let line2_off = long_idx.logical_line_offset(2).unwrap() as usize;
+        assert_eq!(long_idx.logical_caret(line2_off), (2, 1));
+        assert_eq!(long_idx.logical_caret(line2_off + 8), (2, 9));
+        assert!(long_idx.is_logical_line_start(0));
+        assert!(long_idx.is_logical_line_start(line2_off));
+        assert!(!long_idx.is_logical_line_start(1500));
+    }
+
+    #[test]
+    fn wrapped_line_index_reuses_cache_and_invalidates_only_on_mutations() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        assert!(!edit.is_null());
+        unsafe { MoveWindow(edit, 0, 0, 140, 240, 0) };
+        set_view(edit, true, 100);
+
+        let long_line = "alpha beta gamma delta epsilon zeta eta theta iota kappa ".repeat(6);
+        let doc = format!("{long_line}😀\nsecond line\nthird line");
+        load(edit, &doc, false);
+        assert_eq!(line_index_build_count(edit), 0);
+
+        // First wrapped lookup builds the index once.
+        assert_eq!(logical_line_count(edit), 3);
+        assert_eq!(line_index_build_count(edit), 1);
+
+        // Repeated caret, line_offset, visible_lines, selection, zoom, width, scroll, and paint
+        // must reuse the cached index without rebuilding.
+        select(edit, 20, 20, false);
+        assert_eq!(caret(edit, true), (1, 21));
+        assert_eq!(
+            line_offset(edit, true, 2),
+            Some((long_line.len() + 2 + 1) as i32)
+        );
+        let (gutter, total) = visible_lines(edit, true, 240);
+        assert_eq!(total, 3);
+        assert!(gutter.iter().all(|g| g.line >= 1 && g.line <= 3));
+        assert_eq!(line_index_build_count(edit), 1);
+
+        // Width, zoom, scroll, non-mutating keydown, and paint must NOT invalidate.
+        set_view(edit, true, 150);
+        set_padding(edit, 12, 8, 8);
+        unsafe { MoveWindow(edit, 0, 0, 260, 200, 0) };
+        message(edit, WM_KEYDOWN, VK_RIGHT as usize, 0);
+        message(edit, WM_PAINT, 0, 0);
+        let _ = caret(edit, true);
+        let _ = visible_lines(edit, true, 200);
+        let _ = line_offset(edit, true, 3);
+        assert_eq!(
+            line_index_build_count(edit),
+            1,
+            "width/zoom/scroll/paint/nav must not invalidate LineIndex"
+        );
+
+        // Content mutations MUST invalidate.
+        select(edit, 0, 0, false);
+        replace(edit, "new\n");
+        assert_eq!(logical_line_count(edit), 4);
+        assert_eq!(line_index_build_count(edit), 2);
+        assert_eq!(caret(edit, true), (2, 1));
+        assert_eq!(line_index_build_count(edit), 2);
+
+        // WM_CHAR text mutation invalidates.
+        message(edit, WM_CHAR, 'x' as usize, 0);
+        assert_eq!(caret(edit, true), (2, 2));
+        assert_eq!(line_index_build_count(edit), 3);
+
+        // WM_KEYDOWN(VK_RETURN) newline mutation invalidates.
+        message(edit, WM_KEYDOWN, VK_RETURN as usize, 0);
+        assert_eq!(logical_line_count(edit), 5);
+        assert_eq!(line_index_build_count(edit), 4);
+
+        // EM_UNDO invalidates.
+        message(edit, EM_UNDO, 0, 0);
+        assert_eq!(logical_line_count(edit), 4);
+        assert_eq!(line_index_build_count(edit), 5);
+
+        // REDO invalidates.
+        message(edit, REDO, 0, 0);
+        assert_eq!(logical_line_count(edit), 5);
+        assert_eq!(line_index_build_count(edit), 6);
+
+        // WM_KEYDOWN(VK_BACK) invalidates.
+        message(edit, WM_KEYDOWN, VK_BACK as usize, 0);
+        message(edit, WM_CHAR, 0x08, 0);
+        assert_eq!(logical_line_count(edit), 4);
+        assert_eq!(line_index_build_count(edit), 7);
+
+        // Explicit invalidation works.
+        invalidate_line_index(edit);
+        assert_eq!(logical_line_count(edit), 4);
+        assert_eq!(line_index_build_count(edit), 8);
+
+        // Multi-cursor ops invalidate.
+        load(edit, "foo x\nfoo y", false);
+        let _ = logical_line_count(edit);
+        let before_multi = line_index_build_count(edit);
+        select(edit, 0, 0, false);
+        add_next_occurrence(edit);
+        add_next_occurrence(edit);
+        message(edit, WM_KEYDOWN, VK_RETURN as usize, 0);
+        assert_eq!(logical_line_count(edit), 4);
+        assert_eq!(line_index_build_count(edit), before_multi + 1);
+
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn extract_nul_terminated_utf16_enforces_bounds_and_terminator() {
+        assert_eq!(extract_nul_terminated_utf16(&[]), None);
+        assert_eq!(
+            extract_nul_terminated_utf16(&[b'a' as u16, b'b' as u16]),
+            None
+        );
+        assert_eq!(extract_nul_terminated_utf16(&[0]), Some(Vec::new()));
+        assert_eq!(
+            extract_nul_terminated_utf16(&[b'h' as u16, b'i' as u16, 0, b'z' as u16]),
+            Some(vec![b'h' as u16, b'i' as u16])
+        );
+        let mut emoji: Vec<u16> = "a😀\r\nb".encode_utf16().collect();
+        assert_eq!(extract_nul_terminated_utf16(&emoji), None);
+        emoji.push(0);
+        emoji.push(b'!' as u16);
+        assert_eq!(
+            extract_nul_terminated_utf16(&emoji),
+            Some("a😀\r\nb".encode_utf16().collect())
+        );
+    }
+
+    #[test]
+    fn multi_cursor_cut_routes_preserve_text_and_selections_on_clipboard_failure() {
+        let doc: Vec<u16> = "alpha one\ralpha two".encode_utf16().collect();
+        let initial_cursors = Cursors {
+            sels: vec![Sel::range(0, 5), Sel::range(10, 15)],
+            whole_word: false,
+        };
+        let routes = [
+            (WM_CUT, 0usize, false, false, false, false),
+            (WM_KEYDOWN, VK_DELETE as usize, false, true, false, false),
+            (WM_KEYDOWN, b'X' as usize, true, false, false, true),
+        ];
+
+        for &(msg, w, ctrl, shift, alt, expected_swallow) in &routes {
+            let cmd = classify_clipboard_cmd(msg, w, ctrl, shift, alt).expect("cut route");
+            let mut cursors = initial_cursors.clone();
+            let res = execute_clipboard_cmd(cmd, &mut cursors, &doc, || None, |_| false);
+            assert!(res.clipboard_failed);
+            assert!(res.ops.is_empty());
+            assert_eq!(res.swallow_next, expected_swallow);
+            assert_eq!(cursors, initial_cursors);
+            assert_eq!(multi_cursor::apply_ops(&doc, &res.ops), doc);
+        }
+    }
+
+    #[test]
+    fn multi_cursor_cut_routes_write_clipboard_and_undo_as_single_batch() {
+        let doc: Vec<u16> = "alpha one\ralpha two".encode_utf16().collect();
+        let initial_cursors = Cursors {
+            sels: vec![Sel::range(0, 5), Sel::range(10, 15)],
+            whole_word: false,
+        };
+        let routes = [
+            (WM_CUT, 0usize, false, false, false),
+            (WM_KEYDOWN, VK_DELETE as usize, false, true, false),
+            (WM_KEYDOWN, b'X' as usize, true, false, false),
+        ];
+
+        for &(msg, w, ctrl, shift, alt) in &routes {
+            let cmd = classify_clipboard_cmd(msg, w, ctrl, shift, alt).expect("cut route");
+            let mut cursors = initial_cursors.clone();
+            let mut written = None;
+            let res = execute_clipboard_cmd(
+                cmd,
+                &mut cursors,
+                &doc,
+                || None,
+                |units| {
+                    written = Some(units.to_vec());
+                    true
+                },
+            );
+            assert!(!res.clipboard_failed);
+            assert_eq!(written, Some("alpha\r\nalpha".encode_utf16().collect()));
+            assert_eq!(
+                multi_cursor::apply_ops(&doc, &res.ops),
+                " one\r two".encode_utf16().collect::<Vec<u16>>()
+            );
+            assert_eq!(cursors.sels, vec![Sel::caret(0), Sel::caret(5)]);
+        }
+
+        // Empty selections do not attempt clipboard write or emit failure.
+        let mut empty_cursors = Cursors {
+            sels: vec![Sel::caret(0), Sel::caret(10)],
+            whole_word: false,
+        };
+        let mut write_called = false;
+        let cut = cut_cursors_with(&mut empty_cursors, &doc, |_| {
+            write_called = true;
+            false
+        });
+        assert!(!write_called);
+        assert!(!cut.clipboard_failed);
+        assert!(cut.ops.is_empty());
+
+        // Applying cut ops on a live RichEdit control undoes as a single undo step.
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        assert!(!edit.is_null());
+        load(edit, "alpha one\nalpha two", false);
+        select(edit, 0, 0, false);
+        assert_eq!(select_all_occurrences(edit), (Outcome::Added, 2));
+        let mut live_cursors = take_cursors(edit).unwrap();
+        let units = raw_utf16(edit);
+        let cut = cut_cursors_with(&mut live_cursors, &units, |_| true);
+        assert!(!cut.clipboard_failed);
+        apply_cursor_ops(edit, live_cursors, cut.ops);
+        assert_eq!(text(edit), " one\n two");
+        message(edit, EM_UNDO, 0, 0);
+        assert_eq!(text(edit), "alpha one\nalpha two");
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn multi_cursor_paste_handles_empty_unreadable_unterminated_and_terminated() {
+        let doc: Vec<u16> = "xx yy".encode_utf16().collect();
+        let initial_cursors = Cursors {
+            sels: vec![Sel::range(0, 2), Sel::range(3, 5)],
+            whole_word: false,
+        };
+        let paste_cmd = classify_clipboard_cmd(WM_PASTE, 0, false, false, false).unwrap();
+
+        // Unreadable clipboard (OpenClipboard / GetClipboardData / GlobalLock failed)
+        let mut c1 = initial_cursors.clone();
+        let r1 = execute_clipboard_cmd(paste_cmd, &mut c1, &doc, || None, |_| false);
+        assert!(r1.ops.is_empty());
+        assert_eq!(c1, initial_cursors);
+
+        // Empty raw allocation (no NUL)
+        let mut c2 = initial_cursors.clone();
+        let r2 = execute_clipboard_cmd(
+            paste_cmd,
+            &mut c2,
+            &doc,
+            || extract_nul_terminated_utf16(&[]),
+            |_| false,
+        );
+        assert!(r2.ops.is_empty());
+        assert_eq!(c2, initial_cursors);
+
+        // NUL-terminated empty string
+        let mut c3 = initial_cursors.clone();
+        let r3 = execute_clipboard_cmd(
+            paste_cmd,
+            &mut c3,
+            &doc,
+            || extract_nul_terminated_utf16(&[0]),
+            |_| false,
+        );
+        assert!(r3.ops.is_empty());
+        assert_eq!(c3, initial_cursors);
+
+        // Unterminated payload within GlobalSize extent
+        let mut c4 = initial_cursors.clone();
+        let unterminated: Vec<u16> = "bad".encode_utf16().collect();
+        let r4 = execute_clipboard_cmd(
+            paste_cmd,
+            &mut c4,
+            &doc,
+            || extract_nul_terminated_utf16(&unterminated),
+            |_| false,
+        );
+        assert!(r4.ops.is_empty());
+        assert_eq!(c4, initial_cursors);
+
+        // Valid NUL-terminated multi-line payload splits one line per cursor
+        let mut c5 = initial_cursors.clone();
+        let mut valid_multi: Vec<u16> = "11\r\n22".encode_utf16().collect();
+        valid_multi.push(0);
+        valid_multi.push(b'X' as u16); // trailing garbage after NUL ignored
+        let r5 = execute_clipboard_cmd(
+            paste_cmd,
+            &mut c5,
+            &doc,
+            || extract_nul_terminated_utf16(&valid_multi),
+            |_| false,
+        );
+        assert_eq!(
+            multi_cursor::apply_ops(&doc, &r5.ops),
+            "11 22".encode_utf16().collect::<Vec<u16>>()
+        );
+
+        // Valid NUL-terminated single-line payload inserts at every cursor
+        let mut c6 = initial_cursors;
+        let valid_single = wide("ok");
+        let r6 = execute_clipboard_cmd(
+            paste_cmd,
+            &mut c6,
+            &doc,
+            || extract_nul_terminated_utf16(&valid_single),
+            |_| false,
+        );
+        assert_eq!(
+            multi_cursor::apply_ops(&doc, &r6.ops),
+            "ok ok".encode_utf16().collect::<Vec<u16>>()
+        );
+    }
+
+    #[test]
+    fn clipboard_failure_posts_wm_app_clipboard_failed_to_parent() {
+        assert_eq!(WM_APP_CLIPBOARD_FAILED, WM_APP + 0x55);
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        assert!(!edit.is_null());
+        notify_clipboard_failed(edit);
+        let mut msg: MSG = unsafe { zeroed() };
+        let got = unsafe {
+            PeekMessageW(
+                &mut msg,
+                host,
+                WM_APP_CLIPBOARD_FAILED,
+                WM_APP_CLIPBOARD_FAILED,
+                PM_REMOVE,
+            )
+        };
+        assert_ne!(got, 0);
+        assert_eq!(msg.message, WM_APP_CLIPBOARD_FAILED);
         unsafe { DestroyWindow(host) };
     }
 }

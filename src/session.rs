@@ -3,6 +3,7 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -110,12 +111,15 @@ pub fn is_safe_draft_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+static NEXT_DRAFT_SEQ: AtomicU64 = AtomicU64::new(1);
+
 pub fn new_draft_id(tab_id: u64) -> String {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     let pid = std::process::id();
-    format!("d-{ms}-{pid}-{tab_id}")
+    let seq = NEXT_DRAFT_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("d-{ms}-{pid}-{tab_id}-{seq}")
 }
 
 fn drafts_dir(base_dir: &Path) -> PathBuf {
@@ -152,19 +156,52 @@ pub fn delete_draft(base_dir: &Path, draft_id: &str) {
     }
 }
 
-pub fn save_session(base_dir: &Path, session: &Session) -> io::Result<()> {
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn list_draft_ids(base_dir: &Path) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let dir = drafts_dir(base_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return ids;
+    };
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        if entry_path.is_file() {
+            if let Some(id) = entry_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|name| name.strip_suffix(".txt"))
+            {
+                if is_safe_draft_id(id) {
+                    ids.insert(id.to_string());
+                }
+            }
+        }
+    }
+    ids
+}
+
+pub fn save_session_preserving(
+    base_dir: &Path,
+    session: &Session,
+    preserve_drafts: &HashSet<String>,
+) -> io::Result<()> {
     let path = base_dir.join("session.json");
     let body = serde_json::to_vec_pretty(session).map_err(io::Error::other)?;
     atomic_write(&path, &body)?;
 
-    let mut referenced = HashSet::new();
+    let mut keep_files = HashSet::new();
     for win in &session.windows {
         for tab in &win.tabs {
             if let Some(id) = &tab.draft_id {
                 if is_safe_draft_id(id) {
-                    referenced.insert(format!("{id}.txt"));
+                    keep_files.insert(format!("{id}.txt"));
                 }
             }
+        }
+    }
+    for id in preserve_drafts {
+        if is_safe_draft_id(id) {
+            keep_files.insert(format!("{id}.txt"));
         }
     }
     let dir = drafts_dir(base_dir);
@@ -175,7 +212,7 @@ pub fn save_session(base_dir: &Path, session: &Session) -> io::Result<()> {
                 let keep = entry_path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|name| referenced.contains(name));
+                    .is_some_and(|name| keep_files.contains(name));
                 if !keep {
                     let _ = fs::remove_file(entry_path);
                 }
@@ -185,11 +222,86 @@ pub fn save_session(base_dir: &Path, session: &Session) -> io::Result<()> {
     Ok(())
 }
 
-pub fn load_session(base_dir: &Path) -> Option<Session> {
+pub fn save_session(base_dir: &Path, session: &Session) -> io::Result<()> {
+    save_session_preserving(base_dir, session, &HashSet::new())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionLoad {
+    Missing,
+    Loaded(Session),
+    Unreadable(String),
+    Malformed(String),
+    UnsupportedVersion(u32),
+}
+
+pub fn load_session_status(base_dir: &Path) -> SessionLoad {
     let path = base_dir.join("session.json");
-    let raw = fs::read_to_string(path).ok()?;
-    let session: Session = serde_json::from_str(&raw).ok()?;
-    (session.version == SESSION_VERSION).then_some(session)
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return SessionLoad::Missing,
+        Err(err) => return SessionLoad::Unreadable(err.to_string()),
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(err) => return SessionLoad::Malformed(err.to_string()),
+    };
+    if let Some(version) = value.get("version").and_then(serde_json::Value::as_u64) {
+        if version != u64::from(SESSION_VERSION) {
+            return match u32::try_from(version) {
+                Ok(ver) => SessionLoad::UnsupportedVersion(ver),
+                Err(_) => SessionLoad::Malformed("Session version out of range".to_string()),
+            };
+        }
+    }
+    match serde_json::from_value::<Session>(value) {
+        Ok(session) if session.version == SESSION_VERSION => SessionLoad::Loaded(session),
+        Ok(session) => SessionLoad::UnsupportedVersion(session.version),
+        Err(err) => SessionLoad::Malformed(err.to_string()),
+    }
+}
+
+pub fn load_session(base_dir: &Path) -> Option<Session> {
+    match load_session_status(base_dir) {
+        SessionLoad::Loaded(session) => Some(session),
+        SessionLoad::Missing
+        | SessionLoad::Unreadable(_)
+        | SessionLoad::Malformed(_)
+        | SessionLoad::UnsupportedVersion(_) => None,
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn quarantine_manifest(base_dir: &Path) -> io::Result<Option<PathBuf>> {
+    match load_session_status(base_dir) {
+        SessionLoad::Missing | SessionLoad::Loaded(_) => return Ok(None),
+        SessionLoad::Unreadable(_)
+        | SessionLoad::Malformed(_)
+        | SessionLoad::UnsupportedVersion(_) => {}
+    }
+
+    let src = base_dir.join("session.json");
+    let bytes = match fs::read(&src) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+
+    let primary = base_dir.join("session.recovered-backup.json");
+    let dest = if primary.exists() {
+        if fs::read(&primary).ok().as_deref() == Some(bytes.as_slice()) {
+            return Ok(Some(primary));
+        }
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let seq = NEXT_DRAFT_SEQ.fetch_add(1, Ordering::Relaxed);
+        base_dir.join(format!("session.recovered-backup-{ms}-{seq}.json"))
+    } else {
+        primary
+    };
+    atomic_write(&dest, &bytes)?;
+    Ok(Some(dest))
 }
 
 pub fn clear_session(base_dir: &Path) {
@@ -310,5 +422,152 @@ mod tests {
         clear_session(base);
         assert!(load_session(base).is_none());
         assert!(read_draft(base, &id1).is_err());
+    }
+
+    #[test]
+    fn new_draft_id_is_unique_and_safe_on_rapid_calls() {
+        let mut ids = HashSet::new();
+        for _ in 0..256 {
+            let id = new_draft_id(42);
+            assert!(is_safe_draft_id(&id), "unsafe draft id: {id}");
+            assert!(ids.insert(id), "duplicate draft id generated");
+        }
+    }
+
+    #[test]
+    fn list_draft_ids_scans_only_valid_txt_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+
+        let id1 = new_draft_id(1);
+        let id2 = new_draft_id(2);
+        write_draft(base, &id1, "one").unwrap();
+        write_draft(base, &id2, "two").unwrap();
+        fs::write(drafts_dir(base).join("bad.name.txt"), "ignored").unwrap();
+        fs::write(drafts_dir(base).join(format!("{id1}.tmp")), "ignored").unwrap();
+        fs::create_dir_all(drafts_dir(base).join("nested.txt")).unwrap();
+
+        let found = list_draft_ids(base);
+        assert_eq!(found, HashSet::from([id1, id2]));
+    }
+
+    #[test]
+    fn load_session_status_distinguishes_missing_unreadable_malformed_and_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+
+        assert_eq!(load_session_status(base), SessionLoad::Missing);
+        assert!(load_session(base).is_none());
+
+        fs::write(base.join("session.json"), "{").unwrap();
+        assert!(matches!(
+            load_session_status(base),
+            SessionLoad::Malformed(_)
+        ));
+        assert!(load_session(base).is_none());
+
+        fs::write(base.join("session.json"), b"\xff\xfe{").unwrap();
+        assert!(matches!(
+            load_session_status(base),
+            SessionLoad::Malformed(_)
+        ));
+
+        fs::write(
+            base.join("session.json"),
+            r#"{"version": 99, "future": true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_session_status(base),
+            SessionLoad::UnsupportedVersion(99)
+        );
+        assert!(load_session(base).is_none());
+
+        fs::remove_file(base.join("session.json")).unwrap();
+        fs::create_dir(base.join("session.json")).unwrap();
+        assert!(matches!(
+            load_session_status(base),
+            SessionLoad::Unreadable(_)
+        ));
+        assert!(load_session(base).is_none());
+    }
+
+    #[test]
+    fn save_session_preserving_keeps_listed_orphans_and_prunes_only_after_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+
+        let active_id = new_draft_id(1);
+        let kept_orphan = new_draft_id(2);
+        let pruned_orphan = new_draft_id(3);
+        write_draft(base, &active_id, "active").unwrap();
+        write_draft(base, &kept_orphan, "kept orphan").unwrap();
+        write_draft(base, &pruned_orphan, "pruned orphan").unwrap();
+
+        let session = Session {
+            version: SESSION_VERSION,
+            windows: vec![SavedWindow {
+                active: 0,
+                tabs: vec![SavedTab {
+                    draft_id: Some(active_id.clone()),
+                    path: None,
+                    label: "Untitled".into(),
+                    language: Language::Plain,
+                    language_locked: false,
+                    format: FileFormat::default(),
+                    dirty: true,
+                    caret_start: 0,
+                    caret_end: 0,
+                    stamp: None,
+                    large_offset: None,
+                    large_pretty: false,
+                }],
+            }],
+        };
+        let preserve = HashSet::from([kept_orphan.clone()]);
+
+        // Block session.json replacement with a directory so manifest commit fails.
+        fs::create_dir(base.join("session.json")).unwrap();
+        assert!(save_session_preserving(base, &session, &preserve).is_err());
+        assert_eq!(read_draft(base, &active_id).unwrap(), "active");
+        assert_eq!(read_draft(base, &kept_orphan).unwrap(), "kept orphan");
+        assert_eq!(read_draft(base, &pruned_orphan).unwrap(), "pruned orphan");
+
+        // Once session.json can commit, listed orphan survives and unlisted orphan is pruned.
+        fs::remove_dir(base.join("session.json")).unwrap();
+        save_session_preserving(base, &session, &preserve).unwrap();
+        assert_eq!(load_session(base).unwrap(), session);
+        assert_eq!(read_draft(base, &active_id).unwrap(), "active");
+        assert_eq!(read_draft(base, &kept_orphan).unwrap(), "kept orphan");
+        assert!(read_draft(base, &pruned_orphan).is_err());
+    }
+
+    #[test]
+    fn quarantine_manifest_preserves_malformed_and_unsupported_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+
+        assert_eq!(quarantine_manifest(base).unwrap(), None);
+
+        let valid = Session {
+            version: SESSION_VERSION,
+            windows: vec![],
+        };
+        save_session(base, &valid).unwrap();
+        assert_eq!(quarantine_manifest(base).unwrap(), None);
+
+        let corrupt = b"{not-valid-json";
+        fs::write(base.join("session.json"), corrupt).unwrap();
+        let backup = quarantine_manifest(base).unwrap().unwrap();
+        assert_eq!(backup, base.join("session.recovered-backup.json"));
+        assert_eq!(fs::read(&backup).unwrap(), corrupt);
+
+        // Calling again with unchanged manifest reuses existing backup without failing.
+        assert_eq!(quarantine_manifest(base).unwrap().as_ref(), Some(&backup));
+
+        // Unreadable manifest returns an I/O error rather than silently succeeding.
+        fs::remove_file(base.join("session.json")).unwrap();
+        fs::create_dir(base.join("session.json")).unwrap();
+        assert!(quarantine_manifest(base).is_err());
     }
 }
