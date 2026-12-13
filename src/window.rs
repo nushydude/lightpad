@@ -49,7 +49,7 @@ use crate::{
     editor::{self, message, wide},
     format::{self, Diagnostic, FormatOptions, Indent},
     highlight::{self, HighlightSpan},
-    markdown_preview::{self, Rendered},
+    markdown_preview::{self, RenderOptions, Rendered},
     multi_cursor::Outcome,
     search::{self, CompiledQuery, SearchOptions, TextMatch},
     session::{self, SavedStamp, SavedTab, SavedWindow, Session},
@@ -869,6 +869,10 @@ struct Window {
     preview_shown: bool,
     /// Client x of the divider between the editor and the preview.
     preview_split: i32,
+    preview_ratio: f32,
+    dragging_split: bool,
+    preview_width_twips: i32,
+    preview_divider_rect: RECT,
     preview_tab: Option<u64>,
     preview_source: String,
     preview_rendered: Rendered,
@@ -1418,18 +1422,33 @@ impl Window {
         let preview_on = self.preview_visible();
         self.preview_shown = preview_on;
         let content_w = (client.right - gutter_w).max(1);
+        let divider_w = s(5);
         let edit_w = if preview_on {
-            (content_w / 2).max(1)
+            let usable_w = (content_w - divider_w).max(2);
+            let min_pane = s(120).min(usable_w / 2);
+            ((usable_w as f32 * self.preview_ratio).round() as i32)
+                .clamp(min_pane, usable_w - min_pane)
         } else {
             content_w
         };
-        self.preview_split = gutter_w + edit_w;
+        if preview_on {
+            self.preview_divider_rect = RECT {
+                left: gutter_w + edit_w,
+                top: editor_top,
+                right: gutter_w + edit_w + divider_w,
+                bottom: editor_top + editor_h,
+            };
+            self.preview_split = gutter_w + edit_w + (divider_w - s(1)) / 2;
+        } else {
+            self.preview_divider_rect = RECT::default();
+            self.preview_split = gutter_w + edit_w;
+        }
         if let Some(tab) = self.selected() {
             place(tab.edit, gutter_w, editor_top, edit_w, editor_h, true);
             let pad_h = if gutter_w > 0 { s(12) } else { s(18) };
             editor::set_padding(tab.edit, pad_h, s(14), s(10));
         }
-        let preview_x = self.preview_split + s(1);
+        let preview_x = gutter_w + edit_w + divider_w;
         place(
             self.preview,
             preview_x,
@@ -1439,7 +1458,7 @@ impl Window {
             preview_on,
         );
         if preview_on {
-            editor::set_padding(self.preview, s(22), s(14), s(10));
+            editor::set_padding(self.preview, s(26), s(18), s(16));
         }
         let res_top = editor_top + editor_h;
         let hdr_h = s(28);
@@ -1552,7 +1571,16 @@ impl Window {
                 .is_some_and(|tab| !tab.viewing() && tab.language == Language::Markdown)
     }
 
-    /// Shows or hides the Markdown preview and re-renders it when the source changed.
+    fn preview_content_twips(&self) -> i32 {
+        let rc = client(self.preview);
+        let pad_px = self.chrome.scale(26) * 2 + self.chrome.scale(18);
+        let inner_px = (rc.right - rc.left - pad_px).max(160) as i64;
+        let dpi = self.chrome.dpi().max(72) as i64;
+        let zoom = (self.zoom as i64).clamp(50, 250);
+        ((inner_px * 1440 / dpi) * 100 / zoom).clamp(3600, 14400) as i32
+    }
+
+    /// Shows or hides the Markdown preview and re-renders it when the source or width changed.
     fn update_preview(&mut self, force: bool) {
         let visible = self.preview_visible();
         if visible != self.preview_shown {
@@ -1565,18 +1593,29 @@ impl Window {
             return;
         };
         let text = editor::text(edit);
-        if !force && self.preview_tab == Some(id) && self.preview_source == text {
+        let content_twips = self.preview_content_twips();
+        let width_changed = (content_twips - self.preview_width_twips).abs() >= 180;
+        if !force && !width_changed && self.preview_tab == Some(id) && self.preview_source == text {
             return;
         }
-        let rendered = if text.len() > markdown_preview::MAX_PREVIEW_BYTES {
-            Rendered::notice("This document is larger than 2 MiB, so the live preview is paused.")
-        } else {
-            markdown_preview::render(&text)
+        let opts = RenderOptions {
+            dark: self.dark,
+            content_twips,
+            base_half_pts: 22,
         };
-        editor::render_preview(self.preview, &rendered, self.dark);
+        let rendered = if text.len() > markdown_preview::MAX_PREVIEW_BYTES {
+            Rendered::notice(
+                "This document is larger than 2 MiB, so the live preview is paused.",
+                opts,
+            )
+        } else {
+            markdown_preview::render(&text, opts)
+        };
+        editor::render_preview(self.preview, &rendered);
         self.preview_tab = Some(id);
         self.preview_source = text;
         self.preview_rendered = rendered;
+        self.preview_width_twips = content_twips;
         self.sync_preview_scroll();
     }
 
@@ -3075,6 +3114,7 @@ impl App {
             }
             let class = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_DBLCLKS,
                 lpfnWndProc: Some(window_proc),
                 hInstance: instance,
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
@@ -3797,11 +3837,17 @@ impl App {
                 return;
             }
         }
-        self.windows[index].notice = if url.starts_with('#') {
-            "Links to headings aren't supported in the preview".into()
-        } else {
-            format!("Couldn't open link: {url}")
-        };
+        if url.starts_with('#') {
+            if let Some(cp) = self.windows[index].preview_rendered.heading_offset(url) {
+                editor::scroll_preview_to(self.windows[index].preview, cp);
+                self.windows[index].notice.clear();
+            } else {
+                self.windows[index].notice = format!("Heading not found: {url}");
+            }
+            refresh(hwnd);
+            return;
+        }
+        self.windows[index].notice = format!("Couldn't open link: {url}");
         refresh(hwnd);
     }
 
@@ -4011,6 +4057,10 @@ impl App {
             markdown_preview: self.settings.markdown_preview,
             preview_shown: false,
             preview_split: 0,
+            preview_ratio: 0.5,
+            dragging_split: false,
+            preview_width_twips: 0,
+            preview_divider_rect: RECT::default(),
             preview_tab: None,
             preview_source: String::new(),
             preview_rendered: Rendered::default(),
@@ -5152,6 +5202,12 @@ impl App {
 
     fn hit_window(&self, index: usize, x: i32, y: i32) -> Hit {
         let window = &self.windows[index];
+        if window.preview_shown {
+            let r = window.preview_divider_rect;
+            if x >= r.left && x < r.right && y >= r.top && y < r.bottom {
+                return Hit::PreviewDivider;
+            }
+        }
         let can_format = window
             .selected()
             .is_some_and(|t| !t.viewing() && t.language.can_format());
@@ -7328,6 +7384,7 @@ impl App {
                             editor::set_view(tab.edit, window.wrap, window.zoom);
                         }
                         editor::set_view(window.preview, true, window.zoom);
+                        window.update_preview(false);
                         let hwnd = window.hwnd;
                         self.save_settings();
                         refresh(hwnd);
@@ -7765,7 +7822,10 @@ impl App {
                 }
                 return Some(self.windows[index].paper_brush as LRESULT);
             }
-            WM_SIZE => self.windows[index].layout(),
+            WM_SIZE => {
+                self.windows[index].layout();
+                self.windows[index].update_preview(false);
+            }
             WM_DPICHANGED => {
                 self.change_dpi(index, w as u16 as u32, unsafe { &*(l as *const RECT) })
             }
@@ -7802,7 +7862,10 @@ impl App {
                     unsafe { PostQuitMessage(0) };
                 }
             }
-            WM_CAPTURECHANGED => self.windows[index].drag = None,
+            WM_CAPTURECHANGED => {
+                self.windows[index].drag = None;
+                self.windows[index].dragging_split = false;
+            }
             WM_MOUSEMOVE => {
                 if !self.windows[index].tracking_mouse {
                     let mut tme = TRACKMOUSEEVENT {
@@ -7814,6 +7877,17 @@ impl App {
                     if unsafe { TrackMouseEvent(&mut tme) } != 0 {
                         self.windows[index].tracking_mouse = true;
                     }
+                }
+                if self.windows[index].dragging_split {
+                    let window = &mut self.windows[index];
+                    let content_w = (client(hwnd).right - window.gutter_width).max(1);
+                    let divider_w = window.chrome.scale(5);
+                    let usable_w = (content_w - divider_w).max(2);
+                    window.preview_ratio =
+                        ((x - window.gutter_width) as f32 / usable_w as f32).clamp(0.2, 0.8);
+                    window.layout();
+                    window.update_preview(false);
+                    return None;
                 }
                 let hit = self.hit_window(index, x, y);
                 if hit != self.windows[index].hover {
@@ -7830,28 +7904,50 @@ impl App {
                 }
             }
             WM_SETCURSOR if (l as u16 as u32) == HTCLIENT => {
-                let clickable = matches!(
-                    self.windows[index].hover,
-                    Hit::Update
-                        | Hit::FormatBtn
-                        | Hit::LanguageBtn
-                        | Hit::ParseBadge
-                        | Hit::New
-                        | Hit::TabsOverflow
-                        | Hit::CancelOp
-                        | Hit::ViewPrev
-                        | Hit::ViewNext
-                        | Hit::ViewJump
-                        | Hit::ViewPretty
-                        | Hit::ViewWrap
-                        | Hit::ConflictReload
-                        | Hit::ConflictKeep
-                );
-                let cursor = if clickable { IDC_HAND } else { IDC_ARROW };
+                let cursor = if self.windows[index].dragging_split
+                    || self.windows[index].hover == Hit::PreviewDivider
+                {
+                    IDC_SIZEWE
+                } else {
+                    let clickable = matches!(
+                        self.windows[index].hover,
+                        Hit::Update
+                            | Hit::FormatBtn
+                            | Hit::LanguageBtn
+                            | Hit::ParseBadge
+                            | Hit::New
+                            | Hit::TabsOverflow
+                            | Hit::CancelOp
+                            | Hit::ViewPrev
+                            | Hit::ViewNext
+                            | Hit::ViewJump
+                            | Hit::ViewPretty
+                            | Hit::ViewWrap
+                            | Hit::ConflictReload
+                            | Hit::ConflictKeep
+                    );
+                    if clickable { IDC_HAND } else { IDC_ARROW }
+                };
                 unsafe { SetCursor(LoadCursorW(null_mut(), cursor)) };
                 return Some(1);
             }
-            WM_LBUTTONUP => self.drop_tab(index, x, y),
+            WM_LBUTTONDBLCLK => {
+                if self.hit_window(index, x, y) == Hit::PreviewDivider {
+                    let window = &mut self.windows[index];
+                    window.preview_ratio = 0.5;
+                    window.layout();
+                    window.update_preview(false);
+                }
+            }
+            WM_LBUTTONUP => {
+                if self.windows[index].dragging_split {
+                    self.windows[index].dragging_split = false;
+                    unsafe { ReleaseCapture() };
+                    self.windows[index].update_preview(false);
+                } else {
+                    self.drop_tab(index, x, y);
+                }
+            }
             WM_LBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONUP => {
                 let hit = self.hit_window(index, x, y);
                 match (id, hit) {
@@ -7907,6 +8003,10 @@ impl App {
                     (WM_RBUTTONUP, Hit::Tab(tab) | Hit::Close(tab)) => {
                         self.windows[index].activate(tab);
                         self.queue_menu(index, POINT { x, y }, MenuKind::TabContext);
+                    }
+                    (WM_LBUTTONDOWN, Hit::PreviewDivider) => {
+                        self.windows[index].dragging_split = true;
+                        unsafe { SetCapture(hwnd) };
                     }
                     (WM_LBUTTONDOWN, Hit::None) => {
                         let win = &self.windows[index];
@@ -8840,10 +8940,9 @@ mod tests {
         app.action(main, Action::ToggleMarkdownPreview);
         assert!(app.windows[main].markdown_preview);
         assert!(app.windows[main].preview_shown);
-        assert_eq!(
-            editor::text(app.windows[main].preview),
-            "Heading\nHello world."
-        );
+        let preview_text = editor::text(app.windows[main].preview);
+        assert!(preview_text.contains("Heading"));
+        assert!(preview_text.contains("Hello world."));
 
         // Non-Markdown tab hides the preview without losing the toggle.
         app.windows[main].activate(2);
@@ -8855,7 +8954,7 @@ mod tests {
         let md_edit = app.windows[main].selected().unwrap().edit;
         editor::load(md_edit, "# Updated\n", false);
         app.run_validation_for_active(main);
-        assert_eq!(editor::text(app.windows[main].preview), "Updated");
+        assert!(editor::text(app.windows[main].preview).contains("Updated"));
 
         // Toggling off hides the preview.
         app.action(main, Action::ToggleMarkdownPreview);

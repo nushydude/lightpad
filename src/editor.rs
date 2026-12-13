@@ -1249,72 +1249,53 @@ unsafe fn draw_cursors(control: HWND, dc: HDC, cursors: &Cursors, dark: bool) {
     }
 }
 
-// Markdown preview: a read-only RichEdit fed by `markdown_preview::render`.
+// Markdown preview: a read-only RichEdit fed RTF by `markdown_preview::render`.
 
+#[cfg(test)]
 const GET_CHAR_FORMAT: u32 = WM_USER + 58;
-const SET_PARA_FORMAT: u32 = WM_USER + 71;
-const SCF_DEFAULT: usize = 0;
+const STREAM_IN: u32 = WM_USER + 73;
+const SF_RTF: usize = 0x0002;
+#[cfg(test)]
 const CFM_BOLD: u32 = 0x0001;
-const CFM_ITALIC: u32 = 0x0002;
-const CFM_UNDERLINE: u32 = 0x0004;
-const CFM_STRIKEOUT: u32 = 0x0008;
 const CFM_LINK: u32 = 0x0020;
-const CFM_SIZE: u32 = 0x8000_0000;
-const CFM_FACE: u32 = 0x2000_0000;
-const CFM_BACKCOLOR: u32 = 0x0400_0000;
-const CFE_AUTOBACKCOLOR: u32 = CFM_BACKCOLOR;
-const PFM_STARTINDENT: u32 = 0x0001;
-const PFM_OFFSET: u32 = 0x0004;
-const PFM_TABSTOPS: u32 = 0x0010;
-const PFM_SPACEBEFORE: u32 = 0x0040;
-const PFM_SPACEAFTER: u32 = 0x0080;
 const ENM_LINK: isize = 0x0400_0000;
 pub const EN_LINK: u32 = 0x070B;
-/// Twips of the 15 px preview font at 96 DPI; layout twips are scaled against it.
-const NOMINAL_PREVIEW_TWIPS: i32 = 225;
 
-#[repr(C)]
-struct CharFormat2W {
-    base: CharFormatW,
-    weight: u16,
-    spacing: i16,
-    back_color: u32,
-    lcid: u32,
-    reserved: u32,
-    style: i16,
-    kerning: u16,
-    underline_type: u8,
-    animation: u8,
-    rev_author: u8,
-    underline_color: u8,
+#[repr(C, packed(4))]
+struct EditStream {
+    cookie: usize,
+    error: u32,
+    callback: unsafe extern "system" fn(usize, *mut u8, i32, *mut i32) -> u32,
 }
 
-#[repr(C)]
-struct ParaFormat2 {
-    cb_size: u32,
-    mask: u32,
-    numbering: u16,
-    effects: u16,
-    start_indent: i32,
-    right_indent: i32,
-    offset: i32,
-    alignment: u16,
-    tab_count: i16,
-    tabs: [i32; 32],
-    space_before: i32,
-    space_after: i32,
-    line_spacing: i32,
-    style: i16,
-    line_spacing_rule: u8,
-    outline_level: u8,
-    shading_weight: u16,
-    shading_style: u16,
-    numbering_start: u16,
-    numbering_style: u16,
-    numbering_tab: u16,
-    border_space: u16,
-    border_width: u16,
-    borders: u16,
+struct RtfCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+unsafe extern "system" fn stream_in_callback(
+    cookie: usize,
+    buff: *mut u8,
+    cb: i32,
+    pcb: *mut i32,
+) -> u32 {
+    if cookie == 0 || buff.is_null() || pcb.is_null() || cb <= 0 {
+        if !pcb.is_null() {
+            unsafe { *pcb = 0 };
+        }
+        return 0;
+    }
+    let cursor = unsafe { &mut *(cookie as *mut RtfCursor<'_>) };
+    let remaining = cursor.bytes.len().saturating_sub(cursor.pos);
+    let count = remaining.min(cb as usize);
+    if count > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(cursor.bytes.as_ptr().add(cursor.pos), buff, count);
+        }
+        cursor.pos += count;
+    }
+    unsafe { *pcb = count as i32 };
+    0
 }
 
 /// `EN_LINK` notification payload.
@@ -1325,37 +1306,6 @@ pub struct EnLink {
     pub w: WPARAM,
     pub l: LPARAM,
     pub range: Selection,
-}
-
-struct PreviewColors {
-    ink: u32,
-    muted: u32,
-    link: u32,
-    code_ink: u32,
-    code_bg: u32,
-}
-
-impl PreviewColors {
-    fn for_theme(dark: bool) -> Self {
-        let rgb = |r: u32, g: u32, b: u32| r | (g << 8) | (b << 16);
-        if dark {
-            Self {
-                ink: crate::highlight::COLOR_DEFAULT_DARK,
-                muted: rgb(150, 158, 150),
-                link: rgb(110, 170, 240),
-                code_ink: rgb(222, 226, 214),
-                code_bg: rgb(44, 49, 45),
-            }
-        } else {
-            Self {
-                ink: crate::highlight::COLOR_DEFAULT,
-                muted: rgb(108, 116, 108),
-                link: rgb(28, 98, 186),
-                code_ink: rgb(52, 58, 52),
-                code_bg: rgb(236, 234, 226),
-            }
-        }
-    }
 }
 
 pub fn create_preview(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
@@ -1390,76 +1340,8 @@ pub fn create_preview(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
     control
 }
 
-fn face(name: &str) -> [u16; 32] {
-    let mut out = [0u16; 32];
-    for (slot, unit) in out.iter_mut().zip(name.encode_utf16().take(31)) {
-        *slot = unit;
-    }
-    out
-}
-
-fn preview_char_format(
-    style: &crate::markdown_preview::Style,
-    base_twips: i32,
-    colors: &PreviewColors,
-) -> CharFormat2W {
-    let mut cf: CharFormat2W = unsafe { zeroed() };
-    cf.base.cb_size = size_of::<CharFormat2W>() as u32;
-    cf.base.dw_mask = CFM_BOLD
-        | CFM_ITALIC
-        | CFM_UNDERLINE
-        | CFM_STRIKEOUT
-        | CFM_LINK
-        | CFM_COLOR
-        | CFM_FACE
-        | CFM_SIZE
-        | CFM_BACKCOLOR;
-    let mono = style.code || style.mono;
-    let scale = match style.heading {
-        1 => 1.9,
-        2 => 1.5,
-        3 => 1.25,
-        4 => 1.1,
-        6 => 0.95,
-        _ if mono => 0.9,
-        _ => 1.0,
-    };
-    cf.base.y_height = (base_twips as f32 * scale).round() as i32;
-    cf.base.sz_face_name = face(if mono { "Consolas" } else { "Segoe UI" });
-    cf.base.cr_text_color = if style.link {
-        colors.link
-    } else if style.code {
-        colors.code_ink
-    } else if style.muted {
-        colors.muted
-    } else {
-        colors.ink
-    };
-    let mut effects = 0;
-    if style.bold {
-        effects |= CFM_BOLD;
-    }
-    if style.italic {
-        effects |= CFM_ITALIC;
-    }
-    if style.strike {
-        effects |= CFM_STRIKEOUT;
-    }
-    if style.link {
-        effects |= CFM_UNDERLINE | CFM_LINK;
-    }
-    if style.code {
-        cf.back_color = colors.code_bg;
-    } else {
-        effects |= CFE_AUTOBACKCOLOR;
-    }
-    cf.base.dw_effects = effects;
-    cf
-}
-
-/// Replaces the preview's contents with `rendered`, keeping the scroll position.
-pub fn render_preview(control: HWND, rendered: &crate::markdown_preview::Rendered, dark: bool) {
-    let colors = PreviewColors::for_theme(dark);
+/// Replaces the preview's contents with `rendered` (RTF), keeping scroll and zoom.
+pub fn render_preview(control: HWND, rendered: &crate::markdown_preview::Rendered) {
     let mut scroll = POINT { x: 0, y: 0 };
     message(
         control,
@@ -1467,81 +1349,73 @@ pub fn render_preview(control: HWND, rendered: &crate::markdown_preview::Rendere
         0,
         &mut scroll as *mut POINT as isize,
     );
+    let current_zoom = zoom(control);
     message(control, WM_SETREDRAW, 0, 0);
     message(control, SET_EVENT_MASK, 0, 0);
     message(control, EM_SETREADONLY, 0, 0);
 
-    let options = TextOptions {
-        flags: 0,
-        codepage: UTF16_CODEPAGE,
+    let mut cursor = RtfCursor {
+        bytes: rendered.rtf.as_bytes(),
+        pos: 0,
     };
-    let buffer = wide(&rendered.text);
+    let mut stream = EditStream {
+        cookie: &mut cursor as *mut RtfCursor<'_> as usize,
+        error: 0,
+        callback: stream_in_callback,
+    };
     message(
         control,
-        SET_TEXT,
-        &options as *const _ as usize,
-        buffer.as_ptr() as isize,
+        STREAM_IN,
+        SF_RTF,
+        &mut stream as *mut EditStream as isize,
     );
-    {
-        let _tom = TomGuard::acquire(control);
-        let mut default: CharFormat2W = unsafe { zeroed() };
-        default.base.cb_size = size_of::<CharFormat2W>() as u32;
-        message(
-            control,
-            GET_CHAR_FORMAT,
-            SCF_DEFAULT,
-            &mut default as *mut CharFormat2W as isize,
-        );
-        let base_twips = if default.base.y_height > 0 {
-            default.base.y_height
-        } else {
-            NOMINAL_PREVIEW_TWIPS
-        };
-        let twips = |value: i32| value * base_twips / NOMINAL_PREVIEW_TWIPS;
-        let plain = preview_char_format(&Default::default(), base_twips, &colors);
-        message(
-            control,
-            SET_CHAR_FORMAT,
-            SCF_ALL,
-            &plain as *const _ as isize,
-        );
 
-        for block in &rendered.blocks {
-            let mut pf: ParaFormat2 = unsafe { zeroed() };
-            pf.cb_size = size_of::<ParaFormat2>() as u32;
-            pf.mask = PFM_STARTINDENT | PFM_OFFSET | PFM_SPACEBEFORE | PFM_SPACEAFTER;
-            pf.start_indent = twips(block.layout.indent);
-            pf.offset = twips(block.layout.offset);
-            pf.space_before = twips(block.layout.space_before);
-            pf.space_after = twips(block.layout.space_after);
-            if block.layout.offset > 0 {
-                pf.mask |= PFM_TABSTOPS;
-                pf.tab_count = 1;
-                pf.tabs[0] = pf.start_indent + pf.offset;
-            }
-            select(control, block.start as i32, block.end as i32, false);
-            message(control, SET_PARA_FORMAT, 0, &pf as *const _ as isize);
-        }
-        for span in &rendered.spans {
-            if span.style == Default::default() {
-                continue;
-            }
-            let cf = preview_char_format(&span.style, base_twips, &colors);
-            select(control, span.start as i32, span.end as i32, false);
+    if !rendered.links.is_empty() {
+        let _tom = TomGuard::acquire(control);
+        // Apply only CFM_LINK so we never override RichEdit's automatic Unicode/emoji font
+        // binding (`IMF_AUTOFONT`) or the RTF colors/sizes.
+        let mut cf: CharFormatW = unsafe { zeroed() };
+        cf.cb_size = size_of::<CharFormatW>() as u32;
+        cf.dw_mask = CFM_LINK;
+        cf.dw_effects = CFM_LINK;
+        for link in &rendered.links {
+            select(control, link.start as i32, link.end as i32, false);
             message(
                 control,
                 SET_CHAR_FORMAT,
                 SCF_SELECTION,
-                &cf as *const _ as isize,
+                &cf as *const CharFormatW as isize,
             );
         }
         select(control, 0, 0, false);
+    }
+
+    if let Some(z) = current_zoom {
+        if z != 100 {
+            message(control, SET_ZOOM, z, 100);
+        }
     }
     message(control, SET_SCROLL_POS, 0, &scroll as *const POINT as isize);
     message(control, EM_SETREADONLY, 1, 0);
     message(control, SET_EVENT_MASK, 0, ENM_LINK);
     message(control, WM_SETREDRAW, 1, 0);
     unsafe { InvalidateRect(control, null(), 1) };
+}
+
+/// Scrolls the preview so the UTF-16 offset `cp` sits near the top of the viewport.
+pub fn scroll_preview_to(preview: HWND, cp: u32) {
+    let mut scroll = POINT { x: 0, y: 0 };
+    message(
+        preview,
+        GET_SCROLL_POS,
+        0,
+        &mut scroll as *mut POINT as isize,
+    );
+    let mut rect = RECT::default();
+    message(preview, EM_GETRECT, 0, &mut rect as *mut RECT as isize);
+    let y = (char_pos(preview, cp as usize).y - rect.top + scroll.y).max(0);
+    let target = POINT { x: 0, y };
+    message(preview, SET_SCROLL_POS, 0, &target as *const POINT as isize);
 }
 
 /// Scrolls the preview so the block rendered from the editor's top visible line is at its top,
@@ -1784,8 +1658,10 @@ mod tests {
     #[test]
     fn char_format_struct_matches_win32_layout() {
         assert_eq!(size_of::<CharFormatW>(), 92);
-        assert_eq!(size_of::<CharFormat2W>(), 116);
-        assert_eq!(size_of::<ParaFormat2>(), 188);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<EditStream>(), 20);
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(size_of::<EditStream>(), 12);
     }
 
     fn test_host() -> HWND {
@@ -1859,27 +1735,64 @@ mod tests {
         let host = test_host();
         let preview = create_preview(host, null_mut(), null_mut());
         assert!(!preview.is_null());
-        let rendered = crate::markdown_preview::render("# Hi\n\nSee [site](https://example.com)\n");
-        render_preview(preview, &rendered, false);
-        assert_eq!(text(preview), "Hi\nSee site");
-        let mut cf: CharFormat2W = unsafe { zeroed() };
-        cf.base.cb_size = size_of::<CharFormat2W>() as u32;
-        select(preview, 0, 2, false);
+        let md = "# 🔄 Title\n\n---\n\n| Col1 | Col2 |\n|---|---|\n| | [cell](https://cell.example) |\n\n> Quoted\n\n```rust\nlet x = 1;\n```\n\nSee [site](https://example.com)!\n";
+        let rendered = crate::markdown_preview::render(md, Default::default());
+        render_preview(preview, &rendered);
+
+        let body = text(preview);
+        assert!(body.contains("Title"));
+        assert!(body.contains("cell"));
+        assert!(body.contains("Quoted"));
+        assert!(body.contains("let x = 1;"));
+        assert!(body.contains("See site!"));
+
+        let mut cf: CharFormatW = unsafe { zeroed() };
+        cf.cb_size = size_of::<CharFormatW>() as u32;
+        // H1 starts at cp 2 (after `\trowd`).
+        select(preview, 2, 10, false);
         message(
             preview,
             GET_CHAR_FORMAT,
             SCF_SELECTION,
             &mut cf as *mut _ as isize,
         );
-        assert_ne!(cf.base.dw_effects & CFM_BOLD, 0);
-        select(preview, 7, 9, false);
-        message(
-            preview,
-            GET_CHAR_FORMAT,
-            SCF_SELECTION,
-            &mut cf as *mut _ as isize,
-        );
-        assert_ne!(cf.base.dw_effects & CFM_LINK, 0);
+        assert_ne!(cf.dw_effects & CFM_BOLD, 0);
+
+        // Verify every recorded link has CFM_LINK on its exact character range and NOT before/after.
+        assert_eq!(rendered.links.len(), 2);
+        for link in &rendered.links {
+            let mut range_cf: CharFormatW = unsafe { zeroed() };
+            range_cf.cb_size = size_of::<CharFormatW>() as u32;
+            select(preview, link.start as i32, link.end as i32, false);
+            message(
+                preview,
+                GET_CHAR_FORMAT,
+                SCF_SELECTION,
+                &mut range_cf as *mut _ as isize,
+            );
+            assert_ne!(
+                range_cf.dw_effects & CFM_LINK,
+                0,
+                "missing link on {}",
+                link.url
+            );
+
+            let mut after_cf: CharFormatW = unsafe { zeroed() };
+            after_cf.cb_size = size_of::<CharFormatW>() as u32;
+            select(preview, link.end as i32, link.end as i32 + 1, false);
+            message(
+                preview,
+                GET_CHAR_FORMAT,
+                SCF_SELECTION,
+                &mut after_cf as *mut _ as isize,
+            );
+            assert_eq!(
+                after_cf.dw_effects & CFM_LINK,
+                0,
+                "link leaked past {}",
+                link.url
+            );
+        }
         assert!(is_read_only(preview));
         unsafe { DestroyWindow(host) };
     }
