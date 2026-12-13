@@ -34,7 +34,11 @@ Open files through **File → Open…**, by dragging them from Explorer onto a L
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+1 through Ctrl+8 / Ctrl+9 | Select a numbered tab / select the last tab |
 | Ctrl+Shift+D | Detach the active tab |
-| Ctrl+F / Ctrl+Shift+F / Ctrl+H | Find / Find all / Replace (copies current selection into Find) |
+| Ctrl+D / Ctrl+K Ctrl+D | Add next occurrence (multi-cursor) / skip to next occurrence |
+| Ctrl+Shift+L / Ctrl+U | Select all occurrences / remove last cursor |
+| Shift+Alt+Down | Duplicate line or selection |
+| Ctrl+K V | Toggle side-by-side Markdown preview |
+| Ctrl+F / Ctrl+Shift+F / Ctrl+H | Find / Find all / Replace (independent per tab; new tabs start hidden) |
 | F3 / Shift+F3 | Next / previous match |
 | Ctrl+G | Go to line or byte |
 | Alt+Shift+F | Format the active document |
@@ -49,6 +53,9 @@ Drag tabs along the strip to reorder them, click `+` inline to open a new tab, d
 - **Auto-detection**: Lightpad detects the language by file extension, and automatically infers the language from content for untitled or plain buffers (JSON, JSONC, XML, HTML, CSS, JavaScript, TypeScript, Markdown, SQL, Rust, Python, TOML, YAML, Shell). Click the top-right language pill (`JSON ▾`) or open **Format → Language** to switch manually or return to **Auto-detect**.
 - **Formatting & Options**: Click **Format** in the top bar (or press **Alt+Shift+F**) for Markdown, JSON, XML, HTML, CSS, JavaScript (including JSX), and TypeScript (including TSX). Configure **Indent: 2 spaces / 4 spaces / Tabs**, **Minify JSON**, and **Format on save** under the **Format** menu. Formatting can be undone in one step.
 - **Live Parse Diagnostics**: JSON, XML, HTML, CSS, JavaScript, and TypeScript buffers are validated asynchronously as you type. Valid buffers display a green `✓ Valid <Language>` badge; syntax errors display a clickable `✕ Error Ln X, Col Y` badge and status bar message that jumps straight to the error location.
+- **Side-by-Side Markdown Preview**: Press **Ctrl+K V** (or choose **View → Markdown preview (side by side)**) to open a live, scroll-synced preview beside Markdown tabs. Headings, emphasis, strikethrough, task lists, blockquotes, fenced code blocks, aligned tables, and clickable web/relative file links render natively without a browser engine (documents over 2 MiB pause live preview).
+- **VS Code-Style Multi-Cursor Editing**: Press **Ctrl+D** to select the word under the caret and add each next match as an additional cursor (`Ctrl+Shift+L` selects all occurrences, `Ctrl+K Ctrl+D` skips a match, `Ctrl+U` removes the last cursor, and `Esc` or clicking returns to one cursor). Typing, deletion, line breaks, navigation, copy/cut, and line-matched multi-cursor paste apply across every cursor as a single undoable step.
+- **Per-Tab Find & Replace**: Each open tab maintains its own Find/Replace panel visibility, query, replacement text, search flags (`Aa`, `.*`, `Multi`), and Find All results drawer. Switching tabs restores that file's search state, and newly opened files always start with the Find UI hidden.
 
 ### File Icons & Windows Integration
 

@@ -49,6 +49,8 @@ use crate::{
     editor::{self, message, wide},
     format::{self, Diagnostic, FormatOptions, Indent},
     highlight::{self, HighlightSpan},
+    markdown_preview::{self, Rendered},
+    multi_cursor::Outcome,
     search::{self, CompiledQuery, SearchOptions, TextMatch},
     session::{self, SavedStamp, SavedTab, SavedWindow, Session},
     settings::{Settings, ThemeMode},
@@ -341,6 +343,11 @@ enum Action {
     OpenDefaultApps,
     ToggleContextMenu,
     UnregisterFileTypes,
+    AddNextOccurrence,
+    SkipOccurrence,
+    SelectAllOccurrences,
+    RemoveLastCursor,
+    ToggleMarkdownPreview,
 }
 
 impl Action {
@@ -412,6 +419,11 @@ impl Action {
         Self::OpenDefaultApps,
         Self::ToggleContextMenu,
         Self::UnregisterFileTypes,
+        Self::AddNextOccurrence,
+        Self::SkipOccurrence,
+        Self::SelectAllOccurrences,
+        Self::RemoveLastCursor,
+        Self::ToggleMarkdownPreview,
     ];
 
     fn from_id(id: u32) -> Option<Self> {
@@ -448,15 +460,31 @@ enum MatchTarget {
     Large { offset: u64 },
 }
 
+#[derive(Clone)]
 struct SearchHit {
     tab_id: u64,
     target: MatchTarget,
 }
 
+#[derive(Clone)]
 struct SearchResults {
     query: String,
     options: SearchOptions,
     hits: Vec<SearchHit>,
+    header: String,
+    rows: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+struct TabSearchState {
+    panel: Panel,
+    query: String,
+    replacement: String,
+    match_case: bool,
+    use_regex: bool,
+    multiline: bool,
+    anchor: Option<i32>,
+    results: Option<SearchResults>,
 }
 
 struct OpenBatch {
@@ -491,6 +519,7 @@ struct Tab {
     draft_seq: u64,
     saved_draft_seq: u64,
     disk_conflict: bool,
+    search: TabSearchState,
 }
 
 impl Tab {
@@ -604,8 +633,9 @@ enum Job {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Panel {
+    #[default]
     Hidden,
     Find,
     Replace,
@@ -815,12 +845,9 @@ struct Window {
     active: usize,
     closed_tabs: Vec<ClosedTab>,
     controls: Controls,
-    panel: Panel,
-    results: Option<SearchResults>,
-    match_case: bool,
-    use_regex: bool,
-    multiline_search: bool,
-    search_anchor: Option<i32>,
+    cross_tab_results: Option<SearchResults>,
+    loaded_search_tab: Option<u64>,
+    syncing_search_ui: bool,
     notice: String,
     pending: usize,
     open_batch: Option<OpenBatch>,
@@ -834,6 +861,19 @@ struct Window {
     open_menu: Option<TopMenu>,
     tracking_mouse: bool,
     drag: Option<(usize, POINT)>,
+    /// Read-only RichEdit showing the rendered Markdown beside the editor.
+    preview: HWND,
+    preview_font: HFONT,
+    /// User toggle (Ctrl+K V); the pane only shows for Markdown tabs.
+    markdown_preview: bool,
+    preview_shown: bool,
+    /// Client x of the divider between the editor and the preview.
+    preview_split: i32,
+    preview_tab: Option<u64>,
+    preview_source: String,
+    preview_rendered: Rendered,
+    /// Ctrl+K was pressed and the next key completes a chord.
+    chord_pending: bool,
 }
 
 impl Drop for Window {
@@ -842,6 +882,7 @@ impl Drop for Window {
             DeleteObject(self.edit_font);
             DeleteObject(self.ui_font);
             DeleteObject(self.list_font);
+            DeleteObject(self.preview_font);
             DeleteObject(self.paper_brush);
             DeleteObject(self.input_brush);
         }
@@ -857,27 +898,172 @@ impl Window {
         self.tabs.get_mut(self.active)
     }
 
+    fn panel(&self) -> Panel {
+        self.selected().map_or(Panel::Hidden, |t| t.search.panel)
+    }
+
+    fn match_case(&self) -> bool {
+        self.selected().is_some_and(|t| t.search.match_case)
+    }
+
+    fn use_regex(&self) -> bool {
+        self.selected().is_some_and(|t| t.search.use_regex)
+    }
+
+    fn multiline_search(&self) -> bool {
+        self.selected().is_some_and(|t| t.search.multiline)
+    }
+
     fn search_options(&self) -> SearchOptions {
         SearchOptions {
-            match_case: self.match_case,
-            regex: self.use_regex,
+            match_case: self.match_case(),
+            regex: self.use_regex(),
         }
     }
 
     fn is_multiline_panel(&self) -> bool {
-        self.multiline_search && matches!(self.panel, Panel::Find | Panel::Replace)
+        self.multiline_search() && matches!(self.panel(), Panel::Find | Panel::Replace)
+    }
+
+    fn active_results(&self) -> Option<&SearchResults> {
+        self.cross_tab_results
+            .as_ref()
+            .or_else(|| self.selected().and_then(|t| t.search.results.as_ref()))
     }
 
     fn query_text(&self) -> String {
-        search::normalize_newlines(&ui_text(self.controls.query))
+        if self.panel() == Panel::GoTo {
+            self.selected()
+                .map_or_else(String::new, |t| t.search.query.clone())
+        } else {
+            search::normalize_newlines(&ui_text(self.controls.query))
+        }
     }
 
     fn replacement_text(&self) -> String {
         search::normalize_newlines(&ui_text(self.controls.replacement))
     }
 
+    fn save_active_search_ui(&mut self) {
+        let Some(loaded_id) = self.loaded_search_tab else {
+            return;
+        };
+        let query_raw = search::normalize_newlines(&ui_text(self.controls.query));
+        let replacement_raw = search::normalize_newlines(&ui_text(self.controls.replacement));
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == loaded_id) {
+            if tab.search.panel != Panel::GoTo {
+                tab.search.query = query_raw;
+            }
+            tab.search.replacement = replacement_raw;
+        }
+    }
+
+    fn refresh_results_controls(&self) {
+        message(self.controls.results_list, LB_RESETCONTENT, 0, 0);
+        if let Some(res) = self.active_results() {
+            unsafe { SetWindowTextW(self.controls.results_header, wide(&res.header).as_ptr()) };
+            if !res.rows.is_empty() {
+                let mut max_chars = 0usize;
+                for row in &res.rows {
+                    max_chars = max_chars.max(row.chars().count());
+                    message(
+                        self.controls.results_list,
+                        LB_ADDSTRING,
+                        0,
+                        wide(row).as_ptr() as isize,
+                    );
+                }
+                message(
+                    self.controls.results_list,
+                    LB_SETHORIZONTALEXTENT,
+                    (max_chars * self.chrome.scale(8) as usize).min(4096),
+                    0,
+                );
+            }
+        }
+    }
+
+    fn load_active_search_ui(&mut self) {
+        self.syncing_search_ui = true;
+        let (active_id, panel, query, replacement, match_case, use_regex, multiline) = self
+            .selected()
+            .map(|t| {
+                (
+                    Some(t.id),
+                    t.search.panel,
+                    t.search.query.clone(),
+                    t.search.replacement.clone(),
+                    t.search.match_case,
+                    t.search.use_regex,
+                    t.search.multiline,
+                )
+            })
+            .unwrap_or((
+                None,
+                Panel::Hidden,
+                String::new(),
+                String::new(),
+                false,
+                false,
+                false,
+            ));
+        self.loaded_search_tab = active_id;
+        unsafe {
+            if panel == Panel::GoTo {
+                SetWindowTextW(self.controls.query, w!(""));
+            } else {
+                SetWindowTextW(self.controls.query, wide(search::to_crlf(&query)).as_ptr());
+            }
+            SetWindowTextW(
+                self.controls.replacement,
+                wide(search::to_crlf(&replacement)).as_ptr(),
+            );
+        }
+        message(
+            self.controls.match_case,
+            BM_SETCHECK,
+            usize::from(match_case),
+            0,
+        );
+        message(self.controls.regex, BM_SETCHECK, usize::from(use_regex), 0);
+        message(
+            self.controls.multiline,
+            BM_SETCHECK,
+            usize::from(multiline),
+            0,
+        );
+        self.apply_panel_labels(panel);
+        self.refresh_results_controls();
+        self.syncing_search_ui = false;
+    }
+
+    fn set_tab_results(&mut self, results: Option<SearchResults>) {
+        self.cross_tab_results = None;
+        if let Some(tab) = self.selected_mut() {
+            tab.search.results = results;
+        }
+        self.refresh_results_controls();
+        self.layout();
+    }
+
+    fn set_cross_tab_results(&mut self, results: Option<SearchResults>) {
+        self.cross_tab_results = results;
+        self.refresh_results_controls();
+        self.layout();
+    }
+
+    fn clear_active_results(&mut self) {
+        if self.cross_tab_results.is_some() {
+            self.cross_tab_results = None;
+        } else if let Some(tab) = self.selected_mut() {
+            tab.search.results = None;
+        }
+        self.refresh_results_controls();
+        self.layout();
+    }
+
     fn update_panel_hint(&self) {
-        let hint = if self.use_regex {
+        let hint = if self.use_regex() {
             "Ctrl+Enter: new line · Replace supports $1, \\n, \\t"
         } else {
             "Ctrl+Enter: new line · Enter: Find next"
@@ -886,12 +1072,13 @@ impl Window {
     }
 
     fn panel_height(&self) -> i32 {
-        self.chrome.scale(match self.panel {
+        let multiline = self.multiline_search();
+        self.chrome.scale(match self.panel() {
             Panel::Hidden => 0,
             Panel::GoTo => 42,
-            Panel::Find if self.multiline_search => 88,
+            Panel::Find if multiline => 88,
             Panel::Find => 42,
-            Panel::Replace if self.multiline_search => 168,
+            Panel::Replace if multiline => 168,
             Panel::Replace => 78,
         })
     }
@@ -1015,7 +1202,7 @@ impl Window {
     }
 
     fn schedule_live_search(&self) {
-        if matches!(self.panel, Panel::Find | Panel::Replace) {
+        if matches!(self.panel(), Panel::Find | Panel::Replace) {
             unsafe { SetTimer(self.hwnd, SEARCH_TIMER, SEARCH_DEBOUNCE_MS, None) };
         }
     }
@@ -1025,7 +1212,7 @@ impl Window {
     }
 
     fn results_height(&self) -> i32 {
-        if self.results.is_none() {
+        if self.active_results().is_none() {
             return 0;
         }
         let client = client(self.hwnd);
@@ -1086,6 +1273,8 @@ impl Window {
             editor::set_background(tab.edit, p.paper, dark);
             highlight_tab_now(tab, self.syntax_highlight, dark);
         }
+        editor::set_background(self.preview, p.paper, dark);
+        self.update_preview(true);
         refresh(self.hwnd);
     }
 
@@ -1111,9 +1300,10 @@ impl Window {
     fn layout(&mut self) {
         let client = client(self.hwnd);
         let s = |value| self.chrome.scale(value);
-        let panel = self.panel != Panel::Hidden;
-        let replace = self.panel == Panel::Replace;
-        let show_find_opts = matches!(self.panel, Panel::Find | Panel::Replace);
+        let panel_kind = self.panel();
+        let panel = panel_kind != Panel::Hidden;
+        let replace = panel_kind == Panel::Replace;
+        let show_find_opts = matches!(panel_kind, Panel::Find | Panel::Replace);
         let multiline = self.is_multiline_panel();
         let input_h = if multiline { s(74) } else { s(28) };
         let bar = self.chrome.top() + self.banner_height();
@@ -1216,7 +1406,7 @@ impl Window {
         let editor_top = bar + panel_height;
         let status_top = (client.bottom - self.chrome.bottom()).max(editor_top);
         let avail_h = (status_top - editor_top).max(0);
-        let show_results = self.results.is_some() && avail_h > s(120);
+        let show_results = self.active_results().is_some() && avail_h > s(120);
         let results_h = if show_results {
             s(190).min(avail_h / 2)
         } else {
@@ -1225,17 +1415,31 @@ impl Window {
         let editor_h = (avail_h - results_h).max(0);
         let gutter_w = self.active_gutter_width();
         self.gutter_width = gutter_w;
+        let preview_on = self.preview_visible();
+        self.preview_shown = preview_on;
+        let content_w = (client.right - gutter_w).max(1);
+        let edit_w = if preview_on {
+            (content_w / 2).max(1)
+        } else {
+            content_w
+        };
+        self.preview_split = gutter_w + edit_w;
         if let Some(tab) = self.selected() {
-            place(
-                tab.edit,
-                gutter_w,
-                editor_top,
-                (client.right - gutter_w).max(1),
-                editor_h,
-                true,
-            );
+            place(tab.edit, gutter_w, editor_top, edit_w, editor_h, true);
             let pad_h = if gutter_w > 0 { s(12) } else { s(18) };
             editor::set_padding(tab.edit, pad_h, s(14), s(10));
+        }
+        let preview_x = self.preview_split + s(1);
+        place(
+            self.preview,
+            preview_x,
+            editor_top,
+            (client.right - preview_x).max(1),
+            editor_h,
+            preview_on,
+        );
+        if preview_on {
+            editor::set_padding(self.preview, s(22), s(14), s(10));
         }
         let res_top = editor_top + editor_h;
         let hdr_h = s(28);
@@ -1267,94 +1471,121 @@ impl Window {
     }
 
     fn clear_search_inputs(&mut self) {
+        let is_replace = self.panel() == Panel::Replace;
+        self.syncing_search_ui = true;
         unsafe {
             SetWindowTextW(self.controls.query, w!(""));
-            if self.panel == Panel::Replace {
+            if is_replace {
                 SetWindowTextW(self.controls.replacement, w!(""));
             }
             SetFocus(self.controls.query);
         }
+        self.syncing_search_ui = false;
         self.cancel_live_search();
-        if let (Some(anchor), Some(tab)) = (self.search_anchor, self.selected()) {
+        let anchor = if let Some(tab) = self.selected_mut() {
+            tab.search.query.clear();
+            if is_replace {
+                tab.search.replacement.clear();
+            }
+            tab.search.anchor
+        } else {
+            None
+        };
+        if let (Some(anchor), Some(tab)) = (anchor, self.selected()) {
             if !tab.viewing() {
                 let pos = anchor.clamp(0, editor::length(tab.edit));
                 editor::select(tab.edit, pos, pos, false);
             }
         }
         self.notice.clear();
-        if self.results.is_some() {
-            self.set_results(None, None, &[]);
+        if self.active_results().is_some() {
+            self.clear_active_results();
         } else {
             refresh(self.hwnd);
         }
-    }
-
-    fn set_results(
-        &mut self,
-        results: Option<SearchResults>,
-        header: Option<&str>,
-        rows: &[String],
-    ) {
-        message(self.controls.results_list, LB_RESETCONTENT, 0, 0);
-        if let Some(hdr) = header {
-            unsafe { SetWindowTextW(self.controls.results_header, wide(hdr).as_ptr()) };
-        }
-        if !rows.is_empty() {
-            let mut max_chars = 0usize;
-            for row in rows {
-                max_chars = max_chars.max(row.chars().count());
-                message(
-                    self.controls.results_list,
-                    LB_ADDSTRING,
-                    0,
-                    wide(row).as_ptr() as isize,
-                );
-            }
-            message(
-                self.controls.results_list,
-                LB_SETHORIZONTALEXTENT,
-                (max_chars * self.chrome.scale(8) as usize).min(4096),
-                0,
-            );
-        }
-        self.results = results;
-        self.layout();
     }
 
     fn activate(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
         }
-        if let Some(old) = self.selected() {
-            unsafe { ShowWindow(old.edit, SW_HIDE) };
+        self.cancel_live_search();
+        self.save_active_search_ui();
+        if self.active != index {
+            if let Some(old) = self.selected() {
+                unsafe { ShowWindow(old.edit, SW_HIDE) };
+            }
         }
         self.active = index;
         self.notice.clear();
         self.sync_panel_for_mode();
+        self.load_active_search_ui();
         self.layout();
-        if matches!(self.panel, Panel::Find | Panel::Replace) {
-            self.search_anchor = self.selected().map(|tab| editor::selection(tab.edit).start);
-            if !self.query_text().is_empty() {
-                self.schedule_live_search();
-            }
-        }
+        self.update_preview(false);
         self.focus_editor();
         self.update_title();
     }
 
     fn sync_panel_for_mode(&mut self) {
-        let viewing = self.selected().is_some_and(Tab::viewing);
-        if viewing && self.panel == Panel::Replace {
-            self.panel = Panel::Hidden;
+        if let Some(tab) = self.selected_mut() {
+            if tab.viewing() && tab.search.panel == Panel::Replace {
+                tab.search.panel = Panel::Hidden;
+            }
         }
-        if self.panel == Panel::GoTo || self.panel == Panel::Find {
-            self.apply_panel_labels(self.panel);
+        let panel = self.panel();
+        if panel == Panel::GoTo || panel == Panel::Find {
+            self.apply_panel_labels(panel);
         }
     }
 
     fn focus_editor(&self) {
         if let Some(tab) = self.selected() {
             unsafe { SetFocus(tab.edit) };
+        }
+    }
+
+    fn preview_visible(&self) -> bool {
+        self.markdown_preview
+            && !self.preview.is_null()
+            && self
+                .selected()
+                .is_some_and(|tab| !tab.viewing() && tab.language == Language::Markdown)
+    }
+
+    /// Shows or hides the Markdown preview and re-renders it when the source changed.
+    fn update_preview(&mut self, force: bool) {
+        let visible = self.preview_visible();
+        if visible != self.preview_shown {
+            self.layout();
+        }
+        if !visible {
+            return;
+        }
+        let Some((edit, id)) = self.selected().map(|tab| (tab.edit, tab.id)) else {
+            return;
+        };
+        let text = editor::text(edit);
+        if !force && self.preview_tab == Some(id) && self.preview_source == text {
+            return;
+        }
+        let rendered = if text.len() > markdown_preview::MAX_PREVIEW_BYTES {
+            Rendered::notice("This document is larger than 2 MiB, so the live preview is paused.")
+        } else {
+            markdown_preview::render(&text)
+        };
+        editor::render_preview(self.preview, &rendered, self.dark);
+        self.preview_tab = Some(id);
+        self.preview_source = text;
+        self.preview_rendered = rendered;
+        self.sync_preview_scroll();
+    }
+
+    fn sync_preview_scroll(&self) {
+        if !self.preview_shown {
+            return;
+        }
+        if let Some(tab) = self.selected() {
+            editor::sync_preview_scroll(tab.edit, self.preview, &self.preview_rendered.anchors);
         }
     }
 
@@ -1441,6 +1672,12 @@ impl Window {
                             )
                         } else {
                             format!("Ln {line}, Col {column}")
+                        };
+                        let cursors = editor::cursor_count(tab.edit);
+                        let base = if cursors > 1 {
+                            format!("{base}  ·  {cursors} cursors (Esc for one)")
+                        } else {
+                            base
                         };
                         if let ValidationState::Error(diag) = &tab.validation {
                             status_is_error = true;
@@ -1549,6 +1786,9 @@ impl Window {
                 results_height: self.results_height(),
                 dark: self.dark,
                 gutter,
+                divider: self
+                    .preview_shown
+                    .then_some((self.preview_split, editor_top, editor_h)),
             },
         );
     }
@@ -1568,53 +1808,41 @@ impl Window {
     }
 
     fn show_panel(&mut self, panel: Panel) {
+        self.save_active_search_ui();
         let mut prefilled_from_selection = false;
+        let is_viewing = self.selected().is_some_and(Tab::viewing);
         if matches!(panel, Panel::Find | Panel::Replace) {
-            self.search_anchor = self.selected().map(|tab| editor::selection(tab.edit).start);
-            if let Some(tab) = self.selected() {
-                let selected = editor::selected_text(tab.edit);
+            let selected_info = self.selected().map(|tab| {
+                (
+                    editor::selection(tab.edit).start,
+                    editor::selected_text(tab.edit),
+                )
+            });
+            if let (Some((sel_start, selected)), Some(tab)) = (selected_info, self.selected_mut()) {
+                tab.search.anchor = Some(sel_start);
                 if !selected.is_empty() && selected.chars().count() <= 8_192 {
                     let has_breaks = selected.contains('\n') || selected.contains('\r');
                     if has_breaks {
-                        self.multiline_search = true;
-                        let crlf = search::to_crlf(&selected);
-                        unsafe { SetWindowTextW(self.controls.query, wide(&crlf).as_ptr()) };
+                        tab.search.multiline = true;
+                        tab.search.query = search::normalize_newlines(&selected);
                         prefilled_from_selection = true;
                     } else if selected.chars().count() <= 512 {
-                        unsafe { SetWindowTextW(self.controls.query, wide(&selected).as_ptr()) };
+                        tab.search.query = search::normalize_newlines(&selected);
                         prefilled_from_selection = true;
                     }
                 }
+                tab.search.panel = panel;
             }
         } else {
             self.cancel_live_search();
-            self.search_anchor = None;
+            if let Some(tab) = self.selected_mut() {
+                tab.search.anchor = None;
+                tab.search.panel = panel;
+            }
         }
-        self.panel = panel;
-        self.apply_panel_labels(panel);
-        if panel == Panel::GoTo {
-            unsafe { SetWindowTextW(self.controls.query, w!("")) };
-        }
-        message(
-            self.controls.match_case,
-            BM_SETCHECK,
-            usize::from(self.match_case),
-            0,
-        );
-        message(
-            self.controls.regex,
-            BM_SETCHECK,
-            usize::from(self.use_regex),
-            0,
-        );
-        message(
-            self.controls.multiline,
-            BM_SETCHECK,
-            usize::from(self.multiline_search),
-            0,
-        );
+        self.load_active_search_ui();
         self.notice.clear();
-        if panel == Panel::GoTo && self.selected().is_some_and(Tab::viewing) {
+        if panel == Panel::GoTo && is_viewing {
             self.notice = "Tip: enter a byte offset, % (e.g. 25%), or size (e.g. 100MB)".into();
         }
         self.layout();
@@ -2649,6 +2877,26 @@ fn load_with_progress(
     }
 }
 
+/// Decodes `%XX` escapes in a relative Markdown link (e.g. `my%20notes.md`).
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(high << 4 | low);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn has_very_long_line(text: &str) -> bool {
     text.lines().any(|line| line.len() > 2_000)
 }
@@ -2935,6 +3183,7 @@ impl App {
             self.settings.line_numbers = win.line_numbers;
             self.settings.syntax_highlight = win.syntax_highlight;
             self.settings.always_on_top = win.always_on_top;
+            self.settings.markdown_preview = win.markdown_preview;
             let mut rc: RECT = unsafe { zeroed() };
             if unsafe { IsIconic(win.hwnd) == 0 && GetWindowRect(win.hwnd, &mut rc) != 0 } {
                 let maximized = unsafe { IsZoomed(win.hwnd) != 0 };
@@ -3426,6 +3675,7 @@ impl App {
         if tab.viewing() {
             tab.validation = ValidationState::Idle;
             highlight_tab_now(tab, syntax_highlight, dark);
+            window.update_preview(false);
             refresh(hwnd);
             return;
         }
@@ -3436,6 +3686,10 @@ impl App {
                 tab.language = detected;
             }
         }
+        window.update_preview(false);
+        let Some(tab) = window.selected_mut() else {
+            return;
+        };
         let should_validate = tab.language.can_validate() && !text.trim().is_empty();
         let should_highlight =
             syntax_highlight && tab.language != Language::Plain && !text.is_empty();
@@ -3504,6 +3758,51 @@ impl App {
         };
         window.notice = detail;
         refresh(window.hwnd);
+    }
+
+    /// Opens a link clicked in the Markdown preview: web and mail links go to the default
+    /// handler, relative links to existing files open as Lightpad tabs. Nothing is executed.
+    fn open_preview_link(&mut self, index: usize, url: &str) {
+        let hwnd = self.windows[index].hwnd;
+        let lower = url.trim().to_ascii_lowercase();
+        if ["http://", "https://", "mailto:"]
+            .iter()
+            .any(|scheme| lower.starts_with(scheme))
+        {
+            unsafe {
+                ShellExecuteW(
+                    hwnd,
+                    w!("open"),
+                    wide(url.trim()).as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            return;
+        }
+        let target = percent_decode(url.split(['#', '?']).next().unwrap_or(""));
+        let base = self.windows[index]
+            .selected()
+            .and_then(|tab| tab.path.as_deref())
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        let has_scheme = lower.split_once(':').is_some_and(|(scheme, _)| {
+            scheme.len() > 1 && scheme.chars().all(|c| c.is_ascii_alphabetic())
+        });
+        if let (Some(dir), false, false) = (base, target.is_empty(), has_scheme) {
+            let path = dir.join(target.trim_start_matches(['/', '\\']));
+            if path.is_file() {
+                self.open_paths(index, vec![path]);
+                return;
+            }
+        }
+        self.windows[index].notice = if url.starts_with('#') {
+            "Links to headings aren't supported in the preview".into()
+        } else {
+            format!("Couldn't open link: {url}")
+        };
+        refresh(hwnd);
     }
 
     fn spawn_startup_update_check(&mut self) {
@@ -3643,9 +3942,13 @@ impl App {
         let edit_font = font(&chrome, w!("Consolas"), 16);
         let ui_font = font(&chrome, w!("Segoe UI"), 14);
         let list_font = font(&chrome, w!("Consolas"), 13);
+        let preview_font = font(&chrome, w!("Segoe UI"), 15);
         let paper_brush = unsafe { CreateSolidBrush(palette.paper) };
         let input_brush = unsafe { CreateSolidBrush(palette.input_bg) };
         let controls = Controls::new(hwnd, self.instance);
+        let preview = editor::create_preview(hwnd, self.instance, preview_font);
+        editor::set_background(preview, palette.paper, dark);
+        editor::set_view(preview, true, self.settings.zoom);
         unsafe {
             DragAcceptFiles(hwnd, 1);
             let dark_flag = u32::from(dark);
@@ -3687,12 +3990,9 @@ impl App {
             active: 0,
             closed_tabs: Vec::new(),
             controls,
-            panel: Panel::Hidden,
-            results: None,
-            match_case: false,
-            use_regex: false,
-            multiline_search: false,
-            search_anchor: None,
+            cross_tab_results: None,
+            loaded_search_tab: None,
+            syncing_search_ui: false,
             notice: String::new(),
             pending: 0,
             open_batch: None,
@@ -3706,6 +4006,15 @@ impl App {
             open_menu: None,
             tracking_mouse: false,
             drag: None,
+            preview,
+            preview_font,
+            markdown_preview: self.settings.markdown_preview,
+            preview_shown: false,
+            preview_split: 0,
+            preview_tab: None,
+            preview_source: String::new(),
+            preview_rendered: Rendered::default(),
+            chord_pending: false,
         });
         if self.settings.always_on_top {
             self.windows[index].apply_always_on_top();
@@ -3762,6 +4071,7 @@ impl App {
             draft_seq: 0,
             saved_draft_seq: 0,
             disk_conflict: false,
+            search: TabSearchState::default(),
         };
         let opened_path = loaded.as_ref().map(|(p, _)| p.clone());
         let has_loaded = loaded.is_some();
@@ -3786,6 +4096,7 @@ impl App {
         self.schedule_autosave(index);
         if has_loaded {
             self.run_validation_for_active(index);
+            self.windows[index].update_preview(false);
         }
         true
     }
@@ -4035,8 +4346,12 @@ impl App {
                                 let indent = self.format_options.indent;
                                 self.settings.push_recent(&path);
                                 let win = &mut self.windows[index];
-                                let auto_wrap =
-                                    fill_tab(win.selected_mut().unwrap(), path, loaded, indent);
+                                let auto_wrap = {
+                                    let tab = win.selected_mut().unwrap();
+                                    tab.search = TabSearchState::default();
+                                    fill_tab(tab, path, loaded, indent)
+                                };
+                                win.loaded_search_tab = None;
                                 if auto_wrap && !win.wrap {
                                     win.wrap = true;
                                     for t in &win.tabs {
@@ -4044,6 +4359,7 @@ impl App {
                                     }
                                 }
                                 win.sync_panel_for_mode();
+                                win.load_active_search_ui();
                                 win.layout();
                                 win.update_title();
                                 win.focus_editor();
@@ -4149,6 +4465,7 @@ impl App {
                 } => {
                     let mut search_err: Option<(HWND, String)> = None;
                     for window in &mut self.windows {
+                        let is_active = window.selected().is_some_and(|tab| tab.id == id);
                         let Some(tab) = window.tabs.iter_mut().find(|tab| tab.id == id) else {
                             continue;
                         };
@@ -4168,10 +4485,12 @@ impl App {
                         cancelled.store(false, Ordering::Relaxed);
                         let file_len = *file_total;
                         let query_preview = search::compact_preview(&query, 60);
+                        let mut refresh_active_results = false;
                         match result {
                             Ok(all) => {
                                 if all.matches.is_empty() {
-                                    window.set_results(None, None, &[]);
+                                    tab.search.results = None;
+                                    refresh_active_results = is_active;
                                     window.notice = format!("No matches for \"{query_preview}\"");
                                 } else {
                                     let mut rows = Vec::with_capacity(all.matches.len());
@@ -4212,27 +4531,31 @@ impl App {
                                         all.total,
                                         if all.total == 1 { "" } else { "es" }
                                     );
-                                    window.set_results(
-                                        Some(SearchResults {
-                                            query,
-                                            options,
-                                            hits,
-                                        }),
-                                        Some(&header),
-                                        &rows,
-                                    );
+                                    tab.search.results = Some(SearchResults {
+                                        query,
+                                        options,
+                                        hits,
+                                        header,
+                                        rows,
+                                    });
+                                    refresh_active_results = is_active;
                                 }
                             }
                             Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                                 window.notice = "Search cancelled".into();
                             }
                             Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
-                                window.set_results(None, None, &[]);
+                                tab.search.results = None;
+                                refresh_active_results = is_active;
                                 window.notice = error.to_string();
                             }
                             Err(error) => {
                                 search_err = Some((window.hwnd, error.to_string()));
                             }
+                        }
+                        if refresh_active_results {
+                            window.cross_tab_results = None;
+                            window.refresh_results_controls();
                         }
                         window.stop_progress_timer_if_idle();
                         window.layout();
@@ -4766,6 +5089,7 @@ impl App {
             let window = &mut self.windows[from];
             let target = insert.unwrap_or_else(|| window.tabs.len().saturating_sub(1));
             if target != tab_index {
+                window.save_active_search_ui();
                 let tab = window.tabs.remove(tab_index);
                 let target = target.min(window.tabs.len());
                 window.tabs.insert(target, tab);
@@ -4774,6 +5098,8 @@ impl App {
             }
             return;
         }
+        self.windows[from].save_active_search_ui();
+        self.windows[to].save_active_search_ui();
         let edit = self.windows[from].tabs[tab_index].edit;
         unsafe { ShowWindow(edit, SW_HIDE) };
         if unsafe { SetParent(edit, self.windows[to].hwnd) }.is_null() {
@@ -4950,15 +5276,15 @@ impl App {
     }
 
     fn live_search(&mut self, index: usize) {
-        if !matches!(self.windows[index].panel, Panel::Find | Panel::Replace) {
+        if !matches!(self.windows[index].panel(), Panel::Find | Panel::Replace) {
             return;
         }
         let window = &mut self.windows[index];
         let query = window.query_text();
         if query.is_empty() {
             window.notice.clear();
-            if let (Some(anchor), Some(tab)) = (window.search_anchor, window.selected()) {
-                if !tab.viewing() {
+            if let Some(tab) = window.selected() {
+                if let (Some(anchor), false) = (tab.search.anchor, tab.viewing()) {
                     let pos = anchor.clamp(0, editor::length(tab.edit));
                     editor::select(tab.edit, pos, pos, false);
                 }
@@ -4975,10 +5301,10 @@ impl App {
                 return;
             }
         };
-        let anchor_opt = window.search_anchor;
         let Some(tab) = window.selected() else {
             return;
         };
+        let anchor_opt = tab.search.anchor;
         let edit = tab.edit;
         let viewing = tab.viewing();
         let text = editor::text(edit);
@@ -5105,7 +5431,7 @@ impl App {
             let start_u16 = search::byte_to_utf16(&text, found.byte_start);
             let end_u16 = search::byte_to_utf16(&text, found.byte_end);
             editor::select(edit, start_u16, end_u16, true);
-            window.search_anchor = Some(start_u16);
+            tab.search.anchor = Some(start_u16);
             let focused = unsafe { GetFocus() };
             if focused != window.controls.query && focused != window.controls.replacement {
                 unsafe { SetFocus(edit) };
@@ -5128,7 +5454,7 @@ impl App {
         let compiled = match CompiledQuery::compile(&query, options) {
             Ok(c) => c,
             Err(err) => {
-                window.set_results(None, None, &[]);
+                window.set_tab_results(None);
                 window.notice = err;
                 refresh(window.hwnd);
                 return;
@@ -5195,7 +5521,7 @@ impl App {
         let total = all_matches.len();
         let query_preview = search::compact_preview(&query, 60);
         if total == 0 {
-            window.set_results(None, None, &[]);
+            window.set_tab_results(None);
             window.notice = format!("No matches for \"{query_preview}\"");
             refresh(window.hwnd);
             return;
@@ -5275,15 +5601,13 @@ impl App {
             )
         };
         window.notice = format!("Found {total} match{}", if total == 1 { "" } else { "es" });
-        window.set_results(
-            Some(SearchResults {
-                query,
-                options,
-                hits,
-            }),
-            Some(&header),
-            &rows,
-        );
+        window.set_tab_results(Some(SearchResults {
+            query,
+            options,
+            hits,
+            header,
+            rows,
+        }));
     }
 
     fn jump_to_result(&mut self, index: usize) {
@@ -5298,7 +5622,7 @@ impl App {
             return;
         }
         let Some((tab_id, target, query, options)) =
-            self.windows[index].results.as_ref().and_then(|res| {
+            self.windows[index].active_results().and_then(|res| {
                 res.hits
                     .get(sel as usize)
                     .map(|hit| (hit.tab_id, hit.target, res.query.clone(), res.options))
@@ -5418,7 +5742,7 @@ impl App {
         let compiled = match CompiledQuery::compile(&query, options) {
             Ok(c) => c,
             Err(err) => {
-                window.set_results(None, None, &[]);
+                window.set_cross_tab_results(None);
                 window.notice = err;
                 refresh(window.hwnd);
                 return;
@@ -5496,7 +5820,7 @@ impl App {
 
         let query_preview = search::compact_preview(&query, 50);
         if total == 0 {
-            window.set_results(None, None, &[]);
+            window.set_cross_tab_results(None);
             window.notice = if skipped_large > 0 {
                 format!("No matches across open editable tabs ({skipped_large} large tab skipped)")
             } else {
@@ -5516,15 +5840,13 @@ impl App {
             if total == 1 { "" } else { "es" },
             if tabs_with_hits == 1 { "" } else { "s" },
         );
-        window.set_results(
-            Some(SearchResults {
-                query,
-                options,
-                hits,
-            }),
-            Some(&header),
-            &rows,
-        );
+        window.set_cross_tab_results(Some(SearchResults {
+            query,
+            options,
+            hits,
+            header,
+            rows,
+        }));
     }
 
     fn apply_edit_transform(
@@ -6158,7 +6480,7 @@ impl App {
                 let lines = Popup::new();
                 lines.action(
                     DuplicateLine,
-                    "Duplicate line / selection\tCtrl+D",
+                    "Duplicate line / selection\tShift+Alt+Down",
                     editable,
                 );
                 lines.action(MoveLineUp, "Move line up\tAlt+Up", editable);
@@ -6173,6 +6495,28 @@ impl App {
                 lines.action(ToUppercase, "UPPERCASE", editable);
                 lines.action(ToLowercase, "lowercase", editable);
                 menu.submenu("Lines & Text", lines);
+                let cursors = Popup::new();
+                cursors.action(AddNextOccurrence, "Add next occurrence\tCtrl+D", editable);
+                cursors.action(
+                    SelectAllOccurrences,
+                    "Select all occurrences\tCtrl+Shift+L",
+                    editable,
+                );
+                cursors.action(
+                    SkipOccurrence,
+                    "Skip to next occurrence\tCtrl+K Ctrl+D",
+                    editable,
+                );
+                cursors.action(
+                    RemoveLastCursor,
+                    "Remove last cursor\tCtrl+U",
+                    if !tab.viewing() && editor::cursor_count(tab.edit) > 1 {
+                        0
+                    } else {
+                        MF_GRAYED
+                    },
+                );
+                menu.submenu("Multiple cursors", cursors);
                 menu.separator();
                 menu.action(SelectAll, "Select all\tCtrl+A", 0);
             }
@@ -6188,12 +6532,12 @@ impl App {
                 menu.action(
                     ToggleRegex,
                     "Use regular expression (.*)",
-                    if window.use_regex { MF_CHECKED } else { 0 },
+                    if window.use_regex() { MF_CHECKED } else { 0 },
                 );
                 menu.action(
                     ToggleMultiline,
                     "Multi-line / Block search",
-                    if window.multiline_search {
+                    if window.multiline_search() {
                         MF_CHECKED
                     } else {
                         0
@@ -6280,6 +6624,15 @@ impl App {
                     ToggleAlwaysOnTop,
                     "Always on top",
                     if window.always_on_top { MF_CHECKED } else { 0 },
+                );
+                menu.action(
+                    ToggleMarkdownPreview,
+                    "Markdown preview (side by side)\tCtrl+K V",
+                    if window.markdown_preview {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
                 );
                 let theme_menu = Popup::new();
                 theme_menu.action(
@@ -6441,6 +6794,7 @@ impl App {
                 tab.validation_seq += 1;
             }
             self.run_validation_for_active(index);
+            self.windows[index].update_preview(false);
         } else if let Some(language) = result
             .checked_sub(LANGUAGE_FIRST)
             .and_then(|id| LANGUAGES.get(id as usize))
@@ -6453,6 +6807,7 @@ impl App {
                 tab.validation_seq += 1;
             }
             self.run_validation_for_active(index);
+            self.windows[index].update_preview(false);
         } else if result == RECENT_CLEAR {
             self.settings.clear_recent();
             self.save_settings();
@@ -6628,17 +6983,53 @@ impl App {
                 }
             }
             NextMatch | PrevMatch => self.find(index, matches!(action, NextMatch)),
+            AddNextOccurrence | SkipOccurrence | SelectAllOccurrences | RemoveLastCursor => {
+                let window = &mut self.windows[index];
+                let Some(edit) = window.selected().filter(|t| !t.viewing()).map(|t| t.edit) else {
+                    return;
+                };
+                let (outcome, count) = match action {
+                    AddNextOccurrence => editor::add_next_occurrence(edit),
+                    SkipOccurrence => editor::skip_occurrence(edit),
+                    SelectAllOccurrences => editor::select_all_occurrences(edit),
+                    _ => (Outcome::Moved, editor::remove_last_cursor(edit)),
+                };
+                window.notice = match outcome {
+                    Outcome::NoMatch if count > 1 => {
+                        format!("No more occurrences · {count} cursors")
+                    }
+                    Outcome::NoMatch => "No other occurrences".into(),
+                    Outcome::NoWord => "Put the caret on a word to select its occurrences".into(),
+                    _ => String::new(),
+                };
+                refresh(window.hwnd);
+            }
+            ToggleMarkdownPreview => {
+                let window = &mut self.windows[index];
+                window.markdown_preview = !window.markdown_preview;
+                let markdown_tab = window
+                    .selected()
+                    .is_some_and(|t| !t.viewing() && t.language == Language::Markdown);
+                window.notice = match (window.markdown_preview, markdown_tab) {
+                    (true, true) => "Markdown preview on".into(),
+                    (true, false) => "Markdown preview on — it opens beside Markdown tabs".into(),
+                    (false, _) => "Markdown preview off".into(),
+                };
+                window.update_preview(true);
+                let hwnd = window.hwnd;
+                self.save_settings();
+                refresh(hwnd);
+            }
             ToggleRegex => {
                 let win = &mut self.windows[index];
-                win.use_regex = !win.use_regex;
-                message(
-                    win.controls.regex,
-                    BM_SETCHECK,
-                    usize::from(win.use_regex),
-                    0,
-                );
+                let Some(tab) = win.selected_mut() else {
+                    return;
+                };
+                tab.search.use_regex = !tab.search.use_regex;
+                let checked = tab.search.use_regex;
+                message(win.controls.regex, BM_SETCHECK, usize::from(checked), 0);
                 win.update_panel_hint();
-                if win.panel == Panel::Hidden {
+                if win.panel() == Panel::Hidden {
                     win.show_panel(Panel::Find);
                 } else {
                     refresh(win.hwnd);
@@ -6646,37 +7037,36 @@ impl App {
             }
             ToggleMultiline => {
                 let win = &mut self.windows[index];
-                win.multiline_search = !win.multiline_search;
-                message(
-                    win.controls.multiline,
-                    BM_SETCHECK,
-                    usize::from(win.multiline_search),
-                    0,
-                );
+                let Some(tab) = win.selected_mut() else {
+                    return;
+                };
+                tab.search.multiline = !tab.search.multiline;
+                let checked = tab.search.multiline;
+                message(win.controls.multiline, BM_SETCHECK, usize::from(checked), 0);
                 win.update_panel_hint();
-                if win.panel == Panel::Hidden {
+                if win.panel() == Panel::Hidden {
                     win.show_panel(Panel::Find);
                 } else {
                     win.layout();
                 }
             }
             FindAll => {
-                if self.windows[index].panel == Panel::Hidden
-                    || ui_text(self.windows[index].controls.query).is_empty()
+                let win = &mut self.windows[index];
+                if matches!(win.panel(), Panel::Hidden | Panel::GoTo) || win.query_text().is_empty()
                 {
-                    self.windows[index].show_panel(Panel::Find);
+                    win.show_panel(Panel::Find);
                 }
-                if !ui_text(self.windows[index].controls.query).is_empty() {
+                if !self.windows[index].query_text().is_empty() {
                     self.find_all(index);
                 }
             }
             FindAllTabs => {
-                if self.windows[index].panel == Panel::Hidden
-                    || ui_text(self.windows[index].controls.query).is_empty()
+                let win = &mut self.windows[index];
+                if matches!(win.panel(), Panel::Hidden | Panel::GoTo) || win.query_text().is_empty()
                 {
-                    self.windows[index].show_panel(Panel::Find);
+                    win.show_panel(Panel::Find);
                 }
-                if !ui_text(self.windows[index].controls.query).is_empty() {
+                if !self.windows[index].query_text().is_empty() {
                     self.find_all_tabs(index);
                 }
             }
@@ -6937,6 +7327,7 @@ impl App {
                         for tab in &window.tabs {
                             editor::set_view(tab.edit, window.wrap, window.zoom);
                         }
+                        editor::set_view(window.preview, true, window.zoom);
                         let hwnd = window.hwnd;
                         self.save_settings();
                         refresh(hwnd);
@@ -7055,13 +7446,56 @@ impl App {
         let window = &mut self.windows[index];
         let in_panel_input = window.controls.is_text_input(msg.hwnd);
         let in_panel = window.controls.contains(msg.hwnd);
+        if window.chord_pending {
+            if matches!(
+                key,
+                VK_CONTROL
+                    | VK_SHIFT
+                    | VK_MENU
+                    | VK_LCONTROL
+                    | VK_RCONTROL
+                    | VK_LSHIFT
+                    | VK_RSHIFT
+                    | VK_LMENU
+                    | VK_RMENU
+            ) {
+                return false;
+            }
+            window.chord_pending = false;
+            window.notice.clear();
+            let chord = match (control, shift, alt, key) {
+                (true, false, false, VK_D) => Some(Action::SkipOccurrence),
+                (_, false, false, VK_V) => Some(Action::ToggleMarkdownPreview),
+                _ => None,
+            };
+            match chord {
+                Some(action) => self.action(index, action),
+                None => refresh(window.hwnd),
+            }
+            return true;
+        }
+        if control && !shift && !alt && key == VK_K && !in_panel_input {
+            window.chord_pending = true;
+            window.notice =
+                "Ctrl+K … waiting for the next key (Ctrl+D: skip occurrence · V: Markdown preview)"
+                    .into();
+            refresh(window.hwnd);
+            return true;
+        }
         if key == VK_ESCAPE {
-            if window.panel != Panel::Hidden {
+            if !in_panel
+                && window
+                    .selected()
+                    .is_some_and(|t| msg.hwnd == t.edit && editor::cursor_count(t.edit) > 1)
+            {
+                return false;
+            }
+            if window.panel() != Panel::Hidden {
                 window.show_panel(Panel::Hidden);
                 return true;
             }
-            if window.results.is_some() {
-                window.set_results(None, None, &[]);
+            if window.active_results().is_some() {
+                window.clear_active_results();
                 window.focus_editor();
                 return true;
             }
@@ -7078,8 +7512,8 @@ impl App {
             self.jump_to_result(index);
             return true;
         }
-        if key == VK_TAB && !control && !alt && window.panel != Panel::Hidden && in_panel {
-            let order = window.controls.tab_order(window.panel);
+        if key == VK_TAB && !control && !alt && window.panel() != Panel::Hidden && in_panel {
+            let order = window.controls.tab_order(window.panel());
             if let Some(pos) = order.iter().position(|&h| h == msg.hwnd) {
                 let next = if shift {
                     (pos + order.len() - 1) % order.len()
@@ -7101,11 +7535,13 @@ impl App {
             if control
                 && !alt
                 && in_panel_input
-                && matches!(window.panel, Panel::Find | Panel::Replace)
+                && matches!(window.panel(), Panel::Find | Panel::Replace)
             {
                 message(msg.hwnd, EM_REPLACESEL, 1, w!("\r\n") as isize);
-                if !window.multiline_search {
-                    window.multiline_search = true;
+                if !window.multiline_search() {
+                    if let Some(tab) = window.selected_mut() {
+                        tab.search.multiline = true;
+                    }
                     message(window.controls.multiline, BM_SETCHECK, 1, 0);
                     window.update_panel_hint();
                     window.layout();
@@ -7123,37 +7559,41 @@ impl App {
             } else if msg.hwnd == window.controls.all {
                 self.replace_query(index, true);
             } else if msg.hwnd == window.controls.match_case {
-                window.match_case = !window.match_case;
-                message(
-                    window.controls.match_case,
-                    BM_SETCHECK,
-                    usize::from(window.match_case),
-                    0,
-                );
+                if let Some(tab) = window.selected_mut() {
+                    tab.search.match_case = !tab.search.match_case;
+                    let checked = tab.search.match_case;
+                    message(
+                        window.controls.match_case,
+                        BM_SETCHECK,
+                        usize::from(checked),
+                        0,
+                    );
+                }
                 self.live_search(index);
             } else if msg.hwnd == window.controls.regex {
-                window.use_regex = !window.use_regex;
-                message(
-                    window.controls.regex,
-                    BM_SETCHECK,
-                    usize::from(window.use_regex),
-                    0,
-                );
+                if let Some(tab) = window.selected_mut() {
+                    tab.search.use_regex = !tab.search.use_regex;
+                    let checked = tab.search.use_regex;
+                    message(window.controls.regex, BM_SETCHECK, usize::from(checked), 0);
+                }
                 window.update_panel_hint();
                 self.live_search(index);
             } else if msg.hwnd == window.controls.multiline {
-                window.multiline_search = !window.multiline_search;
-                message(
-                    window.controls.multiline,
-                    BM_SETCHECK,
-                    usize::from(window.multiline_search),
-                    0,
-                );
+                if let Some(tab) = window.selected_mut() {
+                    tab.search.multiline = !tab.search.multiline;
+                    let checked = tab.search.multiline;
+                    message(
+                        window.controls.multiline,
+                        BM_SETCHECK,
+                        usize::from(checked),
+                        0,
+                    );
+                }
                 window.update_panel_hint();
                 window.layout();
                 self.live_search(index);
             } else {
-                match window.panel {
+                match window.panel() {
                     Panel::GoTo => self.go_to(index),
                     Panel::Replace if msg.hwnd == window.controls.replacement => {
                         self.replace_query(index, false)
@@ -7205,7 +7645,10 @@ impl App {
             (true, true, false, VK_S) => SaveAs,
             (true, false, false, VK_W) => CloseTab,
             (true, true, false, VK_T) => ReopenClosedTab,
-            (true, false, false, VK_D) if !in_panel_input => DuplicateLine,
+            (true, false, false, VK_D) if !in_panel_input => AddNextOccurrence,
+            (true, true, false, VK_L) if !in_panel_input => SelectAllOccurrences,
+            (true, false, false, VK_U) if !in_panel_input => RemoveLastCursor,
+            (false, true, true, VK_DOWN) if !in_panel_input => DuplicateLine,
             (true, true, false, VK_D) => Detach,
             (true, false, false, VK_OEM_2) if !in_panel_input => ToggleComment,
             (false, false, true, VK_UP) if !in_panel_input => MoveLineUp,
@@ -7255,6 +7698,8 @@ impl App {
         let edit_font = font(&window.chrome, w!("Consolas"), 16);
         let ui_font = font(&window.chrome, w!("Segoe UI"), 14);
         let list_font = font(&window.chrome, w!("Consolas"), 13);
+        let preview_font = font(&window.chrome, w!("Segoe UI"), 15);
+        editor::set_font(window.preview, preview_font);
         for tab in &window.tabs {
             editor::set_font(tab.edit, edit_font);
         }
@@ -7268,6 +7713,7 @@ impl App {
             DeleteObject(std::mem::replace(&mut window.edit_font, edit_font));
             DeleteObject(std::mem::replace(&mut window.ui_font, ui_font));
             DeleteObject(std::mem::replace(&mut window.list_font, list_font));
+            DeleteObject(std::mem::replace(&mut window.preview_font, preview_font));
             SetWindowPos(
                 window.hwnd,
                 null_mut(),
@@ -7279,6 +7725,7 @@ impl App {
             );
         }
         window.layout();
+        window.update_preview(true);
     }
 
     fn window_message(&mut self, index: usize, id: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
@@ -7325,6 +7772,9 @@ impl App {
             WM_TIMER if w == VALIDATE_TIMER => {
                 unsafe { KillTimer(hwnd, VALIDATE_TIMER) };
                 self.run_validation_for_active(index);
+                if let Some(window) = self.windows.get_mut(index) {
+                    window.update_preview(false);
+                }
             }
             WM_TIMER if w == PROGRESS_TIMER => {
                 self.windows[index].stop_progress_timer_if_idle();
@@ -7493,7 +7943,7 @@ impl App {
                 let id = w as u16 as u32;
                 let code = (w >> 16) as u16 as u32;
                 match id {
-                    FIND_BUTTON if self.windows[index].panel == Panel::GoTo => self.go_to(index),
+                    FIND_BUTTON if self.windows[index].panel() == Panel::GoTo => self.go_to(index),
                     FIND_BUTTON => self.find(index, true),
                     FIND_ALL_BUTTON => self.find_all(index),
                     CLEAR_FIND_BUTTON => self.windows[index].clear_search_inputs(),
@@ -7501,7 +7951,7 @@ impl App {
                     REPLACE_ALL_BUTTON => self.replace_query(index, true),
                     HIDE_PANEL => self.windows[index].show_panel(Panel::Hidden),
                     HIDE_RESULTS_BUTTON => {
-                        self.windows[index].set_results(None, None, &[]);
+                        self.windows[index].clear_active_results();
                         self.windows[index].focus_editor();
                     }
                     RESULTS_LIST if code == LBN_SELCHANGE || code == LBN_DBLCLK => {
@@ -7511,14 +7961,18 @@ impl App {
                         let checked =
                             message(self.windows[index].controls.match_case, BM_GETCHECK, 0, 0)
                                 == BST_CHECKED as isize;
-                        self.windows[index].match_case = checked;
+                        if let Some(tab) = self.windows[index].selected_mut() {
+                            tab.search.match_case = checked;
+                        }
                         self.live_search(index);
                     }
                     REGEX_BUTTON => {
                         let checked =
                             message(self.windows[index].controls.regex, BM_GETCHECK, 0, 0)
                                 == BST_CHECKED as isize;
-                        self.windows[index].use_regex = checked;
+                        if let Some(tab) = self.windows[index].selected_mut() {
+                            tab.search.use_regex = checked;
+                        }
                         self.windows[index].update_panel_hint();
                         self.live_search(index);
                     }
@@ -7526,26 +7980,40 @@ impl App {
                         let checked =
                             message(self.windows[index].controls.multiline, BM_GETCHECK, 0, 0)
                                 == BST_CHECKED as isize;
-                        self.windows[index].multiline_search = checked;
+                        if let Some(tab) = self.windows[index].selected_mut() {
+                            tab.search.multiline = checked;
+                        }
                         self.windows[index].update_panel_hint();
                         self.windows[index].layout();
                         self.live_search(index);
                     }
                     QUERY_EDIT | REPLACE_EDIT if code == EN_CHANGE => {
                         let window = &mut self.windows[index];
-                        if matches!(window.panel, Panel::Find | Panel::Replace)
-                            && !window.multiline_search
-                        {
-                            let val = ui_text(l as HWND);
-                            if val.contains('\n') || val.contains('\r') {
-                                window.multiline_search = true;
-                                message(window.controls.multiline, BM_SETCHECK, 1, 0);
-                                window.update_panel_hint();
-                                window.layout();
+                        if window.syncing_search_ui {
+                            return Some(0);
+                        }
+                        let panel = window.panel();
+                        let val = ui_text(l as HWND);
+                        let normalized = search::normalize_newlines(&val);
+                        if let Some(tab) = window.selected_mut() {
+                            if id == QUERY_EDIT && panel != Panel::GoTo {
+                                tab.search.query = normalized;
+                            } else if id == REPLACE_EDIT {
+                                tab.search.replacement = normalized;
                             }
                         }
-                        if id == QUERY_EDIT && matches!(window.panel, Panel::Find | Panel::Replace)
+                        if matches!(panel, Panel::Find | Panel::Replace)
+                            && !window.multiline_search()
+                            && (val.contains('\n') || val.contains('\r'))
                         {
+                            if let Some(tab) = window.selected_mut() {
+                                tab.search.multiline = true;
+                            }
+                            message(window.controls.multiline, BM_SETCHECK, 1, 0);
+                            window.update_panel_hint();
+                            window.layout();
+                        }
+                        if id == QUERY_EDIT && matches!(panel, Panel::Find | Panel::Replace) {
                             window.schedule_live_search();
                         }
                     }
@@ -7555,6 +8023,7 @@ impl App {
                             .is_some_and(|tab| tab.edit as isize == l) =>
                     {
                         refresh(hwnd);
+                        self.windows[index].sync_preview_scroll();
                     }
                     _ if code == EN_CHANGE => {
                         let window = &mut self.windows[index];
@@ -7580,6 +8049,20 @@ impl App {
                 let header = unsafe { &*(l as *const NMHDR) };
                 if header.code == editor::SEL_CHANGE {
                     refresh(hwnd);
+                    self.windows[index].sync_preview_scroll();
+                } else if header.code == editor::EN_LINK
+                    && header.hwndFrom == self.windows[index].preview
+                {
+                    let link = unsafe { &*(l as *const editor::EnLink) };
+                    if link.msg == WM_LBUTTONUP {
+                        let url = self.windows[index]
+                            .preview_rendered
+                            .link_at(link.range.start.max(0) as u32)
+                            .map(str::to_owned);
+                        if let Some(url) = url {
+                            self.open_preview_link(index, &url);
+                        }
+                    }
                 }
             }
             WM_DROPFILES => {
@@ -7713,10 +8196,10 @@ mod tests {
 
         // Find all populates the results drawer and Clear resets query and results.
         app.find_all(main);
-        assert!(app.windows[main].results.is_some());
+        assert!(app.windows[main].active_results().is_some());
         app.windows[main].clear_search_inputs();
         assert_eq!(ui_text(app.windows[main].controls.query), "");
-        assert!(app.windows[main].results.is_none());
+        assert!(app.windows[main].active_results().is_none());
 
         // Clear in Replace mode also clears the replacement field.
         app.windows[main].show_panel(Panel::Replace);
@@ -7738,13 +8221,21 @@ mod tests {
         let start_u16 = search::byte_to_utf16(block_doc, start_byte);
         let end_u16 = search::byte_to_utf16(block_doc, start_byte + block_pat.len());
         editor::select(block_edit, start_u16, end_u16, false);
-        app.windows[main].multiline_search = false;
-        app.windows[main].use_regex = false;
+        app.windows[main].selected_mut().unwrap().search.multiline = false;
+        app.windows[main].selected_mut().unwrap().search.use_regex = false;
         app.windows[main].show_panel(Panel::Replace);
-        assert!(app.windows[main].multiline_search);
+        assert!(app.windows[main].multiline_search());
         assert_eq!(app.windows[main].query_text(), block_pat);
         app.find_all(main);
-        assert_eq!(app.windows[main].results.as_ref().unwrap().hits.len(), 2);
+        assert_eq!(
+            app.windows[main]
+                .active_results()
+                .as_ref()
+                .unwrap()
+                .hits
+                .len(),
+            2
+        );
         unsafe {
             SetWindowTextW(
                 app.windows[main].controls.replacement,
@@ -7758,7 +8249,7 @@ mod tests {
         );
 
         // Regex search & replace with capture groups and invalid-regex handling.
-        app.windows[main].use_regex = true;
+        app.windows[main].selected_mut().unwrap().search.use_regex = true;
         unsafe {
             SetWindowTextW(app.windows[main].controls.query, w!("\"([a-z])\": (\\d+)"));
             SetWindowTextW(
@@ -7767,7 +8258,15 @@ mod tests {
             );
         }
         app.find_all(main);
-        assert_eq!(app.windows[main].results.as_ref().unwrap().hits.len(), 3);
+        assert_eq!(
+            app.windows[main]
+                .active_results()
+                .as_ref()
+                .unwrap()
+                .hits
+                .len(),
+            3
+        );
         app.replace_query(main, true);
         assert!(editor::text(block_edit).contains("\"a_id\": 10"));
         assert!(editor::text(block_edit).contains("\"b_id\": 20"));
@@ -7778,9 +8277,9 @@ mod tests {
         }
         app.find(main, true);
         assert!(app.windows[main].notice.starts_with("Invalid regex:"));
-        app.windows[main].use_regex = false;
-        app.windows[main].multiline_search = false;
-        app.windows[main].set_results(None, None, &[]);
+        app.windows[main].selected_mut().unwrap().search.use_regex = false;
+        app.windows[main].selected_mut().unwrap().search.multiline = false;
+        app.windows[main].clear_active_results();
         app.remove_tab_by_id(
             app.windows[main].id,
             app.windows[main].selected().unwrap().id,
@@ -7875,8 +8374,16 @@ mod tests {
         // Cross-tab Find all finds hits across multiple open tabs.
         unsafe { SetWindowTextW(app.windows[main].controls.query, w!("alpha")) };
         app.find_all_tabs(main);
-        assert_eq!(app.windows[main].results.as_ref().unwrap().hits.len(), 1);
-        app.windows[main].set_results(None, None, &[]);
+        assert_eq!(
+            app.windows[main]
+                .active_results()
+                .as_ref()
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+        app.windows[main].clear_active_results();
 
         // Closing a scratchpad tab and reopening via Ctrl+Shift+T restores its contents.
         let closed_id = app.windows[main].selected().unwrap().id;
@@ -8171,5 +8678,237 @@ mod tests {
         assert_eq!(parse_large_jump("123,456", 10_000_000), Some(123_456));
         assert_eq!(parse_large_jump("150%", 1000), None);
         assert_eq!(parse_large_jump("abc", 1000), None);
+    }
+
+    #[test]
+    fn per_tab_find_replace_state_is_isolated_and_new_tabs_start_hidden() {
+        let mut app = App::new().unwrap();
+        let main = app.new_window(true, None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path1 = dir.path().join("one.txt");
+        let path2 = dir.path().join("two.txt");
+        let path3 = dir.path().join("three.txt");
+        let path4 = dir.path().join("four.txt");
+        fs::write(&path1, "Bob met bob and Bob again\nsecond line\n").unwrap();
+        fs::write(&path2, "Cat sat by Cat\n").unwrap();
+        fs::write(&path3, "Plain third file\n").unwrap();
+        fs::write(&path4, "Fourth file\n").unwrap();
+
+        // Tab 0 starts hidden and empty.
+        assert_eq!(app.windows[main].panel(), Panel::Hidden);
+        assert_eq!(ui_text(app.windows[main].controls.query), "");
+
+        // Reusing the blank initial tab after Find was opened resets the Find UI for the new file.
+        app.windows[main].show_panel(Panel::Find);
+        unsafe { SetWindowTextW(app.windows[main].controls.query, w!("temp")) };
+        app.send
+            .send(Job::Opened {
+                window: app.windows[main].id,
+                path: path1.clone(),
+                data: Ok(load(&path1).unwrap()),
+                replace: None,
+            })
+            .unwrap();
+        app.finish_jobs();
+        assert_eq!(app.windows[main].tabs.len(), 1);
+        assert_eq!(app.windows[main].panel(), Panel::Hidden);
+        assert_eq!(ui_text(app.windows[main].controls.query), "");
+
+        // Tab 0: Find "Bob" with match_case and Find All results.
+        app.windows[main].show_panel(Panel::Find);
+        unsafe { SetWindowTextW(app.windows[main].controls.query, w!("Bob")) };
+        app.windows[main].selected_mut().unwrap().search.match_case = true;
+        message(app.windows[main].controls.match_case, BM_SETCHECK, 1, 0);
+        app.find_all(main);
+        assert_eq!(
+            app.windows[main]
+                .active_results()
+                .as_ref()
+                .unwrap()
+                .hits
+                .len(),
+            2
+        );
+
+        // Opening Tab 1 starts with Find hidden and empty inputs.
+        assert!(app.new_tab(main, Some((path2.clone(), load(&path2).unwrap()))));
+        assert_eq!(app.windows[main].panel(), Panel::Hidden);
+        assert_eq!(ui_text(app.windows[main].controls.query), "");
+        assert_eq!(ui_text(app.windows[main].controls.replacement), "");
+        assert!(app.windows[main].active_results().is_none());
+
+        // Tab 1: Replace "Cat" -> "Dog" with regex checked.
+        app.windows[main].show_panel(Panel::Replace);
+        unsafe {
+            SetWindowTextW(app.windows[main].controls.query, w!("Cat"));
+            SetWindowTextW(app.windows[main].controls.replacement, w!("Dog"));
+        }
+        app.windows[main].selected_mut().unwrap().search.use_regex = true;
+        message(app.windows[main].controls.regex, BM_SETCHECK, 1, 0);
+
+        // Opening Tab 2 leaves it with no find/replace UI.
+        assert!(app.new_tab(main, Some((path3.clone(), load(&path3).unwrap()))));
+        assert_eq!(app.windows[main].panel(), Panel::Hidden);
+        assert_eq!(ui_text(app.windows[main].controls.query), "");
+        assert_eq!(ui_text(app.windows[main].controls.replacement), "");
+
+        // Switch back to Tab 0 ("Bob" Find + results + match_case).
+        app.windows[main].activate(0);
+        assert_eq!(app.windows[main].panel(), Panel::Find);
+        assert_eq!(ui_text(app.windows[main].controls.query), "Bob");
+        assert!(app.windows[main].match_case());
+        assert!(!app.windows[main].use_regex());
+        assert_eq!(
+            app.windows[main]
+                .active_results()
+                .as_ref()
+                .unwrap()
+                .hits
+                .len(),
+            2
+        );
+
+        // Using GoTo on Tab 0 does not clobber its saved Find query "Bob".
+        app.windows[main].show_panel(Panel::GoTo);
+        unsafe { SetWindowTextW(app.windows[main].controls.query, w!("2")) };
+        app.go_to(main);
+        assert_eq!(app.windows[main].panel(), Panel::Hidden);
+        assert_eq!(app.windows[main].query_text(), "Bob");
+        app.windows[main].show_panel(Panel::Find);
+        assert_eq!(ui_text(app.windows[main].controls.query), "Bob");
+
+        // Switch to Tab 1 ("Cat" -> "Dog" Replace + regex, no results).
+        app.windows[main].activate(1);
+        assert_eq!(app.windows[main].panel(), Panel::Replace);
+        assert_eq!(ui_text(app.windows[main].controls.query), "Cat");
+        assert_eq!(ui_text(app.windows[main].controls.replacement), "Dog");
+        assert!(app.windows[main].use_regex());
+        assert!(!app.windows[main].match_case());
+        assert!(app.windows[main].active_results().is_none());
+
+        // Switch to Tab 2 (still Hidden).
+        app.windows[main].activate(2);
+        assert_eq!(app.windows[main].panel(), Panel::Hidden);
+
+        // Opening another file starts hidden.
+        assert!(app.new_tab(main, Some((path4.clone(), load(&path4).unwrap()))));
+        assert_eq!(app.windows[main].panel(), Panel::Hidden);
+        assert_eq!(ui_text(app.windows[main].controls.query), "");
+
+        // Detaching Tab 1 preserves its Replace state in the new window and Tab 0's Find state in main.
+        app.windows[main].activate(1);
+        app.detach(main, 1, None);
+        assert_eq!(app.windows.len(), 2);
+        assert_eq!(app.windows[1].panel(), Panel::Replace);
+        assert_eq!(ui_text(app.windows[1].controls.query), "Cat");
+        assert_eq!(ui_text(app.windows[1].controls.replacement), "Dog");
+        assert!(app.windows[1].use_regex());
+
+        app.windows[main].activate(0);
+        assert_eq!(app.windows[main].panel(), Panel::Find);
+        assert_eq!(ui_text(app.windows[main].controls.query), "Bob");
+
+        app.destroy_window(1);
+        app.destroy_window(main);
+        if !app.notify_hwnd.is_null() {
+            unsafe { DestroyWindow(app.notify_hwnd) };
+        }
+    }
+
+    #[test]
+    fn markdown_preview_toggles_only_for_markdown_tabs_and_updates() {
+        let mut app = App::new().unwrap();
+        let main = app.new_window(true, None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = dir.path().join("notes.md");
+        let txt_path = dir.path().join("plain.txt");
+        fs::write(&md_path, "# Heading\n\nHello **world**.\n").unwrap();
+        fs::write(&txt_path, "Plain text\n").unwrap();
+
+        assert!(app.new_tab(
+            main,
+            Some((md_path, load(&dir.path().join("notes.md")).unwrap()))
+        ));
+        assert!(app.new_tab(
+            main,
+            Some((txt_path, load(&dir.path().join("plain.txt")).unwrap()))
+        ));
+
+        app.windows[main].activate(1);
+        assert!(!app.windows[main].preview_shown);
+
+        app.action(main, Action::ToggleMarkdownPreview);
+        assert!(app.windows[main].markdown_preview);
+        assert!(app.windows[main].preview_shown);
+        assert_eq!(
+            editor::text(app.windows[main].preview),
+            "Heading\nHello world."
+        );
+
+        // Non-Markdown tab hides the preview without losing the toggle.
+        app.windows[main].activate(2);
+        assert!(!app.windows[main].preview_shown);
+
+        // Switching back to Markdown shows the preview again and tracks edits.
+        app.windows[main].activate(1);
+        assert!(app.windows[main].preview_shown);
+        let md_edit = app.windows[main].selected().unwrap().edit;
+        editor::load(md_edit, "# Updated\n", false);
+        app.run_validation_for_active(main);
+        assert_eq!(editor::text(app.windows[main].preview), "Updated");
+
+        // Toggling off hides the preview.
+        app.action(main, Action::ToggleMarkdownPreview);
+        assert!(!app.windows[main].markdown_preview);
+        assert!(!app.windows[main].preview_shown);
+
+        app.destroy_window(main);
+        if !app.notify_hwnd.is_null() {
+            unsafe { DestroyWindow(app.notify_hwnd) };
+        }
+    }
+
+    #[test]
+    fn ctrl_d_action_adds_cursors_and_does_not_duplicate() {
+        let mut app = App::new().unwrap();
+        let main = app.new_window(true, None).unwrap();
+        let edit = app.windows[main].selected().unwrap().edit;
+        editor::load(edit, "item one\nitem two\nitem three", false);
+        editor::select(edit, 1, 1, false);
+
+        app.action(main, Action::AddNextOccurrence);
+        assert_eq!(editor::selected_text(edit), "item");
+        assert_eq!(editor::cursor_count(edit), 1);
+
+        app.action(main, Action::AddNextOccurrence);
+        assert_eq!(editor::cursor_count(edit), 2);
+        assert_eq!(editor::text(edit), "item one\nitem two\nitem three");
+
+        app.action(main, Action::SkipOccurrence);
+        assert_eq!(editor::cursor_count(edit), 2);
+        assert_eq!(
+            editor::selection(edit),
+            editor::Selection { start: 18, end: 22 }
+        );
+
+        app.action(main, Action::RemoveLastCursor);
+        assert_eq!(editor::cursor_count(edit), 1);
+
+        app.action(main, Action::SelectAllOccurrences);
+        assert_eq!(editor::cursor_count(edit), 3);
+
+        // DuplicateLine remains available separately.
+        editor::clear_cursors(edit);
+        editor::select(edit, 0, 0, false);
+        app.action(main, Action::DuplicateLine);
+        assert_eq!(
+            editor::text(edit),
+            "item one\nitem one\nitem two\nitem three"
+        );
+
+        app.destroy_window(main);
+        if !app.notify_hwnd.is_null() {
+            unsafe { DestroyWindow(app.notify_hwnd) };
+        }
     }
 }
