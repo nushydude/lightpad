@@ -5,7 +5,7 @@
 Lightpad is a native Windows text editor written in Rust that compiles into a single portable executable (`lightpad.exe`) with no installer or external runtime dependencies.
 
 - **Native Win32 + RichEdit**: Uses Win32 windowing, GDI double-buffered custom chrome, and Windows Rich Edit (`Msftedit.dll`) for Unicode editing, IME, clipboard, selection, and undo. A tab preserves its underlying RichEdit HWND when detached or moved between windows, along with its per-tab Find/Replace state (`TabSearchState`).
-- **Multi-Cursor & Side-by-Side Markdown Preview**: Layered directly on RichEdit via an in-process UTF-16 multi-cursor model + GDI overlay + TOM `BeginEditCollection` atomic undo (`src/multi_cursor.rs`), and a side-by-side read-only RichEdit Markdown preview (`src/markdown_preview.rs`) powered by `pulldown-cmark` with no embedded browser runtime.
+- **Multi-Cursor & Side-by-Side Markdown Preview**: Layered directly on RichEdit via an in-process UTF-16 multi-cursor model + GDI overlay + TOM `BeginEditCollection` atomic undo (`src/multi_cursor.rs`), and a side-by-side read-only RichEdit Markdown preview (`src/markdown_preview.rs`) powered by `pulldown-cmark` streaming themed RTF (`EM_STREAMIN` + `SF_RTF`) with no embedded browser runtime.
 - **Single-Instance Multi-Window UX**: Launching additional files hands command-line paths to the running instance via a single-instance mutex and `WM_COPYDATA`, opening them as tabs in the active window.
 - **Bounded Memory & Responsive UI**: Files up to 8 MiB open in RichEdit with syntax highlighting (up to 512 KiB) and asynchronous formatting/parse diagnostics; larger files open instantly in a read-only 256 KiB paged viewer.
 - **Zero-Admin OS Integration**: Settings, Hot Exit session drafts, and Windows file-type associations stay strictly per-user (`%APPDATA%\Lightpad` and `HKEY_CURRENT_USER`).
@@ -21,11 +21,11 @@ flowchart TB
     end
 
     subgraph UI["UI Chrome & Editor"]
-        Chrome["src/chrome.rs (GDI double-buffered top bar, tab strip + language badges, gutter, status bar, Palette)"]
-        Editor["src/editor.rs (RichEdit HWND wrapper, multi-cursor overlay, preview RichEdit, DPI scaling)"]
+        Chrome["src/chrome.rs (GDI double-buffered top bar, tab strip + language badges, gutter, split divider, status bar, Palette)"]
+        Editor["src/editor.rs (RichEdit HWND wrapper, multi-cursor overlay, RTF preview RichEdit, DPI scaling)"]
         EditOps["src/edit_ops.rs (Line tools, comment toggling, delimiter triple-click)"]
         MultiCursor["src/multi_cursor.rs (VS Code-style Ctrl+D selection & edit model)"]
-        MdPreview["src/markdown_preview.rs (pulldown-cmark to RichEdit spans, blocks, links, anchors)"]
+        MdPreview["src/markdown_preview.rs (pulldown-cmark to themed RTF, links, heading targets, anchors)"]
     end
 
     subgraph Pipeline["Document Pipeline"]
@@ -94,11 +94,11 @@ sequenceDiagram
 | --- | --- |
 | `src/main.rs` | Application entry point; cleans up `.old` update artifacts and starts `window::run()`. |
 | `src/window.rs` | Win32 message loop, single-instance handoff, multi-window/tab lifecycle, per-tab Find/Replace state sync, menus, dialogs, and background job dispatch. |
-| `src/chrome.rs` | Double-buffered GDI rendering and hit testing for menu bar, tab strip with per-language chips, banners, line-number gutter, split divider, and status bar. |
-| `src/editor.rs` | RichEdit (`Msftedit.dll`) control management, multi-cursor overlay painting & TOM edit-collection dispatch, read-only Markdown preview rendering, UTF-16 helpers, DPI-aware font sizing, zoom, and theme application. |
+| `src/chrome.rs` | Double-buffered GDI rendering and hit testing for menu bar, tab strip with per-language chips, banners, line-number gutter, draggable split divider, and status bar. |
+| `src/editor.rs` | RichEdit (`Msftedit.dll`) control management, multi-cursor overlay painting & TOM edit-collection dispatch, RTF Markdown preview streaming & heading scroll, UTF-16 helpers, DPI-aware font sizing, zoom, and theme application. |
 | `src/edit_ops.rs` | Text transformations (duplicate/move lines, sort/deduplicate, case conversion, comment toggling, delimiter triple-click). |
 | `src/multi_cursor.rs` | Pure UTF-16 multi-cursor selection, occurrence matching (`Ctrl+D`, `Ctrl+Shift+L`, `Ctrl+K Ctrl+D`, `Ctrl+U`), movement, and multi-line paste model. |
-| `src/markdown_preview.rs` | Converts Markdown via `pulldown-cmark` into RichEdit plain text, character style spans, paragraph layouts, clickable links, and source-to-preview scroll anchors. |
+| `src/markdown_preview.rs` | Converts Markdown via `pulldown-cmark` into themed RTF (native tables, shaded code/quote cards, rules, task lists) with exact UTF-16 link ranges, `#heading` targets, and scroll anchors. |
 | `src/document.rs` | Encoding/EOL detection and preservation, `Language` detection (extension + content), and paged 256 KiB `LargeFile` reader for files > 8 MiB. |
 | `src/format.rs` | Conservative formatters (Markdown, JSON, XML, HTML, CSS, JS/TS) and live parse validation diagnostics. |
 | `src/highlight.rs` | Fast single-pass tokenizer producing merged UTF-16 color spans (up to 512 KiB). |

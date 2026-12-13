@@ -263,6 +263,7 @@ pub enum Hit {
     ViewWrap,
     ConflictReload,
     ConflictKeep,
+    PreviewDivider,
 }
 
 pub struct Chrome {
@@ -312,6 +313,10 @@ impl Chrome {
     pub fn gutter_width(&self, total_lines: i32) -> i32 {
         let digits = total_lines.max(1).to_string().len().max(3) as i32;
         self.scale(18 + digits * 9)
+    }
+
+    pub const fn dpi(&self) -> u32 {
+        self.dpi
     }
 
     pub fn scale(&self, value: i32) -> i32 {
@@ -803,15 +808,22 @@ impl Chrome {
                     }
                 }
                 if let Some((x, top, divider_h)) = view.divider {
+                    let hovered = view.hover == Hit::PreviewDivider;
+                    let w = if hovered {
+                        self.scale(2)
+                    } else {
+                        self.scale(1)
+                    };
+                    let color = if hovered { p.green_border } else { p.line };
                     fill(
                         dc,
                         RECT {
                             left: x,
                             top,
-                            right: x + self.scale(1),
+                            right: x + w,
                             bottom: top + divider_h,
                         },
-                        p.line,
+                        color,
                     );
                 }
                 let mem = CreateCompatibleDC(dc);
