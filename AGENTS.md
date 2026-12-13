@@ -7,9 +7,10 @@ This file defines repository hygiene, documentation Definition of Done (DoD), an
 Before completing any feature, architectural change, or opening a PR, review and update affected documentation:
 
 - **`README.md`**: Update user-facing features, menus, shortcuts, limits, and build/verify commands whenever behavior changes.
+- **README Screenshots (`docs/screenshots/`)**: Whenever user-facing UI, chrome, layout, banners, dialogs, or visual features change, capture or refresh the affected screenshots in `docs/screenshots/` using an isolated temporary `APPDATA` (so personal settings/sessions are untouched), visually inspect every image, and update `README.md` to showcase new features.
 - **Architecture & Diagrams (`docs/ARCHITECTURE.md`)**: Update module boundaries, dataflows, OS integrations, and Mermaid architecture diagrams whenever structure, components, or system integrations change.
 - **Architecture Decision Records (`docs/adr/`)**: Add a new numbered ADR (or supersede an existing one) for notable architectural, UX, packaging, or OS-integration decisions. See `docs/adr/README.md` for the index and template.
-- **PR Summary**: Explicitly note in the PR description/summary which README sections, ADRs, and architecture diagrams were updated (or confirm why none were affected).
+- **PR Summary**: Explicitly note in the PR description/summary which README sections, screenshots, ADRs, and architecture diagrams were updated (or confirm why none were affected).
 
 ## Build and Disposable Cache Hygiene
 

@@ -2,6 +2,28 @@
 
 Lightpad is a native Windows text editor written in Rust. It uses Windows Rich Edit for text input, Unicode, clipboard integration, selection, and undo. A tab keeps its editor control when it moves between windows, so its selection and undo history travel with it.
 
+![Lightpad dark-mode side-by-side Markdown preview](docs/screenshots/markdown-preview-dark.png)
+
+## Visual Tour
+
+### Quiet Plain-Text Default & Simplified Status Bar
+
+New untitled buffers and `.txt` files start calm in **Plain Text** (`Untitled.txt` on save), hiding language/format/diagnostic pills until a structured file or language is selected. The status bar surfaces `Ln, Col`, selection counts, and clickable **Encoding**, **EOL**, and **Zoom** segments—with on-demand word counts and memory details in **File → Document info…**.
+
+![Lightpad plain-text default in light theme](docs/screenshots/plain-text-light.png)
+
+### Native Side-by-Side Markdown Preview & Structured Tools
+
+Markdown files render live in a native Rich Edit RTF pane (**Ctrl+K V**) with headings, task lists, blockquotes, tables, and fenced code blocks. Structured formats (`.json`, `.rs`, `.ts`, `.html`, `.css`, `.xml`, etc.) surface syntax highlighting, per-tab language badges, **Format**, and opt-in **Live syntax diagnostics** (`✓ Valid <Language>` / clickable `✕ Error`).
+
+![Lightpad structured JSON and Rust tabs with live diagnostics](docs/screenshots/structured-code-diagnostics.png)
+
+### External File Change Detection & Everyday File Tools
+
+Regaining window focus checks the active file against its on-disk stamp without background polling: clean files offer a non-destructive **Reload** banner (preserving reading position) or **Keep Current**, while modified files show a **Conflict** banner with **Reload from disk**, **Save a Copy**, and **Keep Editing**. Built-in **Reopen/Save with Encoding** (including `Windows-1252`), **Line Endings**, **Word count…**, and **Insert date/time** (`Ctrl+Shift+D`, keeping `F5` on Reload) round out everyday editing.
+
+![Lightpad external file change detection banner](docs/screenshots/external-change-banner.png)
+
 ## Download & Updates
 
 Download the latest Windows executable from the [Releases page](https://github.com/nushydude/lightpad/releases). No installer is required.
