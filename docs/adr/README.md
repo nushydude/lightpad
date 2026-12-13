@@ -7,6 +7,7 @@ This directory records notable architectural, packaging, UX, and Windows OS-inte
 | ADR | Title | Status | Date |
 | --- | --- | --- | --- |
 | [ADR-0001](0001-per-user-file-associations-and-embedded-icons.md) | Per-User File Associations and Embedded File-Type Icons | Accepted | 2026-12-12 |
+| [ADR-0002](0002-multi-cursor-markdown-preview-and-per-tab-search.md) | Multi-Cursor Editing, Side-by-Side Markdown Preview, and Per-Tab Search State | Accepted | 2026-12-13 |
 
 ## Creating a New ADR
 

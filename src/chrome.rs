@@ -232,6 +232,8 @@ pub struct View<'a> {
     pub results_height: i32,
     pub dark: bool,
     pub gutter: Option<Gutter<'a>>,
+    /// Divider between the editor and the Markdown preview: (x, top, height).
+    pub divider: Option<(i32, i32, i32)>,
 }
 
 pub struct Tab<'a> {
@@ -799,6 +801,18 @@ impl Chrome {
                             DeleteDC(gmem);
                         }
                     }
+                }
+                if let Some((x, top, divider_h)) = view.divider {
+                    fill(
+                        dc,
+                        RECT {
+                            left: x,
+                            top,
+                            right: x + self.scale(1),
+                            bottom: top + divider_h,
+                        },
+                        p.line,
+                    );
                 }
                 let mem = CreateCompatibleDC(dc);
                 let bitmap = CreateCompatibleBitmap(dc, width, (upper + bottom).max(1));
