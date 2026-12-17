@@ -44,6 +44,12 @@ jobs:
       - name: Verify version sync
         run: node scripts/bump-version.mjs --check
 
+      - name: Validate project backlog
+        run: node scripts/backlog.js check
+
+      - name: Run backlog script tests
+        run: node --test test/backlog.test.js
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:

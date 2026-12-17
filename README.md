@@ -109,6 +109,8 @@ The release workflow mirrors the LightFrame release pipeline:
 
 ```powershell
 node scripts/bump-version.mjs --check
+node scripts/backlog.js check
+node --test test/backlog.test.js
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
@@ -116,6 +118,7 @@ cargo test --locked
 
 ## Documentation
 
+- [Project Backlog](BACKLOG.md)
 - [Architecture & Diagrams](docs/ARCHITECTURE.md)
 - [Architecture Decision Records (ADRs)](docs/adr/README.md)
 
