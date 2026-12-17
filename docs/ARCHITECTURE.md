@@ -114,3 +114,6 @@ sequenceDiagram
 | `scripts/bump-version.mjs` | Synchronizes and checks semantic versions across `Cargo.toml` and `Cargo.lock`. |
 | `scripts/generate-release-notes.mjs` | Generates structured Markdown release notes for GitHub Releases. |
 | `scripts/cleanup-generated.ps1` | Safely previews and cleans regenerable build caches (`target/`, `dist/`, `.agent/scratch/`, aligned with `.gitignore`). |
+| `BACKLOG.md` | Canonical, git-tracked backlog table (`Active Backlog` and `Completed`) and agent execution contract for `BL-###` items. |
+| `scripts/backlog.js` | Node CLI (`list`, `add`, `status`, `check`) enforcing backlog schema, enums, atomic writes, and sequential IDs. |
+| `test/backlog.test.js` | `node:test` suite verifying `BACKLOG.md` validity and `scripts/backlog.js` lifecycle, filtering, and error checks. |

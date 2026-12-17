@@ -12,6 +12,11 @@ Before completing any feature, architectural change, or opening a PR, review and
 - **Architecture Decision Records (`docs/adr/`)**: Add a new numbered ADR (or supersede an existing one) for notable architectural, UX, packaging, or OS-integration decisions. See `docs/adr/README.md` for the index and template.
 - **PR Summary**: Explicitly note in the PR description/summary which README sections, screenshots, ADRs, and architecture diagrams were updated (or confirm why none were affected).
 
+## Backlog Management
+
+- Record deferred enhancements, audit findings, bug fixes, tech debt, and cleanups in [`BACKLOG.md`](BACKLOG.md) via `node scripts/backlog.js add` rather than creating standalone backlog documents.
+- When implementing a `BL-###` item, follow the **Agent Execution Contract** in [`BACKLOG.md`](BACKLOG.md): inspect `Ref / Notes` and `docs/ARCHITECTURE.md`, mark `in-progress` before editing, verify with the relevant checks, close via `node scripts/backlog.js status BL-NNN done --note "..."`, and validate with `node scripts/backlog.js check`.
+
 ## Build and Disposable Cache Hygiene
 
 - After a completed build, test, release, or validation task, clean regenerable Cargo build artifacts (`target/`, `dist/`, `.agent/scratch/`) once no `cargo`, build, or test process is using that checkout.
