@@ -1,26 +1,57 @@
-# Lightpad
+<div align="center">
 
-Lightpad is a native Windows text editor written in Rust. It uses Windows Rich Edit for text input, Unicode, clipboard integration, selection, and undo. A tab keeps its editor control when it moves between windows, so its selection and undo history travel with it.
+# ✨ Lightpad
+
+### The fast, native Windows text editor that gets out of your way.
+
+Built in Rust. No Electron. No web runtime. No bloat. Just a single `.exe` that opens instantly and handles everything from a quick note to a 100 MB log file.
+
+[![Latest release](https://img.shields.io/github/v/release/nushydude/lightpad?style=for-the-badge&color=2ea043)](https://github.com/nushydude/lightpad/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6?style=for-the-badge&logo=windows)
+![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=for-the-badge&logo=rust)
+
+**[⬇️ Download for Windows](https://github.com/nushydude/lightpad/releases/latest)** · No installer · No admin rights · Free & open source
 
 ![Lightpad dark-mode side-by-side Markdown preview](docs/screenshots/markdown-preview-dark.png)
 
-## Visual Tour
+</div>
 
-### Quiet Plain-Text Default & Simplified Status Bar
+## 🚀 Why Lightpad?
 
-New untitled buffers and `.txt` files start calm in **Plain Text** (`Untitled.txt` on save), hiding language/format/diagnostic pills until a structured file or language is selected. The status bar surfaces `Ln, Col`, selection counts, and clickable **Encoding**, **EOL**, and **Zoom** segments—with on-demand word counts and memory details in **File → Document info…**.
+| | |
+| --- | --- |
+| ⚡ **Instant & native** | Powered by Windows Rich Edit: real Unicode, clipboard, selection and undo, with zero web-engine overhead. |
+| 📝 **Live Markdown preview** | Scroll-synced side-by-side preview (`Ctrl+K V`) with tables, task lists, code blocks and links, rendered natively. |
+| 🖱️ **Multi-cursor editing** | VS Code-style `Ctrl+D` multi-cursor, in a tiny native app. |
+| 🐘 **Huge files, no sweat** | Files over 8 MiB open instantly in a paged viewer. Jump by byte, percentage or size. |
+| 🛡️ **Never lose your work** | Atomic saves, Hot Exit session recovery, and conflict-aware external change detection. |
+| 🪟 **Windows-friendly** | Tab detach and re-attach across windows, per-user file associations, "Open with Lightpad" right-click menu. |
+| 🔄 **Self-updating** | Checksum-verified updates from GitHub Releases, with stable and preview channels. |
+
+## 🖼️ Visual Tour
+
+### 🌙 Beautiful Markdown, Side by Side
+
+Write on the left, see it live on the right. Headings, task lists, blockquotes, tables and fenced code blocks render in a native pane (**Ctrl+K V**), with no browser engine involved.
+
+![Lightpad dark-mode Markdown preview](docs/screenshots/markdown-preview-dark.png)
+
+### 🧘 Quiet by Default
+
+New untitled buffers and `.txt` files start calm in **Plain Text**, with no clutter. The status bar shows `Ln, Col`, selection counts, and clickable **Encoding**, **EOL** and **Zoom** segments. Word counts and memory details live in **File → Document info…**.
 
 ![Lightpad plain-text default in light theme](docs/screenshots/plain-text-light.png)
 
-### Native Side-by-Side Markdown Preview & Structured Tools
+### 🧩 Smart Tools for Code
 
-Markdown files render live in a native Rich Edit RTF pane (**Ctrl+K V**) with headings, task lists, blockquotes, tables, and fenced code blocks. Structured formats (`.json`, `.rs`, `.ts`, `.html`, `.css`, `.xml`, etc.) surface syntax highlighting, per-tab language badges, **Format**, and opt-in **Live syntax diagnostics** (`✓ Valid <Language>` / clickable `✕ Error`).
+Syntax highlighting, per-tab language badges, one-click **Format**, and opt-in **live syntax diagnostics** (`✓ Valid <Language>` or a clickable `✕ Error` that jumps to the problem) for JSON, Rust, TypeScript, HTML, CSS, XML and more.
 
 ![Lightpad structured JSON and Rust tabs with live diagnostics](docs/screenshots/structured-code-diagnostics.png)
 
-### External File Change Detection & Everyday File Tools
+### 🔔 Never Overwrite Outside Changes
 
-Regaining window focus checks the active file against its on-disk stamp without background polling: clean files offer a non-destructive **Reload** banner (preserving reading position) or **Keep Current**, while modified files show a **Conflict** banner with **Reload from disk**, **Save a Copy**, and **Keep Editing**. Built-in **Reopen/Save with Encoding** (including `Windows-1252`), **Line Endings**, **Word count…**, and **Insert date/time** (`Ctrl+Shift+D`, keeping `F5` on Reload) round out everyday editing.
+Lightpad checks the file when you return to the window, with no background polling. Clean files offer a one-click **Reload**. Edited files show a **Conflict** banner with **Reload from disk**, **Save a Copy** and **Keep Editing**.
 
 ![Lightpad external file change detection banner](docs/screenshots/external-change-banner.png)
 
@@ -44,6 +75,7 @@ cargo build --release --locked
 ```
 
 Open files through **File → Open…**, by dragging them from Explorer onto a Lightpad window, or by passing paths on the command line.
+
 
 ## Editing & Formatting
 
@@ -125,3 +157,4 @@ cargo test --locked
 ## License
 
 Lightpad is licensed under the MIT License. See [LICENSE](LICENSE).
+
