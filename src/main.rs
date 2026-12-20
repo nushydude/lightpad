@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod chrome;
+mod diff;
 mod document;
 mod edit_ops;
 mod editor;
@@ -8,6 +9,7 @@ mod format;
 mod highlight;
 mod markdown_preview;
 mod multi_cursor;
+mod picker;
 mod search;
 mod session;
 mod settings;

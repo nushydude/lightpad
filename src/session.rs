@@ -13,7 +13,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::{
-    document::{FileFormat, Language, Stamp},
+    document::{Encoding, FileFormat, Language, Stamp},
     editor::wide,
 };
 
@@ -51,12 +51,16 @@ pub struct SavedTab {
     pub language: Language,
     pub language_locked: bool,
     pub format: FileFormat,
+    #[serde(default)]
+    pub disk_encoding: Option<Encoding>,
     pub dirty: bool,
     pub caret_start: i32,
     pub caret_end: i32,
     pub stamp: Option<SavedStamp>,
     pub large_offset: Option<u64>,
     pub large_pretty: bool,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,12 +362,14 @@ mod tests {
                         language: Language::Plain,
                         language_locked: false,
                         format: FileFormat::default(),
+                        disk_encoding: None,
                         dirty: true,
                         caret_start: 4,
                         caret_end: 8,
                         stamp: None,
                         large_offset: None,
                         large_pretty: false,
+                        pinned: false,
                     },
                     SavedTab {
                         draft_id: None,
@@ -372,12 +378,14 @@ mod tests {
                         language: Language::Json,
                         language_locked: true,
                         format: FileFormat::default(),
+                        disk_encoding: None,
                         dirty: false,
                         caret_start: 10,
                         caret_end: 10,
                         stamp: None,
                         large_offset: None,
                         large_pretty: false,
+                        pinned: false,
                     },
                     SavedTab {
                         draft_id: Some(id2.clone()),
@@ -386,12 +394,14 @@ mod tests {
                         language: Language::Xml,
                         language_locked: true,
                         format: FileFormat::default(),
+                        disk_encoding: None,
                         dirty: true,
                         caret_start: 2,
                         caret_end: 5,
                         stamp: Some(SavedStamp::from(&orig_stamp)),
                         large_offset: None,
                         large_pretty: false,
+                        pinned: false,
                     },
                     SavedTab {
                         draft_id: None,
@@ -400,12 +410,14 @@ mod tests {
                         language: Language::Xml,
                         language_locked: true,
                         format: FileFormat::default(),
+                        disk_encoding: None,
                         dirty: false,
                         caret_start: 0,
                         caret_end: 0,
                         stamp: None,
                         large_offset: Some(262_144),
                         large_pretty: true,
+                        pinned: false,
                     },
                 ],
             }],
@@ -515,12 +527,14 @@ mod tests {
                     language: Language::Plain,
                     language_locked: false,
                     format: FileFormat::default(),
+                    disk_encoding: None,
                     dirty: true,
                     caret_start: 0,
                     caret_end: 0,
                     stamp: None,
                     large_offset: None,
                     large_pretty: false,
+                    pinned: false,
                 }],
             }],
         };

@@ -23,11 +23,13 @@ flowchart TB
     end
 
     subgraph UI["UI Chrome & Editor"]
-        Chrome["src/chrome.rs (GDI chrome, quiet top bar, banners, gutter, clickable status segments)"]
-        Editor["src/editor.rs (RichEdit wrapper, cached LineIndex, multi-cursor overlay & clipboard, RTF preview)"]
-        EditOps["src/edit_ops.rs (Line tools, comment toggling, delimiter triple-click)"]
-        MultiCursor["src/multi_cursor.rs (VS Code-style Ctrl+D selection & edit model)"]
+        Chrome["src/chrome.rs (GDI chrome, quiet top bar, distraction-free, banners, gutter, status segments)"]
+        Editor["src/editor.rs (RichEdit wrapper, cached LineIndex, multi-cursor/box overlay, visual aids, RTF preview)"]
+        EditOps["src/edit_ops.rs (Line tools, indent/auto-indent, natural sort, reverse, comments, triple-click)"]
+        MultiCursor["src/multi_cursor.rs (VS Code-style Ctrl+D, vertical cursors & column/box selection)"]
         MdPreview["src/markdown_preview.rs (pulldown-cmark to themed RTF, links, heading targets, anchors)"]
+        Picker["src/picker.rs (Fuzzy matcher, Command Palette, Quick Switch Tab, Markdown/JSON outline)"]
+        Diff["src/diff.rs (In-memory line diff engine with prefix/suffix trimming & LCS DP)"]
     end
 
     subgraph Pipeline["Document Pipeline"]
@@ -51,6 +53,8 @@ flowchart TB
     Window --> EditOps
     Window --> MultiCursor
     Window --> MdPreview
+    Window --> Picker
+    Window --> Diff
     Editor --> MultiCursor
     Editor --> MdPreview
     Window --> Doc
@@ -95,18 +99,20 @@ sequenceDiagram
 | File | Responsibility |
 | --- | --- |
 | `src/main.rs` | Application entry point; cleans up `.old` update artifacts and starts `window::run()`. |
-| `src/window.rs` | Win32 message loop, single-instance handoff, multi-window/tab lifecycle, per-tab Find/Replace state (`doc_revision`-stamped hits), request-ID async job cancellation (`active_requests`) with safe `LargeFile` handle return, non-mutating close tracking (`CloseAttempt`), atomic format-on-save, update-restart coordination, external file change checks on `WM_ACTIVATE`, Document Info / Word Count / DateTime dialogs & actions, menus, and background job dispatch. |
-| `src/chrome.rs` | Double-buffered GDI rendering and hit testing for menu bar, quiet top bar (`show_language`), tab strip with per-language chips, Conflict / ExternalChanged / RecoveryFailed / LargeView banners, line-number gutter, draggable split divider, and clickable status bar segments (`StatusInfo`, `StatusEncoding`, `StatusEol`, `StatusZoom`). |
-| `src/editor.rs` | RichEdit (`Msftedit.dll`) control management, generation-bound wrapped `LineIndex` cache (invalidated only on text mutations), multi-cursor overlay painting, bounded/failure-safe multi-cursor clipboard cut/paste (`WM_APP_CLIPBOARD_FAILED`), TOM edit-collection dispatch, RTF Markdown preview streaming & heading scroll, UTF-16 helpers, DPI-aware font sizing, zoom, and theme application. |
-| `src/edit_ops.rs` | Text transformations (duplicate/move lines, sort/deduplicate, case conversion, comment toggling, delimiter triple-click). |
-| `src/multi_cursor.rs` | Pure UTF-16 multi-cursor selection, occurrence matching (`Ctrl+D`, `Ctrl+Shift+L`, `Ctrl+K Ctrl+D`, `Ctrl+U`), movement, and multi-line paste model. |
+| `src/window.rs` | Win32 message loop, single-instance handoff, multi-window/tab lifecycle (including pinned tabs), per-tab Find/Replace state (`doc_revision`-stamped hits, in-selection bounds, bounded input histories), native fuzzy picker modal (Command Palette, Quick Switch Tab, Document Outline), cross-tab navigation history (`NavHistory`), split editor (`SplitMode::SplitEditor` with same-document synced clone & two-tab view) and side-by-side tab comparison (`SplitMode::Compare` with `F7`/`Shift+F7` hunk navigation), request-ID async job cancellation (`active_requests`) with safe `LargeFile` handle return, non-mutating close tracking (`CloseAttempt`), atomic format-on-save, update-restart coordination, external file change checks on `WM_ACTIVATE`, Document Info / Word Count / DateTime dialogs & actions, editor/preview `WM_CONTEXTMENU` context menus, click-through `Lightpad.Toast` copy confirmation overlay, menus, and background job dispatch. |
+| `src/chrome.rs` | Double-buffered GDI rendering and hit testing for menu bar, quiet top bar (`show_language`), distraction-free mode (`F11`), tab strip with per-language chips & pin indicators, Conflict / ExternalChanged / RecoveryFailed / LargeView banners, line-number gutter, draggable split divider, clickable status bar segments (`StatusInfo`, `StatusEncoding`, `StatusEol`, `StatusZoom`), and copy-toast pill layout/painting. |
+| `src/editor.rs` | RichEdit (`Msftedit.dll`) control management, `WM_CONTEXTMENU` forwarding, undo/redo/selection/clipboard capability queries, generation-bound wrapped `LineIndex` cache (invalidated only on text mutations), multi-cursor & column/box selection (`Alt+drag` / `Alt+Shift+Arrow`) overlay painting, visual aids (matching brackets + `Ctrl+Shift+\`, debounced selection occurrences, visible whitespace markers, current-line highlight band), bounded/failure-safe multi-cursor clipboard cut/paste (`WM_APP_CLIPBOARD_FAILED`) and `WM_CLEAR`, TOM edit-collection dispatch, RTF Markdown preview streaming & heading scroll, UTF-16 helpers, DPI-aware font sizing, zoom, and theme application. |
+| `src/edit_ops.rs` | Text transformations (duplicate/delete/insert/select/move lines, `Tab`/`Shift+Tab` indent/outdent, auto-indent continuation, alphabetical & natural sort, reverse, remove empty/duplicate lines, case conversion, comment toggling, delimiter triple-click). |
+| `src/multi_cursor.rs` | Pure UTF-16 multi-cursor selection, occurrence matching (`Ctrl+D`, `Ctrl+Shift+L`, `Ctrl+K Ctrl+D`, `Ctrl+U`), vertical cursor placement (`Ctrl+Alt+Up/Down`), rectangular box selection, auto-indented Enter, movement, and multi-line paste model. |
 | `src/markdown_preview.rs` | Converts Markdown via `pulldown-cmark` into themed RTF (native tables, shaded code/quote cards, rules, task lists) with exact UTF-16 link ranges, `#heading` targets, and scroll anchors (bounded at `MAX_PREVIEW_BYTES` = 2 MiB). |
-| `src/document.rs` | Encoding (`UTF-8`, `UTF-8 BOM`, `UTF-16 LE/BE`, `Windows-1252` with `WIN1252_HIGH` & lossy counting, `ISO-8859-1`) and EOL (`CRLF`, `LF`, `CR`) detection/preservation, conservative `Language` detection, zero-allocation `TextStats`, and paged 256 KiB `LargeFile` reader (> 8 MiB) with single-byte forward paging, full-file regex boundary context (`scan_regex_chunks`), and exact `map_raw_range_to_utf16` jump mapping. |
+| `src/picker.rs` | Fuzzy subsequence scoring (`fuzzy_score` / `filter_items`), duplicate-filename tab disambiguation, and Markdown heading + streaming JSON/JSONC structure outline extraction (`extract_outline`). |
+| `src/diff.rs` | Pure in-memory line diff engine (`diff_lines`) with prefix/suffix trimming, line-interned LCS DP (bounded to 2,000 lines with linear fallback), side-by-side aligned rows, and hunk navigation indices. |
+| `src/document.rs` | Encoding (`UTF-8`, `UTF-8 BOM`, `UTF-16 LE/BE`, `Windows-1252` with `WIN1252_HIGH` & lossy counting, `ISO-8859-1`), structural XML/HTML/CSS declaration sniffing across the 8 MiB threshold, `probe_open_failure` (legacy single-byte & BOM-less UTF-16 hints), `open_with_preferred_encoding` (BOM-safe reload/restore retention), EOL (`CRLF`, `LF`, `CR`) detection/preservation, conservative `Language` detection, zero-allocation `TextStats`, and paged 256 KiB `LargeFile` reader (> 8 MiB) with honest `U+FFFD` / `had_invalid_utf8` flagging, exact unencodable query rejection, single-byte forward paging, full-file regex boundary context (`scan_regex_chunks`), and exact `map_raw_range_to_utf16` jump mapping. |
 | `src/format.rs` | Conservative formatters (Markdown, JSON, XML, HTML, CSS, JS/TS) and live parse validation diagnostics. |
 | `src/highlight.rs` | Fast single-pass tokenizer producing merged UTF-16 color spans (up to 512 KiB). |
-| `src/search.rs` | Streaming O(1)-memory literal/regex/multi-line search (`for_each_match`), 2,000-row capped `find_all_bounded`, pre-bounded `replace_all_bounded` checked against `EDIT_LIMIT`, and UTF-16 offset conversion helpers. |
+| `src/search.rs` | Streaming O(1)-memory literal/regex/multi-line/Unicode whole-word search (`for_each_match`), range-bounded in-selection search/replace, 2,000-row capped `find_all_bounded`, pre-bounded `replace_all_bounded` checked against `EDIT_LIMIT`, and UTF-16 offset conversion helpers. |
 | `src/settings.rs` | Atomic `settings.json` persistence via `session::atomic_write`, `live_diagnostics` toggle (default `false`), recent files, and Windows light/dark theme detection. |
-| `src/session.rs` | Two-phase Hot Exit persistence (`save_session_preserving` commits `session.json` before pruning unpreserved drafts), monotonic `new_draft_id`, `SessionLoad` status classification, `list_draft_ids`, and `quarantine_manifest` (`session.recovered-backup.json`). |
+| `src/session.rs` | Two-phase Hot Exit persistence (`save_session_preserving` commits `session.json` before pruning unpreserved drafts), persisted `disk_encoding` and `pinned` tab flags, monotonic `new_draft_id`, `SessionLoad` status classification, `list_draft_ids`, and `quarantine_manifest` (`session.recovered-backup.json`). |
 | `src/shell_assoc.rs` | Zero-admin `HKCU` file-type registration (15 `Lightpad.<type>` ProgIDs), `DefaultIcon` mapping, Explorer context menu toggle, Default Apps launch, and moved-EXE healing. |
 | `src/update.rs` | Stable/Preview GitHub Releases feed polling via WinHTTP, SemVer comparison, SHA-256 verification via Windows CNG, and atomic self-replacement. |
 | `build.rs` | Embeds manifest, version metadata, app icon (`#1`), and 15 document icons (`#101`–`#115`) into `lightpad.exe`. |

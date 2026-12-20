@@ -1,0 +1,425 @@
+//! Pure fuzzy matching, picker filtering, tab disambiguation, and bounded document
+//! outline extraction for Command Palette (`Ctrl+Shift+P`), Quick Tab Switcher (`Ctrl+P`),
+//! and Document Outline (`Ctrl+Shift+O`).
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::document::Language;
+
+/// Maximum input bytes scanned when building a document outline (keeps UI instant).
+pub const MAX_OUTLINE_BYTES: usize = 1024 * 1024;
+/// Maximum outline items emitted so huge JSON/Markdown documents stay responsive.
+pub const MAX_OUTLINE_ITEMS: usize = 2_000;
+
+/// Case-insensitive subsequence fuzzy scorer.
+/// Returns `Some(score)` (higher is better) when all query characters appear in `candidate`
+/// in order, or `None` when no match exists.
+pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let q_chars: Vec<char> = q.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let c_chars: Vec<char> = candidate.chars().collect();
+    if q_chars.len() > c_chars.len() {
+        return None;
+    }
+
+    let mut score = 0i32;
+    let mut qi = 0usize;
+    let mut prev_match: Option<usize> = None;
+
+    for (ci, &ch) in c_chars.iter().enumerate() {
+        let lower = ch.to_ascii_lowercase();
+        if lower == q_chars[qi] {
+            score += 10;
+            if ci == 0 {
+                score += 15;
+            } else {
+                let prev = c_chars[ci - 1];
+                if matches!(prev, ' ' | '/' | '\\' | '-' | '_' | ':' | '.')
+                    || (prev.is_lowercase() && ch.is_uppercase())
+                {
+                    score += 12;
+                }
+            }
+            if prev_match == Some(ci.saturating_sub(1)) {
+                score += 8;
+            }
+            prev_match = Some(ci);
+            qi += 1;
+            if qi == q_chars.len() {
+                // Prefer shorter / tighter matches when scores tie.
+                score -= (c_chars.len().saturating_sub(q_chars.len()) as i32).min(40);
+                return Some(score);
+            }
+        }
+    }
+    None
+}
+
+/// Generic picker row rendered in the native quick-picker listbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickerItem {
+    pub id: usize,
+    pub title: String,
+    pub detail: String,
+    pub shortcut: String,
+}
+
+impl PickerItem {
+    pub fn display_row(&self) -> String {
+        let mut row = self.title.clone();
+        if !self.detail.is_empty() {
+            row.push_str("  —  ");
+            row.push_str(&self.detail);
+        }
+        if !self.shortcut.is_empty() {
+            row.push_str("   [");
+            row.push_str(&self.shortcut);
+            row.push(']');
+        }
+        row
+    }
+}
+
+/// Filters and ranks `items` against `query` using fuzzy matching over title + detail.
+pub fn filter_picker_items(items: &[PickerItem], query: &str) -> Vec<usize> {
+    if query.trim().is_empty() {
+        return (0..items.len()).collect();
+    }
+    let mut scored: Vec<(i32, usize)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let title_score = fuzzy_score(query, &item.title).map(|s| s + 20);
+            let combined_score = if item.detail.is_empty() {
+                None
+            } else {
+                fuzzy_score(query, &format!("{} {}", item.title, item.detail))
+            };
+            let best = match (title_score, combined_score) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }?;
+            Some((best, idx))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, idx)| idx).collect()
+}
+
+/// Input descriptor for an open tab shown in the Quick Tab Switcher (`Ctrl+P`).
+#[derive(Clone, Debug)]
+pub struct OpenTabEntry<'a> {
+    pub label: &'a str,
+    pub path: Option<&'a Path>,
+    pub dirty: bool,
+    pub pinned: bool,
+    pub window_label: Option<&'a str>,
+}
+
+/// Builds picker items for open tabs, automatically adding parent-folder disambiguation
+/// whenever two or more open tabs share the same filename.
+pub fn build_tab_picker_items(entries: &[OpenTabEntry<'_>]) -> Vec<PickerItem> {
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for entry in entries {
+        *name_counts
+            .entry(entry.label.to_ascii_lowercase())
+            .or_insert(0) += 1;
+    }
+
+    entries
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| {
+            let mut title = String::new();
+            if entry.pinned {
+                title.push_str("📌 ");
+            }
+            if entry.dirty {
+                title.push_str("● ");
+            }
+            title.push_str(entry.label);
+
+            let dup = name_counts
+                .get(&entry.label.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1;
+
+            let mut detail_parts = Vec::new();
+            if let Some(path) = entry.path {
+                if dup {
+                    detail_parts.push(path.display().to_string());
+                } else if let Some(parent) = path.parent() {
+                    let p_str = parent.display().to_string();
+                    if !p_str.is_empty() {
+                        detail_parts.push(p_str);
+                    }
+                }
+            }
+            if let Some(win_lbl) = entry.window_label {
+                detail_parts.push(win_lbl.to_owned());
+            }
+
+            PickerItem {
+                id: idx,
+                title,
+                detail: detail_parts.join(" · "),
+                shortcut: String::new(),
+            }
+        })
+        .collect()
+}
+
+/// One navigable symbol in a document outline (`Ctrl+Shift+O`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlineEntry {
+    pub label: String,
+    pub line_1based: usize,
+    pub byte_offset: usize,
+    pub depth: usize,
+}
+
+/// Extracts a bounded outline for Markdown (ATX & setext headings) or JSON/JSONC (object keys &
+/// top-level/nested structure). Returns `(entries, truncated)`.
+pub fn extract_outline(language: Language, text: &str) -> (Vec<OutlineEntry>, bool) {
+    let slice = if text.len() > MAX_OUTLINE_BYTES {
+        let mut end = MAX_OUTLINE_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+    let size_truncated = slice.len() < text.len();
+    let (entries, count_truncated) = match language {
+        Language::Markdown => extract_markdown_outline(slice),
+        Language::Json | Language::Jsonc => extract_json_outline(slice),
+        _ => (Vec::new(), false),
+    };
+    (entries, size_truncated || count_truncated)
+}
+
+fn extract_markdown_outline(text: &str) -> (Vec<OutlineEntry>, bool) {
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    let mut fence_char = b'`';
+    let mut fence_len = 0usize;
+    let mut offset = 0usize;
+
+    for (line_idx, raw_line) in text.split('\n').enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let fc = trimmed.as_bytes()[0];
+            let fl = trimmed.bytes().take_while(|&b| b == fc).count();
+            if !in_fence {
+                in_fence = true;
+                fence_char = fc;
+                fence_len = fl;
+            } else if fc == fence_char && fl >= fence_len {
+                in_fence = false;
+            }
+        } else if !in_fence && trimmed.starts_with('#') {
+            let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+            if (1..=6).contains(&hashes) {
+                let rest = &trimmed[hashes..];
+                if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+                    let heading = rest.trim().trim_end_matches('#').trim();
+                    if !heading.is_empty() {
+                        if out.len() >= MAX_OUTLINE_ITEMS {
+                            return (out, true);
+                        }
+                        out.push(OutlineEntry {
+                            label: format!("{} {}", "#".repeat(hashes), heading),
+                            line_1based: line_idx + 1,
+                            byte_offset: offset,
+                            depth: hashes - 1,
+                        });
+                    }
+                }
+            }
+        }
+        offset += raw_line.len() + 1;
+    }
+    (out, false)
+}
+
+/// Bounded streaming JSON/JSONC key-path scanner (no full DOM allocation).
+fn extract_json_outline(text: &str) -> (Vec<OutlineEntry>, bool) {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut depth = 0usize;
+    // Track whether the current container is an object (`true`) or array (`false`).
+    let mut containers: Vec<bool> = Vec::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\n' => {
+                line += 1;
+                i += 1;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'{' => {
+                containers.push(true);
+                depth += 1;
+                i += 1;
+            }
+            b'[' => {
+                containers.push(false);
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                containers.pop();
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                let str_start = i;
+                let str_line = line;
+                i += 1;
+                let mut key = String::new();
+                while i < bytes.len() {
+                    let c = bytes[i];
+                    if c == b'\\' && i + 1 < bytes.len() {
+                        key.push(bytes[i + 1] as char);
+                        i += 2;
+                        continue;
+                    }
+                    if c == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    if c == b'\n' {
+                        line += 1;
+                    }
+                    if key.len() < 80 {
+                        if let Some(ch) = text[i..].chars().next() {
+                            key.push(ch);
+                            i += ch.len_utf8();
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                // Check if this string is an object property key (followed by ':').
+                let mut probe = i;
+                while probe < bytes.len() && matches!(bytes[probe], b' ' | b'\t' | b'\r' | b'\n') {
+                    probe += 1;
+                }
+                if containers.last() == Some(&true) && bytes.get(probe) == Some(&b':') {
+                    if out.len() >= MAX_OUTLINE_ITEMS {
+                        return (out, true);
+                    }
+                    let indent = "  ".repeat(depth.saturating_sub(1).min(8));
+                    out.push(OutlineEntry {
+                        label: format!("{indent}{key}"),
+                        line_1based: str_line,
+                        byte_offset: str_start,
+                        depth: depth.saturating_sub(1),
+                    });
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    (out, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy_matching_ranks_prefix_and_word_boundaries_higher() {
+        let s1 = fuzzy_score("dl", "Delete Line").unwrap();
+        let s2 = fuzzy_score("dl", "Add literal").unwrap();
+        assert!(s1 > s2);
+        assert!(fuzzy_score("xyz", "Delete Line").is_none());
+        assert_eq!(fuzzy_score("", "Anything"), Some(0));
+    }
+
+    #[test]
+    fn tab_picker_disambiguates_duplicate_filenames() {
+        let p1 = Path::new(r"C:\proj\a\index.rs");
+        let p2 = Path::new(r"C:\proj\b\index.rs");
+        let p3 = Path::new(r"C:\proj\main.rs");
+        let items = build_tab_picker_items(&[
+            OpenTabEntry {
+                label: "index.rs",
+                path: Some(p1),
+                dirty: true,
+                pinned: false,
+                window_label: None,
+            },
+            OpenTabEntry {
+                label: "index.rs",
+                path: Some(p2),
+                dirty: false,
+                pinned: true,
+                window_label: None,
+            },
+            OpenTabEntry {
+                label: "main.rs",
+                path: Some(p3),
+                dirty: false,
+                pinned: false,
+                window_label: None,
+            },
+        ]);
+        assert!(items[0].title.contains("● index.rs"));
+        assert!(items[0].detail.contains(r"a\index.rs"));
+        assert!(items[1].title.contains("📌 index.rs"));
+        assert!(items[1].detail.contains(r"b\index.rs"));
+        assert_eq!(items[2].detail, r"C:\proj");
+    }
+
+    #[test]
+    fn outline_extracts_markdown_headings_and_json_keys_bounded() {
+        let md = "# Title\n```\n# Not a heading\n```\n## Section\n### Sub ###\n";
+        let (entries, trunc) = extract_outline(Language::Markdown, md);
+        assert!(!trunc);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].label, "# Title");
+        assert_eq!(entries[0].line_1based, 1);
+        assert_eq!(entries[1].label, "## Section");
+        assert_eq!(entries[1].line_1based, 5);
+        assert_eq!(entries[2].label, "### Sub");
+        assert_eq!(entries[2].line_1based, 6);
+
+        let json = "{\n  \"name\": \"lightpad\",\n  \"nested\": {\n    \"port\": 8080\n  }\n}";
+        let (j_entries, j_trunc) = extract_outline(Language::Json, json);
+        assert!(!j_trunc);
+        assert_eq!(j_entries.len(), 3);
+        assert_eq!(j_entries[0].label, "name");
+        assert_eq!(j_entries[0].line_1based, 2);
+        assert_eq!(j_entries[1].label, "nested");
+        assert_eq!(j_entries[2].label, "  port");
+        assert_eq!(j_entries[2].line_1based, 4);
+    }
+}

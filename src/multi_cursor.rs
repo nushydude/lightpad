@@ -68,6 +68,8 @@ pub struct Cursors {
     /// Set when Ctrl+D started from an empty caret: later matches are whole-word and
     /// case-sensitive, exactly like VS Code. Otherwise matching ignores case.
     pub whole_word: bool,
+    /// Preferred visual/UTF-16 column remembered across consecutive vertical cursor additions.
+    pub preferred_col: Option<usize>,
 }
 
 const CR: u16 = b'\r' as u16;
@@ -256,6 +258,7 @@ impl Cursors {
         Self {
             sels: vec![sel],
             whole_word: false,
+            preferred_col: None,
         }
     }
 
@@ -371,6 +374,46 @@ impl Cursors {
     pub fn collapse(&mut self) {
         let primary = self.primary();
         self.sels = vec![primary];
+        self.preferred_col = None;
+    }
+
+    /// Ctrl+Alt+Up / Ctrl+Alt+Down: adds a caret on the adjacent logical line at the
+    /// preferred column (clamped on short lines). Returns `true` if a new cursor was added.
+    pub fn add_cursor_vertical(&mut self, text: &[u16], up: bool) -> bool {
+        if self.sels.is_empty() {
+            return false;
+        }
+        let sorted = self.sorted();
+        let edge = if up {
+            sorted.first().copied().unwrap()
+        } else {
+            sorted.last().copied().unwrap()
+        };
+        let pos = edge.active.min(text.len());
+        let ls = line_start(text, pos);
+        let col = self.preferred_col.unwrap_or(pos - ls);
+        let target_bounds = if up {
+            if ls == 0 {
+                return false;
+            }
+            let prev_end = ls - 1;
+            let prev_start = line_start(text, prev_end);
+            (prev_start, prev_end)
+        } else {
+            let le = line_end(text, pos);
+            if le >= text.len() {
+                return false;
+            }
+            let next_start = le + 1;
+            let next_end = line_end(text, next_start);
+            (next_start, next_end)
+        };
+        let target = (target_bounds.0 + col).min(target_bounds.1);
+        let before = self.sels.len();
+        self.sels.push(Sel::caret(target));
+        self.normalize();
+        self.preferred_col = Some(col);
+        self.sels.len() > before
     }
 
     /// Merges overlapping selections and duplicate carets, keeping the primary last.
@@ -432,7 +475,27 @@ impl Cursors {
 
     /// Types `text` at every selection.
     pub fn insert(&mut self, text: &[u16]) -> Vec<Op> {
+        self.preferred_col = None;
         self.edit(|_, sel| (sel.start(), sel.end(), text.to_vec()))
+    }
+
+    /// Inserts a newline (`\r`) at every selection, carrying forward each line's leading
+    /// spaces/tabs up to the selection start.
+    pub fn insert_newline_with_indent(&mut self, text: &[u16]) -> Vec<Op> {
+        self.preferred_col = None;
+        self.edit(|_, sel| {
+            let s = sel.start().min(text.len());
+            let ls = line_start(text, s);
+            let indent: Vec<u16> = text[ls..s]
+                .iter()
+                .copied()
+                .take_while(|&u| u == b' ' as u16 || u == b'\t' as u16)
+                .collect();
+            let mut piece = Vec::with_capacity(1 + indent.len());
+            piece.push(CR);
+            piece.extend_from_slice(&indent);
+            (sel.start(), sel.end(), piece)
+        })
     }
 
     /// Pastes one piece per selection in document order (VS Code's multi-line paste).
@@ -474,6 +537,7 @@ impl Cursors {
     }
 
     pub fn move_horizontal(&mut self, text: &[u16], forward: bool, word: bool, extend: bool) {
+        self.preferred_col = None;
         for sel in &mut self.sels {
             if !extend && !word && !sel.is_empty() {
                 *sel = Sel::caret(if forward { sel.end() } else { sel.start() });
@@ -526,6 +590,116 @@ impl Cursors {
             .filter_map(|sel| text.get(sel.start()..sel.end().min(text.len())))
             .collect()
     }
+}
+
+/// Collects `(start, end)` UTF-16 ranges for every logical line in `text`.
+pub fn logical_lines(text: &[u16]) -> Vec<(usize, usize)> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (i, &u) in text.iter().enumerate() {
+        if u == CR || u == LF {
+            lines.push((start, i));
+            start = i + 1;
+        }
+    }
+    lines.push((start, text.len()));
+    lines
+}
+
+/// Computes the `(0-based logical line, visual column)` for a UTF-16 `offset`, expanding tabs.
+pub fn line_and_visual_col(text: &[u16], offset: usize, tab_width: usize) -> (usize, usize) {
+    let pos = offset.min(text.len());
+    let tw = tab_width.max(1);
+    let mut line = 0usize;
+    let mut col = 0usize;
+    for &u in &text[..pos] {
+        if u == CR || u == LF {
+            line += 1;
+            col = 0;
+        } else if u == b'\t' as u16 {
+            col += tw - (col % tw);
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+/// Maps a visual column (with tab stops of `tab_width`) on `text[line_start..line_end]`
+/// to the nearest UTF-16 offset on that line.
+pub fn offset_for_visual_col(
+    text: &[u16],
+    line_start: usize,
+    line_end: usize,
+    target_col: usize,
+    tab_width: usize,
+) -> usize {
+    let tw = tab_width.max(1);
+    let mut col = 0usize;
+    let mut i = line_start;
+    while i < line_end {
+        if col >= target_col {
+            break;
+        }
+        let u = text[i];
+        let step_col = if u == b'\t' as u16 {
+            tw - (col % tw)
+        } else {
+            1
+        };
+        if col + step_col > target_col && (col + step_col - target_col) > (target_col - col) {
+            break;
+        }
+        col += step_col;
+        i = next_char(text, i);
+    }
+    i.min(line_end)
+}
+
+/// Builds a rectangular column (box) selection across logical lines `anchor_line..=active_line`
+/// and visual columns `anchor_col..=active_col`, reusing `Cursors` for typing, deletion,
+/// row-wise copy/cut/paste, and grouped undo.
+pub fn box_select(
+    text: &[u16],
+    anchor_line: usize,
+    anchor_col: usize,
+    active_line: usize,
+    active_col: usize,
+    tab_width: usize,
+) -> Cursors {
+    let lines = logical_lines(text);
+    if lines.is_empty() {
+        return Cursors::single(Sel::caret(0));
+    }
+    let last_line = lines.len() - 1;
+    let l0 = anchor_line.min(last_line);
+    let l1 = active_line.min(last_line);
+    let (top, bottom) = if l0 <= l1 { (l0, l1) } else { (l1, l0) };
+    let mut sels = Vec::with_capacity(bottom - top + 1);
+    let mut active_sel = None;
+    for (idx, &(ls, le)) in lines.iter().enumerate().take(bottom + 1).skip(top) {
+        let a = offset_for_visual_col(text, ls, le, anchor_col, tab_width);
+        let b = offset_for_visual_col(text, ls, le, active_col, tab_width);
+        let sel = Sel {
+            anchor: a,
+            active: b,
+        };
+        if idx == l1 {
+            active_sel = Some(sel);
+        } else {
+            sels.push(sel);
+        }
+    }
+    if let Some(primary) = active_sel {
+        sels.push(primary);
+    }
+    let mut cursors = Cursors {
+        sels,
+        whole_word: false,
+        preferred_col: Some(active_col),
+    };
+    cursors.normalize();
+    cursors
 }
 
 /// Splits clipboard text into one piece per cursor when the line count matches, as VS Code does.
@@ -648,6 +822,7 @@ mod tests {
         let mut d = Cursors {
             sels: vec![Sel::caret(0), Sel::caret(5)],
             whole_word: false,
+            preferred_col: None,
         };
         let ops = d.delete(&text, false);
         assert_eq!(s(&apply_ops(&text, &ops)), "et    + ;");
@@ -659,6 +834,7 @@ mod tests {
         let mut c = Cursors {
             sels: vec![Sel::caret(1), Sel::caret(2)],
             whole_word: false,
+            preferred_col: None,
         };
         let ops = c.backspace(&text, false);
         assert_eq!(s(&apply_ops(&text, &ops)), "c");
@@ -671,6 +847,7 @@ mod tests {
         let mut c = Cursors {
             sels: vec![Sel::caret(3), Sel::caret(6)],
             whole_word: false,
+            preferred_col: None,
         };
         let ops = c.backspace(&text, false);
         assert_eq!(s(&apply_ops(&text, &ops)), "ab");
@@ -682,6 +859,7 @@ mod tests {
         let mut c = Cursors {
             sels: vec![Sel::range(2, 5), Sel::range(8, 11)],
             whole_word: false,
+            preferred_col: None,
         };
         c.move_horizontal(&text, false, false, false);
         assert_eq!(c.sels, vec![Sel::caret(2), Sel::caret(8)]);
@@ -700,6 +878,7 @@ mod tests {
         let mut c = Cursors {
             sels: vec![Sel::range(0, 4), Sel::caret(9), Sel::range(2, 6)],
             whole_word: false,
+            preferred_col: None,
         };
         c.normalize();
         assert_eq!(c.sels, vec![Sel::caret(9), Sel::range(0, 6)]);
@@ -714,9 +893,41 @@ mod tests {
         let mut c = Cursors {
             sels: vec![Sel::range(2, 3), Sel::range(0, 1)],
             whole_word: false,
+            preferred_col: None,
         };
         let ops = c.insert_each(&[u("1"), u("2")]);
         assert_eq!(s(&apply_ops(&text, &ops)), "1 2");
         assert_eq!(c.selected_texts(&text).len(), 0);
+    }
+
+    #[test]
+    fn bl024_bl026_bl010_vertical_cursors_auto_indent_and_box_selection() {
+        // BL-024: Add cursor above/below preserves preferred column across short lines.
+        let text = u("abcdef\rxy\r123456");
+        let mut c = Cursors::single(Sel::caret(4)); // line 0, col 4 ("abcd|ef")
+        assert!(c.add_cursor_vertical(&text, false)); // line 1 ("xy|") clamped to 2
+        assert!(c.add_cursor_vertical(&text, false)); // line 2 ("1234|56") restores col 4!
+        assert_eq!(ranges(&c), vec![(4, 4), (9, 9), (14, 14)]);
+        let ops = c.insert(&u("!"));
+        assert_eq!(s(&apply_ops(&text, &ops)), "abcd!ef\rxy!\r1234!56");
+
+        // BL-026: Multi-cursor Enter carries leading whitespace per cursor (spaces & tabs).
+        let indented = u("  alpha\r\tbeta");
+        let mut ic = Cursors::single(Sel::caret(7));
+        ic.sels.push(Sel::caret(13));
+        let ops = ic.insert_newline_with_indent(&indented);
+        assert_eq!(s(&apply_ops(&indented, &ops)), "  alpha\r  \r\tbeta\r\t");
+
+        // BL-010: Box selection handles tabs, short lines, typing, and row-wise copy/paste.
+        let box_doc = u("\tfoo123\rshort\r    bar456");
+        // Columns 4..7 across all 3 lines: "\t" expands to 4 cols -> selects "foo", "t", "bar"!
+        let mut bc = box_select(&box_doc, 0, 4, 2, 7, 4);
+        let copied: Vec<String> = bc.selected_texts(&box_doc).into_iter().map(s).collect();
+        assert_eq!(copied, vec!["foo", "t", "bar"]);
+        let ops = bc.insert(&u("XYZ"));
+        assert_eq!(
+            s(&apply_ops(&box_doc, &ops)),
+            "\tXYZ123\rshorXYZ\r    XYZ456"
+        );
     }
 }

@@ -464,6 +464,339 @@ pub fn trim_trailing_whitespace(text: &str) -> (String, usize) {
     (out, modified)
 }
 
+/// Deletes each logical line touched by `ranges` (each as a `(start, end)` byte span) once.
+/// Handles the last line without a trailing newline cleanly.
+/// Returns `(new_text, new_caret, new_caret)`.
+pub fn delete_lines_ranges(text: &str, ranges: &[(usize, usize)]) -> (String, usize, usize) {
+    if text.is_empty() || ranges.is_empty() {
+        return (text.to_owned(), 0, 0);
+    }
+    let mut spans: Vec<(usize, usize)> = ranges
+        .iter()
+        .map(|&(s, e)| line_bounds(text, s, e))
+        .collect();
+    spans.sort_unstable();
+    // Merge overlapping or adjacent line spans (e.g. consecutive lines separated by '\n').
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (ls, le) in spans {
+        if let Some(last) = merged.last_mut() {
+            if ls <= last.1.saturating_add(1) {
+                last.1 = last.1.max(le);
+                continue;
+            }
+        }
+        merged.push((ls, le));
+    }
+
+    // Expand each merged span to consume one newline delimiter so no stray blank line remains.
+    let mut removals: Vec<(usize, usize)> = Vec::with_capacity(merged.len());
+    for (ls, le) in merged {
+        let (rem_s, rem_e) = if le < text.len() {
+            (ls, le + 1)
+        } else if ls > 0 {
+            (ls - 1, le)
+        } else {
+            (0, text.len())
+        };
+        if let Some(last) = removals.last_mut() {
+            if rem_s <= last.1 {
+                last.1 = last.1.max(rem_e);
+                continue;
+            }
+        }
+        removals.push((rem_s, rem_e));
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut first_caret: Option<usize> = None;
+    for (rem_s, rem_e) in removals {
+        if rem_s > cursor {
+            out.push_str(&text[cursor..rem_s]);
+        }
+        if first_caret.is_none() {
+            first_caret = Some(out.len());
+        }
+        cursor = rem_e;
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+    let caret = first_caret.unwrap_or(0).min(out.len());
+    (out, caret, caret)
+}
+
+/// Deletes the current or selected logical lines.
+pub fn delete_lines(text: &str, start: usize, end: usize) -> (String, usize, usize) {
+    delete_lines_ranges(text, &[(start, end)])
+}
+
+/// Inserts a blank line above (`above = true`) or below (`above = false`) the line containing `pos`
+/// without splitting the current line's text, carrying forward the current line's leading whitespace.
+pub fn insert_blank_line(text: &str, pos: usize, above: bool) -> (String, usize, usize) {
+    let p = pos.min(text.len());
+    let (ls, le) = line_bounds(text, p, p);
+    let indent_len = text[ls..le]
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let indent = &text[ls..ls + indent_len];
+    let mut out = String::with_capacity(text.len() + indent.len() + 1);
+    if above {
+        out.push_str(&text[..ls]);
+        out.push_str(indent);
+        out.push('\n');
+        out.push_str(&text[ls..]);
+        let caret = ls + indent.len();
+        (out, caret, caret)
+    } else {
+        out.push_str(&text[..le]);
+        out.push('\n');
+        out.push_str(indent);
+        out.push_str(&text[le..]);
+        let caret = le + 1 + indent.len();
+        (out, caret, caret)
+    }
+}
+
+/// Indents (`outdent = false`) or outdents (`outdent = true`) all logical lines touched by `start..end`
+/// by one configured `indent` level, preserving selection bounds across the shifted lines.
+/// Returns `None` if no line changed.
+pub fn indent_lines(
+    text: &str,
+    start: usize,
+    end: usize,
+    indent: &str,
+    outdent: bool,
+) -> Option<(String, usize, usize)> {
+    let s = start.min(text.len());
+    let e = end.max(s).min(text.len());
+    let (ls, le) = line_bounds(text, s, e);
+    let slice = &text[ls..le];
+    let tab_spaces = if indent == "\t" {
+        4usize
+    } else {
+        indent.len().max(1)
+    };
+    let mut out_block = String::with_capacity(slice.len() + 32);
+    let mut changed = false;
+    let mut new_s = s;
+    let mut new_e = e;
+    let mut line_start_abs = ls;
+
+    for (idx, line) in slice.split('\n').enumerate() {
+        if idx > 0 {
+            out_block.push('\n');
+        }
+        let delta: isize = if outdent {
+            let remove = if line.starts_with('\t') {
+                1
+            } else {
+                line.bytes()
+                    .take(tab_spaces)
+                    .take_while(|&b| b == b' ')
+                    .count()
+            };
+            if remove > 0 {
+                changed = true;
+            }
+            out_block.push_str(&line[remove..]);
+            -(remove as isize)
+        } else if line.is_empty() && slice.contains('\n') {
+            0
+        } else {
+            changed = true;
+            out_block.push_str(indent);
+            out_block.push_str(line);
+            indent.len() as isize
+        };
+
+        let line_end_abs = line_start_abs + line.len();
+        if delta != 0 {
+            if idx == 0 && s > line_start_abs {
+                new_s = (new_s as isize + delta).max(line_start_abs as isize) as usize;
+            }
+            if e > line_start_abs || (e == line_start_abs && s == e) {
+                new_e = (new_e as isize + delta).max(line_start_abs as isize) as usize;
+            }
+        }
+        line_start_abs = line_end_abs + 1;
+    }
+
+    if !changed {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len() + out_block.len());
+    out.push_str(&text[..ls]);
+    out.push_str(&out_block);
+    out.push_str(&text[le..]);
+    let max = out.len();
+    let ns = new_s.min(max);
+    let ne = new_e.max(ns).min(max);
+    Some((out, ns, ne))
+}
+
+/// Selects the current logical line (including its trailing `\n` when present).
+/// Repeated calls extend the selection through subsequent logical lines.
+pub fn select_expand_line(text: &str, start: usize, end: usize) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let s = start.min(text.len());
+    let e = end.max(s).min(text.len());
+    let ls = text[..s].rfind('\n').map_or(0, |idx| idx + 1);
+    if s == e {
+        let le = text[s..].find('\n').map_or(text.len(), |rel| s + rel + 1);
+        return (ls, le);
+    }
+    if s == ls && e > ls && text.as_bytes()[e - 1] == b'\n' {
+        if e >= text.len() {
+            return (ls, text.len());
+        }
+        let next_e = text[e..].find('\n').map_or(text.len(), |rel| e + rel + 1);
+        return (ls, next_e);
+    }
+    let probe = if e > s && text.as_bytes()[e - 1] == b'\n' {
+        e
+    } else {
+        text[e..].find('\n').map_or(text.len(), |rel| e + rel + 1)
+    };
+    (ls, probe)
+}
+
+/// Natural order comparison: numeric runs compare by value (`item2` < `item10`),
+/// non-digits compare case-insensitively with exact tie-breaking.
+pub fn cmp_natural(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut ai = 0;
+    let mut bi = 0;
+    let mut leading_zero_tie = Ordering::Equal;
+
+    while ai < ab.len() && bi < bb.len() {
+        if ab[ai].is_ascii_digit() && bb[bi].is_ascii_digit() {
+            let a_start = ai;
+            while ai < ab.len() && ab[ai].is_ascii_digit() {
+                ai += 1;
+            }
+            let b_start = bi;
+            while bi < bb.len() && bb[bi].is_ascii_digit() {
+                bi += 1;
+            }
+            let a_run = &ab[a_start..ai];
+            let b_run = &bb[b_start..bi];
+            let a_trim = a_run
+                .iter()
+                .position(|&c| c != b'0')
+                .map_or(&a_run[a_run.len() - 1..], |p| &a_run[p..]);
+            let b_trim = b_run
+                .iter()
+                .position(|&c| c != b'0')
+                .map_or(&b_run[b_run.len() - 1..], |p| &b_run[p..]);
+            match a_trim
+                .len()
+                .cmp(&b_trim.len())
+                .then_with(|| a_trim.cmp(b_trim))
+            {
+                Ordering::Equal => {
+                    if leading_zero_tie == Ordering::Equal {
+                        leading_zero_tie = a_run.len().cmp(&b_run.len());
+                    }
+                }
+                non_eq => return non_eq,
+            }
+        } else {
+            let ac = a[ai..].chars().next().unwrap();
+            let bc = b[bi..].chars().next().unwrap();
+            let ord = ac.to_ascii_lowercase().cmp(&bc.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            ai += ac.len_utf8();
+            bi += bc.len_utf8();
+        }
+    }
+    ab.len()
+        .cmp(&bb.len())
+        .then(leading_zero_tie)
+        .then_with(|| a.cmp(b))
+}
+
+fn target_line_block(text: &str, start: usize, end: usize) -> (usize, usize) {
+    let s = start.min(text.len());
+    let e = end.max(s).min(text.len());
+    let has_multiline_sel = s < e && text[s..e].contains('\n');
+    if has_multiline_sel {
+        line_bounds(text, s, e)
+    } else {
+        let trimmed_end = text.strip_suffix('\n').map_or(text.len(), str::len);
+        (0, trimmed_end)
+    }
+}
+
+/// Sorts lines in natural order (`item2` before `item10`).
+pub fn sort_lines_natural(
+    text: &str,
+    start: usize,
+    end: usize,
+    descending: bool,
+) -> (String, usize, usize) {
+    let (ls, le) = target_line_block(text, start, end);
+    let mut lines: Vec<&str> = text[ls..le].split('\n').collect();
+    lines.sort_by(|a, b| {
+        let ord = cmp_natural(a, b);
+        if descending { ord.reverse() } else { ord }
+    });
+    let joined = lines.join("\n");
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..ls]);
+    out.push_str(&joined);
+    out.push_str(&text[le..]);
+    (out, ls, ls + joined.len())
+}
+
+/// Reverses line order in the selected range (or whole document), preserving final newline state.
+pub fn reverse_lines(text: &str, start: usize, end: usize) -> (String, usize, usize) {
+    let (ls, le) = target_line_block(text, start, end);
+    let mut lines: Vec<&str> = text[ls..le].split('\n').collect();
+    lines.reverse();
+    let joined = lines.join("\n");
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..ls]);
+    out.push_str(&joined);
+    out.push_str(&text[le..]);
+    (out, ls, ls + joined.len())
+}
+
+/// Removes zero-length lines in the selected range (or whole document), preserving whitespace-only lines.
+/// Returns `(new_text, removed_count, new_sel_start, new_sel_end)`.
+pub fn remove_empty_lines(text: &str, start: usize, end: usize) -> (String, usize, usize, usize) {
+    if text.is_empty() {
+        return (String::new(), 0, 0, 0);
+    }
+    let (ls, le) = target_line_block(text, start, end);
+    let mut kept = Vec::new();
+    let mut removed = 0usize;
+    for line in text[ls..le].split('\n') {
+        if line.is_empty() {
+            removed += 1;
+        } else {
+            kept.push(line);
+        }
+    }
+    let joined = kept.join("\n");
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..ls]);
+    out.push_str(&joined);
+    if joined.is_empty() && ls == 0 && le < text.len() {
+        // Whole document was only empty lines + trailing newline -> don't leave a lone '\n'.
+    } else {
+        out.push_str(&text[le..]);
+    }
+    (out, removed, ls, ls + joined.len())
+}
+
 /// Transforms selection (or current line if empty) to UPPERCASE or lowercase.
 pub fn transform_case(text: &str, start: usize, end: usize, upper: bool) -> (String, usize, usize) {
     let s = start.min(text.len());
@@ -600,5 +933,95 @@ mod tests {
         let p_plain = block.find("second").unwrap();
         let (s, e) = triple_click_range(block, p_plain, (0, 0));
         assert_eq!(&block[s..e], "plain second line");
+    }
+
+    #[test]
+    fn bl011_bl012_bl013_line_delete_insert_and_select_expand() {
+        // BL-011: Delete current, selected, multi-range, and last line without trailing newline.
+        let (out, s, e) = delete_lines("a\nb\nc", 2, 2);
+        assert_eq!(out, "a\nc");
+        assert_eq!((s, e), (2, 2));
+
+        let (out, s, e) = delete_lines("a\nb\nc", 4, 4);
+        assert_eq!(out, "a\nb");
+        assert_eq!((s, e), (3, 3));
+
+        let (out, s, e) = delete_lines("only", 1, 2);
+        assert_eq!(out, "");
+        assert_eq!((s, e), (0, 0));
+
+        // Duplicate cursors on the same line delete that line only once.
+        let (out, _, _) = delete_lines_ranges("one\ntwo\nthree", &[(4, 4), (6, 6)]);
+        assert_eq!(out, "one\nthree");
+
+        // BL-012: Insert blank line below and above without splitting text.
+        let (below, bs, be) = insert_blank_line("hello\nworld", 2, false);
+        assert_eq!(below, "hello\n\nworld");
+        assert_eq!((bs, be), (6, 6));
+
+        let (above, as_, ae) = insert_blank_line("hello\nworld", 8, true);
+        assert_eq!(above, "hello\n\nworld");
+        assert_eq!((as_, ae), (6, 6));
+
+        let (above0, a0s, a0e) = insert_blank_line("hello", 3, true);
+        assert_eq!(above0, "\nhello");
+        assert_eq!((a0s, a0e), (0, 0));
+
+        // BL-013: Select and expand by whole lines.
+        let doc = "first\nsecond\nthird";
+        let (s1, e1) = select_expand_line(doc, 2, 2);
+        assert_eq!(&doc[s1..e1], "first\n");
+        let (s2, e2) = select_expand_line(doc, s1, e1);
+        assert_eq!(&doc[s2..e2], "first\nsecond\n");
+        let (s3, e3) = select_expand_line(doc, s2, e2);
+        assert_eq!(&doc[s3..e3], "first\nsecond\nthird");
+    }
+
+    #[test]
+    fn bl017_bl018_bl019_remove_empty_natural_sort_and_reverse() {
+        // BL-017: Removes only zero-length lines, preserving whitespace-only lines.
+        let (cleaned, removed, _, _) = remove_empty_lines("a\n\n   \n\t\n\nb\n", 0, 0);
+        assert_eq!(removed, 2);
+        assert_eq!(cleaned, "a\n   \n\t\nb\n");
+
+        // BL-018: Natural sort places item2 before item10.
+        let (nat, _, _) = sort_lines_natural("item10\nitem2\nitem1\nitem20\n", 0, 0, false);
+        assert_eq!(nat, "item1\nitem2\nitem10\nitem20\n");
+        let (nat_desc, _, _) = sort_lines_natural("item2\nitem10\n", 0, 0, true);
+        assert_eq!(nat_desc, "item10\nitem2\n");
+
+        // BL-019: Reverse line order preserving trailing newline state.
+        let (rev1, _, _) = reverse_lines("a\nb\nc\n", 0, 0);
+        assert_eq!(rev1, "c\nb\na\n");
+        let (rev2, _, _) = reverse_lines("a\nb\nc", 0, 0);
+        assert_eq!(rev2, "c\nb\na");
+    }
+
+    #[test]
+    fn bl025_and_bl026_indent_outdent_and_continue_indentation() {
+        // BL-025: Indent and outdent selected lines preserving selection
+        let doc = "alpha\nbeta\ngamma";
+        let (ind, s, e) = indent_lines(doc, 0, 10, "  ", false).unwrap();
+        assert_eq!(ind, "  alpha\n  beta\ngamma");
+        assert_eq!((s, e), (0, 14));
+        let (out, s2, e2) = indent_lines(&ind, s, e, "  ", true).unwrap();
+        assert_eq!(out, doc);
+        assert_eq!((s2, e2), (0, 10));
+
+        // Tab indent/outdent
+        let (tab_ind, ts, te) = indent_lines("a\nb", 0, 3, "\t", false).unwrap();
+        assert_eq!(tab_ind, "\ta\n\tb");
+        let (tab_out, _, _) = indent_lines(&tab_ind, ts, te, "\t", true).unwrap();
+        assert_eq!(tab_out, "a\nb");
+        assert!(indent_lines("a\nb", 0, 3, "  ", true).is_none());
+
+        // BL-026: insert_blank_line carries leading spaces/tabs
+        let (below, bs, be) = insert_blank_line("    hello\nworld", 6, false);
+        assert_eq!(below, "    hello\n    \nworld");
+        assert_eq!((bs, be), (14, 14));
+
+        let (above, as_, ae) = insert_blank_line("\t\tfoo", 3, true);
+        assert_eq!(above, "\t\t\n\t\tfoo");
+        assert_eq!((as_, ae), (2, 2));
     }
 }

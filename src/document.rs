@@ -465,6 +465,7 @@ pub struct Page {
     pub start: u64,
     pub end: u64,
     pub text: String,
+    pub had_invalid_utf8: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LargeMatch {
@@ -480,16 +481,19 @@ pub struct LargeSearchAll {
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
-fn encoding(bytes: &[u8]) -> (Encoding, usize) {
+fn detect_bom(bytes: &[u8]) -> Option<(Encoding, usize)> {
     if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
-        (Encoding::Utf8Bom, 3)
+        Some((Encoding::Utf8Bom, 3))
     } else if bytes.starts_with(&[0xff, 0xfe]) {
-        (Encoding::Utf16Le, 2)
+        Some((Encoding::Utf16Le, 2))
     } else if bytes.starts_with(&[0xfe, 0xff]) {
-        (Encoding::Utf16Be, 2)
+        Some((Encoding::Utf16Be, 2))
     } else {
-        (Encoding::Utf8, 0)
+        None
     }
+}
+fn encoding(bytes: &[u8]) -> (Encoding, usize) {
+    detect_bom(bytes).unwrap_or((Encoding::Utf8, 0))
 }
 const WIN1252_HIGH: [char; 32] = [
     '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
@@ -578,66 +582,148 @@ fn decode(bytes: &[u8], enc: Encoding) -> io::Result<String> {
     Ok(text)
 }
 
-fn decode_large_slice(bytes: &[u8], enc: Encoding) -> io::Result<String> {
+fn decode_large_slice(bytes: &[u8], enc: Encoding) -> io::Result<(String, bool)> {
     match decode(bytes, enc) {
-        Ok(text) => Ok(text),
+        Ok(text) => Ok((text, false)),
         Err(_) if matches!(enc, Encoding::Utf8 | Encoding::Utf8Bom) && !bytes.contains(&0) => {
-            // Large files declared as UTF-8 or ISO-8859-1 may contain single-byte Latin-1
-            // characters deeper in the file; decode valid UTF-8 runs and map stray bytes as Latin-1.
-            let mut out = String::with_capacity(bytes.len());
-            let mut i = 0;
-            while i < bytes.len() {
-                match std::str::from_utf8(&bytes[i..]) {
-                    Ok(valid) => {
-                        out.push_str(valid);
-                        break;
-                    }
-                    Err(err) => {
-                        let valid_len = err.valid_up_to();
-                        if valid_len > 0 {
-                            out.push_str(&String::from_utf8_lossy(&bytes[i..i + valid_len]));
-                            i += valid_len;
-                        }
-                        if i < bytes.len() {
-                            out.push(bytes[i] as char);
-                            i += 1;
-                        }
-                    }
-                }
-            }
-            Ok(out)
+            // Large files whose initial sample was valid UTF-8 may contain invalid UTF-8
+            // bytes deeper in the file; replace invalid sequences honestly with U+FFFD and
+            // flag `had_invalid_utf8` so the UI can surface the encoding ambiguity.
+            Ok((String::from_utf8_lossy(bytes).into_owned(), true))
         }
         Err(err) => Err(err),
     }
 }
 
+fn parse_declared_charset_name(name: &str) -> Option<Encoding> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "windows-1252" | "cp1252" | "x-cp1252" => Some(Encoding::Windows1252),
+        "iso-8859-1" | "iso_8859-1" | "latin1" | "latin-1" => Some(Encoding::Latin1),
+        _ => None,
+    }
+}
+
+fn extract_attr_value<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let attr_bytes = attr.as_bytes();
+    let mut i = 0;
+    while i + attr_bytes.len() < bytes.len() {
+        let boundary = i == 0
+            || bytes[i - 1].is_ascii_whitespace()
+            || matches!(bytes[i - 1], b';' | b'"' | b'\'');
+        if boundary && bytes[i..i + attr_bytes.len()].eq_ignore_ascii_case(attr_bytes) {
+            let mut j = i + attr_bytes.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'=') {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return None;
+                }
+                if matches!(bytes[j], b'"' | b'\'') {
+                    let quote = bytes[j];
+                    let start = j + 1;
+                    if let Some(rel_end) = bytes[start..].iter().position(|&b| b == quote) {
+                        return Some(&tag[start..start + rel_end]);
+                    }
+                } else {
+                    let start = j;
+                    let mut end = start;
+                    while end < bytes.len()
+                        && !bytes[end].is_ascii_whitespace()
+                        && !matches!(bytes[end], b';' | b'>' | b'"' | b'\'' | b'/')
+                    {
+                        end += 1;
+                    }
+                    if end > start {
+                        return Some(&tag[start..end]);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn sniff_declared_encoding(sample: &[u8]) -> Option<Encoding> {
-    let head = &sample[..sample.len().min(256)];
-    let lower: String = head
+    let limit = sample.len().min(1024);
+    let head = &sample[..limit];
+    if head.contains(&0) {
+        return None;
+    }
+    // Convert ASCII bytes losslessly and replace non-ASCII bytes with space so
+    // structural tag scanning never panics on UTF-8 boundaries.
+    let ascii: String = head
         .iter()
-        .map(|&b| (b as char).to_ascii_lowercase())
+        .map(|&b| if b.is_ascii() { b as char } else { ' ' })
         .collect();
-    if lower.contains("encoding=\"windows-1252\"")
-        || lower.contains("encoding='windows-1252'")
-        || lower.contains("charset=windows-1252")
-        || lower.contains("charset=\"windows-1252\"")
-        || lower.contains("charset='windows-1252'")
-        || lower.contains("encoding=\"cp1252\"")
-        || lower.contains("encoding='cp1252'")
-        || lower.contains("charset=cp1252")
-        || lower.contains("charset=\"cp1252\"")
-        || lower.contains("charset='cp1252'")
+    let trimmed = ascii.trim_start_matches(|c: char| c.is_ascii_whitespace());
+
+    // 1. XML declaration: `<?xml ... encoding="..." ?>`
+    if trimmed.len() >= 6
+        && trimmed.as_bytes()[..5].eq_ignore_ascii_case(b"<?xml")
+        && trimmed.as_bytes()[5].is_ascii_whitespace()
     {
-        return Some(Encoding::Windows1252);
+        if let Some(end) = trimmed.find("?>") {
+            if let Some(val) = extract_attr_value(&trimmed[5..end], "encoding") {
+                return parse_declared_charset_name(val);
+            }
+        }
+        return None;
     }
-    if lower.contains("encoding=\"iso-8859-1\"")
-        || lower.contains("encoding='iso-8859-1'")
-        || lower.contains("charset=iso-8859-1")
-        || lower.contains("charset=\"iso-8859-1\"")
-        || lower.contains("charset='iso-8859-1'")
+
+    // 2. CSS `@charset "...";`
+    if trimmed.len() >= 9
+        && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"@charset")
+        && trimmed.as_bytes()[8].is_ascii_whitespace()
     {
-        return Some(Encoding::Latin1);
+        let rest = trimmed[8..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let quote = rest.as_bytes().first().copied()?;
+        if matches!(quote, b'"' | b'\'') {
+            if let Some(end) = rest[1..].find(quote as char) {
+                return parse_declared_charset_name(&rest[1..1 + end]);
+            }
+        }
+        return None;
     }
+
+    // 3. HTML `<meta ... charset=...>` (only for markup documents starting with `<`)
+    if trimmed.starts_with('<') {
+        let lower_head = trimmed.to_ascii_lowercase();
+        let looks_like_html = lower_head.starts_with("<!doctype")
+            || lower_head.starts_with("<html")
+            || lower_head.starts_with("<head")
+            || lower_head.starts_with("<meta");
+        if looks_like_html {
+            let mut pos = 0;
+            while let Some(rel) = lower_head[pos..].find("<meta") {
+                let tag_start = pos + rel + 5;
+                if trimmed
+                    .as_bytes()
+                    .get(tag_start)
+                    .is_some_and(u8::is_ascii_whitespace)
+                {
+                    if let Some(rel_end) = trimmed[tag_start..].find('>') {
+                        let tag_body = &trimmed[tag_start..tag_start + rel_end];
+                        if let Some(val) = extract_attr_value(tag_body, "charset") {
+                            if let Some(enc) = parse_declared_charset_name(val) {
+                                return Some(enc);
+                            }
+                        }
+                        pos = tag_start + rel_end + 1;
+                        continue;
+                    }
+                }
+                pos = tag_start;
+            }
+        }
+    }
+
     None
 }
 fn normalize(text: String) -> String {
@@ -685,12 +771,150 @@ pub fn open_with_progress(
 
 fn forced_encoding_and_bom(prefix: &[u8], forced: Encoding) -> (Encoding, usize) {
     let bom = match forced {
-        Encoding::Utf8Bom if prefix.starts_with(&[0xef, 0xbb, 0xbf]) => 3,
+        Encoding::Utf8 | Encoding::Utf8Bom if prefix.starts_with(&[0xef, 0xbb, 0xbf]) => 3,
         Encoding::Utf16Le if prefix.starts_with(&[0xff, 0xfe]) => 2,
         Encoding::Utf16Be if prefix.starts_with(&[0xfe, 0xff]) => 2,
         _ => 0,
     };
     (forced, bom)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenEncodingHint {
+    LegacySingleByte,
+    BomlessUtf16 { suggested: Encoding },
+}
+
+fn score_utf16_candidate(sample: &[u8], enc: Encoding, truncated: bool) -> Option<usize> {
+    let mut slice = &sample[..sample.len() - (sample.len() % 2)];
+    if slice.is_empty() {
+        return None;
+    }
+    if truncated && slice.len() >= 2 {
+        let last = utf16_word(&slice[slice.len() - 2..], enc);
+        if (0xd800..=0xdbff).contains(&last) {
+            slice = &slice[..slice.len() - 2];
+        }
+    }
+    if slice.is_empty() {
+        return None;
+    }
+    let text = decode(slice, enc).ok()?;
+    let mut total = 0usize;
+    let mut printable_ascii = 0usize;
+    let mut bad_ctrl = 0usize;
+    for ch in text.chars() {
+        total += 1;
+        if ch.is_ascii_graphic() || matches!(ch, ' ' | '\t' | '\r' | '\n') {
+            printable_ascii += 1;
+        } else if (ch as u32) < 0x20 || ch == '\u{007F}' {
+            bad_ctrl += 1;
+        }
+    }
+    if total == 0 || bad_ctrl * 20 > total {
+        return None;
+    }
+    Some(printable_ascii)
+}
+
+/// Inspects a file that failed auto-detected opening to determine whether a
+/// legacy single-byte encoding (Windows-1252 / ISO-8859-1) or BOM-less UTF-16
+/// retry should be offered, while rejecting genuine binary files.
+pub fn probe_open_failure(path: &Path) -> Option<OpenEncodingHint> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let sample_cap = (len as usize).min(64 * 1024);
+    let mut sample = vec![0u8; sample_cap];
+    let mut used = 0;
+    while used < sample_cap {
+        let n = file.read(&mut sample[used..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        used += n;
+    }
+    sample.truncate(used);
+    if sample.is_empty() || detect_bom(&sample).is_some() {
+        return None;
+    }
+    let truncated = (sample.len() as u64) < len;
+    if !sample.contains(&0) {
+        let max_trim = if truncated { 3.min(sample.len()) } else { 0 };
+        let valid_utf8 =
+            (0..=max_trim).any(|trim| std::str::from_utf8(&sample[..sample.len() - trim]).is_ok());
+        if !valid_utf8 {
+            return Some(OpenEncodingHint::LegacySingleByte);
+        }
+        return None;
+    }
+    if len < 2 || len % 2 != 0 {
+        return None;
+    }
+    let le = score_utf16_candidate(&sample, Encoding::Utf16Le, truncated);
+    let be = score_utf16_candidate(&sample, Encoding::Utf16Be, truncated);
+    match (le, be) {
+        (Some(le_score), Some(be_score)) => Some(OpenEncodingHint::BomlessUtf16 {
+            suggested: if be_score > le_score {
+                Encoding::Utf16Be
+            } else {
+                Encoding::Utf16Le
+            },
+        }),
+        (Some(_), None) => Some(OpenEncodingHint::BomlessUtf16 {
+            suggested: Encoding::Utf16Le,
+        }),
+        (None, Some(_)) => Some(OpenEncodingHint::BomlessUtf16 {
+            suggested: Encoding::Utf16Be,
+        }),
+        (None, None) => None,
+    }
+}
+
+/// Opens `path` while preserving a previously chosen disk encoding when the file
+/// has no conflicting on-disk BOM.
+pub fn open_with_preferred_encoding(
+    path: &Path,
+    preferred_encoding: Option<Encoding>,
+    cancelled: impl Fn() -> bool,
+    mut on_progress: impl FnMut(u64, u64),
+) -> io::Result<Opened> {
+    let Some(pref) = preferred_encoding else {
+        return open_with_encoding(path, None, cancelled, on_progress);
+    };
+    let mut file = File::open(path)?;
+    let mut prefix = [0u8; 3];
+    let mut n = 0;
+    while n < prefix.len() {
+        let read = file.read(&mut prefix[n..])?;
+        if read == 0 {
+            break;
+        }
+        n += read;
+    }
+    drop(file);
+    if detect_bom(&prefix[..n]).is_some() {
+        return open_with_encoding(path, None, cancelled, on_progress);
+    }
+    match pref {
+        Encoding::Windows1252 | Encoding::Latin1 => {
+            open_with_encoding(path, Some(pref), cancelled, on_progress)
+        }
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            match open_with_encoding(path, Some(pref), &cancelled, &mut on_progress) {
+                Ok(opened) => Ok(opened),
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                    open_with_encoding(path, None, cancelled, on_progress)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        Encoding::Utf8 | Encoding::Utf8Bom => {
+            open_with_encoding(path, None, cancelled, on_progress)
+        }
+    }
 }
 
 pub fn open_with_encoding(
@@ -740,28 +964,32 @@ pub fn open_with_encoding(
         }
         sample.truncate(n);
         let mut enc = enc;
-        if forced_encoding.is_none() && enc == Encoding::Utf8 {
+        if forced_encoding.is_none() && bom == 0 && enc == Encoding::Utf8 {
             if let Some(declared) = sniff_declared_encoding(&sample) {
                 enc = declared;
             }
         }
         // A bounded sample can end inside a multi-byte character.
         let mut decoded = None;
+        let mut last_err = None;
         for trim in 0..=4.min(sample.len()) {
-            if let Ok(text) = decode(&sample[..sample.len() - trim], enc) {
-                decoded = Some(text);
-                break;
+            match decode(&sample[..sample.len() - trim], enc) {
+                Ok(text) => {
+                    decoded = Some(text);
+                    break;
+                }
+                Err(err) => {
+                    if last_err.is_none() {
+                        last_err = Some(err);
+                    }
+                }
             }
         }
-        if forced_encoding.is_none()
-            && decoded.is_none()
-            && enc == Encoding::Utf8
-            && !sample.contains(&0)
-        {
-            enc = Encoding::Latin1;
-            decoded = decode(&sample, enc).ok();
-        }
-        let eol = detect_eol(&decoded.ok_or_else(|| invalid("File is not supported text"))?);
+        let text = match decoded {
+            Some(text) => text,
+            None => return Err(last_err.unwrap_or_else(|| invalid("File is not supported text"))),
+        };
+        let eol = detect_eol(&text);
         on_progress(stamp.len, stamp.len);
         return Ok(Opened::Large(LargeFile {
             file,
@@ -790,12 +1018,16 @@ pub fn open_with_encoding(
     if bytes.len() as u64 != stamp.len || Stamp::read(path)? != stamp {
         return Err(io::Error::other("File changed while opening it"));
     }
-    let text = decode(
-        bytes
-            .get(bom..)
-            .ok_or_else(|| invalid("Missing text after BOM"))?,
-        enc,
-    )?;
+    let payload = bytes
+        .get(bom..)
+        .ok_or_else(|| invalid("Missing text after BOM"))?;
+    let mut enc = enc;
+    if forced_encoding.is_none() && bom == 0 && enc == Encoding::Utf8 {
+        if let Some(declared) = sniff_declared_encoding(payload) {
+            enc = declared;
+        }
+    }
+    let text = decode(payload, enc)?;
     let format = FileFormat {
         encoding: enc,
         eol: detect_eol(&text),
@@ -996,11 +1228,14 @@ impl LargeFile {
         if start < self.len && end <= offset {
             return Err(io::Error::other("File was truncated. Reload it from disk."));
         }
-        let text = normalize(decode_large_slice(&data[offset..end], self.encoding)?);
+        let (decoded_text, had_invalid_utf8) =
+            decode_large_slice(&data[offset..end], self.encoding)?;
+        let text = normalize(decoded_text);
         Ok(Page {
             start,
             end: before + end as u64,
             text,
+            had_invalid_utf8,
         })
     }
 
@@ -1063,42 +1298,53 @@ impl LargeFile {
         Ok(Some((s_i32, e_i32)))
     }
 
-    fn encode_single_pattern(&self, text: &str, match_case: bool) -> Vec<u8> {
+    fn encode_single_pattern(&self, text: &str, match_case: bool) -> Option<Vec<u8>> {
         let needle_cow: std::borrow::Cow<'_, str> = if match_case {
             std::borrow::Cow::Borrowed(text)
         } else {
             std::borrow::Cow::Owned(text.to_ascii_lowercase())
         };
         match self.encoding {
-            Encoding::Utf8 | Encoding::Utf8Bom => needle_cow.as_bytes().to_vec(),
+            Encoding::Utf8 | Encoding::Utf8Bom => Some(needle_cow.as_bytes().to_vec()),
             Encoding::Latin1 => needle_cow
                 .chars()
-                .map(|c| encode_latin1_char(c).unwrap_or(b'?'))
-                .collect(),
+                .map(encode_latin1_char)
+                .collect::<Option<Vec<u8>>>(),
             Encoding::Windows1252 => needle_cow
                 .chars()
-                .map(|c| encode_windows1252_char(c).unwrap_or(b'?'))
-                .collect(),
-            Encoding::Utf16Le => needle_cow
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes)
-                .collect(),
-            Encoding::Utf16Be => needle_cow
-                .encode_utf16()
-                .flat_map(u16::to_be_bytes)
-                .collect(),
+                .map(encode_windows1252_char)
+                .collect::<Option<Vec<u8>>>(),
+            Encoding::Utf16Le => Some(
+                needle_cow
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+            ),
+            Encoding::Utf16Be => Some(
+                needle_cow
+                    .encode_utf16()
+                    .flat_map(u16::to_be_bytes)
+                    .collect(),
+            ),
         }
     }
 
     fn encode_patterns(&self, needle: &str, match_case: bool) -> Vec<Vec<u8>> {
         let normalized = crate::search::normalize_newlines(needle);
         if !normalized.contains('\n') {
-            let p = self.encode_single_pattern(&normalized, match_case);
-            return if p.is_empty() { Vec::new() } else { vec![p] };
+            return match self.encode_single_pattern(&normalized, match_case) {
+                Some(p) if !p.is_empty() => vec![p],
+                _ => Vec::new(),
+            };
         }
         let mut variants = Vec::with_capacity(3);
-        let lf = self.encode_single_pattern(&normalized, match_case);
-        let crlf = self.encode_single_pattern(&normalized.replace('\n', "\r\n"), match_case);
+        let Some(lf) = self.encode_single_pattern(&normalized, match_case) else {
+            return Vec::new();
+        };
+        let Some(crlf) = self.encode_single_pattern(&normalized.replace('\n', "\r\n"), match_case)
+        else {
+            return Vec::new();
+        };
         if !crlf.is_empty() {
             variants.push(crlf);
         }
@@ -1106,9 +1352,12 @@ impl LargeFile {
             variants.push(lf);
         }
         if self.format.eol == Eol::Cr {
-            let cr = self.encode_single_pattern(&normalized.replace('\n', "\r"), match_case);
-            if !cr.is_empty() {
-                variants.push(cr);
+            if let Some(cr) =
+                self.encode_single_pattern(&normalized.replace('\n', "\r"), match_case)
+            {
+                if !cr.is_empty() {
+                    variants.push(cr);
+                }
             }
         }
         variants
@@ -1155,6 +1404,7 @@ impl LargeFile {
             crate::search::SearchOptions {
                 match_case: true,
                 regex: false,
+                whole_word: false,
             },
             cancelled,
             |_, _| {},
@@ -1175,6 +1425,20 @@ impl LargeFile {
         }
         if options.regex {
             return self.find_regex_with_progress(needle, start, options, cancelled, on_progress);
+        }
+        if options.whole_word {
+            let escaped = regex::escape(&crate::search::normalize_newlines(needle));
+            let regex_opts = crate::search::SearchOptions {
+                regex: true,
+                ..options
+            };
+            return self.find_regex_with_progress(
+                &escaped,
+                start,
+                regex_opts,
+                cancelled,
+                on_progress,
+            );
         }
         let patterns = self.encode_patterns(needle, options.match_case);
         if patterns.is_empty() {
@@ -1252,6 +1516,20 @@ impl LargeFile {
             return self.find_all_regex_with_progress(
                 needle,
                 options,
+                max_results,
+                cancelled,
+                on_progress,
+            );
+        }
+        if options.whole_word {
+            let escaped = regex::escape(&crate::search::normalize_newlines(needle));
+            let regex_opts = crate::search::SearchOptions {
+                regex: true,
+                ..options
+            };
+            return self.find_all_regex_with_progress(
+                &escaped,
+                regex_opts,
                 max_results,
                 cancelled,
                 on_progress,
@@ -1684,7 +1962,9 @@ fn snippet_from_buffer_with_encoding(
             e -= 1;
         }
     }
-    let raw = decode_large_slice(&buffer[s..e], enc).unwrap_or_default();
+    let raw = decode_large_slice(&buffer[s..e], enc)
+        .map(|(text, _)| text)
+        .unwrap_or_default();
     raw.chars()
         .map(|c| match c {
             '\r' | '\n' | '\t' => ' ',
@@ -1725,7 +2005,8 @@ fn next_norm_step(raw: &[u8], ri: usize, enc: Encoding) -> Option<(usize, usize,
                             .unwrap();
                         (ch, ch.len_utf8())
                     } else {
-                        (raw[ri] as char, 1)
+                        let bad_len = err.error_len().unwrap_or_else(|| raw.len() - ri);
+                        ('\u{FFFD}', bad_len)
                     }
                 }
             };
@@ -1865,7 +2146,8 @@ fn decode_chunk_for_regex(
             return Ok((std::borrow::Cow::Borrowed(valid), true));
         }
     }
-    let decoded = normalize(decode_large_slice(raw, enc)?);
+    let (decoded, _) = decode_large_slice(raw, enc)?;
+    let decoded = normalize(decoded);
     Ok((std::borrow::Cow::Owned(decoded), false))
 }
 
@@ -1981,6 +2263,7 @@ mod tests {
                 crate::search::SearchOptions {
                     match_case: false,
                     regex: false,
+                    whole_word: false,
                 },
                 10,
                 || false,
@@ -1999,6 +2282,7 @@ mod tests {
                 crate::search::SearchOptions {
                     match_case: true,
                     regex: false,
+                    whole_word: false,
                 },
                 10,
                 || false,
@@ -2014,6 +2298,7 @@ mod tests {
                 crate::search::SearchOptions {
                     match_case: false,
                     regex: true,
+                    whole_word: false,
                 },
                 10,
                 || false,
@@ -2049,6 +2334,7 @@ mod tests {
                 crate::search::SearchOptions {
                     match_case: true,
                     regex: false,
+                    whole_word: false,
                 },
                 || false,
                 |_, _| {},
@@ -2063,6 +2349,7 @@ mod tests {
                 crate::search::SearchOptions {
                     match_case: true,
                     regex: true,
+                    whole_word: false,
                 },
                 || false,
                 |_, _| {},
@@ -2082,7 +2369,9 @@ mod tests {
         bytes[PAGE_BYTES as usize] = b'\n';
         fs::write(&path, &bytes).unwrap();
 
-        let Opened::Large(mut file) = open(&path).unwrap() else {
+        let Opened::Large(mut file) =
+            open_with_encoding(&path, Some(Encoding::Latin1), || false, |_, _| {}).unwrap()
+        else {
             panic!()
         };
         assert_eq!(file.format().encoding(), Encoding::Latin1);
@@ -2139,7 +2428,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trunc.txt");
         fs::write(&path, vec![0xa3; LARGE_FILE_BYTES as usize + 1]).unwrap();
-        let Opened::Large(mut file) = open(&path).unwrap() else {
+        let Opened::Large(mut file) =
+            open_with_encoding(&path, Some(Encoding::Latin1), || false, |_, _| {}).unwrap()
+        else {
             panic!()
         };
         fs::write(&path, b"tiny").unwrap();
@@ -2282,6 +2573,7 @@ mod tests {
         let opts = crate::search::SearchOptions {
             match_case: true,
             regex: true,
+            whole_word: false,
         };
         // Q\z must NOT match at the internal 1 MiB edge!
         assert_eq!(
@@ -2506,5 +2798,361 @@ mod tests {
             Language::detect_content("UPDATE users\nSET active = 1"),
             Some(Language::Sql)
         );
+    }
+
+    #[test]
+    fn bl002_and_bl004_probe_and_open_legacy_and_bomless_utf16() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // BL-002: synthetic Windows-1252 smart punctuation + copyright (no BOM, no NUL)
+        let win1252_path = dir.path().join("license.txt");
+        let raw = b"Don\x92t copy \x93Lightpad\x94 \xA9 2026\r\n";
+        fs::write(&win1252_path, raw).unwrap();
+        assert!(open(&win1252_path).is_err());
+        assert_eq!(
+            probe_open_failure(&win1252_path),
+            Some(OpenEncodingHint::LegacySingleByte)
+        );
+        let Opened::Text { text, format, .. } = open_with_encoding(
+            &win1252_path,
+            Some(Encoding::Windows1252),
+            || false,
+            |_, _| {},
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(format.encoding(), Encoding::Windows1252);
+        assert_eq!(
+            text,
+            "Don\u{2019}t copy \u{201C}Lightpad\u{201D} \u{00A9} 2026\n"
+        );
+        let saved_path = dir.path().join("license_saved.txt");
+        save(&saved_path, &text, format, None).unwrap();
+        assert_eq!(fs::read(&saved_path).unwrap(), raw);
+
+        // Valid UTF-8 opens directly
+        let utf8_path = dir.path().join("valid.txt");
+        fs::write(&utf8_path, "Hello “world” ©\n").unwrap();
+        assert!(open(&utf8_path).is_ok());
+
+        // BL-004: BOM-less UTF-16 LE and UTF-16 BE
+        let le_path = dir.path().join("bomless_le.txt");
+        fs::write(&le_path, [0x48, 0x00, 0x69, 0x00, 0x21, 0x00]).unwrap();
+        assert!(open(&le_path).is_err());
+        assert_eq!(
+            probe_open_failure(&le_path),
+            Some(OpenEncodingHint::BomlessUtf16 {
+                suggested: Encoding::Utf16Le
+            })
+        );
+        let Opened::Text { text, format, .. } =
+            open_with_encoding(&le_path, Some(Encoding::Utf16Le), || false, |_, _| {}).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(format.encoding(), Encoding::Utf16Le);
+        assert_eq!(text, "Hi!");
+
+        let be_path = dir.path().join("bomless_be.txt");
+        fs::write(&be_path, [0x00, 0x48, 0x00, 0x69, 0x00, 0x21]).unwrap();
+        assert!(open(&be_path).is_err());
+        assert_eq!(
+            probe_open_failure(&be_path),
+            Some(OpenEncodingHint::BomlessUtf16 {
+                suggested: Encoding::Utf16Be
+            })
+        );
+        let Opened::Text { text, format, .. } =
+            open_with_encoding(&be_path, Some(Encoding::Utf16Be), || false, |_, _| {}).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(format.encoding(), Encoding::Utf16Be);
+        assert_eq!(text, "Hi!");
+
+        // Odd length, malformed surrogates, and binary with NUL words are rejected
+        let odd_path = dir.path().join("odd.bin");
+        fs::write(&odd_path, [0x48, 0x00, 0x69]).unwrap();
+        assert_eq!(probe_open_failure(&odd_path), None);
+        assert!(
+            open_with_encoding(&odd_path, Some(Encoding::Utf16Le), || false, |_, _| {}).is_err()
+        );
+
+        let bad_surrogate = dir.path().join("bad_surr.bin");
+        fs::write(&bad_surrogate, [0xD8, 0xD8, 0x41, 0x00]).unwrap();
+        assert_eq!(probe_open_failure(&bad_surrogate), None);
+        assert!(
+            open_with_encoding(&bad_surrogate, Some(Encoding::Utf16Le), || false, |_, _| {})
+                .is_err()
+        );
+
+        let bin_path = dir.path().join("binary.bin");
+        fs::write(&bin_path, [0x7F, b'E', b'L', b'F', 0x00, 0x00, 0x01, 0x02]).unwrap();
+        assert_eq!(probe_open_failure(&bin_path), None);
+    }
+
+    #[test]
+    fn bl005_declared_legacy_encodings_consistent_across_8mib_and_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // XML windows-1252 with 0x93 below and above 8 MiB
+        let xml_small = dir.path().join("small_1252.xml");
+        let mut small_bytes =
+            b"<?xml version=\"1.0\" encoding=\"windows-1252\"?><t>\x93hi\x94</t>".to_vec();
+        fs::write(&xml_small, &small_bytes).unwrap();
+        let Opened::Text { text, format, .. } = open(&xml_small).unwrap() else {
+            panic!()
+        };
+        assert_eq!(format.encoding(), Encoding::Windows1252);
+        assert!(text.contains("\u{201C}hi\u{201D}"));
+
+        let xml_large = dir.path().join("large_1252.xml");
+        small_bytes.resize(LARGE_FILE_BYTES as usize + 64, b' ');
+        fs::write(&xml_large, &small_bytes).unwrap();
+        let Opened::Large(mut lf) = open(&xml_large).unwrap() else {
+            panic!()
+        };
+        assert_eq!(lf.format().encoding(), Encoding::Windows1252);
+        assert!(lf.page(0).unwrap().text.contains("\u{201C}hi\u{201D}"));
+
+        // XML iso-8859-1 with 0xE9 below and above 8 MiB
+        let iso_small = dir.path().join("small_iso.xml");
+        let mut iso_bytes = b"<?xml version='1.0' encoding='ISO-8859-1'?><t>caf\xe9</t>".to_vec();
+        fs::write(&iso_small, &iso_bytes).unwrap();
+        let Opened::Text { text, format, .. } = open(&iso_small).unwrap() else {
+            panic!()
+        };
+        assert_eq!(format.encoding(), Encoding::Latin1);
+        assert!(text.contains("caf\u{00E9}"));
+
+        let iso_large = dir.path().join("large_iso.xml");
+        iso_bytes.resize(LARGE_FILE_BYTES as usize + 64, b' ');
+        fs::write(&iso_large, &iso_bytes).unwrap();
+        let Opened::Large(mut iso_lf) = open(&iso_large).unwrap() else {
+            panic!()
+        };
+        assert_eq!(iso_lf.format().encoding(), Encoding::Latin1);
+        assert!(iso_lf.page(0).unwrap().text.contains("caf\u{00E9}"));
+
+        // BOM takes precedence over declared XML encoding
+        let bom_xml = dir.path().join("bom_wins.xml");
+        let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+        bom_bytes.extend_from_slice(
+            "<?xml version=\"1.0\" encoding=\"windows-1252\"?><t>café</t>".as_bytes(),
+        );
+        fs::write(&bom_xml, &bom_bytes).unwrap();
+        let Opened::Text { text, format, .. } = open(&bom_xml).unwrap() else {
+            panic!()
+        };
+        assert_eq!(format.encoding(), Encoding::Utf8Bom);
+        assert!(text.contains("café"));
+
+        // Manual override takes precedence over declared XML encoding
+        let Opened::Text { format, .. } =
+            open_with_encoding(&xml_small, Some(Encoding::Latin1), || false, |_, _| {}).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(format.encoding(), Encoding::Latin1);
+
+        // Plain UTF-8 log mentioning charset=windows-1252 stays UTF-8 below and above 8 MiB
+        let log_small = dir.path().join("log_small.log");
+        let mut log_bytes =
+            "2026-12-20 INFO header Content-Type: text/html; charset=windows-1252 café\n"
+                .as_bytes()
+                .to_vec();
+        fs::write(&log_small, &log_bytes).unwrap();
+        let Opened::Text { text, format, .. } = open(&log_small).unwrap() else {
+            panic!()
+        };
+        assert_eq!(format.encoding(), Encoding::Utf8);
+        assert!(text.contains("café"));
+
+        let log_large = dir.path().join("log_large.log");
+        log_bytes.resize(LARGE_FILE_BYTES as usize + 64, b'a');
+        fs::write(&log_large, &log_bytes).unwrap();
+        let Opened::Large(log_lf) = open(&log_large).unwrap() else {
+            panic!()
+        };
+        assert_eq!(log_lf.format().encoding(), Encoding::Utf8);
+    }
+
+    #[test]
+    fn bl006_paged_windows1252_ambiguity_before_and_after_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let len = LARGE_FILE_BYTES as usize + 64;
+
+        // 1. Undeclared 0x93/0x94 within first 64 KiB fails UTF-8 instead of silently becoming Latin-1
+        let early = dir.path().join("early_1252.txt");
+        let mut bytes = vec![b'a'; len];
+        bytes[100] = 0x93;
+        bytes[101] = b'X';
+        bytes[102] = 0x94;
+        fs::write(&early, &bytes).unwrap();
+        assert!(open(&early).is_err());
+        assert_eq!(
+            probe_open_failure(&early),
+            Some(OpenEncodingHint::LegacySingleByte)
+        );
+        let Opened::Large(mut lf) =
+            open_with_encoding(&early, Some(Encoding::Windows1252), || false, |_, _| {}).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(lf.format().encoding(), Encoding::Windows1252);
+        let p = lf.page(0).unwrap();
+        assert!(!p.had_invalid_utf8);
+        assert!(p.text.contains("\u{201C}X\u{201D}"));
+
+        // 2. Undeclared 0x93/0x94 after 64 KiB sample flags had_invalid_utf8 on that page
+        //    and uses U+FFFD (not Latin-1 C1 control chars); reopening as Windows-1252 makes
+        //    display, encoding label, and search consistent.
+        let late = dir.path().join("late_1252.txt");
+        let mut late_bytes = vec![b'a'; len];
+        let pos = (PAGE_BYTES as usize) + 1024;
+        late_bytes[pos] = 0x93;
+        late_bytes[pos + 1] = b'Q';
+        late_bytes[pos + 2] = 0x94;
+        fs::write(&late, &late_bytes).unwrap();
+        let Opened::Large(mut utf8_lf) = open(&late).unwrap() else {
+            panic!()
+        };
+        assert_eq!(utf8_lf.format().encoding(), Encoding::Utf8);
+        let p0 = utf8_lf.page(0).unwrap();
+        assert!(!p0.had_invalid_utf8);
+        let p_late = utf8_lf.page(pos as u64).unwrap();
+        assert!(p_late.had_invalid_utf8);
+        assert!(p_late.text.contains("\u{FFFD}Q\u{FFFD}"));
+        assert!(!p_late.text.contains('\u{0093}'));
+
+        let Opened::Large(mut cp_lf) =
+            open_with_encoding(&late, Some(Encoding::Windows1252), || false, |_, _| {}).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(cp_lf.format().encoding(), Encoding::Windows1252);
+        let p_cp = cp_lf.page(pos as u64).unwrap();
+        assert!(!p_cp.had_invalid_utf8);
+        assert!(p_cp.text.contains("\u{201C}Q\u{201D}"));
+        let hit = cp_lf.find("\u{201C}Q\u{201D}", 0, || false).unwrap();
+        assert_eq!(hit, Some(pos as u64));
+    }
+
+    #[test]
+    fn bl008_paged_literal_search_does_not_substitute_question_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let len = LARGE_FILE_BYTES as usize + 64;
+
+        for enc in [Encoding::Latin1, Encoding::Windows1252] {
+            let path = dir.path().join(format!("search_{enc:?}.txt"));
+            let mut bytes = vec![b' '; len];
+            bytes[100..103].copy_from_slice(b"A?B");
+            // "café" in both Latin-1 and Windows-1252 is b"caf\xe9"
+            bytes[200..204].copy_from_slice(b"caf\xe9");
+            if enc == Encoding::Windows1252 {
+                // "€9"
+                bytes[300..302].copy_from_slice(&[0x80, b'9']);
+            }
+            fs::write(&path, &bytes).unwrap();
+            let Opened::Large(mut lf) =
+                open_with_encoding(&path, Some(enc), || false, |_, _| {}).unwrap()
+            else {
+                panic!()
+            };
+            // Unencodable query must NOT match A?B
+            assert_eq!(lf.find("A\u{6F22}B", 0, || false).unwrap(), None);
+            let all = lf
+                .find_all_with_progress(
+                    "A\u{6F22}B",
+                    crate::search::SearchOptions::default(),
+                    100,
+                    || false,
+                    |_, _| {},
+                )
+                .unwrap();
+            assert_eq!(all.total, 0);
+            assert!(all.matches.is_empty());
+
+            // Literal ? still matches A?B
+            assert_eq!(lf.find("A?B", 0, || false).unwrap(), Some(100));
+            // Supported accented query still matches
+            assert_eq!(lf.find("caf\u{00E9}", 0, || false).unwrap(), Some(200));
+            if enc == Encoding::Windows1252 {
+                assert_eq!(lf.find("\u{20AC}9", 0, || false).unwrap(), Some(300));
+            }
+        }
+    }
+
+    #[test]
+    fn bl009_reopen_utf8_bom_as_plain_utf8_strips_signature_only() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Editable file: BOM + interior U+FEFF
+        let path = dir.path().join("signed.txt");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice("hello\u{FEFF}world".as_bytes());
+        fs::write(&path, &bytes).unwrap();
+
+        let Opened::Text { text, format, .. } =
+            open_with_encoding(&path, Some(Encoding::Utf8), || false, |_, _| {}).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(format.encoding(), Encoding::Utf8);
+        assert_eq!(text, "hello\u{FEFF}world");
+        assert!(!text.starts_with('\u{FEFF}'));
+
+        let saved = dir.path().join("plain.txt");
+        save(&saved, &text, format, None).unwrap();
+        let written = fs::read(&saved).unwrap();
+        assert!(!written.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert_eq!(written, "hello\u{FEFF}world".as_bytes());
+
+        // Paged file: BOM skipped, bom() == 3, page starts at byte 3 without U+FEFF
+        let big = dir.path().join("signed_big.txt");
+        let mut big_bytes = vec![0xEF, 0xBB, 0xBF];
+        big_bytes.extend_from_slice("A\u{FEFF}B".as_bytes());
+        big_bytes.resize(LARGE_FILE_BYTES as usize + 64, b'x');
+        fs::write(&big, &big_bytes).unwrap();
+        let Opened::Large(mut lf) =
+            open_with_encoding(&big, Some(Encoding::Utf8), || false, |_, _| {}).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(lf.format().encoding(), Encoding::Utf8);
+        assert_eq!(lf.bom(), 3);
+        let p = lf.page(0).unwrap();
+        assert_eq!(p.start, 3);
+        assert!(p.text.starts_with("A\u{FEFF}B"));
+    }
+
+    #[test]
+    fn bl007_preferred_encoding_preserves_legacy_and_honors_changed_boms() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quotes.txt");
+        fs::write(&path, b"\x93smart\x94").unwrap();
+
+        let Opened::Text { text, format, .. } =
+            open_with_preferred_encoding(&path, Some(Encoding::Windows1252), || false, |_, _| {})
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(format.encoding(), Encoding::Windows1252);
+        assert_eq!(text, "\u{201C}smart\u{201D}");
+
+        // File externally rewritten with a UTF-8 BOM: BOM wins over previous Windows-1252
+        let mut bom_utf8 = vec![0xEF, 0xBB, 0xBF];
+        bom_utf8.extend_from_slice("“smart”".as_bytes());
+        fs::write(&path, &bom_utf8).unwrap();
+        let Opened::Text { text, format, .. } =
+            open_with_preferred_encoding(&path, Some(Encoding::Windows1252), || false, |_, _| {})
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(format.encoding(), Encoding::Utf8Bom);
+        assert_eq!(text, "\u{201C}smart\u{201D}");
     }
 }
