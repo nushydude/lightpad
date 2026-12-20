@@ -9,21 +9,24 @@ use windows_sys::Win32::{
     Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
         AlphaBlend, BLENDFUNCTION, COLOR_HIGHLIGHT, CreateCompatibleBitmap, CreateCompatibleDC,
-        CreateRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, FillRect, GetDC, GetSysColor,
-        GetUpdateRgn, HDC, HFONT, InvalidateRect, ReleaseDC, SelectClipRgn, SelectObject, SetPixel,
+        CreatePen, CreateRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, FillRect, GetDC,
+        GetSysColor, GetUpdateRgn, HDC, HFONT, InvalidateRect, LineTo, MoveToEx, PS_SOLID,
+        ReleaseDC, SelectClipRgn, SelectObject, SetPixel,
     },
     System::{
         DataExchange::{
-            CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+            CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
+            OpenClipboard, SetClipboardData,
         },
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
     },
     UI::{
         Controls::*,
         Input::KeyboardAndMouse::{
-            GetDoubleClickTime, GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
-            VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR,
-            VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
+            GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK,
+            VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT,
+            VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_TAB,
+            VK_UP,
         },
         WindowsAndMessaging::*,
     },
@@ -45,6 +48,7 @@ const SET_TARGET: u32 = WM_USER + 72;
 const GET_TEXT_RANGE: u32 = WM_USER + 75;
 const SET_UNDO_LIMIT: u32 = WM_USER + 82;
 pub const REDO: u32 = WM_USER + 84;
+const CAN_REDO: u32 = WM_USER + 85;
 const STOP_GROUP_TYPING: u32 = WM_USER + 88;
 const SET_TEXT_MODE: u32 = WM_USER + 89;
 const GET_TEXT: u32 = WM_USER + 94;
@@ -107,6 +111,138 @@ impl LineIndex {
     }
 }
 
+/// Visual overlay options for an editor control (BL-027..BL-030).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisualAids {
+    pub highlight_current_line: bool,
+    pub show_whitespace: bool,
+    pub highlight_brackets: bool,
+    pub highlight_occurrences: bool,
+}
+
+impl Default for VisualAids {
+    fn default() -> Self {
+        Self {
+            highlight_current_line: true,
+            show_whitespace: false,
+            highlight_brackets: true,
+            highlight_occurrences: true,
+        }
+    }
+}
+
+const MAX_BRACKET_SCAN: usize = 65_536;
+const MAX_OCCURRENCE_SCAN: usize = 262_144;
+const MAX_OCCURRENCE_HITS: usize = 200;
+
+/// Finds the matching bracket `(pos_a, pos_b)` for a delimiter at or immediately before `caret`.
+/// Bounded to `MAX_BRACKET_SCAN` UTF-16 units; returns `None` if unmatched or not on a bracket.
+pub fn find_matching_bracket(units: &[u16], caret: usize) -> Option<(usize, usize)> {
+    if units.is_empty() {
+        return None;
+    }
+    let classify = |u: u16| -> Option<(u16, bool)> {
+        match u as u8 as char {
+            '(' if u < 128 => Some((b')' as u16, true)),
+            '[' if u < 128 => Some((b']' as u16, true)),
+            '{' if u < 128 => Some((b'}' as u16, true)),
+            ')' if u < 128 => Some((b'(' as u16, false)),
+            ']' if u < 128 => Some((b'[' as u16, false)),
+            '}' if u < 128 => Some((b'{' as u16, false)),
+            _ => None,
+        }
+    };
+    let (origin, (target, forward)) = if let Some(&u) = units.get(caret) {
+        if let Some(info) = classify(u) {
+            (caret, info)
+        } else if caret > 0 {
+            let prev = caret - 1;
+            (prev, classify(*units.get(prev)?)?)
+        } else {
+            return None;
+        }
+    } else if caret > 0 {
+        let prev = caret - 1;
+        (prev, classify(*units.get(prev)?)?)
+    } else {
+        return None;
+    };
+
+    let open = units[origin];
+    let mut depth = 1usize;
+    if forward {
+        let limit = (origin + 1 + MAX_BRACKET_SCAN).min(units.len());
+        for (i, &u) in units.iter().enumerate().take(limit).skip(origin + 1) {
+            if u == open {
+                depth += 1;
+            } else if u == target {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((origin, i));
+                }
+            }
+        }
+    } else {
+        let floor = origin.saturating_sub(MAX_BRACKET_SCAN);
+        for i in (floor..origin).rev() {
+            let u = units[i];
+            if u == open {
+                depth += 1;
+            } else if u == target {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((i, origin));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Finds up to `max_hits` other exact occurrences of `units[sel_start..sel_end]` (excluding
+/// `sel_start..sel_end` itself) within a bounded scan window, without touching Find state.
+pub fn find_selection_occurrences(
+    units: &[u16],
+    sel_start: usize,
+    sel_end: usize,
+    max_hits: usize,
+) -> Vec<(usize, usize)> {
+    if sel_start >= sel_end || sel_end > units.len() || max_hits == 0 {
+        return Vec::new();
+    }
+    let needle = &units[sel_start..sel_end];
+    if needle.len() > 256
+        || needle.iter().any(|&u| u == CR || u == b'\n' as u16)
+        || needle
+            .iter()
+            .all(|&u| u == b' ' as u16 || u == b'\t' as u16)
+    {
+        return Vec::new();
+    }
+    let scan_end = units.len().min(MAX_OCCURRENCE_SCAN);
+    if needle.len() > scan_end {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let mut i = 0usize;
+    let last = scan_end - needle.len();
+    while i <= last {
+        if &units[i..i + needle.len()] == needle {
+            let end = i + needle.len();
+            if !(i == sel_start && end == sel_end) {
+                hits.push((i, end));
+                if hits.len() >= max_hits {
+                    break;
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    hits
+}
+
 struct EditSubclassState {
     orig_proc: WNDPROC,
     last_dblclk_time: u32,
@@ -124,6 +260,12 @@ struct EditSubclassState {
     line_index: Option<LineIndex>,
     line_index_dirty: bool,
     line_index_builds: u64,
+    box_anchor: Option<(usize, usize)>,
+    box_active: Option<(usize, usize)>,
+    box_dragging: bool,
+    visual_aids: VisualAids,
+    bracket_pair: Option<(usize, usize)>,
+    occurrence_hits: Vec<(usize, usize)>,
 }
 
 unsafe extern "system" fn edit_subclass_proc(
@@ -178,6 +320,29 @@ unsafe extern "system" fn edit_subclass_proc(
                 x: (l as i16) as i32,
                 y: ((l >> 16) as i16) as i32,
             };
+            let alt = unsafe { GetKeyState(VK_MENU as i32) } < 0;
+            let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+            let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+            if alt && !ctrl && !shift {
+                unsafe {
+                    SetFocus(hwnd);
+                    SetCapture(hwnd);
+                }
+                let char_u16 =
+                    message(hwnd, EM_CHARFROMPOS, 0, &pt as *const POINT as isize).max(0) as usize;
+                let units = raw_utf16(hwnd);
+                let anchor = crate::multi_cursor::line_and_visual_col(&units, char_u16, 4);
+                unsafe {
+                    let state = &mut *raw_ptr;
+                    state.box_anchor = Some(anchor);
+                    state.box_active = Some(anchor);
+                    state.box_dragging = true;
+                    state.has_dblclk = false;
+                }
+                let pos = char_u16.min(units.len()) as i32;
+                select(hwnd, pos, pos, false);
+                return 0;
+            }
             let now = unsafe { GetMessageTime() as u32 };
             let (max_dx, max_dy, max_dt) = unsafe {
                 (
@@ -217,10 +382,47 @@ unsafe extern "system" fn edit_subclass_proc(
                 return 0;
             }
         }
+        WM_MOUSEMOVE if unsafe { (*raw_ptr).box_dragging } => {
+            let pt = POINT {
+                x: (l as i16) as i32,
+                y: ((l >> 16) as i16) as i32,
+            };
+            let char_u16 =
+                message(hwnd, EM_CHARFROMPOS, 0, &pt as *const POINT as isize).max(0) as usize;
+            let units = raw_utf16(hwnd);
+            let active = crate::multi_cursor::line_and_visual_col(&units, char_u16, 4);
+            let anchor = unsafe {
+                let state = &mut *raw_ptr;
+                state.box_active = Some(active);
+                state.box_anchor.unwrap_or(active)
+            };
+            let cursors =
+                crate::multi_cursor::box_select(&units, anchor.0, anchor.1, active.0, active.1, 4);
+            show_primary(hwnd, &cursors, false);
+            store_cursors(hwnd, cursors);
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+                let parent = GetParent(hwnd);
+                if !parent.is_null() {
+                    InvalidateRect(parent, null(), 0);
+                }
+            }
+            return 0;
+        }
         WM_MOUSEMOVE if unsafe { (*raw_ptr).swallow_lbutton_up } => {
             return 0;
         }
         WM_LBUTTONUP => {
+            let was_box = unsafe {
+                let state = &mut *raw_ptr;
+                let was = state.box_dragging;
+                state.box_dragging = false;
+                was
+            };
+            if was_box {
+                unsafe { ReleaseCapture() };
+                return 0;
+            }
             let swallowed = unsafe {
                 let state = &mut *raw_ptr;
                 let was = state.swallow_lbutton_up;
@@ -231,11 +433,56 @@ unsafe extern "system" fn edit_subclass_proc(
                 return 0;
             }
         }
+        WM_KEYDOWN
+            if w as u16 == VK_RETURN
+                && !is_read_only(hwnd)
+                && unsafe { GetKeyState(VK_CONTROL as i32) } >= 0
+                && unsafe { GetKeyState(VK_MENU as i32) } >= 0
+                && unsafe { GetKeyState(VK_SHIFT as i32) } >= 0 =>
+        {
+            let sel = selection(hwnd);
+            let units = raw_utf16(hwnd);
+            let s = (sel.start.max(0) as usize).min(units.len());
+            let mut ls = s;
+            while ls > 0 && units[ls - 1] != CR && units[ls - 1] != b'\n' as u16 {
+                ls -= 1;
+            }
+            let indent: Vec<u16> = units[ls..s]
+                .iter()
+                .copied()
+                .take_while(|&u| u == b' ' as u16 || u == b'\t' as u16)
+                .collect();
+            if !indent.is_empty() {
+                let mut payload = Vec::with_capacity(indent.len() + 2);
+                payload.push(CR);
+                payload.extend_from_slice(&indent);
+                payload.push(0);
+                message(hwnd, STOP_GROUP_TYPING, 0, 0);
+                message(hwnd, EM_REPLACESEL, 1, payload.as_ptr() as isize);
+                message(hwnd, STOP_GROUP_TYPING, 0, 0);
+                invalidate_line_index(hwnd);
+                unsafe {
+                    (*raw_ptr).swallow_char = true;
+                }
+                return 0;
+            }
+        }
         WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_KILLFOCUS => unsafe {
             let state = &mut *raw_ptr;
             state.has_dblclk = false;
             state.swallow_lbutton_up = false;
+            if state.box_dragging {
+                state.box_dragging = false;
+                ReleaseCapture();
+            }
         },
+        WM_CONTEXTMENU => {
+            let parent = unsafe { GetParent(hwnd) };
+            if !parent.is_null() {
+                unsafe { SendMessageW(parent, WM_CONTEXTMENU, hwnd as WPARAM, l) };
+                return 0;
+            }
+        }
         _ => {}
     }
 
@@ -250,6 +497,7 @@ const TM_RICHTEXT: usize = 2;
 const SCF_SELECTION: usize = 0x0001;
 const SCF_ALL: usize = 0x0004;
 const CFM_COLOR: u32 = 0x4000_0000;
+const CF_TEXT_CLIP: u32 = 1;
 const CF_UNICODETEXT: usize = 13;
 const TOM_SUSPEND: i32 = -9_999_995;
 const TOM_RESUME: i32 = -9_999_994;
@@ -483,6 +731,7 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
             windows_sys::w!("RICHEDIT50W"),
             windows_sys::w!(""),
             WS_CHILD
+                | WS_CLIPSIBLINGS
                 | WS_TABSTOP
                 | WS_HSCROLL
                 | WS_VSCROLL
@@ -526,6 +775,12 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
             line_index: None,
             line_index_dirty: true,
             line_index_builds: 0,
+            box_anchor: None,
+            box_active: None,
+            box_dragging: false,
+            visual_aids: VisualAids::default(),
+            bracket_pair: None,
+            occurrence_hits: Vec::new(),
         });
         let state_ptr = Box::into_raw(state);
         unsafe { SetPropW(control, SUBCLASS_PROP, state_ptr as HANDLE) };
@@ -729,6 +984,42 @@ pub fn selection(control: HWND) -> Selection {
     let mut selection = Selection::default();
     message(control, EX_GET_SEL, 0, &mut selection as *mut _ as isize);
     selection
+}
+
+pub fn can_undo(control: HWND) -> bool {
+    message(control, EM_CANUNDO, 0, 0) != 0
+}
+
+pub fn can_redo(control: HWND) -> bool {
+    message(control, CAN_REDO, 0, 0) != 0
+}
+
+pub fn clipboard_has_text() -> bool {
+    unsafe {
+        IsClipboardFormatAvailable(CF_UNICODETEXT as u32) != 0
+            || IsClipboardFormatAvailable(CF_TEXT_CLIP) != 0
+    }
+}
+
+pub fn has_selection(control: HWND) -> bool {
+    if let Some((cursors, _)) = multi_cursor_snapshot(control) {
+        return cursors.sorted().iter().any(|s| !s.is_empty());
+    }
+    let sel = selection(control);
+    sel.end > sel.start
+}
+
+pub fn selection_copy_stats(control: HWND) -> (usize, usize) {
+    if let Some((cursors, _)) = multi_cursor_snapshot(control) {
+        let sorted = cursors.sorted();
+        let total: usize = sorted
+            .iter()
+            .map(|s| s.end().saturating_sub(s.start()))
+            .sum();
+        return (total, sorted.len());
+    }
+    let sel = selection(control);
+    (((sel.end - sel.start).max(0) as usize), 1)
 }
 
 pub fn selected_text(control: HWND) -> String {
@@ -939,11 +1230,170 @@ pub fn remove_last_cursor(control: HWND) -> usize {
     count
 }
 
+/// Ctrl+Alt+Up / Ctrl+Alt+Down: adds a caret on the adjacent logical line at the preferred column.
+pub fn add_cursor_vertical(control: HWND, up: bool) -> usize {
+    if is_read_only(control) {
+        return 1;
+    }
+    let units = raw_utf16(control);
+    let mut cursors = take_cursors(control).unwrap_or_else(|| {
+        let sel = selection(control);
+        Cursors::single(Sel::range(
+            (sel.start.max(0) as usize).min(units.len()),
+            (sel.end.max(0) as usize).min(units.len()),
+        ))
+    });
+    if let Some(state) = subclass_state(control) {
+        state.box_anchor = None;
+        state.box_active = None;
+    }
+    cursors.add_cursor_vertical(&units, up);
+    show_primary(control, &cursors, true);
+    let count = cursors.sels.len();
+    store_cursors(control, cursors);
+    unsafe {
+        InvalidateRect(control, null(), 0);
+        let parent = GetParent(control);
+        if !parent.is_null() {
+            InvalidateRect(parent, null(), 0);
+        }
+    }
+    count
+}
+
+/// Alt+Shift+Arrow: creates or extends a rectangular column (box) selection by one row or column.
+pub fn box_select_step(control: HWND, key: u16) -> usize {
+    if is_read_only(control) {
+        return 1;
+    }
+    let units = raw_utf16(control);
+    let lines = crate::multi_cursor::logical_lines(&units);
+    let max_line = lines.len().saturating_sub(1);
+    let (anchor, mut active) = {
+        let existing = subclass_state(control).and_then(|s| s.box_anchor.zip(s.box_active));
+        if let Some(pair) = existing {
+            pair
+        } else {
+            let sel = selection(control);
+            let pos = (sel.end.max(0) as usize).min(units.len());
+            let lc = crate::multi_cursor::line_and_visual_col(&units, pos, 4);
+            (lc, lc)
+        }
+    };
+    match key {
+        VK_UP => active.0 = active.0.saturating_sub(1),
+        VK_DOWN => active.0 = (active.0 + 1).min(max_line),
+        VK_LEFT => active.1 = active.1.saturating_sub(1),
+        VK_RIGHT => active.1 = active.1.saturating_add(1),
+        _ => return cursor_count(control),
+    }
+    if let Some(state) = subclass_state(control) {
+        state.box_anchor = Some(anchor);
+        state.box_active = Some(active);
+    }
+    let cursors =
+        crate::multi_cursor::box_select(&units, anchor.0, anchor.1, active.0, active.1, 4);
+    show_primary(control, &cursors, true);
+    let count = cursors.sels.len();
+    store_cursors(control, cursors);
+    unsafe {
+        InvalidateRect(control, null(), 0);
+        let parent = GetParent(control);
+        if !parent.is_null() {
+            InvalidateRect(parent, null(), 0);
+        }
+    }
+    count
+}
+
+pub fn set_visual_aids(control: HWND, aids: VisualAids) {
+    if let Some(state) = subclass_state(control) {
+        state.visual_aids = aids;
+        if !aids.highlight_brackets {
+            state.bracket_pair = None;
+        }
+        if !aids.highlight_occurrences {
+            state.occurrence_hits.clear();
+        }
+        unsafe { InvalidateRect(control, null(), 0) };
+    }
+}
+
+/// Recomputes bracket-match and selection-occurrence overlays for `control`.
+pub fn refresh_selection_overlays(control: HWND, allow_brackets: bool) {
+    let Some(state) = subclass_state(control) else {
+        return;
+    };
+    let aids = state.visual_aids;
+    let is_multi = state.cursors.as_ref().is_some_and(Cursors::is_multi);
+    let sel = selection(control);
+    let units = if (aids.highlight_brackets && allow_brackets)
+        || (aids.highlight_occurrences && !is_multi && sel.end > sel.start)
+    {
+        raw_utf16(control)
+    } else {
+        Vec::new()
+    };
+
+    let new_bracket = if aids.highlight_brackets && allow_brackets && sel.start == sel.end {
+        find_matching_bracket(&units, sel.start.max(0) as usize)
+    } else {
+        None
+    };
+    let new_occurrences = if aids.highlight_occurrences && !is_multi && sel.end > sel.start {
+        find_selection_occurrences(
+            &units,
+            sel.start.max(0) as usize,
+            sel.end.max(0) as usize,
+            MAX_OCCURRENCE_HITS,
+        )
+    } else {
+        Vec::new()
+    };
+
+    let changed = state.bracket_pair != new_bracket || state.occurrence_hits != new_occurrences;
+    state.bracket_pair = new_bracket;
+    state.occurrence_hits = new_occurrences;
+    if changed || aids.highlight_current_line {
+        unsafe { InvalidateRect(control, null(), 0) };
+    }
+}
+
+/// Jumps the caret to the matching bracket if the caret sits at or next to a paired delimiter.
+pub fn jump_matching_bracket(control: HWND) -> bool {
+    let sel = selection(control);
+    let units = raw_utf16(control);
+    let pos = sel.start.max(0) as usize;
+    let Some((a, b)) = find_matching_bracket(&units, pos) else {
+        return false;
+    };
+    let target = if pos == a || (pos > 0 && pos - 1 == a) {
+        b
+    } else {
+        a
+    };
+    let target_i32 = target as i32;
+    select(control, target_i32, target_i32, true);
+    refresh_selection_overlays(control, true);
+    true
+}
+
+pub fn has_box_selection(control: HWND) -> bool {
+    subclass_state(control).is_some_and(|s| s.box_anchor.is_some())
+}
+
 /// Drops every extra cursor, leaving RichEdit's own selection untouched.
 pub fn clear_cursors(control: HWND) {
     let had_multi = subclass_state(control)
-        .and_then(|state| state.cursors.take())
-        .is_some_and(|cursors| cursors.is_multi());
+        .map(|state| {
+            state.box_anchor = None;
+            state.box_active = None;
+            state
+                .cursors
+                .take()
+                .is_some_and(|cursors| cursors.is_multi())
+        })
+        .unwrap_or(false);
     if had_multi {
         unsafe {
             InvalidateRect(control, null(), 0);
@@ -1275,7 +1725,6 @@ fn cut_cursors(control: HWND, cursors: &mut Cursors, text: &[u16]) -> Vec<Op> {
 fn handle_multi_cursor(hwnd: HWND, msg: u32, w: WPARAM) -> Option<LRESULT> {
     match msg {
         WM_LBUTTONDOWN
-        | WM_RBUTTONDOWN
         | WM_MBUTTONDOWN
         | WM_IME_STARTCOMPOSITION
         | EM_UNDO
@@ -1286,7 +1735,7 @@ fn handle_multi_cursor(hwnd: HWND, msg: u32, w: WPARAM) -> Option<LRESULT> {
             clear_cursors(hwnd);
             return None;
         }
-        WM_KEYDOWN | WM_CHAR | WM_COPY | WM_CUT | WM_PASTE | PASTE_SPECIAL => {}
+        WM_KEYDOWN | WM_CHAR | WM_COPY | WM_CUT | WM_PASTE | PASTE_SPECIAL | WM_CLEAR => {}
         _ => return None,
     }
     let swallow = subclass_state(hwnd).is_some_and(|state| std::mem::take(&mut state.swallow_char));
@@ -1333,6 +1782,7 @@ fn handle_multi_cursor(hwnd: HWND, msg: u32, w: WPARAM) -> Option<LRESULT> {
         }
     } else {
         match msg {
+            WM_CLEAR => Some(cursors.insert(&[])),
             WM_CHAR => {
                 let unit = w as u16;
                 if unit < 0x20 || unit == 0x7F {
@@ -1365,7 +1815,7 @@ fn handle_multi_cursor(hwnd: HWND, msg: u32, w: WPARAM) -> Option<LRESULT> {
                     }
                     VK_RETURN if !ctrl && !alt => {
                         swallow_next = true;
-                        Some(cursors.insert(&[CR]))
+                        Some(cursors.insert_newline_with_indent(&units))
                     }
                     VK_TAB if !ctrl && !alt => {
                         swallow_next = true;
@@ -1444,9 +1894,26 @@ fn overlay_line_height(control: HWND) -> i32 {
 
 /// Paints RichEdit, then draws the extra selections and carets clipped to the repainted area.
 unsafe fn paint_with_cursors(hwnd: HWND, orig: WNDPROC, w: WPARAM, l: LPARAM) -> LRESULT {
-    let Some((cursors, dark)) = multi_cursor_snapshot(hwnd) else {
-        return unsafe { CallWindowProcW(orig, hwnd, WM_PAINT, w, l) };
+    let multi = multi_cursor_snapshot(hwnd);
+    let (aids, dark, bracket_pair, occurrences) = match subclass_state(hwnd) {
+        Some(state) => (
+            state.visual_aids,
+            state.dark,
+            state.bracket_pair,
+            state.occurrence_hits.clone(),
+        ),
+        None => {
+            return unsafe { CallWindowProcW(orig, hwnd, WM_PAINT, w, l) };
+        }
     };
+    let needs_overlay = multi.is_some()
+        || aids.highlight_current_line
+        || aids.show_whitespace
+        || bracket_pair.is_some()
+        || !occurrences.is_empty();
+    if !needs_overlay {
+        return unsafe { CallWindowProcW(orig, hwnd, WM_PAINT, w, l) };
+    }
     unsafe {
         let region = CreateRectRgn(0, 0, 0, 0);
         let kind = GetUpdateRgn(hwnd, region, 0);
@@ -1455,12 +1922,206 @@ unsafe fn paint_with_cursors(hwnd: HWND, orig: WNDPROC, w: WPARAM, l: LPARAM) ->
             let dc = GetDC(hwnd);
             if !dc.is_null() {
                 SelectClipRgn(dc, region);
-                draw_cursors(hwnd, dc, &cursors, dark);
+                draw_visual_overlays(
+                    hwnd,
+                    dc,
+                    aids,
+                    dark,
+                    bracket_pair,
+                    &occurrences,
+                    multi.is_some(),
+                );
+                if let Some((cursors, cur_dark)) = multi {
+                    draw_cursors(hwnd, dc, &cursors, cur_dark);
+                }
                 ReleaseDC(hwnd, dc);
             }
         }
         DeleteObject(region as _);
         result
+    }
+}
+
+unsafe fn draw_visual_overlays(
+    control: HWND,
+    dc: HDC,
+    aids: VisualAids,
+    dark: bool,
+    bracket_pair: Option<(usize, usize)>,
+    occurrences: &[(usize, usize)],
+    has_multi: bool,
+) {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(control, &mut client) };
+    let line_h = overlay_line_height(control);
+    let char_w = (line_h / 2).max(4);
+    let len = length(control).max(0) as usize;
+
+    unsafe {
+        let mem = CreateCompatibleDC(dc);
+        let pixel = CreateCompatibleBitmap(dc, 1, 1);
+        if !mem.is_null() && !pixel.is_null() {
+            let old = SelectObject(mem, pixel as _);
+
+            // 1. Current line highlight (BL-030): subtle full-width band keeping text/selection legible.
+            if aids.highlight_current_line && !has_multi {
+                let sel = selection(control);
+                if sel.start == sel.end {
+                    let pt = char_pos(control, sel.start.max(0) as usize);
+                    if pt.y >= -line_h && pt.y < client.bottom {
+                        SetPixel(mem, 0, 0, if dark { 0x00FF_FFFF } else { 0x0000_0000 });
+                        let blend = BLENDFUNCTION {
+                            BlendOp: 0,
+                            BlendFlags: 0,
+                            SourceConstantAlpha: if dark { 16 } else { 10 },
+                            AlphaFormat: 0,
+                        };
+                        AlphaBlend(
+                            dc,
+                            0,
+                            pt.y,
+                            client.right.max(1),
+                            line_h,
+                            mem,
+                            0,
+                            0,
+                            1,
+                            1,
+                            blend,
+                        );
+                    }
+                }
+            }
+
+            // 2. Selection occurrence highlights (BL-028).
+            if !occurrences.is_empty() {
+                SetPixel(mem, 0, 0, if dark { 0x00E0_B840 } else { 0x00C0_9020 });
+                let blend = BLENDFUNCTION {
+                    BlendOp: 0,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: if dark { 75 } else { 55 },
+                    AlphaFormat: 0,
+                };
+                for &(s, e) in occurrences {
+                    if e > len || s >= e {
+                        continue;
+                    }
+                    let p0 = char_pos(control, s);
+                    if p0.y < -line_h || p0.y > client.bottom {
+                        continue;
+                    }
+                    let p1 = char_pos(control, e);
+                    let w = (p1.x - p0.x).max(char_w);
+                    AlphaBlend(dc, p0.x, p0.y, w, line_h, mem, 0, 0, 1, 1, blend);
+                }
+            }
+
+            // 3. Matching bracket pair highlight (BL-027).
+            if let Some((a, b)) = bracket_pair {
+                SetPixel(mem, 0, 0, if dark { 0x00FF_C860 } else { 0x00D8_7A10 });
+                let blend = BLENDFUNCTION {
+                    BlendOp: 0,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: if dark { 95 } else { 70 },
+                    AlphaFormat: 0,
+                };
+                for pos in [a, b] {
+                    if pos >= len {
+                        continue;
+                    }
+                    let p0 = char_pos(control, pos);
+                    if p0.y < -line_h || p0.y > client.bottom {
+                        continue;
+                    }
+                    let p1 = char_pos(control, pos + 1);
+                    let w = if p1.y == p0.y && p1.x > p0.x {
+                        p1.x - p0.x
+                    } else {
+                        char_w
+                    };
+                    AlphaBlend(dc, p0.x, p0.y, w, line_h, mem, 0, 0, 1, 1, blend);
+                }
+            }
+
+            SelectObject(mem, old);
+        }
+        if !pixel.is_null() {
+            DeleteObject(pixel as _);
+        }
+        if !mem.is_null() {
+            DeleteDC(mem);
+        }
+
+        // 4. Whitespace markers on visible lines only (BL-029).
+        if aids.show_whitespace && len > 0 {
+            let first_vis = message(control, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize;
+            let vis_count = (client.bottom / line_h.max(1)) as usize + 2;
+            let total_lines = message(control, EM_GETLINECOUNT, 0, 0).max(0) as usize;
+            let end_line = (first_vis + vis_count).min(total_lines);
+            let marker_color = if dark { 0x0066_6666 } else { 0x00B0_B0B0 };
+            let brush = CreateSolidBrush(marker_color);
+            let pen = CreatePen(PS_SOLID, 1, marker_color);
+            let old_pen = SelectObject(dc, pen as _);
+            for line_idx in first_vis..end_line {
+                let start = message(control, EM_LINEINDEX, line_idx, 0);
+                if start < 0 {
+                    continue;
+                }
+                let line_len = message(control, EM_LINELENGTH, start as usize, 0).max(0) as usize;
+                if line_len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; line_len + 1];
+                let mut tr = TextRange {
+                    range: Selection {
+                        start: start as i32,
+                        end: (start as usize + line_len) as i32,
+                    },
+                    text: buf.as_mut_ptr(),
+                };
+                let copied =
+                    message(control, GET_TEXT_RANGE, 0, &mut tr as *mut _ as isize).max(0) as usize;
+                for (rel, &u) in buf[..copied].iter().enumerate() {
+                    if u != b' ' as u16 && u != b'\t' as u16 {
+                        continue;
+                    }
+                    let pos = start as usize + rel;
+                    let p0 = char_pos(control, pos);
+                    if p0.y < -line_h || p0.y > client.bottom || p0.x > client.right {
+                        continue;
+                    }
+                    let mid_y = p0.y + line_h / 2;
+                    if u == b' ' as u16 {
+                        let cx = p0.x + (char_w / 2).max(2);
+                        let dot = RECT {
+                            left: cx - 1,
+                            top: mid_y - 1,
+                            right: cx + 1,
+                            bottom: mid_y + 1,
+                        };
+                        FillRect(dc, &dot, brush);
+                    } else {
+                        let p1 = char_pos(control, pos + 1);
+                        let tab_w = if p1.y == p0.y && p1.x > p0.x + 4 {
+                            (p1.x - p0.x - 3).min(char_w * 4)
+                        } else {
+                            char_w
+                        };
+                        let x0 = p0.x + 2;
+                        let x1 = x0 + tab_w.max(4);
+                        MoveToEx(dc, x0, mid_y, null_mut());
+                        LineTo(dc, x1, mid_y);
+                        MoveToEx(dc, x1 - 3, mid_y - 2, null_mut());
+                        LineTo(dc, x1, mid_y);
+                        MoveToEx(dc, x1 - 3, mid_y + 2, null_mut());
+                        LineTo(dc, x1, mid_y);
+                    }
+                }
+            }
+            SelectObject(dc, old_pen);
+            DeleteObject(pen as _);
+            DeleteObject(brush as _);
+        }
     }
 }
 
@@ -1610,6 +2271,7 @@ pub fn create_preview(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
             windows_sys::w!("RICHEDIT50W"),
             windows_sys::w!(""),
             WS_CHILD
+                | WS_CLIPSIBLINGS
                 | WS_VSCROLL
                 | ES_MULTILINE as u32
                 | ES_AUTOVSCROLL as u32
@@ -2393,6 +3055,7 @@ mod tests {
         let initial_cursors = Cursors {
             sels: vec![Sel::range(0, 5), Sel::range(10, 15)],
             whole_word: false,
+            preferred_col: None,
         };
         let routes = [
             (WM_CUT, 0usize, false, false, false, false),
@@ -2418,6 +3081,7 @@ mod tests {
         let initial_cursors = Cursors {
             sels: vec![Sel::range(0, 5), Sel::range(10, 15)],
             whole_word: false,
+            preferred_col: None,
         };
         let routes = [
             (WM_CUT, 0usize, false, false, false),
@@ -2452,6 +3116,7 @@ mod tests {
         let mut empty_cursors = Cursors {
             sels: vec![Sel::caret(0), Sel::caret(10)],
             whole_word: false,
+            preferred_col: None,
         };
         let mut write_called = false;
         let cut = cut_cursors_with(&mut empty_cursors, &doc, |_| {
@@ -2486,6 +3151,7 @@ mod tests {
         let initial_cursors = Cursors {
             sels: vec![Sel::range(0, 2), Sel::range(3, 5)],
             whole_word: false,
+            preferred_col: None,
         };
         let paste_cmd = classify_clipboard_cmd(WM_PASTE, 0, false, false, false).unwrap();
 
@@ -2584,6 +3250,105 @@ mod tests {
         };
         assert_ne!(got, 0);
         assert_eq!(msg.message, WM_APP_CLIPBOARD_FAILED);
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn can_undo_can_redo_and_selection_copy_stats_track_single_and_multi_cursor() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        load(edit, "alpha beta alpha", false);
+        assert!(!can_undo(edit));
+        assert!(!can_redo(edit));
+        assert!(!has_selection(edit));
+        assert_eq!(selection_copy_stats(edit), (0, 1));
+
+        // Single-cursor edit enables Undo, then Undo enables Redo.
+        select(edit, 6, 10, false);
+        assert!(has_selection(edit));
+        assert_eq!(selection_copy_stats(edit), (4, 1));
+        replace(edit, "gamma");
+        assert!(can_undo(edit));
+        assert!(!can_redo(edit));
+        message(edit, EM_UNDO, 0, 0);
+        assert!(can_redo(edit));
+
+        // Multi-cursor selections report aggregate character count and cursor count.
+        select(edit, 0, 5, false); // "alpha"
+        let (_, count) = add_next_occurrence(edit);
+        assert_eq!(count, 2);
+        assert!(has_selection(edit));
+        assert_eq!(selection_copy_stats(edit), (10, 2));
+
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn right_click_preserves_multi_cursor_and_wm_clear_deletes_all_selections() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        load(edit, "foo bar foo", false);
+        select(edit, 0, 3, false); // "foo"
+        let (_, count) = add_next_occurrence(edit);
+        assert_eq!(count, 2);
+
+        // Right-clicking does not collapse active multi-cursors.
+        message(edit, WM_RBUTTONDOWN, 0, 0);
+        assert_eq!(cursor_count(edit), 2);
+        assert!(has_selection(edit));
+
+        // WM_CLEAR deletes all multi-cursor selections atomically.
+        message(edit, WM_CLEAR, 0, 0);
+        assert_eq!(text(edit), " bar ");
+        assert!(!has_selection(edit));
+
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn bl027_bl028_bl029_bl030_brackets_occurrences_and_visual_aids() {
+        // BL-027: Matching brackets handle nesting and unmatched delimiters.
+        let units: Vec<u16> = "fn f(a[0]) { return (1 + 2); }".encode_utf16().collect();
+        assert_eq!(find_matching_bracket(&units, 4), Some((4, 9))); // '(' -> ')'
+        assert_eq!(find_matching_bracket(&units, 9), Some((4, 9))); // ')' -> '('
+        assert_eq!(find_matching_bracket(&units, 6), Some((6, 8))); // '[' -> ']'
+        assert_eq!(find_matching_bracket(&units, 11), Some((11, 29))); // '{' -> '}'
+        let unmatched: Vec<u16> = "fn f(a[0]".encode_utf16().collect();
+        assert_eq!(find_matching_bracket(&unmatched, 4), None);
+
+        // BL-028: Selection occurrences exclude primary selection, cap at max_hits, ignore multiline/whitespace.
+        let occ_units: Vec<u16> = "foo bar foo baz foo".encode_utf16().collect();
+        assert_eq!(
+            find_selection_occurrences(&occ_units, 0, 3, 10),
+            vec![(8, 11), (16, 19)]
+        );
+        assert_eq!(
+            find_selection_occurrences(&occ_units, 0, 3, 1),
+            vec![(8, 11)]
+        );
+        assert!(find_selection_occurrences(&occ_units, 3, 4, 10).is_empty()); // whitespace only
+
+        // Jump matching bracket in a live RichEdit control.
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        load(edit, "{ a: [1, 2] }", false);
+        select(edit, 0, 0, false);
+        assert!(jump_matching_bracket(edit));
+        assert_eq!(selection(edit).start, 12);
+        assert!(jump_matching_bracket(edit));
+        assert_eq!(selection(edit).start, 0);
+
+        // BL-029 / BL-030: toggling visual aids does not mutate document text.
+        set_visual_aids(
+            edit,
+            VisualAids {
+                highlight_current_line: true,
+                show_whitespace: true,
+                highlight_brackets: true,
+                highlight_occurrences: true,
+            },
+        );
+        assert_eq!(text(edit), "{ a: [1, 2] }");
         unsafe { DestroyWindow(host) };
     }
 }

@@ -6,9 +6,9 @@ use windows_sys::Win32::{
         BeginPaint, BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC,
         CreateFontW, DC_BRUSH, DC_PEN, DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
         DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
-        DrawTextW, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect, GetStockObject, HDC, HFONT,
-        NULL_PEN, PAINTSTRUCT, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetDCBrushColor,
-        SetDCPenColor, SetTextColor, TRANSPARENT,
+        DrawTextW, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect, GetDC, GetStockObject, HDC, HFONT,
+        NULL_PEN, PAINTSTRUCT, ReleaseDC, RoundRect, SRCCOPY, SelectObject, SetBkMode,
+        SetDCBrushColor, SetDCPenColor, SetTextColor, TRANSPARENT,
     },
     UI::WindowsAndMessaging::GetClientRect,
 };
@@ -329,6 +329,7 @@ pub struct Chrome {
     small: HFONT,
     badge: HFONT,
     mono: HFONT,
+    distraction_free: bool,
 }
 
 impl Chrome {
@@ -363,7 +364,16 @@ impl Chrome {
             small: font("Segoe UI", 12, FW_NORMAL as i32),
             badge: font("Segoe UI", 9, FW_SEMIBOLD as i32),
             mono: font("Consolas", 13, FW_NORMAL as i32),
+            distraction_free: false,
         }
+    }
+
+    pub fn set_distraction_free(&mut self, enabled: bool) {
+        self.distraction_free = enabled;
+    }
+
+    pub fn is_distraction_free(&self) -> bool {
+        self.distraction_free
     }
 
     pub fn gutter_width(&self, total_lines: i32) -> i32 {
@@ -384,7 +394,11 @@ impl Chrome {
     }
 
     pub fn top(&self) -> i32 {
-        self.scale(66)
+        if self.distraction_free {
+            0
+        } else {
+            self.scale(66)
+        }
     }
 
     pub fn banner_height(&self) -> i32 {
@@ -392,7 +406,18 @@ impl Chrome {
     }
 
     pub fn bottom(&self) -> i32 {
-        self.scale(26)
+        if self.distraction_free {
+            0
+        } else {
+            self.scale(26)
+        }
+    }
+
+    pub fn top_menu_rects(&self) -> Option<[(TopMenu, RECT); 7]> {
+        if self.distraction_free {
+            return None;
+        }
+        Some(self.menu_rects())
     }
 
     fn menu_rects(&self) -> [(TopMenu, RECT); 7] {
@@ -816,6 +841,9 @@ impl Chrome {
     }
 
     pub fn hit_test(&self, input: &HitInput<'_>) -> Hit {
+        if self.distraction_free {
+            return Hit::None;
+        }
         fn contains(r: &RECT, x: i32, y: i32) -> bool {
             x >= r.left && x < r.right && y >= r.top && y < r.bottom
         }
@@ -1009,6 +1037,20 @@ impl Chrome {
             let height = client.bottom.max(0);
             if width > 0 && height > 0 {
                 let p = Palette::for_theme(view.dark);
+                if self.distraction_free {
+                    fill(
+                        dc,
+                        RECT {
+                            left: 0,
+                            top: 0,
+                            right: width,
+                            bottom: height,
+                        },
+                        p.paper,
+                    );
+                    EndPaint(hwnd, &ps);
+                    return;
+                }
                 let bottom = self.bottom().min(height);
                 let banner_h = self.banner_h(&view.banner);
                 let upper = self
@@ -1910,6 +1952,105 @@ impl Chrome {
             }
         }
     }
+
+    pub fn toast_rect(
+        &self,
+        client_width: i32,
+        bottom_limit: i32,
+        top_limit: i32,
+        text_width: i32,
+    ) -> RECT {
+        let s = |v| self.scale(v);
+        let max_w = (client_width - s(24)).max(s(80));
+        let w = (text_width + s(24)).clamp(s(110).min(max_w), max_w);
+        let h = s(30);
+        let right = (client_width - s(24)).max(w + s(12));
+        let left = (right - w).max(s(12));
+        let bottom = (bottom_limit - s(12)).max(top_limit + h + s(8));
+        RECT {
+            left,
+            top: bottom - h,
+            right,
+            bottom,
+        }
+    }
+
+    pub fn measure_toast_text(&self, label: &str) -> i32 {
+        unsafe {
+            let dc = GetDC(null_mut());
+            if dc.is_null() {
+                return 0;
+            }
+            let old = if !self.small.is_null() {
+                SelectObject(dc, self.small as _)
+            } else {
+                null_mut()
+            };
+            let width = measure_text_width(dc, label);
+            if !old.is_null() {
+                SelectObject(dc, old);
+            }
+            ReleaseDC(null_mut(), dc);
+            width
+        }
+    }
+
+    pub fn paint_toast(&self, hwnd: HWND, label: &str, dark: bool) {
+        unsafe {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if hdc.is_null() {
+                return;
+            }
+            let mut rect = RECT::default();
+            GetClientRect(hwnd, &mut rect);
+            let width = (rect.right - rect.left).max(1);
+            let height = (rect.bottom - rect.top).max(1);
+
+            let mem_dc = CreateCompatibleDC(hdc);
+            let bmp = CreateCompatibleBitmap(hdc, width, height);
+            let (target_dc, old_bmp) = if !mem_dc.is_null() && !bmp.is_null() {
+                (mem_dc, SelectObject(mem_dc, bmp as _))
+            } else {
+                (hdc, null_mut())
+            };
+
+            let p = Palette::for_theme(dark);
+            let pill = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
+            fill(target_dc, pill, p.ok_bg);
+            round_rect(target_dc, pill, self.scale(14), p.ok_bg, Some(p.ok_border));
+            SetBkMode(target_dc, TRANSPARENT as i32);
+            let old_font = if !self.small.is_null() {
+                SelectObject(target_dc, self.small as _)
+            } else {
+                null_mut()
+            };
+            text(target_dc, label, pill, p.ok_ink, DT_CENTER);
+            if !old_font.is_null() {
+                SelectObject(target_dc, old_font);
+            }
+
+            if !mem_dc.is_null() && !bmp.is_null() {
+                BitBlt(hdc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY);
+                SelectObject(mem_dc, old_bmp);
+                DeleteObject(bmp as _);
+                DeleteDC(mem_dc);
+            } else {
+                if !bmp.is_null() {
+                    DeleteObject(bmp as _);
+                }
+                if !mem_dc.is_null() {
+                    DeleteDC(mem_dc);
+                }
+            }
+            EndPaint(hwnd, &ps);
+        }
+    }
 }
 
 struct StatusLayout {
@@ -2520,6 +2661,28 @@ mod tests {
                     assert!(!glyph.is_empty() && glyph.len() <= 2);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn toast_rect_stays_in_bounds_across_dpi_and_narrow_widths() {
+        for dpi in [96, 144, 192] {
+            let chrome = Chrome::new(dpi);
+            for client_w in [260, 480, 1280] {
+                let top_limit = chrome.top();
+                let bottom_limit = top_limit + chrome.scale(320);
+                let rect = chrome.toast_rect(client_w, bottom_limit, top_limit, chrome.scale(140));
+                assert!(rect.left >= chrome.scale(12));
+                assert!(rect.right <= client_w.max(rect.left + 1));
+                assert!(rect.top > top_limit);
+                assert!(rect.bottom < bottom_limit);
+                assert_eq!(rect.bottom - rect.top, chrome.scale(30));
+            }
+            // Very narrow window still clamps cleanly without inverting coordinates.
+            let narrow = chrome.toast_rect(120, 400, 100, 300);
+            assert!(narrow.left >= 0);
+            assert!(narrow.right > narrow.left);
+            assert!(narrow.bottom > narrow.top);
         }
     }
 }
