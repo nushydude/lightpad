@@ -922,7 +922,8 @@ pub fn load(control: HWND, text: &str, read_only: bool) {
         buffer.as_ptr() as isize,
     );
     invalidate_line_index(control);
-    let base_cf = CharFormatW::color(crate::highlight::COLOR_DEFAULT);
+    let dark = subclass_state(control).is_some_and(|state| state.dark);
+    let base_cf = CharFormatW::color(crate::highlight::default_color(dark));
     message(
         control,
         SET_CHAR_FORMAT,
@@ -2593,6 +2594,22 @@ pub fn visible_lines(control: HWND, wrap: bool, max_height: i32) -> (Vec<GutterL
     (out, total_logical)
 }
 
+/// The single text colour of `start..end`, or `None` when the range mixes colours.
+#[cfg(test)]
+pub fn ink(control: HWND, start: i32, end: i32) -> Option<u32> {
+    let saved = selection(control);
+    select(control, start, end, false);
+    let mut cf = CharFormatW::color(0);
+    message(
+        control,
+        GET_CHAR_FORMAT,
+        SCF_SELECTION,
+        &mut cf as *mut _ as isize,
+    );
+    select(control, saved.start, saved.end, false);
+    (cf.dw_mask & CFM_COLOR != 0).then_some(cf.cr_text_color)
+}
+
 #[cfg(test)]
 fn logical_caret_utf16(units: &[u16], pos: usize) -> (isize, isize) {
     let clamped = pos.min(units.len());
@@ -2811,6 +2828,32 @@ mod tests {
         let after_undo_1 = text(edit);
         unsafe { DestroyWindow(host) };
         assert_eq!(after_undo_1, "{\"a\": 42}");
+    }
+
+    #[test]
+    fn loaded_typed_and_pasted_text_uses_the_theme_ink() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        for dark in [true, false] {
+            let expected = Some(crate::highlight::default_color(dark));
+            set_background(edit, 0, dark);
+            for body in ["hello\nworld", ""] {
+                load(edit, body, false);
+                assert!(!dirty(edit) && !can_undo(edit));
+                let len = length(edit);
+                assert_eq!(ink(edit, 0, len), expected, "loaded, dark={dark}");
+                select(edit, len, len, false);
+                message(edit, WM_CHAR, 'x' as usize, 0);
+                replace(edit, "yz\nw");
+                assert_eq!(ink(edit, 0, length(edit)), expected, "typed, dark={dark}");
+                select(edit, 0, -1, false);
+                replace(edit, "again");
+                assert_eq!(ink(edit, 0, 5), expected, "replaced, dark={dark}");
+            }
+            load(edit, "page", true);
+            assert_eq!(ink(edit, 0, 4), expected, "read-only, dark={dark}");
+        }
+        unsafe { DestroyWindow(host) };
     }
 
     #[test]
