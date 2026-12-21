@@ -212,6 +212,7 @@ pub enum Banner<'a> {
     #[allow(dead_code)]
     RecoveryFailed {
         message: &'a str,
+        can_open: bool,
     },
 }
 
@@ -315,6 +316,7 @@ pub enum Hit {
     ExternalKeep,
     RecoveryDismiss,
     RecoveryDiscard,
+    RecoveryOpen,
     StatusInfo,
     StatusEncoding,
     StatusEol,
@@ -714,7 +716,7 @@ impl Chrome {
         (reload, keep)
     }
 
-    fn recovery_failed_buttons(&self, width: i32) -> (RECT, RECT) {
+    fn recovery_failed_buttons(&self, width: i32, can_open: bool) -> (Option<RECT>, RECT, RECT) {
         let s = |v| self.scale(v);
         let top = self.top() + s(5);
         let bottom = self.top() + self.banner_height() - s(5);
@@ -722,7 +724,8 @@ impl Chrome {
 
         let dismiss = self.banner_button_right(&mut right, s(76), top, bottom);
         let discard = self.banner_button_right(&mut right, s(92), top, bottom);
-        (discard, dismiss)
+        let open = can_open.then(|| self.banner_button_right(&mut right, s(92), top, bottom));
+        (open, discard, dismiss)
     }
 
     fn measure_small_width(&self, dc: Option<HDC>, value: &str) -> i32 {
@@ -947,8 +950,12 @@ impl Chrome {
                         return Hit::ExternalKeep;
                     }
                 }
-                Banner::RecoveryFailed { .. } => {
-                    let (discard, dismiss) = self.recovery_failed_buttons(input.width);
+                Banner::RecoveryFailed { can_open, .. } => {
+                    let (open, discard, dismiss) =
+                        self.recovery_failed_buttons(input.width, *can_open);
+                    if open.is_some_and(|r| contains(&r, input.x, input.y)) {
+                        return Hit::RecoveryOpen;
+                    }
                     if contains(&discard, input.x, input.y) {
                         return Hit::RecoveryDiscard;
                     }
@@ -1781,20 +1788,31 @@ impl Chrome {
                             p,
                         );
                     }
-                    Banner::RecoveryFailed { message } => {
-                        let (discard_r, dismiss_r) = self.recovery_failed_buttons(width);
+                    Banner::RecoveryFailed { message, can_open } => {
+                        let (open_r, discard_r, dismiss_r) =
+                            self.recovery_failed_buttons(width, can_open);
                         text(
                             dc,
                             message,
                             RECT {
                                 left: s(14),
                                 top: self.top(),
-                                right: (discard_r.left - s(10)).max(s(14)),
+                                right: (open_r.unwrap_or(discard_r).left - s(10)).max(s(14)),
                                 bottom: banner_bottom - s(1),
                             },
                             p.err_ink,
                             DT_LEFT,
                         );
+                        if let Some(open_r) = open_r {
+                            self.draw_banner_button(
+                                dc,
+                                open_r,
+                                "Open Drafts",
+                                view.hover == Hit::RecoveryOpen,
+                                BannerBtnStyle::Primary,
+                                p,
+                            );
+                        }
                         self.draw_banner_button(
                             dc,
                             discard_r,
@@ -2448,8 +2466,26 @@ mod tests {
 
             let rec = Banner::RecoveryFailed {
                 message: "Previous recovery unreadable",
+                can_open: true,
             };
-            let (rec_discard, rec_dismiss) = chrome.recovery_failed_buttons(width);
+            let (rec_open, rec_discard, rec_dismiss) = chrome.recovery_failed_buttons(width, true);
+            let rec_open = rec_open.unwrap();
+            assert!(chrome.recovery_failed_buttons(width, false).0.is_none());
+            assert!(rec_open.right < rec_discard.left);
+            assert_eq!(
+                chrome.hit(
+                    width,
+                    center_x(rec_open),
+                    center_y(rec_open),
+                    1,
+                    0,
+                    false,
+                    false,
+                    false,
+                    &rec
+                ),
+                Hit::RecoveryOpen
+            );
             assert!(rec_discard.right < rec_dismiss.left);
             assert_eq!(
                 chrome.hit(
