@@ -1439,9 +1439,9 @@ pub fn render(source: &str, opts: RenderOptions) -> Rendered {
     };
     let mut writer = Writer::new(opts);
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
-        // End events point back at their block's start; resolving them would rescan the document.
+        // These can point back before the previous event; resolving them would rescan the document.
         let at = match event {
-            Event::End(_) => 0,
+            Event::End(_) | Event::TaskListMarker(_) => 0,
             _ => index.at(range.start),
         };
         match event {
@@ -1498,6 +1498,7 @@ mod tests {
                  1. první\n   - vnořený 🚀 *x*\n     - třetí\n2. druhý\n\n\
                  > citát\n>\n> > hlouběji [a](https://é.example/{n})\n\n\
                  | Ž | 🖼 |\n|---|:-:|\n| ř | [q][r] |\n\n\
+                 - [ ] úkol\n\n- [x] hotovo\n\n\
                  ```rs\nlet ž = \"😀\";\nend\n```\n\n---\n\n"
             ));
         }
