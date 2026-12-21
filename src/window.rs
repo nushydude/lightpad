@@ -698,9 +698,16 @@ struct Tab {
 
 impl Tab {
     /// Keeps the buffer over whatever is on disk now, so only a later change blocks a save.
+    /// The buffer then differs from the file, so it counts as unsaved until written.
     fn accept_disk_state(&mut self) {
         if let (Some(path), Mode::Edit { stamp }) = (&self.path, &mut self.mode) {
-            *stamp = Some(Stamp::accepted(path));
+            let accepted = Some(Stamp::accepted(path));
+            if *stamp != accepted {
+                *stamp = accepted;
+                self.reload_token += 1;
+                self.draft_seq += 1;
+                message(self.edit, EM_SETMODIFY, 1, 0);
+            }
         }
     }
 
@@ -12786,7 +12793,9 @@ impl App {
                     tab.accept_disk_state();
                 }
                 self.windows[index].notice = "Keeping current buffer".into();
+                self.windows[index].update_title();
                 self.windows[index].layout();
+                self.schedule_autosave(index);
             }
             ConflictReload => self.force_reload_active_tab(index),
             ConflictSaveCopy => {
@@ -12809,6 +12818,7 @@ impl App {
                     tab.accept_disk_state();
                 }
                 self.windows[index].notice = "Keeping draft".into();
+                self.windows[index].update_title();
                 self.windows[index].layout();
                 self.schedule_autosave(index);
             }
@@ -16549,20 +16559,7 @@ mod tests {
         assert!(app.windows[win].tabs[0].external_changed);
         assert!(!app.windows[win].tabs[0].disk_conflict);
 
-        // Keep Current clears banner and suppresses immediate re-prompt for same disk stamp.
-        app.action(win, Action::ExternalKeep);
-        assert!(!app.windows[win].tabs[0].external_changed);
-        app.check_active_tab_external_change(win);
-        assert!(!app.windows[win].tabs[0].external_changed);
-
-        // Another external write triggers ExternalChanged again; Reload preserves caret.
-        fs::write(
-            &path,
-            "line 1\nline 2\nline 3\nline 4\nline 5\nline 6 external!\nline 7 more!\n",
-        )
-        .unwrap();
-        app.check_active_tab_external_change(win);
-        assert!(app.windows[win].tabs[0].external_changed);
+        // Reload preserves the caret.
         app.action(win, Action::ExternalReload);
         for _ in 0..50 {
             app.finish_jobs();
@@ -16572,11 +16569,26 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!app.windows[win].tabs[0].external_changed);
-        assert!(editor::text(edit).contains("line 7 more!"));
+        assert!(editor::text(edit).contains("line 6 external!"));
         assert_eq!(
             editor::selection(edit),
             editor::Selection { start: 7, end: 13 }
         );
+
+        // Another external write prompts again. Keep Current clears the banner, does not
+        // re-prompt for the same disk stamp, and leaves the tab unsaved.
+        fs::write(
+            &path,
+            "line 1\nline 2\nline 3\nline 4\nline 5\nline 6 external!\nline 7 more!\n",
+        )
+        .unwrap();
+        app.check_active_tab_external_change(win);
+        assert!(app.windows[win].tabs[0].external_changed);
+        app.action(win, Action::ExternalKeep);
+        assert!(!app.windows[win].tabs[0].external_changed);
+        app.check_active_tab_external_change(win);
+        assert!(!app.windows[win].tabs[0].external_changed);
+        assert!(app.windows[win].tabs[0].dirty());
 
         // Dirty tab + external write -> disk_conflict = true (Banner::Conflict).
         editor::select(edit, 0, 0, false);
@@ -16696,6 +16708,101 @@ mod tests {
         app.drain_deferred_for_test();
         assert!(app.windows.is_empty());
         assert_eq!(fs::read_to_string(&path).unwrap(), "mine 5");
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl046_kept_buffer_counts_as_dirty_until_it_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let path = dir.path().join("kept.txt");
+        fs::write(&path, "buffer text\n").unwrap();
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        let win = app.new_window(false, None).unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        let win_id = app.windows[win].id;
+        let tab_id = app.windows[win].tabs[0].id;
+        let edit = app.windows[win].tabs[0].edit;
+
+        // Keep Current on an unedited tab: undo, redo and selection survive, and neither
+        // undo nor redo can make the tab look saved.
+        editor::replace(edit, "typed ");
+        app.on_editor_changed(win, edit);
+        app.action(win, Action::Undo);
+        message(edit, EM_SETMODIFY, 0, 0);
+        assert!(!app.windows[win].tabs[0].dirty());
+        editor::select(edit, 2, 5, false);
+        fs::write(&path, "outside edit\n").unwrap();
+        app.check_active_tab_external_change(win);
+        assert!(app.windows[win].tabs[0].external_changed);
+        app.action(win, Action::ExternalKeep);
+        assert!(app.windows[win].tabs[0].dirty());
+        assert_eq!(
+            editor::selection(edit),
+            editor::Selection { start: 2, end: 5 }
+        );
+        for (action, text) in [
+            (Action::Redo, "typed buffer text\n"),
+            (Action::Undo, "buffer text\n"),
+        ] {
+            app.action(win, action);
+            assert_eq!(editor::text(edit), text);
+            assert!(app.windows[win].tabs[0].dirty());
+        }
+
+        // Paged views have no editable buffer to keep.
+        let big = dir.path().join("big.log");
+        fs::write(&big, vec![b' '; document::LARGE_FILE_BYTES as usize + 1]).unwrap();
+        assert!(app.new_tab(win, Some((big.clone(), load(&big).unwrap()))));
+        fs::write(&big, "shrunk").unwrap();
+        app.action(win, Action::ExternalKeep);
+        app.action(win, Action::ConflictKeep);
+        assert!(!app.windows[win].tabs[1].dirty());
+        let big_id = app.windows[win].tabs[1].id;
+        app.remove_tab_by_id(win_id, big_id);
+
+        // Hot Exit drafts it: a restart brings back the buffer, not the disk text.
+        assert_eq!(app.snapshot_session(false), SnapshotOutcome::Ok);
+        {
+            let mut restarted = App::new().unwrap();
+            restarted.session_dir = Some(session_dir.clone());
+            let win = restarted.restore_session(Vec::new()).unwrap();
+            let tab = &restarted.windows[win].tabs[0];
+            assert_eq!(editor::text(tab.edit), "buffer text\n");
+            assert!(tab.dirty() && !tab.disk_conflict);
+            cleanup_app(restarted);
+        }
+
+        // Closing the tab prompts; cancelling leaves it open.
+        app.test_hooks.save_prompts.push_back(IDCANCEL);
+        app.deferred.push_back(ModalTask::CloseTabFlow {
+            window_id: win_id,
+            tab_id,
+        });
+        app.drain_deferred_for_test();
+        assert_eq!(app.windows[win].tabs.len(), 1);
+
+        // Ctrl+S writes it, and only then is it clean.
+        app.deferred.push_back(ModalTask::SaveFlow {
+            window_id: win_id,
+            tab_id,
+            save_as: false,
+            then: AfterSave::None,
+        });
+        app.drain_deferred_for_test();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "buffer text\n");
+        assert!(!app.windows[win].tabs[0].dirty());
+
+        // Keep Editing, then undoing back to the text as opened, still differs from disk.
+        editor::select(edit, 0, 0, false);
+        editor::replace(edit, "more ");
+        app.on_editor_changed(win, edit);
+        fs::remove_file(&path).unwrap();
+        app.action(win, Action::ConflictKeep);
+        app.action(win, Action::Undo);
+        assert_eq!(editor::text(edit), "buffer text\n");
+        assert!(app.windows[win].tabs[0].dirty());
         cleanup_app(app);
     }
 
