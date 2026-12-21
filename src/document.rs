@@ -415,6 +415,12 @@ pub struct Stamp {
     len: u64,
     modified: Option<SystemTime>,
 }
+/// Whether `path` is definitely gone. Unreachable shares also report `NotFound`, so this
+/// accepts only "file not found" and "path not found".
+pub fn is_deleted(path: &Path) -> bool {
+    fs::metadata(path).is_err_and(|err| matches!(err.raw_os_error(), Some(2 | 3)))
+}
+
 impl Stamp {
     /// Matches no file on disk, so saving against it can only create one.
     const MISSING: Self = Self {
@@ -422,8 +428,8 @@ impl Stamp {
         modified: None,
     };
 
-    /// The state of `path` a user accepts when choosing to keep or overwrite.
-    pub fn accepted(path: &Path) -> Self {
+    /// The state of `path` to show or confirm to the user, including "no such file".
+    pub fn observed(path: &Path) -> Self {
         Self::read(path).unwrap_or(Self::MISSING)
     }
 
