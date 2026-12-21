@@ -13254,6 +13254,14 @@ impl App {
             }
             return true;
         }
+        if editor::is_altgr_text(
+            control,
+            alt,
+            down(VK_RMENU),
+            control && alt && editor::ctrl_alt_types_text(key),
+        ) {
+            return false;
+        }
         if control && !shift && !alt && key == VK_K && !in_panel_input {
             window.chord_pending = true;
             window.notice =
@@ -17485,6 +17493,47 @@ mod tests {
         app.action(win, Action::Undo);
         app.action(win, Action::Undo);
         assert_eq!(editor::text(scratch), "");
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn altgr_types_instead_of_running_ctrl_alt_shortcuts() {
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        let edit = app.windows[win].selected().unwrap().edit;
+        let press = |app: &mut App, modifiers: &[u16], key: u16| {
+            let mut state = [0u8; 256];
+            for &modifier in modifiers {
+                state[modifier as usize] = 0x80;
+            }
+            unsafe { SetKeyboardState(state.as_ptr()) };
+            let mut msg: MSG = unsafe { zeroed() };
+            msg.hwnd = edit;
+            msg.message = WM_KEYDOWN;
+            msg.wParam = key as usize;
+            let consumed = app.shortcut(&msg);
+            unsafe { SetKeyboardState([0u8; 256].as_ptr()) };
+            consumed
+        };
+        let altgr = [VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU];
+        let left = [VK_CONTROL, VK_LCONTROL, VK_MENU, VK_LMENU];
+
+        // AltGr+F types a bracket on this layout; AltGr+Down types nothing.
+        editor::TEST_ALTGR_KEY.set(Some(VK_F));
+        assert!(!press(&mut app, &altgr, VK_F));
+        assert_eq!(app.windows[win].panel(), Panel::Hidden);
+        editor::load(edit, "a\nb", false);
+        assert!(press(&mut app, &altgr, VK_DOWN));
+        assert_eq!(editor::cursor_count(edit), 2);
+        assert!(press(&mut app, &left, VK_F));
+        assert_eq!(app.windows[win].panel(), Panel::Find);
+
+        // A layout without AltGr characters keeps the shortcut on either Alt key.
+        app.windows[win].show_panel(Panel::Hidden);
+        editor::TEST_ALTGR_KEY.set(Some(0));
+        assert!(press(&mut app, &altgr, VK_F));
+        assert_eq!(app.windows[win].panel(), Panel::Find);
+        editor::TEST_ALTGR_KEY.set(None);
         cleanup_app(app);
     }
 

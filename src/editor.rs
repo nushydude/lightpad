@@ -23,10 +23,10 @@ use windows_sys::Win32::{
     UI::{
         Controls::*,
         Input::KeyboardAndMouse::{
-            GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK,
-            VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT,
-            VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN,
-            VK_SHIFT, VK_TAB, VK_UP,
+            GetDoubleClickTime, GetKeyState, GetKeyboardLayout, MAPVK_VK_TO_VSC, MapVirtualKeyExW,
+            ReleaseCapture, SetCapture, SetFocus, ToUnicodeEx, VK_BACK, VK_CONTROL, VK_DELETE,
+            VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT,
+            VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
         },
         WindowsAndMessaging::*,
     },
@@ -531,6 +531,54 @@ fn is_format_shortcut(key: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
         b'1' | b'2' | b'5' => !shift,
         _ => key == VK_OEM_PLUS,
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stands in for a keyboard layout where Ctrl+Alt with this one key types a character.
+    pub static TEST_ALTGR_KEY: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether Ctrl+Alt+`key`, which is what AltGr+`key` reports, types a character on the
+/// current keyboard layout.
+pub fn ctrl_alt_types_text(key: u16) -> bool {
+    #[cfg(test)]
+    if let Some(typed) = TEST_ALTGR_KEY.get() {
+        return key == typed;
+    }
+    let mut state = [0u8; 256];
+    state[VK_CONTROL as usize] = 0x80;
+    state[VK_MENU as usize] = 0x80;
+    if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 {
+        state[VK_SHIFT as usize] = 0x80;
+    }
+    let mut out = [0u16; 8];
+    let count = unsafe {
+        let layout = GetKeyboardLayout(0);
+        let scan = MapVirtualKeyExW(key as u32, MAPVK_VK_TO_VSC, layout);
+        // Flag 4 leaves a pending dead key alone.
+        ToUnicodeEx(
+            key as u32,
+            scan,
+            state.as_ptr(),
+            out.as_mut_ptr(),
+            out.len() as i32,
+            4,
+            layout,
+        )
+    };
+    is_typed_text(count, out[0])
+}
+
+/// Interprets a `ToUnicodeEx` result: negative is a dead key, control codes are not text.
+fn is_typed_text(count: i32, first: u16) -> bool {
+    count < 0 || (count > 0 && first >= 0x20 && first != 0x7F)
+}
+
+/// AltGr arrives as Ctrl plus the right Alt key. The left Alt key, and right Alt with a key that
+/// types nothing, stay available for Ctrl+Alt shortcuts.
+pub fn is_altgr_text(ctrl: bool, alt: bool, right_alt: bool, types_text: bool) -> bool {
+    ctrl && alt && right_alt && types_text
 }
 
 const TM_RICHTEXT: usize = 2;
@@ -1891,6 +1939,8 @@ fn handle_multi_cursor(hwnd: HWND, msg: u32, w: WPARAM) -> Option<LRESULT> {
                             cursors.insert(&[b'\t' as u16])
                         })
                     }
+                    // AltGr: the character follows as WM_CHAR and goes to every cursor.
+                    _ if ctrl && alt && ctrl_alt_types_text(key) => None,
                     _ if ctrl || alt || matches!(key, VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT) => {
                         // Vertical moves, Ctrl+A, Ctrl+Home, ... fall back to a single cursor.
                         cursors.collapse();
@@ -2716,6 +2766,7 @@ fn logical_line_offset_utf16(units: &[u16], line_1based: usize) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetKeyboardState, VK_RMENU};
 
     #[test]
     fn char_format_struct_matches_win32_layout() {
@@ -2926,7 +2977,6 @@ mod tests {
     }
 
     fn press(edit: HWND, modifiers: &[u16], key: u16) {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState;
         let mut state = [0u8; 256];
         for &modifier in modifiers {
             state[modifier as usize] = 0x80;
@@ -2937,7 +2987,10 @@ mod tests {
         let ctrl = modifiers.contains(&VK_CONTROL);
         if key == VK_RETURN {
             message(edit, WM_CHAR, 0x0D, 1);
-        } else if ctrl && (b'A' as u16..=b'Z' as u16).contains(&key) {
+        } else if ctrl
+            && !modifiers.contains(&VK_MENU)
+            && (b'A' as u16..=b'Z' as u16).contains(&key)
+        {
             message(edit, WM_CHAR, (key & 0x1F) as usize, 1);
         }
         unsafe { SetKeyboardState([0u8; 256].as_ptr()) };
@@ -2995,6 +3048,44 @@ mod tests {
             load(edit, &body, false);
             assert!(text(edit) == body.replace("\r\n", "\n"), "lead {lead:?}");
         }
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn altgr_is_text_only_when_the_right_alt_key_types_something() {
+        assert!(is_altgr_text(true, true, true, true));
+        assert!(!is_altgr_text(true, true, false, true), "left Ctrl+Alt");
+        assert!(!is_altgr_text(true, true, true, false), "no character");
+        assert!(!is_altgr_text(true, false, false, true), "Ctrl only");
+        assert!(!is_altgr_text(false, true, true, true), "Alt only");
+
+        assert!(is_typed_text(1, b'[' as u16));
+        assert!(is_typed_text(-1, 0), "dead key");
+        assert!(!is_typed_text(0, 0), "no mapping");
+        assert!(!is_typed_text(1, 0x06), "control code");
+        // Arrow keys type nothing on any layout, so Ctrl+Alt+Up/Down keep working.
+        assert!(!ctrl_alt_types_text(VK_UP) && !ctrl_alt_types_text(VK_DOWN));
+    }
+
+    #[test]
+    fn altgr_characters_reach_every_cursor() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        TEST_ALTGR_KEY.set(Some(b'F' as u16));
+        load(edit, "x x x", false);
+        select(edit, 0, 1, false);
+        select_all_occurrences(edit);
+        let altgr = [VK_CONTROL, VK_MENU, VK_RMENU];
+        press(edit, &altgr, VK_CONTROL);
+        press(edit, &altgr, VK_MENU);
+        press(edit, &altgr, b'F' as u16);
+        assert_eq!(cursor_count(edit), 3);
+        message(edit, WM_CHAR, '[' as usize, 1);
+        assert_eq!(text(edit), "[ [ [");
+        // A combination that types nothing still drops to one cursor.
+        press(edit, &altgr, b'G' as u16);
+        assert_eq!(cursor_count(edit), 1);
+        TEST_ALTGR_KEY.set(None);
         unsafe { DestroyWindow(host) };
     }
 
