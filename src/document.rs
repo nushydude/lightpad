@@ -1475,7 +1475,8 @@ impl LargeFile {
             pos += 1;
         }
         let chunk_bytes: u64 = 1024 * 1024;
-        let carry_len = max_pat_len.saturating_sub(1);
+        // An odd carry would misalign the code units of every later chunk.
+        let carry_len = max_pat_len.saturating_sub(if utf16 { 2 } else { 1 });
         let mut buffer = Vec::with_capacity(chunk_bytes as usize + carry_len);
         let mut scratch = Vec::new();
         self.file.seek(SeekFrom::Start(pos))?;
@@ -1571,7 +1572,8 @@ impl LargeFile {
         let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
         let mut pos = self.bom.min(self.len);
         let chunk_bytes: u64 = 1024 * 1024;
-        let carry_len = max_pat_len.saturating_sub(1);
+        // An odd carry would misalign the code units of every later chunk.
+        let carry_len = max_pat_len.saturating_sub(if utf16 { 2 } else { 1 });
         let mut buffer = Vec::with_capacity(chunk_bytes as usize + carry_len);
         let mut scratch = Vec::new();
         let mut matches = Vec::new();
@@ -1828,6 +1830,12 @@ impl LargeFile {
             }
 
             while scan_pos <= norm_cow.len() {
+                if cancelled() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Search cancelled",
+                    ));
+                }
                 let Some(m) = re.find_at(&norm_cow, scan_pos) else {
                     break;
                 };
@@ -2010,7 +2018,9 @@ fn next_norm_step(raw: &[u8], ri: usize, enc: Encoding) -> Option<(usize, usize,
             if ri >= raw.len() {
                 return None;
             }
-            let (ch, ch_raw_len) = match std::str::from_utf8(&raw[ri..]) {
+            // One character is at most 4 bytes; validating more makes a full walk quadratic.
+            let head = &raw[ri..raw.len().min(ri + 4)];
+            let (ch, ch_raw_len) = match std::str::from_utf8(head) {
                 Ok(valid) => {
                     let ch = valid.chars().next().unwrap();
                     (ch, ch.len_utf8())
@@ -2018,14 +2028,14 @@ fn next_norm_step(raw: &[u8], ri: usize, enc: Encoding) -> Option<(usize, usize,
                 Err(err) => {
                     let ok = err.valid_up_to();
                     if ok > 0 {
-                        let ch = std::str::from_utf8(&raw[ri..ri + ok])
+                        let ch = std::str::from_utf8(&head[..ok])
                             .unwrap()
                             .chars()
                             .next()
                             .unwrap();
                         (ch, ch.len_utf8())
                     } else {
-                        let bad_len = err.error_len().unwrap_or_else(|| raw.len() - ri);
+                        let bad_len = err.error_len().unwrap_or(head.len());
                         ('\u{FFFD}', bad_len)
                     }
                 }
@@ -2910,6 +2920,185 @@ mod tests {
         let bin_path = dir.path().join("binary.bin");
         fs::write(&bin_path, [0x7F, b'E', b'L', b'F', 0x00, 0x00, 0x01, 0x02]).unwrap();
         assert_eq!(probe_open_failure(&bin_path), None);
+    }
+
+    fn search_opts(regex: bool, whole_word: bool) -> crate::search::SearchOptions {
+        crate::search::SearchOptions {
+            match_case: false,
+            regex,
+            whole_word,
+        }
+    }
+
+    fn encode_utf16(text: &str, enc: Encoding) -> Vec<u8> {
+        text.encode_utf16()
+            .flat_map(|w| {
+                if enc == Encoding::Utf16Le {
+                    w.to_le_bytes()
+                } else {
+                    w.to_be_bytes()
+                }
+            })
+            .collect()
+    }
+
+    /// A paged file with a line break or `Needle` split by each 1 MiB chunk edge, and the
+    /// exact raw offsets where `Needle` was written.
+    fn chunk_edge_file(enc: Encoding, dir: &Path) -> (LargeFile, Vec<u64>) {
+        let utf16 = matches!(enc, Encoding::Utf16Le | Encoding::Utf16Be);
+        let enc_bytes = |text: &str| match enc {
+            Encoding::Utf16Le | Encoding::Utf16Be => encode_utf16(text, enc),
+            Encoding::Windows1252 => text
+                .chars()
+                .map(|c| encode_windows1252_char(c).unwrap())
+                .collect(),
+            _ => text.as_bytes().to_vec(),
+        };
+        let line = enc_bytes("caf\u{e9} plain filler\r\n");
+        let hit = enc_bytes("\r\nNeedle\r\n");
+        let skip = if utf16 { 4 } else { 2 };
+        let mut bytes = match enc {
+            Encoding::Utf16Le => vec![0xff, 0xfe],
+            Encoding::Utf16Be => vec![0xfe, 0xff],
+            _ => Vec::new(),
+        };
+        let mut offsets = Vec::new();
+        let mib = 1024 * 1024;
+        let unit = if utf16 { 2 } else { 1 };
+        for chunk in 1..=4usize {
+            // Shift the hit by one code unit per chunk so CR, LF and the word all get split.
+            let at = chunk * mib + bytes.len().min(2) * usize::from(utf16) - unit * chunk;
+            while bytes.len() + line.len() <= at {
+                bytes.extend_from_slice(&line);
+            }
+            while bytes.len() < at {
+                bytes.extend_from_slice(&enc_bytes(" "));
+            }
+            offsets.push((bytes.len() + skip) as u64);
+            bytes.extend_from_slice(&hit);
+            if chunk == 3 && matches!(enc, Encoding::Utf8) {
+                bytes.extend_from_slice(b"\xff\xe2\x82 bad \xf0\x9f\r\n");
+            }
+        }
+        while bytes.len() < 4 * mib + 100_000 {
+            bytes.extend_from_slice(&line);
+        }
+        let path = dir.join("edges.log");
+        fs::write(&path, bytes).unwrap();
+        let file = LargeFile {
+            len: fs::metadata(&path).unwrap().len(),
+            file: File::open(&path).unwrap(),
+            encoding: enc,
+            bom: if utf16 { 2 } else { 0 },
+            format: FileFormat::new(enc, Eol::CrLf),
+        };
+        (file, offsets)
+    }
+
+    #[test]
+    fn bl053_bl054_paged_search_finds_every_match_in_every_encoding_and_mode() {
+        for enc in [
+            Encoding::Utf16Le,
+            Encoding::Utf16Be,
+            Encoding::Utf8,
+            Encoding::Windows1252,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut file, offsets) = chunk_edge_file(enc, dir.path());
+            for (needle, opts) in [
+                ("needle", search_opts(false, false)),
+                ("needle", search_opts(false, true)),
+                ("^needle$", search_opts(true, false)),
+            ] {
+                let all = file
+                    .find_all_with_progress(needle, opts, 100, || false, |_, _| {})
+                    .unwrap();
+                let found: Vec<_> = all.matches.iter().map(|m| m.offset).collect();
+                assert_eq!(found, offsets, "{enc:?} {needle}");
+                assert_eq!(all.total, offsets.len());
+
+                let mut from = 0;
+                for &offset in &offsets {
+                    let (at, len) = file
+                        .find_with_progress(needle, from, opts, || false, |_, _| {})
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(at, offset, "{enc:?} {needle}");
+                    from = at + len as u64;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bl054_norm_steps_match_a_full_decode_and_stay_linear() {
+        // Every window of awkward bytes must step exactly like decoding the whole buffer.
+        let alphabet: [&[u8]; 9] = [
+            b"a",
+            b"\r",
+            b"\n",
+            b"\xc3\xa9",
+            b"\xe2\x82",
+            b"\xf0\x9f\x98\x80",
+            b"\xf0\x9f",
+            b"\xff",
+            b"\xed\xa0\x80",
+        ];
+        let n = alphabet.len();
+        for code in 0..n.pow(4) {
+            let mut raw = Vec::new();
+            let mut rest = code;
+            for _ in 0..4 {
+                raw.extend_from_slice(alphabet[rest % n]);
+                rest /= n;
+            }
+            for enc in [Encoding::Utf8, Encoding::Latin1, Encoding::Windows1252] {
+                let text = normalize(decode_large_slice(&raw, enc).unwrap().0);
+                let (mut ri, mut chars) = (0, text.chars());
+                while let Some((step, utf8, utf16)) = next_norm_step(&raw, ri, enc) {
+                    let ch = chars.next().unwrap();
+                    assert_eq!((utf8, utf16), (ch.len_utf8(), ch.len_utf16()), "{raw:x?}");
+                    ri += step;
+                }
+                assert_eq!((ri, chars.next()), (raw.len(), None), "{raw:x?}");
+            }
+        }
+
+        // Quadratic stepping needs minutes here; linear stepping needs milliseconds.
+        let raw = b"INFO nothing to see here at all\r\n".repeat(64 * 1024);
+        let mut mapper = NormToRawMapper::new(&raw, Encoding::Utf8, false);
+        let started = std::time::Instant::now();
+        let lines = raw.len() / 33;
+        for line in (0..=lines).step_by(256) {
+            assert_eq!(mapper.advance_to_norm(line * 32), line * 33);
+            assert!(started.elapsed() < Duration::from_secs(10), "not linear");
+        }
+    }
+
+    #[test]
+    fn bl054_regex_search_cancels_between_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many.log");
+        fs::write(&path, b"hit\r\n".repeat(LARGE_FILE_BYTES as usize / 5 + 64)).unwrap();
+        let Opened::Large(mut file) = open(&path).unwrap() else {
+            panic!()
+        };
+        let polls = std::cell::Cell::new(0);
+        let progress = std::cell::Cell::new(0);
+        let err = file
+            .find_all_with_progress(
+                "hit",
+                search_opts(false, true),
+                10,
+                || {
+                    polls.set(polls.get() + 1);
+                    polls.get() > 5
+                },
+                |_, _| progress.set(progress.get() + 1),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(progress.get(), 0, "cancel waited for the end of a chunk");
     }
 
     #[test]
