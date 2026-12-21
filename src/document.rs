@@ -416,6 +416,17 @@ pub struct Stamp {
     modified: Option<SystemTime>,
 }
 impl Stamp {
+    /// Matches no file on disk, so saving against it can only create one.
+    const MISSING: Self = Self {
+        len: u64::MAX,
+        modified: None,
+    };
+
+    /// The state of `path` a user accepts when choosing to keep or overwrite.
+    pub fn accepted(path: &Path) -> Self {
+        Self::read(path).unwrap_or(Self::MISSING)
+    }
+
     fn read(path: &Path) -> io::Result<Self> {
         Ok(Self::from_metadata(&fs::metadata(path)?))
     }
@@ -1105,12 +1116,21 @@ pub fn save(
     }
     tmp.flush()?;
     tmp.as_file().sync_all()?;
-    if let Some(expected) = expected {
-        if Stamp::read(path).ok().as_ref() != Some(expected) {
-            return Err(io::Error::other("File has changed on disk"));
+    let changed = || io::Error::other("File has changed on disk");
+    let saved = match expected.map(|expected| (expected, Stamp::read(path))) {
+        // Deleted since it was opened: recreate it, but never over a newcomer.
+        Some((_, Err(err))) if err.kind() == io::ErrorKind::NotFound => {
+            tmp.persist_noclobber(path).map_err(|e| {
+                if e.error.kind() == io::ErrorKind::AlreadyExists {
+                    changed()
+                } else {
+                    e.error
+                }
+            })?
         }
-    }
-    let saved = tmp.persist(path).map_err(|e| e.error)?;
+        Some((expected, disk)) if disk.as_ref().ok() != Some(expected) => return Err(changed()),
+        _ => tmp.persist(path).map_err(|e| e.error)?,
+    };
     Ok(Stamp::from_metadata(&saved.metadata()?))
 }
 impl LargeFile {
