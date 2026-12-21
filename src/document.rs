@@ -556,22 +556,20 @@ pub fn count_unrepresentable_chars(text: &str, encoding: Encoding) -> usize {
 }
 
 fn decode(bytes: &[u8], enc: Encoding) -> io::Result<String> {
-    let text = match enc {
+    let text = decode_with_nuls(bytes, enc)?;
+    if text.contains('\0') {
+        return Err(invalid("Binary files are not supported"));
+    }
+    Ok(text)
+}
+
+fn decode_with_nuls(bytes: &[u8], enc: Encoding) -> io::Result<String> {
+    Ok(match enc {
         Encoding::Utf8 | Encoding::Utf8Bom => std::str::from_utf8(bytes)
             .map_err(|_| invalid("File is not valid UTF-8"))?
             .to_owned(),
-        Encoding::Latin1 => {
-            if bytes.contains(&0) {
-                return Err(invalid("Binary files are not supported"));
-            }
-            bytes.iter().map(|&b| b as char).collect()
-        }
-        Encoding::Windows1252 => {
-            if bytes.contains(&0) {
-                return Err(invalid("Binary files are not supported"));
-            }
-            bytes.iter().map(|&b| decode_windows1252_byte(b)).collect()
-        }
+        Encoding::Latin1 => bytes.iter().map(|&b| b as char).collect(),
+        Encoding::Windows1252 => bytes.iter().map(|&b| decode_windows1252_byte(b)).collect(),
         Encoding::Utf16Le | Encoding::Utf16Be => {
             if bytes.len() % 2 != 0 {
                 return Err(invalid("File has incomplete UTF-16 data"));
@@ -586,17 +584,13 @@ fn decode(bytes: &[u8], enc: Encoding) -> io::Result<String> {
             String::from_utf16(&words.collect::<Vec<_>>())
                 .map_err(|_| invalid("File is not valid UTF-16"))?
         }
-    };
-    if text.contains('\0') {
-        return Err(invalid("Binary files are not supported"));
-    }
-    Ok(text)
+    })
 }
 
 fn decode_large_slice(bytes: &[u8], enc: Encoding) -> io::Result<(String, bool)> {
-    match decode(bytes, enc) {
+    match decode_with_nuls(bytes, enc) {
         Ok(text) => Ok((text, false)),
-        Err(_) if matches!(enc, Encoding::Utf8 | Encoding::Utf8Bom) && !bytes.contains(&0) => {
+        Err(_) if matches!(enc, Encoding::Utf8 | Encoding::Utf8Bom) => {
             // Large files whose initial sample was valid UTF-8 may contain invalid UTF-8
             // bytes deeper in the file; replace invalid sequences honestly with U+FFFD and
             // flag `had_invalid_utf8` so the UI can surface the encoding ambiguity.
@@ -796,6 +790,29 @@ pub enum OpenEncodingHint {
     BomlessUtf16 { suggested: Encoding },
 }
 
+/// Whether `sample` is valid UTF-8, allowing for a character cut off by truncation.
+fn is_utf8_sample(sample: &[u8], truncated: bool) -> bool {
+    match std::str::from_utf8(sample) {
+        Ok(_) => true,
+        Err(err) => truncated && err.error_len().is_none(),
+    }
+}
+
+/// Tells 8-bit text with stray NULs from UTF-16, where few byte pairs are both text.
+/// Japanese UTF-16 comes closest (hiragana is 0x30 plus a printable byte), but it is not
+/// valid UTF-8, so only valid UTF-8 gets the looser limit.
+fn is_single_byte_text(sample: &[u8], truncated: bool) -> bool {
+    let utf8 = is_utf8_sample(sample, truncated);
+    let is_text = |b: u8| {
+        b.is_ascii_graphic() || matches!(b, b' ' | b'\t' | b'\r' | b'\n') || (utf8 && b >= 0x80)
+    };
+    let text_pairs = sample
+        .chunks_exact(2)
+        .filter(|pair| is_text(pair[0]) && is_text(pair[1]))
+        .count();
+    text_pairs * 4 > sample.len() / 2 * if utf8 { 2 } else { 3 }
+}
+
 fn score_utf16_candidate(sample: &[u8], enc: Encoding, truncated: bool) -> Option<usize> {
     let mut slice = &sample[..sample.len() - (sample.len() % 2)];
     if slice.is_empty() {
@@ -837,7 +854,13 @@ pub fn probe_open_failure(path: &Path) -> Option<OpenEncodingHint> {
     if len == 0 {
         return None;
     }
-    let sample_cap = (len as usize).min(64 * 1024);
+    const SAMPLE_BYTES: usize = 64 * 1024;
+    // Files that would be opened whole are checked whole, as a late byte can fail them.
+    let sample_cap = if len > LARGE_FILE_BYTES {
+        SAMPLE_BYTES
+    } else {
+        len as usize
+    };
     let mut sample = vec![0u8; sample_cap];
     let mut used = 0;
     while used < sample_cap {
@@ -851,15 +874,15 @@ pub fn probe_open_failure(path: &Path) -> Option<OpenEncodingHint> {
     if sample.is_empty() || detect_bom(&sample).is_some() {
         return None;
     }
-    let truncated = (sample.len() as u64) < len;
+    let legacy = !is_utf8_sample(&sample, (sample.len() as u64) < len);
     if !sample.contains(&0) {
-        let max_trim = if truncated { 3.min(sample.len()) } else { 0 };
-        let valid_utf8 =
-            (0..=max_trim).any(|trim| std::str::from_utf8(&sample[..sample.len() - trim]).is_ok());
-        if !valid_utf8 {
-            return Some(OpenEncodingHint::LegacySingleByte);
-        }
-        return None;
+        return legacy.then_some(OpenEncodingHint::LegacySingleByte);
+    }
+    sample.truncate(SAMPLE_BYTES);
+    let truncated = (sample.len() as u64) < len;
+    if is_single_byte_text(&sample, truncated) {
+        // Only paged files can show NULs, so there is nothing to offer for a small one.
+        return (legacy && len > LARGE_FILE_BYTES).then_some(OpenEncodingHint::LegacySingleByte);
     }
     if len < 2 || len % 2 != 0 {
         return None;
@@ -984,7 +1007,7 @@ pub fn open_with_encoding(
         let mut decoded = None;
         let mut last_err = None;
         for trim in 0..=4.min(sample.len()) {
-            match decode(&sample[..sample.len() - trim], enc) {
+            match decode_with_nuls(&sample[..sample.len() - trim], enc) {
                 Ok(text) => {
                     decoded = Some(text);
                     break;
@@ -1000,6 +1023,11 @@ pub fn open_with_encoding(
             Some(text) => text,
             None => return Err(last_err.unwrap_or_else(|| invalid("File is not supported text"))),
         };
+        // Pages can show stray NULs, but BOM-less UTF-16 and binaries are not text.
+        let utf16 = matches!(enc, Encoding::Utf16Le | Encoding::Utf16Be);
+        if text.contains('\0') && (utf16 || !is_single_byte_text(&sample, true)) {
+            return Err(invalid("Binary files are not supported"));
+        }
         let eol = detect_eol(&text);
         on_progress(stamp.len, stamp.len);
         return Ok(Opened::Large(LargeFile {
@@ -1250,7 +1278,11 @@ impl LargeFile {
         }
         let (decoded_text, had_invalid_utf8) =
             decode_large_slice(&data[offset..end], self.encoding)?;
-        let text = normalize(decoded_text);
+        let mut text = normalize(decoded_text);
+        if text.contains('\0') {
+            // RichEdit cannot hold a NUL. Pages are read-only, so this never reaches the file.
+            text = text.replace('\0', "\u{FFFD}");
+        }
         Ok(Page {
             start,
             end: before + end as u64,
@@ -1996,6 +2028,7 @@ fn snippet_from_buffer_with_encoding(
     raw.chars()
         .map(|c| match c {
             '\r' | '\n' | '\t' => ' ',
+            '\0' => '\u{FFFD}',
             _ => c,
         })
         .collect::<String>()
@@ -3099,6 +3132,111 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert_eq!(progress.get(), 0, "cancel waited for the end of a chunk");
+    }
+
+    #[test]
+    fn bl059_stray_nul_is_not_utf16_and_paged_files_show_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nul.log");
+        let log = "2026-12-22 INFO service started ok\n";
+
+        // Small text files with NULs are refused rather than opened as gibberish: RichEdit
+        // cannot hold a NUL, so an editable buffer could not be saved back intact.
+        for (body, at) in [
+            (log.repeat(40).into_bytes(), 300),
+            (log.repeat(40).into_bytes(), 301),
+            (log.repeat(4000).into_bytes(), 100_000),
+            ("Привет, мир: журнал\n".repeat(40).into_bytes(), 200),
+            (b"caf\xe9 ferm\xe9 le lundi\n".repeat(40), 21),
+        ] {
+            let mut body = body;
+            let at = at + body[at..].iter().position(|&b| b == b' ').unwrap();
+            body[at] = 0;
+            if body.len() % 2 == 1 {
+                body.push(b'\n');
+            }
+            fs::write(&path, &body).unwrap();
+            assert!(open(&path).is_err());
+            assert_eq!(probe_open_failure(&path), None, "{at}");
+        }
+
+        // Genuine BOM-less UTF-16 is still recognised.
+        for text in [
+            "Hello, world\r\n",
+            "这是一个测试文件，里面有中文。\r\n第二行\r\n",
+            "これはテストです。もののけのことをかんがえていた\r\n",
+            "Привет, мир: журнал\r\nвторая строка\r\n",
+        ] {
+            for enc in [Encoding::Utf16Le, Encoding::Utf16Be] {
+                fs::write(&path, encode_utf16(text, enc)).unwrap();
+                assert!(open(&path).is_err());
+                assert_eq!(
+                    probe_open_failure(&path),
+                    Some(OpenEncodingHint::BomlessUtf16 { suggested: enc }),
+                    "{enc:?} {text}"
+                );
+            }
+        }
+
+        // The whole of a small file is probed, not just the first 64 KiB.
+        let mut late = log.repeat(4000).into_bytes();
+        late[100_000] = 0x93;
+        fs::write(&path, &late).unwrap();
+        assert_eq!(
+            probe_open_failure(&path),
+            Some(OpenEncodingHint::LegacySingleByte)
+        );
+
+        // Paged files are read-only, so NULs show as U+FFFD in the sample and beyond it.
+        let mut big = log
+            .repeat(LARGE_FILE_BYTES as usize / log.len() + 64)
+            .into_bytes();
+        let deep = 3 * 1024 * 1024;
+        big[300] = 0;
+        big[deep] = 0;
+        big[deep + 1..deep + 8].copy_from_slice(b"needle ");
+        fs::write(&path, &big).unwrap();
+        let Opened::Large(mut file) = open(&path).unwrap() else {
+            panic!()
+        };
+        let first = file.page(0).unwrap();
+        assert_eq!(first.text.chars().nth(300), Some('\u{fffd}'));
+        let page = file.page(deep as u64).unwrap();
+        assert!(page.text.starts_with("\u{fffd}needle"));
+        assert!(!page.text.contains('\0'));
+        assert_eq!(
+            file.map_raw_range_to_utf16(&page, deep as u64 + 1, 6)
+                .unwrap(),
+            Some((1, 7))
+        );
+        for opts in [search_opts(false, true), search_opts(false, false)] {
+            let all = file
+                .find_all_with_progress("needle", opts, 10, || false, |_, _| {})
+                .unwrap();
+            assert_eq!(all.total, 1);
+            assert_eq!(all.matches[0].offset, deep as u64 + 1);
+            assert!(all.matches[0].snippet.contains("\u{fffd}needle"));
+        }
+
+        // Large BOM-less UTF-16 still gets its hint, and mostly-NUL data is still refused.
+        fs::write(
+            &path,
+            encode_utf16(
+                &log.repeat(LARGE_FILE_BYTES as usize / 64),
+                Encoding::Utf16Le,
+            ),
+        )
+        .unwrap();
+        assert!(open(&path).is_err());
+        assert_eq!(
+            probe_open_failure(&path),
+            Some(OpenEncodingHint::BomlessUtf16 {
+                suggested: Encoding::Utf16Le
+            })
+        );
+        fs::write(&path, vec![0; LARGE_FILE_BYTES as usize + 2]).unwrap();
+        assert!(open(&path).is_err());
+        assert_eq!(probe_open_failure(&path), None);
     }
 
     #[test]
