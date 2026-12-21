@@ -30,6 +30,7 @@ use windows_sys::Win32::{
         ProcessStatus::{
             K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
         },
+        Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy},
         Threading::{
             CreateMutexW, GetCurrentProcess, GetCurrentThreadId, ReleaseMutex, WaitForSingleObject,
         },
@@ -8724,6 +8725,21 @@ impl App {
         unsafe { PostQuitMessage(0) };
     }
 
+    fn end_session_blocker(&mut self, hwnd: HWND) -> Option<&'static str> {
+        let mut tabs = self.windows.iter().flat_map(|win| &win.tabs);
+        if !self.settings.restore_session {
+            return tabs
+                .any(Tab::dirty)
+                .then_some("Lightpad has unsaved changes. Save or close them first.");
+        }
+        let has_unsaved = tabs.any(Tab::needs_recovery);
+        // Every window is asked in turn; only the first needs to rewrite all drafts.
+        let first = self.windows.first().is_some_and(|win| win.hwnd == hwnd);
+        let saved = self.snapshot_session(first) == SnapshotOutcome::Ok;
+        (has_unsaved && !saved)
+            .then_some("Lightpad couldn't save your unsaved changes for the next start.")
+    }
+
     fn exit_app(&mut self) {
         let has_unsaved = self
             .windows
@@ -14233,6 +14249,29 @@ unsafe extern "system" fn notify_proc(hwnd: HWND, id: u32, w: WPARAM, l: LPARAM)
     unsafe { DefWindowProcW(hwnd, id, w, l) }
 }
 
+/// Windows is about to end the session: save everything, or block while edits would be lost.
+fn end_session_message(hwnd: HWND, id: u32, w: WPARAM) -> LRESULT {
+    unsafe { ShutdownBlockReasonDestroy(hwnd) };
+    if id == WM_ENDSESSION {
+        if w != 0 {
+            with_app(|app| {
+                app.save_settings();
+                app.snapshot_session(false)
+            });
+        }
+        return 0;
+    }
+    let reason = APP.with(|slot| match slot.try_borrow_mut() {
+        Ok(mut app) => app.as_mut().and_then(|app| app.end_session_blocker(hwnd)),
+        Err(_) => Some("Lightpad is busy and may have unsaved changes."),
+    });
+    if let Some(reason) = reason {
+        unsafe { ShutdownBlockReasonCreate(hwnd, wide(reason).as_ptr()) };
+        return 0;
+    }
+    1
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, id: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if id == WM_COMMAND
         && ((w >> 16) as u16 as u32) == EN_CHANGE
@@ -14240,6 +14279,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, id: u32, w: WPARAM, l: LPARAM)
     {
         EN_CHANGE_HIT.set(true);
         return 0;
+    }
+    if id == WM_QUERYENDSESSION || id == WM_ENDSESSION {
+        return end_session_message(hwnd, id, w);
     }
     if id == WM_GETMINMAXINFO && l != 0 {
         let info = unsafe { &mut *(l as *mut MINMAXINFO) };
@@ -14260,6 +14302,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, id: u32, w: WPARAM, l: LPARAM)
 mod tests {
     use super::*;
     use std::fs;
+    use windows_sys::Win32::System::Shutdown::ShutdownBlockReasonQuery;
 
     #[test]
     fn native_editing_survives_detach_reattach_and_save() {
@@ -15545,6 +15588,83 @@ mod tests {
         // Closing the window has asked about them, so they are not offered again.
         cleanup_app(app);
         assert!(!owned.exists() && !draft.exists());
+    }
+
+    #[test]
+    fn bl045_end_session_saves_drafts_or_blocks() {
+        let send = |hwnd, id, w| unsafe { SendMessageW(hwnd, id, w, 0) };
+        let blocked = |hwnd| {
+            let mut len = 0u32;
+            unsafe { ShutdownBlockReasonQuery(hwnd, null_mut(), &mut len) != 0 }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        let first = app.new_window(true, None).unwrap();
+        let second = app.new_window(true, None).unwrap();
+        let hwnds = [app.windows[first].hwnd, app.windows[second].hwnd];
+        let edits = [first, second].map(|i| app.windows[i].tabs[0].edit);
+        for edit in edits {
+            editor::replace(edit, "unsaved");
+        }
+        APP.with(|slot| slot.replace(Some(app)));
+        let drafts = || {
+            let session = session::load_session(&session_dir).unwrap();
+            let mut texts: Vec<String> = session
+                .windows
+                .iter()
+                .flat_map(|w| &w.tabs)
+                .map(|t| session::read_draft(&session_dir, t.draft_id.as_ref().unwrap()).unwrap())
+                .collect();
+            texts.sort();
+            texts
+        };
+
+        // Restore on: every window agrees and all windows' edits are on disk.
+        for hwnd in hwnds {
+            assert_eq!(send(hwnd, WM_QUERYENDSESSION, 0), 1);
+            assert!(!blocked(hwnd));
+        }
+        assert_eq!(drafts(), ["unsaved", "unsaved"]);
+
+        // An edit made between the query and the end of the session is saved too.
+        editor::replace(edits[1], " later");
+        with_app(|app| app.on_editor_changed(1, edits[1]));
+        for hwnd in hwnds {
+            send(hwnd, WM_ENDSESSION, 1);
+        }
+        assert_eq!(drafts(), ["unsaved", "unsaved later"]);
+
+        // A failed snapshot blocks with a reason; a cancelled shutdown removes it.
+        with_app(|app| app.session_dir = None);
+        assert_eq!(send(hwnds[0], WM_QUERYENDSESSION, 0), 0);
+        assert!(blocked(hwnds[0]));
+        send(hwnds[0], WM_ENDSESSION, 0);
+        assert!(!blocked(hwnds[0]));
+
+        // Restore off: dirty tabs block, and the reason goes once nothing is unsaved.
+        with_app(|app| {
+            app.session_dir = Some(session_dir.clone());
+            app.settings.restore_session = false;
+        });
+        assert_eq!(send(hwnds[1], WM_QUERYENDSESSION, 0), 0);
+        assert!(blocked(hwnds[1]));
+        for edit in edits {
+            message(edit, EM_SETMODIFY, 0, 0);
+        }
+        assert_eq!(send(hwnds[1], WM_QUERYENDSESSION, 0), 1);
+        assert!(!blocked(hwnds[1]));
+
+        // App state in use: edits cannot be checked, so do not agree to end.
+        APP.with(|slot| {
+            let _busy = slot.borrow_mut();
+            assert_eq!(send(hwnds[0], WM_QUERYENDSESSION, 0), 0);
+            assert!(blocked(hwnds[0]));
+            send(hwnds[0], WM_ENDSESSION, 0);
+            assert!(!blocked(hwnds[0]));
+        });
+        cleanup_app(APP.with(|slot| slot.borrow_mut().take()).unwrap());
     }
 
     #[test]
