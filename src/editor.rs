@@ -25,8 +25,8 @@ use windows_sys::Win32::{
         Input::KeyboardAndMouse::{
             GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK,
             VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT,
-            VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_TAB,
-            VK_UP,
+            VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN,
+            VK_SHIFT, VK_TAB, VK_UP,
         },
         WindowsAndMessaging::*,
     },
@@ -437,9 +437,10 @@ unsafe extern "system" fn edit_subclass_proc(
             if w as u16 == VK_RETURN
                 && !is_read_only(hwnd)
                 && unsafe { GetKeyState(VK_CONTROL as i32) } >= 0
-                && unsafe { GetKeyState(VK_MENU as i32) } >= 0
-                && unsafe { GetKeyState(VK_SHIFT as i32) } >= 0 =>
+                && unsafe { GetKeyState(VK_MENU as i32) } >= 0 =>
         {
+            // RichEdit's own Shift+Enter inserts a 0x0B "soft" break, so it is handled here too.
+            let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
             let sel = selection(hwnd);
             let units = raw_utf16(hwnd);
             let s = (sel.start.max(0) as usize).min(units.len());
@@ -452,7 +453,7 @@ unsafe extern "system" fn edit_subclass_proc(
                 .copied()
                 .take_while(|&u| u == b' ' as u16 || u == b'\t' as u16)
                 .collect();
-            if !indent.is_empty() {
+            if shift || !indent.is_empty() {
                 let mut payload = Vec::with_capacity(indent.len() + 2);
                 payload.push(CR);
                 payload.extend_from_slice(&indent);
@@ -463,6 +464,25 @@ unsafe extern "system" fn edit_subclass_proc(
                 invalidate_line_index(hwnd);
                 unsafe {
                     (*raw_ptr).swallow_char = true;
+                }
+                return 0;
+            }
+        }
+        WM_PASTE => {
+            paste_plain_text(hwnd);
+            return 0;
+        }
+        WM_KEYDOWN => {
+            let key = w as u16;
+            let down = |k: u16| unsafe { GetKeyState(k as i32) } < 0;
+            let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+            let paste = is_rich_paste(key, ctrl, shift, alt);
+            if paste {
+                paste_plain_text(hwnd);
+            }
+            if paste || is_format_shortcut(key, ctrl, shift, alt) {
+                if let Some(state) = subclass_state(hwnd) {
+                    state.swallow_char = (b'A' as u16..=b'Z' as u16).contains(&key);
                 }
                 return 0;
             }
@@ -491,6 +511,26 @@ unsafe extern "system" fn edit_subclass_proc(
         invalidate_line_index(hwnd);
     }
     result
+}
+
+/// Keys that would make RichEdit paste the richest clipboard format.
+fn is_rich_paste(key: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
+    !alt && ((key == VK_INSERT && shift && !ctrl) || (key == b'V' as u16 && ctrl))
+}
+
+/// RichEdit's built-in alignment, spacing and character-style keys. They leave no trace in the
+/// saved text, so every Ctrl+letter it would not use for editing is ignored.
+fn is_format_shortcut(key: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
+    if !ctrl || alt {
+        return false;
+    }
+    match u8::try_from(key).unwrap_or(0) {
+        b'A' => shift,
+        b'C' | b'V' | b'X' | b'Y' | b'Z' => false,
+        b'B'..=b'Z' => true,
+        b'1' | b'2' | b'5' => !shift,
+        _ => key == VK_OEM_PLUS,
+    }
 }
 
 const TM_RICHTEXT: usize = 2;
@@ -908,19 +948,10 @@ pub fn apply_highlights(
 }
 
 pub fn load(control: HWND, text: &str, read_only: bool) {
-    invalidate_line_index(control);
+    clear_cursors(control);
     message(control, EM_SETREADONLY, 0, 0);
-    let options = TextOptions {
-        flags: 0,
-        codepage: UTF16_CODEPAGE,
-    };
-    let buffer = wide(text);
-    message(
-        control,
-        SET_TEXT,
-        &options as *const _ as usize,
-        buffer.as_ptr() as isize,
-    );
+    let units: Vec<u16> = text.encode_utf16().collect();
+    stream_plain(control, &units, 0);
     invalidate_line_index(control);
     let dark = subclass_state(control).is_some_and(|state| state.dark);
     let base_cf = CharFormatW::color(crate::highlight::default_color(dark));
@@ -1046,12 +1077,48 @@ pub fn select(control: HWND, start: i32, end: i32, scroll: bool) {
     }
 }
 
+/// Feeds `units` to RichEdit as text only; `EM_SETTEXTEX` and `EM_REPLACESEL` would render a
+/// string that starts with `{\rtf1` instead of keeping its source.
+fn stream_plain(control: HWND, units: &[u16], flags: usize) {
+    let mut cursor = StreamCursor {
+        bytes: unsafe { std::slice::from_raw_parts(units.as_ptr().cast(), size_of_val(units)) },
+        pos: 0,
+    };
+    let mut stream = EditStream {
+        cookie: &mut cursor as *mut StreamCursor<'_> as usize,
+        error: 0,
+        callback: stream_in_callback,
+    };
+    message(
+        control,
+        STREAM_IN,
+        SF_TEXT | SF_UNICODE | flags,
+        &mut stream as *mut EditStream as isize,
+    );
+}
+
+/// Replaces the selection as one undoable edit.
+fn replace_selection(control: HWND, mut units: Vec<u16>) {
+    const RTF: [u16; 5] = [
+        b'{' as u16,
+        b'\\' as u16,
+        b'r' as u16,
+        b't' as u16,
+        b'f' as u16,
+    ];
+    if units.starts_with(&RTF) {
+        stream_plain(control, &units, SFF_SELECTION);
+    } else {
+        units.push(0);
+        message(control, EM_REPLACESEL, 1, units.as_ptr() as isize);
+    }
+}
+
 pub fn replace(control: HWND, text: &str) {
     clear_cursors(control);
     invalidate_line_index(control);
-    let buffer = wide(text);
     message(control, STOP_GROUP_TYPING, 0, 0);
-    message(control, EM_REPLACESEL, 1, buffer.as_ptr() as isize);
+    replace_selection(control, text.encode_utf16().collect());
     message(control, STOP_GROUP_TYPING, 0, 0);
     invalidate_line_index(control);
 }
@@ -1447,9 +1514,7 @@ fn apply_cursor_ops(control: HWND, cursors: Cursors, ops: Vec<Op>) {
                 end: op.end as i32,
             };
             message(control, EX_SET_SEL, 0, &range as *const Selection as isize);
-            let mut buffer = op.text.clone();
-            buffer.push(0);
-            message(control, EM_REPLACESEL, 1, buffer.as_ptr() as isize);
+            replace_selection(control, op.text.clone());
         }
     }
     message(control, SET_EVENT_MASK, 0, mask);
@@ -2211,7 +2276,10 @@ unsafe fn draw_cursors(control: HWND, dc: HDC, cursors: &Cursors, dark: bool) {
 #[cfg(test)]
 const GET_CHAR_FORMAT: u32 = WM_USER + 58;
 const STREAM_IN: u32 = WM_USER + 73;
+const SF_TEXT: usize = 0x0001;
 const SF_RTF: usize = 0x0002;
+const SF_UNICODE: usize = 0x0010;
+const SFF_SELECTION: usize = 0x8000;
 #[cfg(test)]
 const CFM_BOLD: u32 = 0x0001;
 const CFM_LINK: u32 = 0x0020;
@@ -2225,7 +2293,7 @@ struct EditStream {
     callback: unsafe extern "system" fn(usize, *mut u8, i32, *mut i32) -> u32,
 }
 
-struct RtfCursor<'a> {
+struct StreamCursor<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
@@ -2242,9 +2310,10 @@ unsafe extern "system" fn stream_in_callback(
         }
         return 0;
     }
-    let cursor = unsafe { &mut *(cookie as *mut RtfCursor<'_>) };
+    let cursor = unsafe { &mut *(cookie as *mut StreamCursor<'_>) };
     let remaining = cursor.bytes.len().saturating_sub(cursor.pos);
-    let count = remaining.min(cb as usize);
+    // An even count keeps UTF-16 units whole.
+    let count = remaining.min(cb as usize & !1);
     if count > 0 {
         unsafe {
             std::ptr::copy_nonoverlapping(cursor.bytes.as_ptr().add(cursor.pos), buff, count);
@@ -2312,12 +2381,12 @@ pub fn render_preview(control: HWND, rendered: &crate::markdown_preview::Rendere
     message(control, SET_EVENT_MASK, 0, 0);
     message(control, EM_SETREADONLY, 0, 0);
 
-    let mut cursor = RtfCursor {
+    let mut cursor = StreamCursor {
         bytes: rendered.rtf.as_bytes(),
         pos: 0,
     };
     let mut stream = EditStream {
-        cookie: &mut cursor as *mut RtfCursor<'_> as usize,
+        cookie: &mut cursor as *mut StreamCursor<'_> as usize,
         error: 0,
         callback: stream_in_callback,
     };
@@ -2852,6 +2921,145 @@ mod tests {
             }
             load(edit, "page", true);
             assert_eq!(ink(edit, 0, 4), expected, "read-only, dark={dark}");
+        }
+        unsafe { DestroyWindow(host) };
+    }
+
+    fn press(edit: HWND, modifiers: &[u16], key: u16) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState;
+        let mut state = [0u8; 256];
+        for &modifier in modifiers {
+            state[modifier as usize] = 0x80;
+        }
+        unsafe { SetKeyboardState(state.as_ptr()) };
+        message(edit, WM_KEYDOWN, key as usize, 1);
+        // What TranslateMessage would post for Enter and Ctrl+letter.
+        let ctrl = modifiers.contains(&VK_CONTROL);
+        if key == VK_RETURN {
+            message(edit, WM_CHAR, 0x0D, 1);
+        } else if ctrl && (b'A' as u16..=b'Z' as u16).contains(&key) {
+            message(edit, WM_CHAR, (key & 0x1F) as usize, 1);
+        }
+        unsafe { SetKeyboardState([0u8; 256].as_ptr()) };
+    }
+
+    #[test]
+    fn rtf_source_stays_plain_text() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        let rtf = "{\\rtf1\\ansi hello \\b bold\\b0 é😀}\n";
+        load(edit, rtf, false);
+        assert_eq!(text(edit), rtf);
+        assert!(!dirty(edit) && !can_undo(edit));
+        assert_eq!(selection(edit), Selection { start: 0, end: 0 });
+
+        // Whole-document transforms and pastes go through `replace`.
+        select(edit, 0, -1, false);
+        replace(edit, rtf);
+        assert_eq!(text(edit), rtf);
+        assert!(dirty(edit));
+        load(edit, "abc", false);
+        select(edit, 1, 2, false);
+        replace(edit, rtf);
+        assert_eq!(text(edit), format!("a{rtf}c"));
+        let caret = 1 + rtf.encode_utf16().count() as i32;
+        assert_eq!(
+            selection(edit),
+            Selection {
+                start: caret,
+                end: caret
+            }
+        );
+        message(edit, EM_UNDO, 0, 0);
+        assert_eq!(text(edit), "abc");
+
+        load(edit, "x x", false);
+        select(edit, 0, 1, false);
+        select_all_occurrences(edit);
+        let mut cursors = take_cursors(edit).unwrap();
+        let clip = normalize_breaks(&rtf.encode_utf16().collect::<Vec<_>>());
+        let ops = cursors.insert(&clip);
+        apply_cursor_ops(edit, cursors, ops);
+        assert_eq!(text(edit), format!("{rtf} {rtf}"));
+        message(edit, EM_UNDO, 0, 0);
+        assert_eq!(text(edit), "x x");
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn load_keeps_pairs_and_line_breaks_across_stream_chunks() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        for lead in ["", "a", "ab", "abc"] {
+            let body = format!("{lead}{}", "😀\r\nx漢\n".repeat(4_000));
+            load(edit, &body, false);
+            assert!(text(edit) == body.replace("\r\n", "\n"), "lead {lead:?}");
+        }
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn paste_and_format_keys_are_classified() {
+        let v = b'V' as u16;
+        assert!(is_rich_paste(VK_INSERT, false, true, false));
+        assert!(is_rich_paste(v, true, false, false) && is_rich_paste(v, true, true, false));
+        assert!(!is_rich_paste(VK_INSERT, true, false, false), "copy");
+        assert!(!is_rich_paste(v, true, false, true), "Ctrl+Alt");
+        assert!(!is_rich_paste(v, false, true, false), "typing");
+        for key in "ACVXYZ".bytes() {
+            assert!(!is_format_shortcut(key as u16, true, false, false));
+        }
+        assert!(
+            is_format_shortcut(b'A' as u16, true, true, false),
+            "all caps"
+        );
+        assert!(is_format_shortcut(b'E' as u16, true, false, false));
+        assert!(!is_format_shortcut(b'E' as u16, true, false, true), "AltGr");
+        assert!(!is_format_shortcut(b'E' as u16, false, false, false));
+        assert!(!is_format_shortcut(VK_LEFT, true, false, false));
+    }
+
+    #[test]
+    fn shift_enter_inserts_an_ordinary_line_break() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        load(edit, "ab\n  cd", false);
+        select(edit, 1, 1, false);
+        press(edit, &[VK_SHIFT], VK_RETURN);
+        assert_eq!(text(edit), "a\nb\n  cd");
+        message(edit, EM_UNDO, 0, 0);
+        assert_eq!(text(edit), "ab\n  cd");
+        select(edit, 6, 6, false);
+        press(edit, &[VK_SHIFT], VK_RETURN);
+        assert_eq!(text(edit), "ab\n  c\n  d");
+        load(edit, "ab", true);
+        press(edit, &[VK_SHIFT], VK_RETURN);
+        assert_eq!(text(edit), "ab");
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn formatting_shortcuts_change_nothing() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        for shift in [false, true] {
+            for key in "BDEFGHIJKLMNOPQRSTUVW125\u{BB}".chars() {
+                if key == 'V' || (shift && key.is_ascii_digit()) {
+                    continue;
+                }
+                load(edit, "one two\nthree", false);
+                select(edit, 1, 5, false);
+                let mods: &[u16] = if shift {
+                    &[VK_CONTROL, VK_SHIFT]
+                } else {
+                    &[VK_CONTROL]
+                };
+                press(edit, mods, key as u16);
+                assert_eq!(text(edit), "one two\nthree", "{key:?} shift={shift}");
+                assert!(!can_undo(edit), "{key:?} shift={shift}");
+                message(edit, WM_CHAR, 'z' as usize, 1);
+                assert_eq!(text(edit), "ozwo\nthree", "{key:?} shift={shift}");
+            }
         }
         unsafe { DestroyWindow(host) };
     }

@@ -17489,6 +17489,24 @@ mod tests {
     }
 
     #[test]
+    fn saving_an_rtf_file_keeps_its_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("letter.rtf");
+        let source = "{\\rtf1\\ansi\r\n{\\b Dear} reader\\par\r\n}\r\n";
+        fs::write(&path, source).unwrap();
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        let edit = app.windows[win].selected().unwrap().edit;
+        let end = editor::length(edit);
+        editor::select(edit, end, end, false);
+        editor::replace(edit, "x");
+        assert!(app.save(win, 1));
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{source}x"));
+        cleanup_app(app);
+    }
+
+    #[test]
     fn bl041_top_menu_hover_switch_targets_other_root_menus_only() {
         let mut chrome = Chrome::new(96);
         let rects = chrome.top_menu_rects().expect("top menu rects visible");
