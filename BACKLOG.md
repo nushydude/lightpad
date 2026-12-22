@@ -7,7 +7,7 @@ Canonical, git-tracked backlog for deferred enhancements, performance work, bug 
 - **Priority:** `P0` (critical), `P1` (high), `P2` (medium), `P3` (low / structural)
 - **Category:** `perf`, `ux`, `cleanup`, `bug`, `feature`, `arch`
 - **Area:** Lightpad module or tooling scope:
-  - `window`: `src/main.rs`, `src/window.rs` (entry point, single-instance handoff, window/tab lifecycle, commands, async job dispatch)
+  - `window`: `src/main.rs`, `src/window.rs`, `src/window/` (entry point, single-instance handoff, window/tab lifecycle, commands, async job dispatch)
   - `chrome`: `src/chrome.rs` (GDI chrome, top bar, tab strip, banners, gutter, split divider, status bar)
   - `editor`: `src/editor.rs`, `src/edit_ops.rs`, `src/multi_cursor.rs` (RichEdit wrapper, line index cache, multi-cursor, edit operations)
   - `preview`: `src/markdown_preview.rs` (side-by-side RTF Markdown preview)
@@ -59,7 +59,6 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 | ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 |---|---|---|---|---|---|---|---|
 | BL-081 | P2 | perf | window | M | open | Keep format on save from blocking the window | Format on save runs on the UI thread, and twice for Windows-1252 and Latin-1 files (check_save_encoding, then save_to_path_with_policy in src/window.rs). 1,200 nested JS arrays take 5.3 s. |
-| BL-071 | P3 | cleanup | window | L | in-progress | Split window.rs into focused modules | 17,445 lines, about 3,200 of them tests. Extract dialogs, session restore, search UI and menus after the shared helpers land; split this item before starting. |
 | BL-073 | P3 | cleanup | window | S | open | Stop tests racing on the system clipboard | aud001_reopened_untitled_undo_redo_cut_paste_and_periodic_checkpoint failed once when several test runs shared the clipboard; cargo test also overwrites the developer's clipboard. |
 | BL-074 | P3 | perf | search | S | open | Avoid rescanning for the missing newline form in paged multi-line search | From code: find_earliest (src/document.rs) searches the chunk again for the absent CRLF or LF form after every match, quadratic within a chunk when matches are dense. Seen: a needle ending in a newline on a 9.6 MB CRLF file ran over 5 minutes in a debug build. |
 | BL-075 | P3 | bug | document | S | open | Show unpaired surrogates lossily in paged UTF-16 files | From code: decode_large_slice (src/document.rs) fails the page and aborts regex search on one unpaired surrogate, while invalid UTF-8 is shown lossily. |
@@ -84,19 +83,21 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 | BL-097 | P3 | bug | editor | S | open | Restore the exact caret when undoing a line command from the second pane | From BL-065: after Ctrl+/ in the clone, undo puts the caret at the start of the changed span, not at its old column. |
 | BL-098 | P3 | bug | scripts | S | open | Make tests that fake held keys independent of real input | Found: SetKeyboardState is reset by real keyboard or focus activity, so tests such as shift_enter_inserts_an_ordinary_line_break fail now and then, and a failed RichEdit test then ends the process with an access violation. See also BL-073. |
 | BL-099 | P3 | perf | window | S | open | Colour undo and redo without recolouring plain documents | From code: Window::restore_default_ink recolours a whole plain-text document on every undo and redo. Not measured on large files. |
-| BL-100 | P3 | cleanup | window | S | open | Move window tests to window/tests.rs | Split from BL-071. About 7,000 lines. Move only. |
-| BL-101 | P3 | cleanup | window | S | open | Move window dialogs to window/dialogs.rs | Split from BL-071. Message boxes, update, recovery and picker dialogs, file dialog, toast. Move only. |
-| BL-102 | P3 | cleanup | window | S | open | Move menus to window/menus.rs | Split from BL-071. Popup, build_menu and submenus, menu hover hook. Move only; labels and keys are in commands.rs. |
-| BL-103 | P3 | cleanup | window | M | open | Move search UI to window/search_ui.rs | Split from BL-071. Find, replace, find in all tabs, live search, results list. Move only. |
-| BL-104 | P3 | cleanup | window | M | open | Move session and close flows to window/session_flow.rs | Split from BL-071. Launch hand-off, checkpoints, restore, recovery banner, close and update restart. Move only. |
-| BL-105 | P3 | cleanup | window | M | open | Move tabs, paging and comparison to window/tabs.rs and window/panes.rs | Split from BL-071. Tab, Mode, loading and pages; split, compare and follow. Move only. |
 | BL-106 | P3 | bug | chrome | S | open | Paint the whole gap between panes | Seen in screenshots, also in v0.11: only 1 px of the 5 px divider is painted, so the rest keeps old pixels after a theme change. chrome.rs draws view.divider; fill preview_divider_rect first. |
 | BL-107 | P3 | cleanup | chrome | S | open | Match the declared Rust version to the code | From code: Cargo.toml says rust-version 1.86, but chrome.rs uses a let chain (if info_hovered && let Some(r)), which needs 1.88. Nest the two ifs or raise rust-version. |
+| BL-108 | P3 | cleanup | window | L | open | Break up the longest functions in window.rs | Left by BL-071, which moved code only: App::action (1,104 lines), finish_jobs (646), execute_modal_task (579) and window_message (499). This changes code, so split it by function. |
 
 ## Completed
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-071 | P3 | cleanup | window | L | done | Split window.rs into focused modules | 2026-12-22: 2026-12-22: Split into src/window/ by BL-100 to BL-105, moving code only; window.rs is 7,376 lines. The long functions left are BL-108. |
+| BL-105 | P3 | cleanup | window | M | done | Move tabs, paging and comparison to window/tabs.rs and window/panes.rs | 2026-12-22: 2026-12-22: Moved code only. src/window/tabs.rs and panes.rs, 2,222 lines. |
+| BL-104 | P3 | cleanup | window | M | done | Move session and close flows to window/session_flow.rs | 2026-12-22: 2026-12-22: Moved code only. src/window/session_flow.rs, 1,345 lines. |
+| BL-103 | P3 | cleanup | window | M | done | Move search UI to window/search_ui.rs | 2026-12-22: 2026-12-22: Moved code only. src/window/search_ui.rs, 1,573 lines. |
+| BL-102 | P3 | cleanup | window | S | done | Move menus to window/menus.rs | 2026-12-22: 2026-12-22: Moved code only. src/window/menus.rs, 887 lines. |
+| BL-101 | P3 | cleanup | window | S | done | Move window dialogs to window/dialogs.rs | 2026-12-22: 2026-12-22: Moved code only. src/window/dialogs.rs, 1,597 lines. |
+| BL-100 | P3 | cleanup | window | S | done | Move window tests to window/tests.rs | 2026-12-22: 2026-12-22: Moved code only. 7,045 lines in src/window/tests.rs. |
 | BL-076 | P2 | arch | window | M | done | Drive menus, palette and shortcuts from one command table | 2026-12-22: src/commands.rs is the one table for labels, shortcuts and scopes. |
 | BL-050 | P1 | perf | editor | S | done | Stop copying the whole document on every keystroke | 2026-12-22: No whole-document read per key. Live: 1.9 ms per key at 7.5 MB, was about 37 ms. |
 | BL-049 | P1 | perf | editor | M | done | Highlight only changed or visible text | 2026-12-22: Only what is on screen is coloured. Live: worst stall after typing in a 100 KB .rs file 3 ms. |
