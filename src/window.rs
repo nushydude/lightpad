@@ -52,8 +52,8 @@ use crate::{
     },
     diff::{self, DiffSummary},
     document::{
-        self, Encoding, Eol, FileFormat, Language, LargeFile, OpenEncodingHint, Opened, PAGE_BYTES,
-        Page, Stamp,
+        self, Encoding, Eol, FileFormat, Followed, Language, LargeFile, OpenEncodingHint, Opened,
+        PAGE_BYTES, Page, Stamp,
     },
     edit_ops,
     editor::{self, message, wide},
@@ -81,6 +81,8 @@ const PREVIEW_TIMER: usize = 5;
 const TOAST_TIMER: usize = 6;
 const SEL_OVERLAY_TIMER: usize = 7;
 const COMPARE_TIMER: usize = 8;
+const FOLLOW_TIMER: usize = 9;
+const FOLLOW_POLL_MS: u32 = 500;
 const SEL_OVERLAY_DEBOUNCE_MS: u32 = 120;
 const VALIDATE_DEBOUNCE_MS: u32 = 250;
 const PROGRESS_REFRESH_MS: u32 = 120;
@@ -406,6 +408,7 @@ enum Action {
     ZoomReset,
     NextPage,
     PrevPage,
+    FollowFile,
     CheckUpdates,
     InstallUpdate,
     ChannelStable,
@@ -528,6 +531,7 @@ impl Action {
         Self::ZoomReset,
         Self::NextPage,
         Self::PrevPage,
+        Self::FollowFile,
         Self::CheckUpdates,
         Self::InstallUpdate,
         Self::ChannelStable,
@@ -659,6 +663,8 @@ struct ReloadSpec {
     forced_encoding: Option<Encoding>,
     preferred_encoding: Option<Encoding>,
     restore_pos: Option<(i32, i32, i32)>,
+    /// The page to come back to in the paged viewer.
+    restore_page: Option<u64>,
 }
 
 impl ReloadSpec {
@@ -670,6 +676,7 @@ impl ReloadSpec {
             forced_encoding: None,
             preferred_encoding: None,
             restore_pos: None,
+            restore_page: None,
         }
     }
 }
@@ -680,6 +687,17 @@ enum ValidationState {
     Idle,
     Valid,
     Error(Diagnostic),
+}
+
+/// A paged file whose end is being followed.
+#[derive(Default)]
+struct Follow {
+    /// Go to the end, wherever the view is.
+    jump: bool,
+    /// The page last shown because it was the end of the file, which may have grown since.
+    tail_page: Option<u64>,
+    /// Why nothing new appears.
+    problem: Option<&'static str>,
 }
 
 struct Tab {
@@ -709,6 +727,9 @@ struct Tab {
     external_changed: bool,
     warned_stamp: Option<Stamp>,
     pinned: bool,
+    follow: Option<Follow>,
+    /// A thread is looking for new text in the file. It can hang if the file is out of reach.
+    polling: bool,
     search: TabSearchState,
 }
 
@@ -918,6 +939,12 @@ enum Job {
     UpdateInstalled {
         window: u64,
         result: Result<PathBuf, String>,
+    },
+    Followed {
+        tab: u64,
+        rev: TextRev,
+        to_end: bool,
+        result: io::Result<Followed>,
     },
     Compared {
         window: u64,
@@ -1236,6 +1263,7 @@ struct Window {
     comparing: bool,
     /// A step that waits for that thread.
     pending_step: Option<DiffStep>,
+    follow_timer: bool,
 }
 
 impl Drop for Window {
@@ -2092,6 +2120,7 @@ impl Window {
             self.clone_focused = false;
             self.sync_comparison();
         }
+        self.sync_follow_timer();
         self.layout_toast();
         refresh(self.hwnd);
     }
@@ -2291,6 +2320,134 @@ impl Window {
     fn restore_default_ink(&self) {
         if let Some(tab) = self.selected().filter(|tab| !tab.has_highlights) {
             editor::apply_highlights(tab.edit, &[], highlight::default_color(self.dark));
+        }
+    }
+
+    /// Runs the timer only while the active tab follows its file.
+    fn sync_follow_timer(&mut self) {
+        let on = self.selected().is_some_and(|tab| tab.follow.is_some());
+        if on != self.follow_timer {
+            self.follow_timer = on;
+            unsafe {
+                if on {
+                    SetTimer(self.hwnd, FOLLOW_TIMER, FOLLOW_POLL_MS, None);
+                } else {
+                    KillTimer(self.hwnd, FOLLOW_TIMER);
+                }
+            }
+        }
+    }
+
+    /// Whether new text in a followed file scrolls into view: the user is at its end.
+    fn follows_end(&self) -> bool {
+        let Some(tab) = self.selected() else {
+            return false;
+        };
+        let (
+            Some(follow),
+            Mode::View {
+                start, end, total, ..
+            },
+        ) = (&tab.follow, &tab.mode)
+        else {
+            return false;
+        };
+        follow.jump
+            || ((end == total || follow.tail_page == Some(*start))
+                && editor::rests_at_end(self.active_edit()))
+    }
+
+    /// Shows what `document::follow` found in the active tab's file.
+    fn show_followed(
+        &mut self,
+        grown: LargeFile,
+        page: Option<Page>,
+        restarted: bool,
+        to_end: bool,
+        indent: Indent,
+    ) {
+        let (syntax_highlight, dark) = (self.syntax_highlight, self.dark);
+        let active = self.active_edit();
+        let clone = self.clone_tab().map(|_| self.split_clone);
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let Mode::View {
+            file,
+            bom,
+            start,
+            total,
+            raw_text,
+            pretty,
+            back,
+            match_end,
+            ..
+        } = &mut tab.mode
+        else {
+            return;
+        };
+        if restarted {
+            tab.format = grown.format();
+            tab.disk_encoding = Some(tab.format.encoding());
+            tab.edit_seq += 1;
+        }
+        *bom = grown.bom();
+        *total = grown.len();
+        *file = Some(grown);
+        let panes: Vec<_> = [Some(tab.edit), clone]
+            .into_iter()
+            .flatten()
+            .map(|edit| {
+                let at_end = if edit == active {
+                    to_end
+                } else {
+                    editor::rests_at_end(edit)
+                };
+                (edit, at_end)
+            })
+            .collect();
+        if let Some(page) = page {
+            let same_page = !restarted && page.start == *start;
+            if !same_page {
+                back.clear();
+                *match_end = None;
+            }
+            let added = page
+                .text
+                .strip_prefix(raw_text.as_str())
+                .filter(|_| same_page && !*pretty)
+                .map(str::to_owned);
+            if let (Some(added), Mode::View { end, raw_text, .. }) = (added, &mut tab.mode) {
+                *end = page.end;
+                *raw_text = page.text;
+                editor::append(tab.edit, &added);
+                if syntax_highlight && tab.language != Language::Plain {
+                    let view = editor::view_state(tab.edit);
+                    highlight_tab_now(tab, true, dark);
+                    editor::restore_view(tab.edit, &view, None);
+                }
+            } else {
+                let view = editor::view_state(tab.edit);
+                put_page(tab, page, indent, syntax_highlight, dark);
+                if same_page {
+                    editor::restore_view(tab.edit, &view, None);
+                } else {
+                    editor::collapse_to_end(tab.edit);
+                }
+            }
+        }
+        if let (Some(follow), Mode::View { start, .. }) = (&mut tab.follow, &tab.mode) {
+            follow.problem = None;
+            if to_end {
+                follow.tail_page = Some(*start);
+                if std::mem::take(&mut follow.jump) {
+                    editor::collapse_to_end(active);
+                }
+            }
+        }
+        self.sync_clone();
+        for (edit, _) in panes.into_iter().filter(|&(_, at_end)| at_end) {
+            editor::scroll_to_end(edit);
         }
     }
 
@@ -2616,6 +2773,24 @@ impl Window {
                         }
                     }
                     Mode::View { file: None, .. } => "Searching file…".into(),
+                    Mode::View {
+                        start, end, total, ..
+                    } if tab.follow.is_some() => {
+                        let problem = tab.follow.as_ref().and_then(|follow| follow.problem);
+                        let state = if let Some(problem) = problem {
+                            format!("Following  ·  {problem}")
+                        } else if self.follows_end() {
+                            "Following".into()
+                        } else {
+                            "Following paused, scroll to the end to resume".into()
+                        };
+                        format!(
+                            "{state}  ·  {}–{} / {}",
+                            byte_size(*start),
+                            byte_size(*end),
+                            byte_size(*total),
+                        )
+                    }
                     Mode::View {
                         start, end, total, ..
                     } => format!(
@@ -6996,7 +7171,11 @@ impl App {
                 return;
             };
             tab.reload_token += 1;
-            let restore_pos = if preserve_pos && !tab.viewing() {
+            let restore_page = match tab.mode {
+                Mode::View { start, .. } if preserve_pos => Some(start),
+                _ => None,
+            };
+            let restore_pos = if preserve_pos {
                 let caret = editor::selection(tab.edit);
                 let first_vis = message(tab.edit, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32;
                 Some((caret.start, caret.end, first_vis))
@@ -7014,6 +7193,7 @@ impl App {
                     forced_encoding,
                     preferred_encoding,
                     restore_pos,
+                    restore_page,
                     ..ReloadSpec::new(tab.id, tab.reload_token, tab.edit_seq)
                 },
             )
@@ -7572,6 +7752,7 @@ impl App {
             comparison: None,
             comparing: false,
             pending_step: None,
+            follow_timer: false,
         });
         if self.settings.always_on_top {
             self.windows[index].apply_always_on_top();
@@ -7637,6 +7818,8 @@ impl App {
             external_changed: false,
             warned_stamp: None,
             pinned: false,
+            follow: None,
+            polling: false,
             search: TabSearchState::default(),
         };
         let opened_path = loaded.as_ref().map(|(p, _)| p.clone());
@@ -7887,6 +8070,16 @@ impl App {
                     }
                     data => data,
                 };
+                let data = data.and_then(|mut loaded| {
+                    if let (Loaded::View { file, page, .. }, Some(at)) =
+                        (&mut loaded, replace.and_then(|spec| spec.restore_page))
+                    {
+                        // The file may have become shorter.
+                        let last = file.len().saturating_sub(PAGE_BYTES);
+                        *page = file.page(if at < file.len() { at } else { last })?;
+                    }
+                    Ok(loaded)
+                });
                 if send
                     .send(Job::Opened {
                         window: id,
@@ -7956,6 +8149,7 @@ impl App {
                         let mut revalidate_win: Option<usize> = None;
                         let mut autosave_win: Option<usize> = None;
                         let mut reloaded_tab_id: Option<u64> = None;
+                        let mut restore: Option<(HWND, (i32, i32, i32))> = None;
                         let indent = self.format_options.indent;
                         if data.is_ok() {
                             self.settle_autosave();
@@ -7968,6 +8162,7 @@ impl App {
                             else {
                                 continue;
                             };
+                            let followed_end = tab_pos == win.active && win.follows_end();
                             let tab = &mut win.tabs[tab_pos];
                             if tab.reload_token != spec.reload_token {
                                 break;
@@ -7997,25 +8192,9 @@ impl App {
                                         }
                                     }
                                     let auto_wrap = fill_tab(tab, path, loaded, indent);
-                                    if let Some((sel_start, sel_end, first_vis)) = spec.restore_pos
-                                    {
-                                        if !tab.viewing() {
-                                            let max = editor::length(tab.edit);
-                                            editor::select(
-                                                tab.edit,
-                                                sel_start.clamp(0, max),
-                                                sel_end.clamp(0, max),
-                                                false,
-                                            );
-                                            let current_vis =
-                                                message(tab.edit, EM_GETFIRSTVISIBLELINE, 0, 0)
-                                                    .max(0)
-                                                    as i32;
-                                            let delta = first_vis - current_vis;
-                                            if delta != 0 {
-                                                message(tab.edit, EM_LINESCROLL, 0, delta as isize);
-                                            }
-                                        }
+                                    restore = spec.restore_pos.map(|pos| (tab.edit, pos));
+                                    if let Some(follow) = &mut tab.follow {
+                                        follow.jump |= followed_end;
                                     }
                                     tab.saved_draft_seq = tab.draft_seq;
                                     reloaded_tab_id = Some(tab.id);
@@ -8059,6 +8238,22 @@ impl App {
                         }
                         if let Some(win_idx) = revalidate_win {
                             self.run_validation_for_active(win_idx);
+                        }
+                        // Colouring a page scrolls to the caret, so this comes after it.
+                        if let Some((edit, (sel_start, sel_end, first_vis))) = restore {
+                            let max = editor::length(edit);
+                            editor::select(
+                                edit,
+                                sel_start.clamp(0, max),
+                                sel_end.clamp(0, max),
+                                false,
+                            );
+                            let current_vis =
+                                message(edit, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32;
+                            let delta = first_vis - current_vis;
+                            if delta != 0 {
+                                message(edit, EM_LINESCROLL, 0, delta as isize);
+                            }
                         }
                         if let Some((hwnd, msg)) = reload_error {
                             self.push_alert(hwnd, msg);
@@ -8229,6 +8424,12 @@ impl App {
                         self.push_alert(hwnd, msg);
                     }
                 }
+                Job::Followed {
+                    tab,
+                    rev,
+                    to_end,
+                    result,
+                } => self.finish_poll(tab, rev, to_end, result),
                 Job::Compared {
                     window,
                     text,
@@ -11019,6 +11220,12 @@ impl App {
                 CloseSplit,
                 window.split_pane_active(),
             ),
+            (
+                "View: Follow End of File",
+                "",
+                FollowFile,
+                window.selected().is_some_and(Tab::viewing),
+            ),
             ("View: Toggle Always on Top", "", ToggleAlwaysOnTop, true),
             ("View: Zoom In", "Ctrl++", ZoomIn, true),
             ("View: Zoom Out", "Ctrl+-", ZoomOut, true),
@@ -11134,6 +11341,115 @@ impl App {
             hunk_index: 0,
         });
         self.step_diff(index, DiffStep::First);
+    }
+
+    /// Starts following the file in the active tab, resumes at its end, or stops if it is there.
+    fn toggle_follow(&mut self, index: usize) {
+        let window = &mut self.windows[index];
+        let following = window.follows_end();
+        let Some(tab) = window.selected_mut().filter(|tab| tab.viewing()) else {
+            return;
+        };
+        tab.follow = (!following).then(|| Follow {
+            jump: true,
+            ..Follow::default()
+        });
+        window.notice.clear();
+        window.sync_follow_timer();
+        refresh(window.hwnd);
+        self.poll_followed(index);
+    }
+
+    /// Looks for new text in the active tab's file on another thread, one look at a time.
+    fn poll_followed(&mut self, index: usize) {
+        let window = &mut self.windows[index];
+        let to_end = window.follows_end();
+        let Some(tab) = window.selected_mut() else {
+            return;
+        };
+        let (Some(_), false, Some(path)) = (&tab.follow, tab.polling, &tab.path) else {
+            return;
+        };
+        let Mode::View {
+            file: Some(file),
+            start,
+            end,
+            ..
+        } = &tab.mode
+        else {
+            return;
+        };
+        let from = file.follow_from(*start, *end, to_end);
+        let path = path.clone();
+        let (id, rev) = (tab.id, tab.text_rev());
+        tab.polling = true;
+        let send = self.send.clone();
+        let notify = self.notify_hwnd as usize;
+        let ui = self.main_thread;
+        thread::spawn(move || {
+            let job = Job::Followed {
+                tab: id,
+                rev,
+                to_end,
+                result: document::follow(&path, &from),
+            };
+            if send.send(job).is_ok() {
+                wake_ui(notify as HWND, ui);
+            }
+        });
+    }
+
+    fn finish_poll(&mut self, id: u64, rev: TextRev, to_end: bool, result: io::Result<Followed>) {
+        let indent = self.format_options.indent;
+        let found = self.windows.iter().enumerate().find_map(|(index, window)| {
+            let pos = window.tabs.iter().position(|tab| tab.id == id)?;
+            Some((index, pos))
+        });
+        let Some((index, pos)) = found else {
+            return;
+        };
+        let window = &mut self.windows[index];
+        window.tabs[pos].polling = false;
+        // If anything changed since, the next look starts from there.
+        let current = pos == window.active && window.follows_end() == to_end;
+        let tab = &mut window.tabs[pos];
+        let searching = matches!(tab.mode, Mode::View { file: None, .. });
+        if !current || searching || tab.text_rev() != rev {
+            return;
+        }
+        let Some(follow) = &mut tab.follow else {
+            return;
+        };
+        let mut restarted_file = false;
+        match result {
+            Err(_) => follow.problem = Some("the file can't be read right now"),
+            Ok(Followed::Restarted) => {
+                follow.problem = Some("the file was replaced, scroll to the end to see it");
+            }
+            Ok(Followed::Unchanged) => {
+                follow.problem = None;
+                if std::mem::take(&mut follow.jump) {
+                    editor::collapse_to_end(window.active_edit());
+                }
+            }
+            Ok(Followed::Grown {
+                file,
+                page,
+                restarted,
+            }) => {
+                restarted_file = restarted;
+                window.show_followed(file, page, restarted, to_end, indent);
+                if restarted {
+                    window.notice = "The file was replaced or cut short".into();
+                } else if to_end {
+                    window.notice.clear();
+                }
+            }
+        }
+        refresh(window.hwnd);
+        if restarted_file {
+            self.mark_search_results_stale(id);
+        }
     }
 
     /// Compares what the panes show unless that is done already. Returns false if the result
@@ -11524,6 +11840,7 @@ fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Indent) -> boo
         } => {
             tab.format = format;
             tab.disk_encoding = Some(format.encoding());
+            tab.follow = None;
             tab.mode = Mode::Edit { stamp: Some(stamp) };
             editor::load(tab.edit, &text, false);
             false
@@ -11534,7 +11851,11 @@ fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Indent) -> boo
             let total = file.len();
             let bom = file.bom();
             let very_long = has_very_long_line(&page.text);
-            let pretty = very_long && format::can_pretty_slice(tab.language);
+            // Reloading keeps the choice made for this file.
+            let pretty = match tab.mode {
+                Mode::View { pretty, .. } => pretty,
+                Mode::Edit { .. } => very_long,
+            } && format::can_pretty_slice(tab.language);
             let display = if pretty {
                 format::pretty_slice(tab.language, &page.text, indent)
             } else {
@@ -11589,14 +11910,10 @@ fn show_page(
     syntax_highlight: bool,
     dark: bool,
 ) -> io::Result<bool> {
-    let language = tab.language;
     let Mode::View {
         file: Some(file),
         start,
-        end,
         total,
-        raw_text,
-        pretty,
         back,
         match_end,
         ..
@@ -11621,9 +11938,26 @@ fn show_page(
         PageMove::Jump => back.clear(),
         PageMove::Next => {}
     }
+    *match_end = None;
+    put_page(tab, page, indent, syntax_highlight, dark);
+    Ok(had_invalid_utf8)
+}
+
+/// Shows a page that has been read.
+fn put_page(tab: &mut Tab, page: Page, indent: Indent, syntax_highlight: bool, dark: bool) {
+    let language = tab.language;
+    let Mode::View {
+        start,
+        end,
+        raw_text,
+        pretty,
+        ..
+    } = &mut tab.mode
+    else {
+        return;
+    };
     *start = page.start;
     *end = page.end;
-    *match_end = None;
     let display = if *pretty && format::can_pretty_slice(language) {
         format::pretty_slice(language, &page.text, indent)
     } else {
@@ -11638,7 +11972,6 @@ fn show_page(
     } else {
         editor::apply_highlights(tab.edit, &[], default_ink);
     }
-    Ok(had_invalid_utf8)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12566,6 +12899,11 @@ impl App {
                     menu.separator();
                     menu.action(PrevPage, "Previous page\tAlt+Left", 0);
                     menu.action(NextPage, "Next page\tAlt+Right", 0);
+                    menu.action(
+                        FollowFile,
+                        "Follow end of file",
+                        if window.follows_end() { MF_CHECKED } else { 0 },
+                    );
                 }
             }
             MenuKind::Top(TopMenu::Tabs) => {
@@ -12983,6 +13321,7 @@ impl App {
                     kind: PickerKind::CompareTab,
                 });
             }
+            FollowFile => self.toggle_follow(index),
             NextDiff => self.step_diff(index, DiffStep::Next),
             PrevDiff => self.step_diff(index, DiffStep::Previous),
             CloseSplit => {
@@ -14335,6 +14674,9 @@ impl App {
             }
             WM_TIMER if w == TOAST_TIMER => {
                 self.windows[index].hide_toast();
+            }
+            WM_TIMER if w == FOLLOW_TIMER => {
+                self.poll_followed(index);
             }
             WM_TIMER if w == COMPARE_TIMER => {
                 self.update_comparison(index);
@@ -20022,6 +20364,194 @@ mod tests {
         assert!(editor::diff_bands(paged).is_empty());
         app.window_message(win, WM_TIMER, COMPARE_TIMER, 0);
         assert!(!editor::diff_bands(paged).is_empty());
+        cleanup_app(app);
+    }
+
+    fn append_to(path: &Path, text: &str) {
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+    }
+
+    /// Lets one look for new text run to its end.
+    fn poll_once(app: &mut App, win: usize) {
+        app.window_message(win, WM_TIMER, FOLLOW_TIMER, 0);
+        wait_for(app, "a look at the file", |app| {
+            !app.windows[win].tabs.iter().any(|tab| tab.polling)
+        });
+    }
+
+    fn paged_log(app: &mut App, path: &Path) -> (usize, HWND) {
+        fs::write(path, "a line of the log\n".repeat(500_000)).unwrap();
+        let win = app.new_window(true, None).unwrap();
+        assert!(app.new_tab(win, Some((path.to_path_buf(), load(path).unwrap()))));
+        (win, app.windows[win].tabs[1].edit)
+    }
+
+    #[test]
+    fn bl067_reload_keeps_the_page_and_the_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        let mut app = App::new().unwrap();
+        let (win, edit) = paged_log(&mut app, &path);
+        app.action(win, Action::NextPage);
+        app.action(win, Action::NextPage);
+        message(edit, EM_LINESCROLL, 0, 100);
+        let place = |app: &App| {
+            let tab = &app.windows[win].tabs[1];
+            let Mode::View { start, .. } = tab.mode else {
+                panic!()
+            };
+            (start, message(edit, EM_GETFIRSTVISIBLELINE, 0, 0))
+        };
+        let before = place(&app);
+        assert!(before.0 > PAGE_BYTES && before.1 > 0);
+        append_to(&path, "new\n");
+        let reload = |app: &mut App| {
+            app.windows[win].notice.clear();
+            app.action(win, Action::Reload);
+            wait_for(app, "the reload", |app| {
+                app.windows[win].notice.starts_with("Reloaded")
+            });
+        };
+        reload(&mut app);
+        assert_eq!(place(&app), before);
+
+        // The page is gone: show the last one.
+        let short = "short\n".repeat(1_500_000);
+        fs::write(&path, &short).unwrap();
+        let tab = &mut app.windows[win].tabs[1];
+        let Mode::View { start, .. } = &mut tab.mode else {
+            panic!()
+        };
+        *start = 50_000_000;
+        reload(&mut app);
+        assert!(place(&app).0 < short.len() as u64);
+        assert!(!editor::text(edit).is_empty());
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl067_follow_scrolls_with_new_text_until_the_user_scrolls_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        let mut app = App::new().unwrap();
+        let (win, edit) = paged_log(&mut app, &path);
+        let top = || message(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+        let status = |app: &App| app.windows[win].chrome_snapshot(false).status;
+
+        // Nothing runs until it is asked for.
+        assert!(!app.windows[win].follow_timer);
+        app.window_message(win, WM_TIMER, FOLLOW_TIMER, 0);
+        assert!(!app.windows[win].tabs[1].polling);
+
+        app.action(win, Action::FollowFile);
+        assert!(app.windows[win].follow_timer);
+        poll_once(&mut app, win);
+        assert!(editor::rests_at_end(edit));
+        assert!(status(&app).starts_with("Following  ·"), "{}", status(&app));
+
+        append_to(&path, "one\ntwo");
+        poll_once(&mut app, win);
+        assert!(editor::text(edit).ends_with("log\none\ntwo"));
+        assert!(editor::rests_at_end(edit));
+        append_to(&path, " and a half\n");
+        poll_once(&mut app, win);
+        assert!(editor::text(edit).ends_with("log\none\ntwo and a half\n"));
+        assert!(editor::is_read_only(edit) && !editor::dirty(edit) && !editor::can_undo(edit));
+
+        // Scrolled up, the view stays although text arrives.
+        message(edit, WM_VSCROLL, SB_PAGEUP as usize, 0);
+        message(edit, WM_VSCROLL, SB_PAGEUP as usize, 0);
+        let there = top();
+        append_to(&path, "three\n");
+        poll_once(&mut app, win);
+        assert!(editor::text(edit).ends_with("three\n"));
+        assert_eq!(top(), there);
+        assert!(status(&app).starts_with("Following paused"));
+
+        // The page fills up meanwhile; the end of it leads on to the end of the file.
+        append_to(&path, &"filler line\n".repeat(60_000));
+        poll_once(&mut app, win);
+        assert_eq!(top(), there);
+        editor::scroll_to_end(edit);
+        append_to(&path, "last\n");
+        poll_once(&mut app, win);
+        assert!(editor::text(edit).ends_with("filler line\nlast\n"));
+        assert!(editor::rests_at_end(edit));
+
+        // Selected text is not scrolled away.
+        editor::select(edit, 0, 5, false);
+        editor::scroll_to_end(edit);
+        append_to(&path, "x\n");
+        poll_once(&mut app, win);
+        assert_eq!(editor::selection(edit).end, 5);
+
+        // The same command resumes, and at the end it stops.
+        app.action(win, Action::FollowFile);
+        poll_once(&mut app, win);
+        assert!(editor::rests_at_end(edit));
+        app.action(win, Action::FollowFile);
+        assert!(app.windows[win].tabs[1].follow.is_none() && !app.windows[win].follow_timer);
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl067_follow_survives_rotation_and_reload_and_stops_with_its_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        let mut app = App::new().unwrap();
+        let (win, edit) = paged_log(&mut app, &path);
+        app.action(win, Action::FollowFile);
+        poll_once(&mut app, win);
+
+        // F5 at the end stays there.
+        append_to(&path, "more\n".repeat(200).as_str());
+        app.action(win, Action::Reload);
+        wait_for(&mut app, "the reload", |app| {
+            app.windows[win].notice.starts_with("Reloaded")
+        });
+        poll_once(&mut app, win);
+        assert!(editor::text(edit).ends_with("more\n") && editor::rests_at_end(edit));
+
+        // Renamed away, then created again with little text.
+        fs::rename(&path, dir.path().join("app.1.log")).unwrap();
+        poll_once(&mut app, win);
+        app.windows[win].notice.clear();
+        let status = app.windows[win].chrome_snapshot(false).status;
+        assert!(status.contains("can't be read"), "{status}");
+        fs::write(&path, "fresh\n").unwrap();
+        poll_once(&mut app, win);
+        assert_eq!(editor::text(edit), "fresh\n");
+        append_to(&path, "start\n");
+        poll_once(&mut app, win);
+        assert_eq!(editor::text(edit), "fresh\nstart\n");
+
+        // The split view shows the same.
+        app.action(win, Action::SplitEditor);
+        append_to(&path, "again\n");
+        poll_once(&mut app, win);
+        let clone = app.windows[win].split_clone;
+        assert_eq!(editor::text(clone), "fresh\nstart\nagain\n");
+        app.action(win, Action::CloseSplit);
+
+        // Another tab in front: nobody looks at the file.
+        app.windows[win].activate(0);
+        assert!(!app.windows[win].follow_timer);
+        app.window_message(win, WM_TIMER, FOLLOW_TIMER, 0);
+        assert!(!app.windows[win].tabs[1].polling);
+        append_to(&path, "meanwhile\n");
+        app.windows[win].activate(1);
+        assert!(app.windows[win].follow_timer);
+        poll_once(&mut app, win);
+        assert!(editor::text(edit).ends_with("again\nmeanwhile\n"));
+
+        // Closing the tab during a look drops the result.
+        app.window_message(win, WM_TIMER, FOLLOW_TIMER, 0);
+        let (window_id, tab_id) = (app.windows[win].id, app.windows[win].tabs[1].id);
+        app.remove_tab_by_id(window_id, tab_id);
+        assert!(!app.windows[win].follow_timer);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        app.finish_jobs();
         cleanup_app(app);
     }
 

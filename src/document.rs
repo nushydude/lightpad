@@ -540,6 +540,30 @@ pub struct LargeFile {
     encoding: Encoding,
     bom: u64,
     format: FileFormat,
+    /// The last bytes before `len`, to tell a file that grew from another one in its place.
+    tail: Vec<u8>,
+}
+/// What a view shows of a file that may be growing.
+pub struct FollowFrom {
+    len: u64,
+    encoding: Encoding,
+    bom: u64,
+    format: FileFormat,
+    tail: Vec<u8>,
+    start: u64,
+    end: u64,
+    to_end: bool,
+}
+pub enum Followed {
+    Unchanged,
+    /// The file was replaced or cut short, but the view stays on the old text.
+    Restarted,
+    Grown {
+        file: LargeFile,
+        /// The page to show now, if the view changes.
+        page: Option<Page>,
+        restarted: bool,
+    },
 }
 pub struct Page {
     pub start: u64,
@@ -654,6 +678,35 @@ fn decode_with_nuls(bytes: &[u8], enc: Encoding) -> io::Result<String> {
                 .map_err(|_| invalid("File is not valid UTF-16"))?
         }
     })
+}
+
+/// The length of `bytes` without a character that is cut off at the end.
+fn whole_chars(bytes: &[u8], enc: Encoding) -> usize {
+    let len = bytes.len();
+    match enc {
+        Encoding::Utf8 | Encoding::Utf8Bom => {
+            for at in (len.saturating_sub(3)..len).rev() {
+                let expected = match bytes[at] {
+                    0x80..=0xbf => continue,
+                    0xc2..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf4 => 4,
+                    _ => 1,
+                };
+                return if at + expected > len { at } else { len };
+            }
+            len
+        }
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            let even = len - len % 2;
+            if even >= 2 && (0xd800..=0xdbff).contains(&utf16_word(&bytes[even - 2..even], enc)) {
+                even - 2
+            } else {
+                even
+            }
+        }
+        Encoding::Windows1252 | Encoding::Latin1 => len,
+    }
 }
 
 fn decode_large_slice(bytes: &[u8], enc: Encoding) -> io::Result<(String, bool)> {
@@ -1065,6 +1118,78 @@ pub fn open_with_preferred_encoding(
     }
 }
 
+/// Whether the file on disk begins with `bytes`.
+fn starts_with(file: &mut File, bytes: &[u8]) -> io::Result<bool> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut chunk = [0u8; 64 * 1024];
+    for expected in bytes.chunks(chunk.len()) {
+        let read = &mut chunk[..expected.len()];
+        match file.read_exact(read) {
+            Ok(()) if read == expected => {}
+            Err(err) if err.kind() != io::ErrorKind::UnexpectedEof => return Err(err),
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// Looks for text added to the file at `path` since `from`. Blocks on the disk.
+pub fn follow(path: &Path, from: &FollowFrom) -> io::Result<Followed> {
+    const ROOM: u64 = PAGE_BYTES - 16;
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut now = LargeFile {
+        file,
+        len,
+        encoding: from.encoding,
+        bom: from.bom,
+        format: from.format,
+        tail: Vec::new(),
+    };
+    let seen = from.len - from.tail.len() as u64;
+    let restarted = len < from.len || now.read_at(seen, from.tail.len())? != from.tail;
+    if restarted {
+        if !from.to_end {
+            return Ok(Followed::Restarted);
+        }
+        let prefix = now.read_at(0, 3)?;
+        let (encoding, bom) = detect_bom(&prefix).unwrap_or(match from.encoding {
+            Encoding::Utf8Bom => (Encoding::Utf8, 0),
+            encoding => (encoding, 0),
+        });
+        now.encoding = encoding;
+        now.bom = bom as u64;
+        now.format = FileFormat {
+            no_bom: bom == 0 && matches!(encoding, Encoding::Utf16Le | Encoding::Utf16Be),
+            ..from.format.with_encoding(encoding)
+        };
+    }
+    now.drop_partial_char()?;
+    let at_end = from.end >= from.len;
+    if !restarted && now.len <= from.len && (at_end || !from.to_end) {
+        return Ok(Followed::Unchanged);
+    }
+    now.remember_tail()?;
+    let start = if from.to_end {
+        if !restarted && now.len.saturating_sub(from.start) <= ROOM {
+            Some(from.start)
+        } else if now.len - now.bom <= ROOM {
+            Some(now.bom)
+        } else {
+            // Room for more text, so that the page does not change with every new line.
+            Some(now.line_start_after(now.len - PAGE_BYTES / 2)?)
+        }
+    } else {
+        at_end.then_some(from.start)
+    };
+    let page = start.map(|start| now.page(start)).transpose()?;
+    Ok(Followed::Grown {
+        file: now,
+        page,
+        restarted,
+    })
+}
+
 pub fn open_with_encoding(
     path: &Path,
     forced_encoding: Option<Encoding>,
@@ -1100,10 +1225,6 @@ pub fn open_with_encoding(
         None => encoding(&prefix[..n]),
     };
     if stamp.len > LARGE_FILE_BYTES {
-        if matches!(enc, Encoding::Utf16Le | Encoding::Utf16Be) && (stamp.len - bom as u64) % 2 != 0
-        {
-            return Err(invalid("File has incomplete UTF-16 data"));
-        }
         file.seek(SeekFrom::Start(bom as u64))?;
         let mut sample = vec![0; (64 * 1024).min(PAGE_BYTES as usize)];
         let n = file.read(&mut sample)?;
@@ -1149,13 +1270,22 @@ pub fn open_with_encoding(
             &text
         };
         on_progress(stamp.len, stamp.len);
-        return Ok(Opened::Large(LargeFile {
+        // A writer may be halfway through a UTF-16 unit.
+        let odd = if utf16 {
+            (stamp.len - bom as u64) % 2
+        } else {
+            0
+        };
+        let mut opened = LargeFile {
             file,
-            len: stamp.len,
+            len: stamp.len - odd,
             encoding: enc,
             bom: bom as u64,
             format: opened_format(whole_lines, enc, bom),
-        }));
+            tail: Vec::new(),
+        };
+        opened.remember_tail()?;
+        return Ok(Opened::Large(opened));
     }
     file.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::with_capacity(stamp.len as usize + 1);
@@ -1173,10 +1303,16 @@ pub fn open_with_encoding(
         bytes.extend_from_slice(&chunk[..read]);
         on_progress((bytes.len() as u64).min(stamp.len), stamp.len);
     }
-    if bytes.len() as u64 != stamp.len || Stamp::read(path)? != stamp {
-        return Err(io::Error::other("File changed while opening it"));
+    // A log that only grew is opened as it was at first. The tab keeps that stamp, so it counts
+    // as changed on disk.
+    let changed = bytes.len() as u64 != stamp.len || Stamp::read(path)? != stamp;
+    if changed {
+        bytes.truncate(stamp.len as usize);
+        if bytes.len() as u64 != stamp.len || !starts_with(&mut file, &bytes)? {
+            return Err(io::Error::other("File changed while opening it"));
+        }
     }
-    let payload = bytes
+    let mut payload = bytes
         .get(bom..)
         .ok_or_else(|| invalid("Missing text after BOM"))?;
     let mut enc = enc;
@@ -1184,6 +1320,9 @@ pub fn open_with_encoding(
         if let Some(declared) = sniff_declared_encoding(payload) {
             enc = declared;
         }
+    }
+    if changed {
+        payload = &payload[..whole_chars(payload, enc)];
     }
     let text = decode(payload, enc)?;
     let format = opened_format(&text, enc, bom);
@@ -1562,6 +1701,50 @@ impl LargeFile {
     }
     pub fn format(&self) -> FileFormat {
         self.format
+    }
+    /// A starting point for `follow`, for a view that shows `start..end`. With `to_end` the view
+    /// moves to the end of the file, and otherwise stays where it is.
+    pub fn follow_from(&self, start: u64, end: u64, to_end: bool) -> FollowFrom {
+        FollowFrom {
+            len: self.len,
+            encoding: self.encoding,
+            bom: self.bom,
+            format: self.format,
+            tail: self.tail.clone(),
+            start,
+            end,
+            to_end,
+        }
+    }
+    fn remember_tail(&mut self) -> io::Result<()> {
+        let count = self.len.min(256);
+        self.tail = self.read_at(self.len - count, count as usize)?;
+        Ok(())
+    }
+    /// Leaves out a character that is not written completely yet.
+    fn drop_partial_char(&mut self) -> io::Result<()> {
+        let text = self.len.saturating_sub(self.bom);
+        // The parity of the count keeps UTF-16 units aligned.
+        let count = text.min(4 + text % 2);
+        let end = self.read_at(self.len - count, count as usize)?;
+        let whole = whole_chars(&end, self.encoding) as u64;
+        self.len = self.len - count + whole;
+        Ok(())
+    }
+    /// The start of the first line after `from`, or `from` if there is none close by.
+    fn line_start_after(&mut self, from: u64) -> io::Result<u64> {
+        let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
+        let from = from - if utf16 { (from - self.bom) % 2 } else { 0 };
+        let count = (self.len - from).min(PAGE_BYTES / 4) as usize;
+        let data = self.read_at(from, count)?;
+        let line_end = if utf16 {
+            data.chunks_exact(2)
+                .position(|unit| utf16_word(unit, self.encoding) == b'\n' as u16)
+                .map(|at| at * 2 + 2)
+        } else {
+            memchr::memchr(b'\n', &data).map(|at| at + 1)
+        };
+        Ok(from + line_end.unwrap_or(0) as u64)
     }
     fn read_at(&mut self, start: u64, count: usize) -> io::Result<Vec<u8>> {
         self.file.seek(SeekFrom::Start(start))?;
@@ -3825,6 +4008,7 @@ mod tests {
         let path = dir.join("edges.log");
         fs::write(&path, bytes).unwrap();
         let file = LargeFile {
+            tail: Vec::new(),
             len: fs::metadata(&path).unwrap().len(),
             file: File::open(&path).unwrap(),
             encoding: enc,
@@ -4307,5 +4491,189 @@ mod tests {
         };
         assert_eq!(format.encoding(), Encoding::Utf8Bom);
         assert_eq!(text, "\u{201C}smart\u{201D}");
+    }
+
+    /// Opens `path` while a writer appends `more` between the size check and the read.
+    fn open_while_appending(path: &Path, enc: Option<Encoding>, more: &[u8]) -> io::Result<Opened> {
+        let mut writer = fs::OpenOptions::new()
+            .append(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)?;
+        let mut pending = Some(more);
+        open_with_encoding(
+            path,
+            enc,
+            || false,
+            |_, _| {
+                if let Some(more) = pending.take() {
+                    writer.write_all(more).unwrap();
+                }
+            },
+        )
+    }
+
+    #[test]
+    fn bl067_a_log_that_grows_while_opening_still_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        // The size seen first ends inside the euro sign.
+        fs::write(&path, b"one\n\xe2\x82").unwrap();
+        let before = Stamp::read(&path).unwrap();
+        let opened = open_while_appending(&path, None, b"\xac\ntwo\n").unwrap();
+        let Opened::Text { text, stamp, .. } = opened else {
+            panic!()
+        };
+        assert_eq!(text, "one\n");
+        // The tab knows it is behind, so a save cannot silently drop the new lines.
+        assert_eq!(stamp, before);
+        assert!(save(&path, "one\n", FileFormat::default(), Some(&stamp)).is_err());
+
+        // A paged UTF-16 log caught halfway through a code unit.
+        let mut bytes = vec![0xff, 0xfe];
+        bytes.extend(encode_utf16("log line\r\n", Encoding::Utf16Le).repeat(500_000));
+        bytes.push(b'x');
+        let len = bytes.len() as u64;
+        fs::write(&path, bytes).unwrap();
+        let Opened::Large(mut file) = open_while_appending(&path, None, b"\0").unwrap() else {
+            panic!()
+        };
+        assert_eq!(file.len(), len - 1);
+        assert!(file.page(len - 201).unwrap().text.ends_with("log line\n"));
+    }
+
+    #[test]
+    fn bl067_a_file_rewritten_while_opening_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        fs::write(&path, vec![b'a'; 200_000]).unwrap();
+        let mut pending = true;
+        let result = open_with_encoding(
+            &path,
+            None,
+            || false,
+            |done, _| {
+                if done > 0 && std::mem::take(&mut pending) {
+                    fs::write(&path, vec![b'b'; 300_000]).unwrap();
+                }
+            },
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn bl067_cut_off_characters_are_left_out() {
+        for text in ["a", "é", "€", "😀"] {
+            let text = format!("x{text}");
+            let bytes = text.as_bytes();
+            for len in 2..=bytes.len() {
+                let whole = if len == bytes.len() { len } else { 1 };
+                assert_eq!(whole_chars(&bytes[..len], Encoding::Utf8), whole, "{text}");
+            }
+            for enc in [Encoding::Utf16Le, Encoding::Utf16Be] {
+                let bytes = encode_utf16(&text, enc);
+                for len in 2..=bytes.len() {
+                    let whole = if len == bytes.len() { len } else { 2 };
+                    assert_eq!(whole_chars(&bytes[..len], enc), whole, "{text}");
+                }
+            }
+        }
+        // Bytes that can never become a character stay, to be shown as such.
+        assert_eq!(whole_chars(b"a\xff", Encoding::Utf8), 2);
+        assert_eq!(whole_chars(b"\x80\x80\x80\x80", Encoding::Utf8), 4);
+        assert_eq!(whole_chars(b"", Encoding::Utf8), 0);
+    }
+
+    #[test]
+    fn bl067_following_shows_added_text_and_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        for enc in [Encoding::Utf8, Encoding::Utf16Le, Encoding::Utf16Be] {
+            let bytes = |text: &str| match enc {
+                Encoding::Utf8 => text.as_bytes().to_vec(),
+                _ => encode_utf16(text, enc),
+            };
+            let bom: &[u8] = match enc {
+                Encoding::Utf16Le => &[0xff, 0xfe],
+                Encoding::Utf16Be => &[0xfe, 0xff],
+                _ => &[],
+            };
+            let path = dir.path().join("app.log");
+            let mut all = bom.to_vec();
+            all.extend(bytes("log line €\r\n").repeat(800_000));
+            fs::write(&path, &all).unwrap();
+            let append = |more: &[u8]| {
+                let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                file.write_all(more).unwrap();
+            };
+            let Opened::Large(file) = open(&path).unwrap() else {
+                panic!()
+            };
+            let grown = |followed| match followed {
+                Followed::Grown {
+                    file,
+                    page,
+                    restarted,
+                } => (file, page, restarted),
+                _ => panic!("nothing new"),
+            };
+
+            // Jumping to the end shows whole lines and leaves room to grow.
+            let from = file.follow_from(0, PAGE_BYTES, true);
+            let (file, page, restarted) = grown(follow(&path, &from).unwrap());
+            let page = page.unwrap();
+            assert!(!restarted && page.end == file.len());
+            assert!(page.text.starts_with("log line €\n") && page.text.ends_with("€\n"));
+            assert!(page.end - page.start <= PAGE_BYTES / 2);
+            let from = file.follow_from(page.start, page.end, true);
+            assert!(matches!(follow(&path, &from).unwrap(), Followed::Unchanged));
+
+            // A character that arrives byte by byte appears once it is complete.
+            let smile = bytes("😀");
+            for at in 0..smile.len() - 1 {
+                append(&smile[at..at + 1]);
+                assert!(matches!(follow(&path, &from).unwrap(), Followed::Unchanged));
+            }
+            append(&smile[smile.len() - 1..]);
+            let (file, next, _) = grown(follow(&path, &from).unwrap());
+            let next = next.unwrap();
+            assert_eq!(next.start, page.start);
+            assert_eq!(next.text, format!("{}😀", page.text));
+
+            // A view elsewhere only learns the new size.
+            let from = file.follow_from(0, PAGE_BYTES, false);
+            append(&bytes("\n"));
+            let (file, page, _) = grown(follow(&path, &from).unwrap());
+            assert!(page.is_none());
+
+            // The page moves on when it is full.
+            append(&bytes("more\n").repeat(60_000));
+            let from = file.follow_from(next.start, file.len(), true);
+            let (file, page, _) = grown(follow(&path, &from).unwrap());
+            let page = page.unwrap();
+            assert!(page.start > next.start && page.end == file.len());
+
+            // Another file in its place, even a longer one, starts over.
+            for text in ["fresh é\n", &"another log\n".repeat(1_500_000)] {
+                let paused = file.follow_from(page.start, page.end, false);
+                let from = file.follow_from(page.start, page.end, true);
+                fs::rename(&path, dir.path().join("app.1.log")).unwrap();
+                assert!(follow(&path, &from).is_err());
+                let mut new = bom.to_vec();
+                new.extend(bytes(text));
+                fs::write(&path, new).unwrap();
+                assert!(matches!(
+                    follow(&path, &paused).unwrap(),
+                    Followed::Restarted
+                ));
+                let (file, page, restarted) = grown(follow(&path, &from).unwrap());
+                let page = page.unwrap();
+                assert!(restarted && page.end == file.len());
+                assert!(text.ends_with(&page.text) && !page.text.is_empty());
+            }
+
+            // Emptied in place.
+            fs::write(&path, "").unwrap();
+            let (file, page, restarted) = grown(follow(&path, &from).unwrap());
+            assert!(restarted && file.len() == 0 && page.unwrap().text.is_empty());
+        }
     }
 }

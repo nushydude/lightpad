@@ -1070,6 +1070,54 @@ pub fn load(control: HWND, text: &str, read_only: bool) {
     message(control, EM_SETREADONLY, usize::from(read_only), 0);
 }
 
+/// Adds `text` to the end of a read-only control. The view stays where it is, and so does the
+/// selection, except that a caret at the end stays at the end.
+pub fn append(control: HWND, text: &str) {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let end = length(control);
+    let mut view = view_state(control);
+    let mask = message(control, GET_EVENT_MASK, 0, 0);
+    message(control, WM_SETREDRAW, 0, 0);
+    message(control, SET_EVENT_MASK, 0, 0);
+    message(control, EM_SETREADONLY, 0, 0);
+    select(control, end, end, false);
+    stream_plain(control, &units, SFF_SELECTION);
+    invalidate_line_index(control);
+    if view.selection.start == end {
+        let end = length(control);
+        view.selection = Selection { start: end, end };
+    }
+    restore_view(control, &view, None);
+    message(control, EM_EMPTYUNDOBUFFER, 0, 0);
+    message(control, EM_SETMODIFY, 0, 0);
+    message(control, EM_SETREADONLY, 1, 0);
+    message(control, SET_EVENT_MASK, 0, mask);
+    message(control, WM_SETREDRAW, 1, 0);
+    unsafe { InvalidateRect(control, null(), 0) };
+}
+
+/// Whether the end of the text is in view and nothing is selected.
+pub fn rests_at_end(control: HWND) -> bool {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(control, &mut client) };
+    let end = length(control).max(0) as usize;
+    let middle = char_pos(control, end).y + overlay_line_height(control) / 2;
+    middle <= client.bottom && !has_selection(control)
+}
+
+/// Moves the caret and the view to the end of the text.
+pub fn collapse_to_end(control: HWND) {
+    let end = length(control);
+    select(control, end, end, false);
+    scroll_to_end(control);
+}
+
+pub fn scroll_to_end(control: HWND) {
+    // RichEdit scrolls only as far as it has laid out, and asking for a position lays out the text.
+    char_pos(control, length(control).max(0) as usize);
+    message(control, WM_VSCROLL, SB_BOTTOM as usize, 0);
+}
+
 pub fn length(control: HWND) -> i32 {
     let options = TextOptions {
         flags: GTL_PRECISE | GTL_NUMCHARS,
