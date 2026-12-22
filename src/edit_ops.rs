@@ -289,7 +289,27 @@ fn comment_style(language: Language) -> Option<CommentStyle> {
     }
 }
 
+/// Where a caret at `col` of `old` belongs once commenting has turned that line into `new`.
+fn caret_after_comment(old: &str, new: &str, col: usize, style: CommentStyle) -> usize {
+    let (open, tail) = match style {
+        CommentStyle::Line(prefix) => (prefix, 0),
+        CommentStyle::Block(open, close) => (open, close.len() + 1),
+    };
+    let added = new.trim_end().len() > old.trim_end().len();
+    let commented = if added { new } else { old };
+    let Some(at) = commented.find(open).filter(|&at| col >= at) else {
+        return col;
+    };
+    let lead = open.len() + usize::from(commented[at + open.len()..].starts_with(' '));
+    if added {
+        (col + lead).min(new.len() - tail)
+    } else {
+        (col.saturating_sub(lead)).max(at).min(new.len())
+    }
+}
+
 /// Toggles comments on the lines covered by `start..end` for `language`.
+/// A caret stays on its text; a selection grows to the whole lines.
 pub fn toggle_comment(
     text: &str,
     start: usize,
@@ -384,6 +404,10 @@ pub fn toggle_comment(
     out.push_str(&text[..ls]);
     out.push_str(&joined);
     out.push_str(&text[le..]);
+    if s == e {
+        let caret = ls + caret_after_comment(slice, &joined, s - ls, style);
+        return Some((out, caret, caret));
+    }
     let new_end = ls + joined.len();
     Some((out, ls, new_end))
 }
@@ -1036,5 +1060,40 @@ mod tests {
         let (above, as_, ae) = insert_blank_line("\t\tfoo", 3, true);
         assert_eq!(above, "\t\t\n\t\tfoo");
         assert_eq!((as_, ae), (2, 2));
+    }
+
+    #[test]
+    fn bl065_toggle_comment_keeps_a_caret_on_its_text() {
+        // '|' is the caret. Each line is commented, then uncommented.
+        for (language, line, commented, back) in [
+            (Language::Rust, "  a|b", "  // a|b", "  a|b"),
+            (Language::Rust, "  |ab", "  // |ab", "  |ab"),
+            (Language::Rust, "|  ab", "|  // ab", "|  ab"),
+            (Language::Rust, "ab|", "// ab|", "ab|"),
+            (Language::Rust, "|", "// |", "|"),
+            (Language::Python, "é|x", "# é|x", "é|x"),
+            (Language::Css, " a|b", " /* a|b */", " a|b"),
+            (Language::Css, "a  |", "/* a| */", "a|"),
+            (Language::Css, "a       |", "/* a| */", "a|"),
+            (Language::Css, "|", "/* | */", "|"),
+            (Language::Html, "<p>|</p>", "<!-- <p>|</p> -->", "<p>|</p>"),
+        ] {
+            let toggle = |marked: &str| {
+                let at = marked.find('|').unwrap();
+                let text = format!("x\n{}\ny", marked.replace('|', ""));
+                let (mut out, start, end) =
+                    toggle_comment(&text, at + 2, at + 2, language).unwrap();
+                assert_eq!(start, end);
+                out.insert(start, '|');
+                out[2..out.len() - 2].to_owned()
+            };
+            assert_eq!(toggle(line), commented);
+            assert_eq!(toggle(commented), back);
+        }
+        // A caret inside the marker goes to where the marker was.
+        let (out, start, end) = toggle_comment("  // ab", 3, 3, Language::Rust).unwrap();
+        assert_eq!((out.as_str(), start, end), ("  ab", 2, 2));
+        let (out, start, end) = toggle_comment("/* a */", 7, 7, Language::Css).unwrap();
+        assert_eq!((out.as_str(), start, end), ("a", 1, 1));
     }
 }

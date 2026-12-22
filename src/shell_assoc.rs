@@ -7,19 +7,25 @@
 
 use std::{
     mem::size_of,
-    path::Path,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 
 use windows_sys::Win32::{
     Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HWND},
-    System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WRITE, REG_NONE, REG_OPTION_NON_VOLATILE,
-        REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW,
-        RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    System::{
+        Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+        Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WRITE, REG_NONE, REG_OPTION_NON_VOLATILE,
+            REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW,
+            RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+        },
     },
     UI::{
-        Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, ShellExecuteW},
+        Shell::{
+            Common::ITEMIDLIST, ILCreateFromPathW, ILFree, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
+            SHChangeNotify, SHOpenFolderAndSelectItems, ShellExecuteW,
+        },
         WindowsAndMessaging::SW_SHOWNORMAL,
     },
 };
@@ -199,6 +205,29 @@ pub fn unregister_file_types() -> Result<(), String> {
 
 pub fn set_context_menu(enabled: bool, exe_path: &Path) -> Result<(), String> {
     set_context_menu_in(LIVE_ROOTS, enabled, exe_path)
+}
+
+/// Selects a file in its Explorer folder. Runs on its own thread: a dead share can take minutes.
+pub fn reveal_in_explorer(path: PathBuf) {
+    std::thread::spawn(move || unsafe {
+        if CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) < 0 {
+            return;
+        }
+        let item = shell_item(&path);
+        if !item.is_null() {
+            // With no child items, the item itself is selected in its parent folder.
+            SHOpenFolderAndSelectItems(item, 0, null(), 0);
+            ILFree(item);
+        }
+        CoUninitialize();
+    });
+}
+
+/// The shell's name for an existing file, or null. Free it with `ILFree`.
+fn shell_item(path: &Path) -> *mut ITEMIDLIST {
+    // The shell does not accept forward slashes.
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    unsafe { ILCreateFromPathW(wide(path).as_ptr()) }
 }
 
 pub fn open_default_apps_settings(hwnd: HWND) -> bool {
@@ -704,8 +733,8 @@ mod tests {
 
     #[test]
     fn path_and_command_helpers_handle_unc_prefix_and_spaces() {
-        let verbatim = Path::new(r"\\?\C:\Program Files\Lightpad App\lightpad.exe");
-        let clean = clean_exe_path(verbatim);
+        let real = Path::new(r"\\?\C:\Program Files\Lightpad App\lightpad.exe");
+        let clean = clean_exe_path(real);
         assert_eq!(clean, r"C:\Program Files\Lightpad App\lightpad.exe");
 
         let cmd = open_command_for(&clean);
@@ -787,5 +816,51 @@ mod tests {
         );
         // Idempotent second unregister
         unregister_file_types_in(roots).expect("second unregister should succeed");
+    }
+
+    #[test]
+    fn bl065_shell_items_name_the_file_whatever_its_path_contains() {
+        use windows_sys::Win32::UI::Shell::SHGetPathFromIDListW;
+        let dir = tempfile::tempdir().unwrap();
+        let hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+        let resolve = |path: &Path| unsafe {
+            let item = shell_item(path);
+            let mut found = [0u16; 260];
+            let ok = !item.is_null() && SHGetPathFromIDListW(item, found.as_mut_ptr()) != 0;
+            ILFree(item);
+            let len = found.iter().position(|&unit| unit == 0).unwrap();
+            ok.then(|| PathBuf::from(String::from_utf16_lossy(&found[..len])))
+        };
+        let mut bad = Vec::new();
+        for name in [
+            "plain.txt",
+            "two words.txt",
+            "a, b,c.txt",
+            "%TEMP% & (x) ^=;'.txt",
+            "/select,x.txt",
+            "данные 😀.txt",
+        ] {
+            let path = dir.path().join("sub dir, x").join(name.replace('/', ""));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            let slashes = PathBuf::from(path.to_string_lossy().replace('\\', "/"));
+            let real = std::fs::canonicalize(&path).unwrap();
+            for given in [&path, &slashes] {
+                let found = resolve(given);
+                let same = found
+                    .as_ref()
+                    .and_then(|found| std::fs::canonicalize(found).ok())
+                    == Some(real.clone());
+                if !same {
+                    bad.push((given.clone(), found));
+                }
+            }
+        }
+        let missing = resolve(&dir.path().join("missing.txt"));
+        if hr >= 0 {
+            unsafe { CoUninitialize() };
+        }
+        assert_eq!(bad, []);
+        assert_eq!(missing, None);
     }
 }

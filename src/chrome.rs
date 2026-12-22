@@ -849,13 +849,10 @@ impl Chrome {
     }
 
     pub fn hit_test(&self, input: &HitInput<'_>) -> Hit {
-        if self.distraction_free {
-            return Hit::None;
-        }
         fn contains(r: &RECT, x: i32, y: i32) -> bool {
             x >= r.left && x < r.right && y >= r.top && y < r.bottom
         }
-        if input.y < self.menu_bar_height() {
+        if !self.distraction_free && input.y < self.menu_bar_height() {
             for (menu, rect) in self.menu_rects() {
                 if contains(&rect, input.x, input.y) {
                     return Hit::Menu(menu);
@@ -1060,8 +1057,6 @@ impl Chrome {
                         },
                         p.paper,
                     );
-                    EndPaint(hwnd, &ps);
-                    return;
                 }
                 let bottom = self.bottom().min(height);
                 let banner_h = self.banner_h(&view.banner);
@@ -1357,6 +1352,13 @@ impl Chrome {
                 null_mut()
             };
             SetBkMode(dc, TRANSPARENT as i32);
+            if self.distraction_free {
+                self.draw_banner(dc, width, banner_bottom, view, p);
+                if !old.is_null() {
+                    SelectObject(dc, old);
+                }
+                return;
+            }
 
             // Row 1 (left): Top Menu Bar
             for (menu, rect) in self.menu_rects() {
@@ -1601,8 +1603,25 @@ impl Chrome {
                 text(dc, &badge, ov, p.muted, DT_CENTER);
             }
 
-            // Banner content (Progress + Cancel, or Large-File Viewer bar)
-            if banner_h > 0 {
+            self.draw_banner(dc, width, banner_bottom, view, p);
+            self.draw_status(dc, width, status_top, view, options, p);
+            if !old.is_null() {
+                SelectObject(dc, old);
+            }
+        }
+    }
+
+    unsafe fn draw_banner(
+        &self,
+        dc: HDC,
+        width: i32,
+        banner_bottom: i32,
+        view: &View<'_>,
+        p: &Palette,
+    ) {
+        let s = |v| self.scale(v);
+        unsafe {
+            if self.banner_h(&view.banner) > 0 {
                 if !self.small.is_null() {
                     SelectObject(dc, self.small as _);
                 }
@@ -1840,8 +1859,21 @@ impl Chrome {
                     Banner::None => {}
                 }
             }
+        }
+    }
 
-            // Status bar
+    unsafe fn draw_status(
+        &self,
+        dc: HDC,
+        width: i32,
+        status_top: i32,
+        view: &View<'_>,
+        options: &ChromeOptions<'_>,
+        p: &Palette,
+    ) {
+        let s = |v| self.scale(v);
+        let height = status_top + self.bottom();
+        unsafe {
             if !self.small.is_null() {
                 SelectObject(dc, self.small as _);
             }
@@ -1927,9 +1959,6 @@ impl Chrome {
                     p.muted,
                     DT_RIGHT,
                 );
-            }
-            if !old.is_null() {
-                SelectObject(dc, old);
             }
         }
     }

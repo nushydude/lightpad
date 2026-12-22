@@ -1137,6 +1137,50 @@ enum SplitMode {
     SplitEditor { right_tab_id: u64 },
 }
 
+/// The settings each window has its own copy of.
+#[derive(Clone, Copy)]
+struct ViewPrefs {
+    wrap: bool,
+    zoom: usize,
+    line_numbers: bool,
+    syntax_highlight: bool,
+    always_on_top: bool,
+    markdown_preview: bool,
+}
+
+impl ViewPrefs {
+    /// Takes over only what changed, so a window cannot undo what another one saved.
+    fn merge_changes(self, new: Self, settings: &mut Settings) {
+        fn merge<T: PartialEq>(old: T, new: T, setting: &mut T) {
+            if old != new {
+                *setting = new;
+            }
+        }
+        merge(self.wrap, new.wrap, &mut settings.wrap);
+        merge(self.zoom, new.zoom, &mut settings.zoom);
+        merge(
+            self.line_numbers,
+            new.line_numbers,
+            &mut settings.line_numbers,
+        );
+        merge(
+            self.syntax_highlight,
+            new.syntax_highlight,
+            &mut settings.syntax_highlight,
+        );
+        merge(
+            self.always_on_top,
+            new.always_on_top,
+            &mut settings.always_on_top,
+        );
+        merge(
+            self.markdown_preview,
+            new.markdown_preview,
+            &mut settings.markdown_preview,
+        );
+    }
+}
+
 struct Window {
     id: u64,
     hwnd: HWND,
@@ -1199,7 +1243,10 @@ struct Window {
     toast: HWND,
     toast_text: Option<String>,
     visual_aids: editor::VisualAids,
+    /// The line-number setting while distraction-free mode hides them.
     distraction_free_backup: Option<bool>,
+    /// What this window last contributed to the settings.
+    saved_prefs: ViewPrefs,
 }
 
 impl Drop for Window {
@@ -1428,6 +1475,17 @@ impl Window {
             Panel::Replace if multiline => 168,
             Panel::Replace => 78,
         })
+    }
+
+    fn view_prefs(&self) -> ViewPrefs {
+        ViewPrefs {
+            wrap: self.wrap,
+            zoom: self.zoom,
+            line_numbers: self.distraction_free_backup.unwrap_or(self.line_numbers),
+            syntax_highlight: self.syntax_highlight,
+            always_on_top: self.always_on_top,
+            markdown_preview: self.markdown_preview,
+        }
     }
 
     fn has_banner(&self) -> bool {
@@ -5886,13 +5944,12 @@ impl App {
         self.settings.indent = self.format_options.indent.into();
         self.settings.format_on_save = self.format_on_save;
         self.settings.update_channel = self.update_channel.into();
+        for win in &mut self.windows {
+            let new = win.view_prefs();
+            let old = std::mem::replace(&mut win.saved_prefs, new);
+            old.merge_changes(new, &mut self.settings);
+        }
         if let Some(win) = self.windows.first() {
-            self.settings.wrap = win.wrap;
-            self.settings.zoom = win.zoom;
-            self.settings.line_numbers = win.line_numbers;
-            self.settings.syntax_highlight = win.syntax_highlight;
-            self.settings.always_on_top = win.always_on_top;
-            self.settings.markdown_preview = win.markdown_preview;
             let mut rc: RECT = unsafe { zeroed() };
             if unsafe { IsIconic(win.hwnd) == 0 && GetWindowRect(win.hwnd, &mut rc) != 0 } {
                 let maximized = unsafe { IsZoomed(win.hwnd) != 0 };
@@ -6206,6 +6263,7 @@ impl App {
     fn text_changed(&mut self, index: usize, edit: HWND) -> Option<editor::Change> {
         let live_diagnostics = self.settings.live_diagnostics;
         let window = self.windows.get_mut(index)?;
+        let pane = edit;
         let edit = if edit == window.split_clone {
             window.take_clone_edit()?
         } else {
@@ -6224,12 +6282,7 @@ impl App {
         tab.refresh_untitled_label();
         let tab_id = tab.id;
         let change = window.sync_clone();
-        let caret_edit = if pos == window.active {
-            window.active_edit()
-        } else {
-            edit
-        };
-        let offset = editor::selection(caret_edit).start;
+        let offset = editor::selection(pane).start;
         if window.active_gutter_width() != window.gutter_width {
             window.layout();
         }
@@ -7466,6 +7519,14 @@ impl App {
             toast_text: None,
             visual_aids: editor::VisualAids::default(),
             distraction_free_backup: None,
+            saved_prefs: ViewPrefs {
+                wrap: self.settings.wrap,
+                zoom: self.settings.zoom,
+                line_numbers: self.settings.line_numbers,
+                syntax_highlight: self.settings.syntax_highlight,
+                always_on_top: self.settings.always_on_top,
+                markdown_preview: self.settings.markdown_preview,
+            },
         });
         if self.settings.always_on_top {
             self.windows[index].apply_always_on_top();
@@ -12630,8 +12691,7 @@ impl App {
                     .and_then(|t| t.path.as_ref())
                     .cloned()
                 {
-                    let arg = format!("/select,\"{}\"", path.display());
-                    let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+                    shell_assoc::reveal_in_explorer(path);
                 }
             }
             Exit => {
@@ -13492,6 +13552,9 @@ impl App {
                     }
                     ToggleLineNumbers => {
                         window.line_numbers = !window.line_numbers;
+                        if let Some(setting) = &mut window.distraction_free_backup {
+                            *setting = window.line_numbers;
+                        }
                         window.notice = if window.line_numbers {
                             "Line numbers enabled".into()
                         } else {
@@ -19965,5 +20028,169 @@ mod tests {
         // Distraction-free mode hides the top bar, so top_menu_rects returns None.
         chrome.set_distraction_free(true);
         assert!(chrome.top_menu_rects().is_none());
+    }
+
+    #[test]
+    fn bl065_go_to_last_edit_returns_to_typing_in_either_pane() {
+        let (mut app, win, edit) = app_with("0123456789\nabcdef", Language::Plain);
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        APP.with(|slot| slot.replace(Some(app)));
+        let app = |f: &dyn Fn(&mut App)| with_app(|app| f(app)).unwrap();
+        let mut got = Vec::new();
+        for pane in [edit, clone] {
+            app(&|app| app.windows[win].focus_pane(pane));
+            // Typed twice: the later edit wins.
+            for at in [2, 13] {
+                editor::select(pane, at, at, false);
+                message(pane, WM_CHAR, 'x' as usize, 1);
+            }
+            for other in [edit, clone] {
+                editor::select(other, 0, 0, false);
+            }
+            app(&|app| app.action(win, Action::GoToLastEdit));
+            got.push(("typed", pane == clone, editor::selection(pane).start));
+
+            for other in [edit, clone] {
+                editor::select(other, 5, 5, false);
+            }
+            app(&|app| app.action(win, Action::Undo));
+            let undone = editor::selection(pane).start;
+            editor::select(pane, 5, 5, false);
+            app(&|app| app.action(win, Action::GoToLastEdit));
+            let start = editor::selection(pane).start;
+            got.push(("undone", pane == clone, start - undone + 13));
+        }
+        cleanup_app(APP.with(|slot| slot.borrow_mut().take()).unwrap());
+        let expected = [false, true]
+            .map(|in_clone| [("typed", in_clone, 14), ("undone", in_clone, 13)])
+            .concat();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn bl065_settings_changed_in_any_window_are_kept() {
+        let mut app = App::new().unwrap();
+        let first = app.new_window(true, None).unwrap();
+        let second = app.new_window(true, None).unwrap();
+        let before = app.settings.clone();
+        for action in [
+            Action::Wrap,
+            Action::ZoomIn,
+            Action::ToggleLineNumbers,
+            Action::ToggleSyntax,
+            Action::ToggleAlwaysOnTop,
+            Action::ToggleMarkdownPreview,
+        ] {
+            app.action(second, action);
+        }
+        // Saving for another reason, or changing one thing elsewhere, keeps the rest.
+        app.action(first, Action::ToggleSyntax);
+        app.action(first, Action::ToggleSyntax);
+        app.save_settings();
+        let expected = Settings {
+            wrap: !before.wrap,
+            zoom: before.zoom + 10,
+            line_numbers: !before.line_numbers,
+            syntax_highlight: before.syntax_highlight,
+            always_on_top: !before.always_on_top,
+            markdown_preview: !before.markdown_preview,
+            window_width: app.settings.window_width,
+            window_height: app.settings.window_height,
+            ..before
+        };
+        let kept = app.settings.clone();
+        app.destroy_window(second);
+        let after_close = app.settings.clone();
+        cleanup_app(app);
+        assert_eq!(kept, expected);
+        assert_eq!(after_close, expected);
+    }
+
+    #[test]
+    fn bl065_distraction_free_mode_does_not_change_the_line_number_setting() {
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        app.action(win, Action::ToggleDistractionFree);
+        app.save_settings();
+        let saved = app.settings.line_numbers;
+        // An explicit choice made in the mode is a setting, and outlives it.
+        app.action(win, Action::ToggleLineNumbers);
+        app.action(win, Action::ToggleLineNumbers);
+        let chosen = app.settings.line_numbers;
+        app.action(win, Action::ToggleDistractionFree);
+        let shown = app.windows[win].line_numbers;
+        cleanup_app(app);
+        assert!(saved);
+        assert!(!chosen);
+        assert!(!shown);
+    }
+
+    #[test]
+    fn bl065_distraction_free_mode_shows_the_conflict_banner() {
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        app.windows[win].tabs[0].disk_conflict = true;
+        app.action(win, Action::ToggleDistractionFree);
+        let window = &mut app.windows[win];
+        let hwnd = window.hwnd;
+        window.layout();
+        unsafe { InvalidateRect(hwnd, null(), 0) };
+        window.paint(None, false);
+        let pixel = unsafe {
+            let dc = GetDC(hwnd);
+            let pixel = windows_sys::Win32::Graphics::Gdi::GetPixel(dc, 3, 3);
+            ReleaseDC(hwnd, dc);
+            pixel
+        };
+        let banner = Palette::for_theme(window.dark).banner_bg;
+        let y = window.chrome.banner_height() / 2;
+        let width = client(hwnd).right;
+        let mut hits = Vec::new();
+        for x in 0..width {
+            let hit = app.hit_window(win, x, y);
+            if hits.last() != Some(&hit) {
+                hits.push(hit);
+            }
+        }
+        hits.retain(|hit| *hit != Hit::None);
+        cleanup_app(app);
+        assert_eq!(
+            hits,
+            [
+                Hit::ConflictReload,
+                Hit::ConflictSaveCopy,
+                Hit::ConflictKeep
+            ]
+        );
+        assert_eq!(pixel, banner);
+    }
+
+    #[test]
+    fn bl065_toggle_comment_keeps_the_caret_on_its_text() {
+        let (mut app, win, edit) = app_with("a();\n  let x = 1;\n", Language::Rust);
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        let mut got = Vec::new();
+        for pane in [edit, clone] {
+            app.windows[win].focus_pane(pane);
+            editor::select(pane, 11, 11, false);
+            let range = || {
+                let range = editor::selection(pane);
+                (range.start, range.end)
+            };
+            app.action(win, Action::ToggleComment);
+            got.push(range());
+            app.action(win, Action::ToggleComment);
+            got.push(range());
+            app.action(win, Action::Undo);
+            got.push(range());
+            app.action(win, Action::Undo);
+            got.push(range());
+        }
+        cleanup_app(app);
+        assert_eq!(got[..4], [(14, 14), (11, 11), (14, 14), (11, 11)]);
+        // Undo in the second pane goes to the undone edit.
+        assert_eq!(got[4..6], [(14, 14), (11, 11)]);
     }
 }
