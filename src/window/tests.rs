@@ -1,5 +1,6 @@
 //! Tests of the window module and its submodules.
 
+use super::dialogs::centered_origin;
 use super::*;
 use std::fs;
 use windows_sys::Win32::System::Shutdown::ShutdownBlockReasonQuery;
