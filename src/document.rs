@@ -350,11 +350,22 @@ impl Eol {
 pub struct FileFormat {
     encoding: Encoding,
     eol: Eol,
+    /// The file also has other line endings, which a save rewrites as `eol`.
+    #[serde(default)]
+    mixed_eol: bool,
+    /// UTF-16 that was opened without a BOM and is saved without one.
+    #[serde(default)]
+    no_bom: bool,
 }
 impl FileFormat {
     #[cfg_attr(not(test), allow(dead_code))]
     pub const fn new(encoding: Encoding, eol: Eol) -> Self {
-        Self { encoding, eol }
+        Self {
+            encoding,
+            eol,
+            mixed_eol: false,
+            no_bom: false,
+        }
     }
     #[cfg_attr(not(test), allow(dead_code))]
     pub const fn encoding(self) -> Encoding {
@@ -370,13 +381,33 @@ impl FileFormat {
     }
     #[cfg_attr(not(test), allow(dead_code))]
     pub const fn with_eol(self, eol: Eol) -> Self {
-        Self { eol, ..self }
+        Self {
+            eol,
+            mixed_eol: false,
+            ..self
+        }
+    }
+    pub const fn mixed_eol(self) -> bool {
+        self.mixed_eol
+    }
+    /// The format of a file just written in this one.
+    pub const fn saved(self) -> Self {
+        Self {
+            mixed_eol: false,
+            no_bom: self.no_bom && matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be),
+            ..self
+        }
     }
     pub const fn label(self) -> &'static str {
         self.encoding.label()
     }
     pub const fn eol_label(self) -> &'static str {
-        self.eol.label()
+        match (self.mixed_eol, self.eol) {
+            (false, eol) => eol.label(),
+            (true, Eol::Lf) => "LF (mixed)",
+            (true, Eol::CrLf) => "CRLF (mixed)",
+            (true, Eol::Cr) => "CR (mixed)",
+        }
     }
 }
 #[cfg_attr(not(test), allow(dead_code))]
@@ -775,19 +806,48 @@ fn normalize(text: String) -> String {
     output.push_str(&text[start..]);
     output
 }
-fn detect_eol(text: &str) -> Eol {
-    for (i, b) in text.bytes().enumerate() {
-        if b == b'\r' {
-            return if text.as_bytes().get(i + 1) == Some(&b'\n') {
-                Eol::CrLf
-            } else {
-                Eol::Cr
-            };
-        } else if b == b'\n' {
-            return Eol::Lf;
+/// The most common line ending of `text`, or the first of equally common ones, and whether
+/// there are others.
+fn detect_eol(text: &str) -> (Eol, bool) {
+    let bytes = text.as_bytes();
+    let ending_at = |at: usize| match bytes[at] {
+        b'\n' => Eol::Lf,
+        _ if bytes.get(at + 1) == Some(&b'\n') => Eol::CrLf,
+        _ => Eol::Cr,
+    };
+    let Some(first) = memchr::memchr2(b'\r', b'\n', bytes).map(ending_at) else {
+        return (Eol::Lf, false);
+    };
+    let (mut crlf, mut cr) = (0, 0);
+    for at in memchr::memchr_iter(b'\r', bytes) {
+        match ending_at(at) {
+            Eol::CrLf => crlf += 1,
+            _ => cr += 1,
         }
     }
-    Eol::Lf
+    let lf = memchr::memchr_iter(b'\n', bytes).count() - crlf;
+    let counts = [(Eol::Lf, lf), (Eol::CrLf, crlf), (Eol::Cr, cr)];
+    let most = lf.max(crlf).max(cr);
+    let eol = if counts.contains(&(first, most)) {
+        first
+    } else {
+        counts
+            .into_iter()
+            .find(|&(_, count)| count == most)
+            .map_or(first, |(eol, _)| eol)
+    };
+    (eol, most < lf + crlf + cr)
+}
+
+/// The format of a file opened as `encoding`, after skipping `bom` bytes.
+fn opened_format(text: &str, encoding: Encoding, bom: usize) -> FileFormat {
+    let (eol, mixed_eol) = detect_eol(text);
+    FileFormat {
+        encoding,
+        eol,
+        mixed_eol,
+        no_bom: bom == 0 && matches!(encoding, Encoding::Utf16Le | Encoding::Utf16Be),
+    }
 }
 #[cfg(test)]
 pub fn open(path: &Path) -> io::Result<Opened> {
@@ -1057,14 +1117,13 @@ pub fn open_with_encoding(
         if text.contains('\0') && (utf16 || !is_single_byte_text(&sample, true)) {
             return Err(invalid("Binary files are not supported"));
         }
-        let eol = detect_eol(&text);
         on_progress(stamp.len, stamp.len);
         return Ok(Opened::Large(LargeFile {
             file,
             len: stamp.len,
             encoding: enc,
             bom: bom as u64,
-            format: FileFormat { encoding: enc, eol },
+            format: opened_format(&text, enc, bom),
         }));
     }
     file.seek(SeekFrom::Start(0))?;
@@ -1096,10 +1155,7 @@ pub fn open_with_encoding(
         }
     }
     let text = decode(payload, enc)?;
-    let format = FileFormat {
-        encoding: enc,
-        eol: detect_eol(&text),
-    };
+    let format = opened_format(&text, enc, bom);
     Ok(Opened::Text {
         text: normalize(text),
         format,
@@ -1155,11 +1211,13 @@ pub fn save(
             tmp.write_all(contents.as_bytes())?;
         }
         Encoding::Utf16Le | Encoding::Utf16Be => {
-            tmp.write_all(if format.encoding == Encoding::Utf16Le {
-                &[0xff, 0xfe]
-            } else {
-                &[0xfe, 0xff]
-            })?;
+            if !format.no_bom {
+                tmp.write_all(if format.encoding == Encoding::Utf16Le {
+                    &[0xff, 0xfe]
+                } else {
+                    &[0xfe, 0xff]
+                })?;
+            }
             let mut writer = BufWriter::new(&mut tmp);
             for word in contents.encode_utf16() {
                 writer.write_all(&if format.encoding == Encoding::Utf16Le {
@@ -1665,7 +1723,7 @@ impl LargeFile {
         if !lf.is_empty() {
             variants.push(lf);
         }
-        if self.format.eol == Eol::Cr {
+        if self.format.eol == Eol::Cr || self.format.mixed_eol {
             if let Some(cr) =
                 self.encode_single_pattern(&normalized.replace('\n', "\r"), match_case)
             {
@@ -2638,6 +2696,63 @@ mod tests {
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), files);
         }
     }
+    #[test]
+    fn bl060_mixed_line_endings_are_detected_and_the_most_common_wins() {
+        for (text, expected) in [
+            ("", (Eol::Lf, false)),
+            ("a", (Eol::Lf, false)),
+            ("a\nb\n", (Eol::Lf, false)),
+            ("a\r\nb\r\n", (Eol::CrLf, false)),
+            ("a\rb\r", (Eol::Cr, false)),
+            ("a\nb\r\nc\r\n", (Eol::CrLf, true)),
+            ("a\r\nb\nc\n", (Eol::Lf, true)),
+            ("a\r\nb\nc", (Eol::CrLf, true)),
+            ("a\nb\r\nc\r", (Eol::Lf, true)),
+            ("a\n\r", (Eol::Lf, true)),
+            ("a\r\r\nb\r\n", (Eol::CrLf, true)),
+        ] {
+            assert_eq!(detect_eol(text), expected, "{text:?}");
+        }
+        let format = opened_format("a\nb\r\nc\r\n", Encoding::Utf8, 0);
+        assert_eq!(format.eol_label(), "CRLF (mixed)");
+        assert_eq!(format.saved().eol_label(), "CRLF");
+        assert_eq!(format.with_eol(Eol::Lf).eol_label(), "LF");
+    }
+
+    #[test]
+    fn bl060_utf16_without_a_bom_is_saved_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt");
+        let bytes = [b'a', 0, 13, 0, 10, 0, b'b', 0];
+        fs::write(&path, bytes).unwrap();
+        let open = || {
+            let Opened::Text { text, format, .. } =
+                open_with_preferred_encoding(&path, Some(Encoding::Utf16Le), || false, |_, _| {})
+                    .unwrap()
+            else {
+                panic!()
+            };
+            (text, format)
+        };
+        let (text, format) = open();
+        save(&path, &text, format, None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        save(&path, &text, format.with_encoding(Encoding::Utf16Be), None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), [0, b'a', 0, 13, 0, 10, 0, b'b']);
+        // A format kept through UTF-8 is an ordinary UTF-16 file again.
+        let format = format.with_encoding(Encoding::Utf8).saved();
+        save(&path, "a", format.with_encoding(Encoding::Utf16Le), None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe, b'a', 0]);
+        assert!(!open().1.no_bom);
+    }
+
+    #[test]
+    fn bl060_format_from_an_older_session_still_loads() {
+        let format: FileFormat =
+            serde_json::from_str(r#"{"encoding":"utf16le","eol":"crlf"}"#).unwrap();
+        assert_eq!(format, FileFormat::new(Encoding::Utf16Le, Eol::CrLf));
+    }
+
     #[test]
     fn changed_file_is_not_overwritten() {
         let dir = tempfile::tempdir().unwrap();
