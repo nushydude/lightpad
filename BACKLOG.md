@@ -90,6 +90,8 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 | BL-103 | P3 | cleanup | window | M | open | Move search UI to window/search_ui.rs | Split from BL-071. Find, replace, find in all tabs, live search, results list. Move only. |
 | BL-104 | P3 | cleanup | window | M | open | Move session and close flows to window/session_flow.rs | Split from BL-071. Launch hand-off, checkpoints, restore, recovery banner, close and update restart. Move only. |
 | BL-105 | P3 | cleanup | window | M | open | Move tabs, paging and comparison to window/tabs.rs and window/panes.rs | Split from BL-071. Tab, Mode, loading and pages; split, compare and follow. Move only. |
+| BL-106 | P3 | bug | chrome | S | open | Paint the whole gap between panes | Seen in screenshots, also in v0.11: only 1 px of the 5 px divider is painted, so the rest keeps old pixels after a theme change. chrome.rs draws view.divider; fill preview_divider_rect first. |
+| BL-107 | P3 | cleanup | chrome | S | open | Match the declared Rust version to the code | From code: Cargo.toml says rust-version 1.86, but chrome.rs uses a let chain (if info_hovered && let Some(r)), which needs 1.88. Nest the two ifs or raise rust-version. |
 
 ## Completed
 

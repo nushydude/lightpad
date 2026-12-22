@@ -55,6 +55,18 @@ Lightpad checks the file when you return to the window, with no background polli
 
 ![Lightpad external file change detection banner](docs/screenshots/external-change-banner.png)
 
+### 🔍 Compare Two Tabs
+
+Put two open tabs side by side with removed, added and changed lines tinted. Both panes stay editable.
+
+![Lightpad comparing two Rust files side by side](docs/screenshots/compare-dark.png)
+
+### 📜 Follow a Growing Log
+
+Open a log over 8 MiB, choose **View → Follow end of file**, and new lines appear as they are written.
+
+![Lightpad following the end of a large log file](docs/screenshots/follow-end-of-file.png)
+
 ## Download & Updates
 
 Download the latest Windows executable from the [Releases page](https://github.com/nushydude/lightpad/releases). No installer is required.
