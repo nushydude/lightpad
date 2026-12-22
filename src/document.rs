@@ -23,11 +23,12 @@ use windows_sys::Win32::{
         SetSecurityDescriptorControl,
     },
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_ENCRYPTED,
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_ENCRYPTED,
         FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_SYSTEM,
-        FILE_BASIC_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FileBasicInfo, FindClose,
-        FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, GetFileInformationByHandle,
-        SetFileInformationByHandle, WIN32_FIND_STREAM_DATA,
+        FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        FileBasicInfo, FileDispositionInfo, FindClose, FindFirstStreamW, FindNextStreamW,
+        FindStreamInfoStandard, GetFileInformationByHandle, SetFileInformationByHandle,
+        WIN32_FIND_STREAM_DATA,
     },
 };
 
@@ -1231,6 +1232,7 @@ pub fn save(
     }
     tmp.flush()?;
     tmp.as_file().sync_all()?;
+    let mut discard = DeleteOnDrop::new(tmp.path());
     // Carried over before the check below, so nothing slow sits between the check and the rename.
     let old = file_info(path).ok();
     let in_place = match &old {
@@ -1254,6 +1256,7 @@ pub fn save(
         _ if in_place => return write_in_place(path, tmp.as_file_mut(), expected),
         _ => tmp.persist(path).map_err(|e| e.error)?,
     };
+    discard.0 = None;
     if let Some(old) = &old {
         // The new text is already in place, so failing here must not fail the save.
         let info = FILE_BASIC_INFO {
@@ -1275,6 +1278,32 @@ pub fn save(
         };
     }
     Ok(Stamp::from_metadata(&saved.metadata()?))
+}
+
+/// Deletes the temporary file of a failed save. Its handle is opened while the file still has
+/// its own permissions, as those copied from the original may not allow deleting it.
+struct DeleteOnDrop(Option<File>);
+
+impl DeleteOnDrop {
+    fn new(path: &Path) -> Self {
+        Self(File::options().access_mode(DELETE).open(path).ok())
+    }
+}
+
+impl Drop for DeleteOnDrop {
+    fn drop(&mut self) {
+        if let Some(file) = &self.0 {
+            let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+            unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileDispositionInfo,
+                    (&raw const info).cast(),
+                    size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            };
+        }
+    }
 }
 
 fn changed_on_disk() -> io::Error {
@@ -1463,12 +1492,14 @@ fn write_in_place(
     };
     if let Err(err) = overwrite(new, len, old.len) {
         if overwrite(backup.as_file_mut(), old.len, old.len).is_err() {
-            if let Ok((_, kept)) = backup.keep() {
-                return Err(io::Error::other(format!(
-                    "{err}\n\nThe previous contents are in {}",
-                    kept.display()
-                )));
-            }
+            // The only copy of the old text, so it stays even if `keep` fails.
+            backup.disable_cleanup(true);
+            let kept = backup.path().to_owned();
+            let _ = backup.keep();
+            return Err(io::Error::other(format!(
+                "{err}\n\nThe previous contents are in {}",
+                kept.display()
+            )));
         } else if let Some(modified) = old.modified {
             // The text is what it was, so the tab must not see a changed file.
             let _ = file.set_modified(modified);
@@ -1856,7 +1887,7 @@ impl LargeFile {
             let mut cursor = 0;
             while let Some((found, pat_len)) = find_earliest(&finders, &haystack[cursor..]) {
                 let candidate = base + (cursor + found) as u64;
-                if !utf16 || (candidate - self.bom) % 2 == 0 {
+                if (!utf16 || (candidate - self.bom) % 2 == 0) {
                     return Ok(Some((candidate, pat_len)));
                 }
                 cursor += found + 1;
@@ -2751,6 +2782,107 @@ mod tests {
         let format: FileFormat =
             serde_json::from_str(r#"{"encoding":"utf16le","eol":"crlf"}"#).unwrap();
         assert_eq!(format, FileFormat::new(Encoding::Utf16Le, Eol::CrLf));
+    }
+
+    fn icacls(path: &Path, args: &[&str]) {
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "icacls {args:?}: {output:?}");
+    }
+
+    #[test]
+    fn bl058_failed_save_leaves_no_temporary_file_when_deleting_is_not_allowed() {
+        struct ResetAcl(PathBuf);
+        impl Drop for ResetAcl {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("icacls")
+                    .arg(&self.0)
+                    .args(["/reset", "/T", "/C", "/Q"])
+                    .output();
+            }
+        }
+        let user = std::env::var("USERNAME").unwrap();
+        for file_rights in ["(RX)", "(RX,W)"] {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("folder");
+            fs::create_dir(&folder).unwrap();
+            let path = folder.join("x.txt");
+            fs::write(&path, "old").unwrap();
+            let _reset = ResetAcl(folder.clone());
+            icacls(
+                &path,
+                &[
+                    "/inheritance:r",
+                    "/grant:r",
+                    &format!("{user}:{file_rights}"),
+                ],
+            );
+            icacls(
+                &folder,
+                &[
+                    "/inheritance:r",
+                    "/grant:r",
+                    &format!("{user}:(RX,WD,AD,WEA,WA)"),
+                    "*S-1-3-0:(OI)(CI)(IO)F",
+                ],
+            );
+            let stamp = Stamp::read(&path).unwrap();
+            let stale = Stamp::MISSING;
+            for expected in [&stamp, &stale] {
+                assert!(save(&path, "new", FileFormat::default(), Some(expected)).is_err());
+                assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+                assert_eq!(fs::read_dir(&folder).unwrap().count(), 1, "{file_rights}");
+            }
+        }
+    }
+
+    #[test]
+    fn bl058_backup_is_kept_and_named_when_nothing_else_worked() {
+        use windows_sys::Win32::Storage::FileSystem::LockFile;
+        /// Locks the target against every write, and the backup against `keep`.
+        struct Sabotage {
+            path: PathBuf,
+            lock: Option<File>,
+        }
+        impl Read for Sabotage {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let lock = File::open(&self.path)?;
+                assert_ne!(
+                    unsafe { LockFile(lock.as_raw_handle(), 0, 0, u32::MAX, 0) },
+                    0
+                );
+                self.lock = Some(lock);
+                let backup = backup_in(self.path.parent().unwrap()).unwrap();
+                icacls(&backup, &["/deny", "*S-1-1-0:(WA)"]);
+                buf[..3].copy_from_slice(b"new");
+                Ok(3)
+            }
+        }
+        impl Seek for Sabotage {
+            fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+                Ok(3)
+            }
+        }
+        fn backup_in(dir: &Path) -> Option<PathBuf> {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "bak"))
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt");
+        fs::write(&path, "old").unwrap();
+        let mut new = Sabotage {
+            path: path.clone(),
+            lock: None,
+        };
+        let err = write_in_place(&path, &mut new, None).unwrap_err();
+        let backup = backup_in(dir.path()).expect("backup kept");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "old");
+        assert!(err.to_string().contains(&backup.display().to_string()));
     }
 
     #[test]
