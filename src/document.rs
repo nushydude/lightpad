@@ -1118,13 +1118,19 @@ pub fn open_with_encoding(
         if text.contains('\0') && (utf16 || !is_single_byte_text(&sample, true)) {
             return Err(invalid("Binary files are not supported"));
         }
+        // The sample may have cut a CRLF in half.
+        let whole_lines = if bom as u64 + (n as u64) < stamp.len {
+            text.strip_suffix('\r').unwrap_or(&text)
+        } else {
+            &text
+        };
         on_progress(stamp.len, stamp.len);
         return Ok(Opened::Large(LargeFile {
             file,
             len: stamp.len,
             encoding: enc,
             bom: bom as u64,
-            format: opened_format(&text, enc, bom),
+            format: opened_format(whole_lines, enc, bom),
         }));
     }
     file.seek(SeekFrom::Start(0))?;
@@ -1766,6 +1772,18 @@ impl LargeFile {
         variants
     }
 
+    /// Whether a match ending where `buffer` does may stop between CR and LF. The next chunk
+    /// finds it again, whole.
+    fn may_split_crlf(&self, buffer: &[u8], match_end: usize, buffer_end: u64) -> bool {
+        match_end == buffer.len()
+            && buffer_end < self.len
+            && buffer.ends_with(match self.encoding {
+                Encoding::Utf16Le => b"\r\0",
+                Encoding::Utf16Be => b"\0\r",
+                _ => b"\r",
+            })
+    }
+
     fn lower_search_buf(&self, src: &[u8], dst: &mut Vec<u8>) {
         dst.clear();
         dst.extend_from_slice(src);
@@ -1887,7 +1905,9 @@ impl LargeFile {
             let mut cursor = 0;
             while let Some((found, pat_len)) = find_earliest(&finders, &haystack[cursor..]) {
                 let candidate = base + (cursor + found) as u64;
-                if (!utf16 || (candidate - self.bom) % 2 == 0) {
+                if (!utf16 || (candidate - self.bom) % 2 == 0)
+                    && !self.may_split_crlf(&buffer, cursor + found + pat_len, pos + read as u64)
+                {
                     return Ok(Some((candidate, pat_len)));
                 }
                 cursor += found + 1;
@@ -1989,7 +2009,10 @@ impl LargeFile {
             while let Some((found, pat_len)) = find_earliest(&finders, &haystack[cursor..]) {
                 let rel = cursor + found;
                 let candidate = base + rel as u64;
-                if (!utf16 || (candidate - self.bom) % 2 == 0) && candidate >= last_match_end {
+                if (!utf16 || (candidate - self.bom) % 2 == 0)
+                    && candidate >= last_match_end
+                    && !self.may_split_crlf(&buffer, rel + pat_len, pos + read as u64)
+                {
                     total += 1;
                     last_match_end = candidate + pat_len as u64;
                     if matches.len() < max_results {
@@ -2883,6 +2906,78 @@ mod tests {
         let backup = backup_in(dir.path()).expect("backup kept");
         assert_eq!(fs::read_to_string(&backup).unwrap(), "old");
         assert!(err.to_string().contains(&backup.display().to_string()));
+    }
+
+    #[test]
+    fn bl060_paged_search_does_not_split_crlf_at_a_chunk_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt");
+        const MIB: usize = 1024 * 1024;
+        let options = crate::search::SearchOptions {
+            match_case: true,
+            regex: false,
+            whole_word: false,
+        };
+        for encoding in [Encoding::Utf8, Encoding::Utf16Le, Encoding::Utf16Be] {
+            let unit = if encoding == Encoding::Utf8 { 1 } else { 2 };
+            let put = |bytes: &mut Vec<u8>, at: usize, text: &str| {
+                for (i, b) in text.bytes().enumerate() {
+                    let low = if encoding == Encoding::Utf16Be { 1 } else { 0 };
+                    bytes[at + i * unit + low] = b;
+                }
+            };
+            let mut bytes = Vec::new();
+            for _ in 0..(LARGE_FILE_BYTES as usize + MIB) / unit {
+                let word = u16::from(b'a');
+                match encoding {
+                    Encoding::Utf8 => bytes.push(b'a'),
+                    Encoding::Utf16Le => bytes.extend(word.to_le_bytes()),
+                    _ => bytes.extend(word.to_be_bytes()),
+                }
+            }
+            // Mixed from the start, a CRLF across a chunk edge, and a lone CR at the very end.
+            put(&mut bytes, 0, "\r\n\r");
+            let edge = 2 * MIB - unit;
+            put(&mut bytes, edge, "\r\n");
+            put(&mut bytes, 4 * MIB - unit, "\r");
+            let last = bytes.len() - unit;
+            put(&mut bytes, last, "\r");
+            fs::write(&path, &bytes).unwrap();
+            let Opened::Large(mut file) =
+                open_with_encoding(&path, Some(encoding), || false, |_, _| {}).unwrap()
+            else {
+                panic!()
+            };
+            assert!(file.format().mixed_eol());
+            let all = file
+                .find_all_with_progress("\n", options, 10, || false, |_, _| {})
+                .unwrap();
+            let offsets: Vec<_> = all.matches.iter().map(|m| m.offset as usize).collect();
+            let expected = [0, 2 * unit, edge, 4 * MIB - unit, last];
+            assert_eq!(offsets, expected, "{encoding:?}");
+            let found = file
+                .find_with_progress("a\n", 4 * unit as u64, options, || false, |_, _| {})
+                .unwrap();
+            assert_eq!(
+                found,
+                Some(((edge - unit) as u64, 3 * unit)),
+                "{encoding:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bl060_sample_ending_inside_a_crlf_is_not_mixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt");
+        let mut bytes = b"xx".to_vec();
+        bytes.extend(b"abc\r\n".repeat(LARGE_FILE_BYTES as usize / 5 + 1));
+        assert_eq!(&bytes[64 * 1024 - 1..64 * 1024 + 1], b"\r\n");
+        fs::write(&path, bytes).unwrap();
+        let Opened::Large(file) = open(&path).unwrap() else {
+            panic!()
+        };
+        assert_eq!(file.format().eol_label(), "CRLF");
     }
 
     #[test]
