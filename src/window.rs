@@ -678,6 +678,8 @@ struct Tab {
     formatting: bool,
     validation_seq: u64,
     validation: ValidationState,
+    /// Edited since the last validation and highlight pass started.
+    needs_validation: bool,
     has_highlights: bool,
     draft_id: Option<String>,
     draft_seq: u64,
@@ -2033,6 +2035,9 @@ impl Window {
         self.update_preview(false);
         self.focus_editor();
         self.update_title();
+        if self.selected().is_some_and(|tab| tab.needs_validation) {
+            self.schedule_validation();
+        }
     }
 
     fn sync_panel_for_mode(&mut self) {
@@ -5786,8 +5791,42 @@ impl App {
         }
     }
 
-    fn on_editor_changed(&mut self, index: usize, edit: HWND) {
+    /// Brings everything that depends on a tab's text up to date after `edit` changed.
+    /// Every edit to an open document goes through here, whoever made it.
+    fn text_changed(&mut self, index: usize, edit: HWND) {
         let live_diagnostics = self.settings.live_diagnostics;
+        let Some(window) = self.windows.get_mut(index) else {
+            return;
+        };
+        let Some(pos) = window.tabs.iter().position(|tab| tab.edit == edit) else {
+            return;
+        };
+        editor::invalidate_line_index(edit);
+        let tab = &mut window.tabs[pos];
+        tab.edit_seq += 1;
+        tab.draft_seq += 1;
+        tab.validation_seq += 1;
+        tab.needs_validation = true;
+        if !live_diagnostics {
+            tab.validation = ValidationState::Idle;
+        }
+        tab.refresh_untitled_label();
+        let tab_id = tab.id;
+        let offset = editor::selection(edit).start;
+        window.sync_split_clone_from_active();
+        if window.active_gutter_width() != window.gutter_width {
+            window.layout();
+        }
+        window.update_title();
+        if pos == window.active {
+            window.schedule_validation();
+        }
+        self.nav_history.record_edit(NavLocation { tab_id, offset });
+        self.mark_search_results_stale(tab_id);
+        self.schedule_autosave(index);
+    }
+
+    fn on_editor_changed(&mut self, index: usize, mut edit: HWND) {
         let Some(window) = self.windows.get_mut(index) else {
             return;
         };
@@ -5810,7 +5849,6 @@ impl App {
             window.syncing_split_clone = true;
             editor::select(primary_edit, 0, -1, false);
             editor::replace(primary_edit, &new_text);
-            editor::invalidate_line_index(primary_edit);
             let max = editor::length(primary_edit);
             editor::select(
                 primary_edit,
@@ -5819,59 +5857,12 @@ impl App {
                 false,
             );
             window.syncing_split_clone = false;
-            if let Some(tab) = window.selected_mut() {
-                tab.validation_seq += 1;
-                tab.draft_seq += 1;
-                tab.edit_seq += 1;
-                if !live_diagnostics {
-                    tab.validation = ValidationState::Idle;
-                }
-                tab.refresh_untitled_label();
-            }
-            window.update_title();
-            window.schedule_validation();
-            self.schedule_autosave(index);
-            return;
+            edit = primary_edit;
         }
-        if window.selected().is_none_or(|tab| tab.edit != edit) {
-            if let Some(other) = window.tabs.iter_mut().find(|t| t.edit == edit) {
-                editor::invalidate_line_index(edit);
-                other.validation_seq += 1;
-                other.draft_seq += 1;
-                other.edit_seq += 1;
-                if !live_diagnostics {
-                    other.validation = ValidationState::Idle;
-                }
-                other.refresh_untitled_label();
-                window.update_title();
-                self.schedule_autosave(index);
-            }
-            return;
+        if window.selected().is_some_and(|tab| tab.edit == edit) {
+            window.notice.clear();
         }
-        editor::invalidate_line_index(edit);
-        window.notice.clear();
-        window.sync_split_clone_from_active();
-        let changed_tab_id = if let Some(tab) = window.selected_mut() {
-            tab.validation_seq += 1;
-            tab.draft_seq += 1;
-            tab.edit_seq += 1;
-            if !live_diagnostics {
-                tab.validation = ValidationState::Idle;
-            }
-            tab.refresh_untitled_label();
-            Some(tab.id)
-        } else {
-            None
-        };
-        if window.active_gutter_width() != window.gutter_width {
-            window.layout();
-        }
-        window.schedule_validation();
-        window.update_title();
-        if let Some(tab_id) = changed_tab_id {
-            self.mark_search_results_stale(tab_id);
-        }
-        self.schedule_autosave(index);
+        self.text_changed(index, edit);
     }
 
     fn snapshot_session(&mut self, force_write_drafts: bool) -> SnapshotOutcome {
@@ -6554,9 +6545,11 @@ impl App {
         let syntax_highlight = window.syntax_highlight;
         let dark = window.dark;
         let hwnd = window.hwnd;
+        unsafe { KillTimer(hwnd, VALIDATE_TIMER) };
         let Some(tab) = window.selected_mut() else {
             return;
         };
+        tab.needs_validation = false;
         if tab.viewing() {
             tab.validation = ValidationState::Idle;
             highlight_tab_now(tab, syntax_highlight, dark);
@@ -7051,6 +7044,7 @@ impl App {
             formatting: false,
             validation_seq: 0,
             validation: ValidationState::Idle,
+            needs_validation: false,
             has_highlights: false,
             draft_id: None,
             draft_seq: 0,
@@ -7789,7 +7783,7 @@ impl App {
                 } => {
                     let mut format_err: Option<(HWND, String)> = None;
                     let mut revalidate_win: Option<usize> = None;
-                    let mut formatted_tab_id: Option<u64> = None;
+                    let mut formatted: Option<(usize, HWND)> = None;
                     for (win_idx, window) in self.windows.iter_mut().enumerate() {
                         let Some(tab_pos) = window.tabs.iter().position(|tab| tab.id == id) else {
                             continue;
@@ -7810,13 +7804,9 @@ impl App {
                                     let caret = editor::selection(edit);
                                     editor::select(edit, 0, -1, false);
                                     editor::replace(edit, &after);
-                                    editor::invalidate_line_index(edit);
                                     let offset = caret.start.min(editor::length(edit));
                                     editor::select(edit, offset, offset, true);
-                                    tab.draft_seq += 1;
-                                    tab.edit_seq += 1;
-                                    tab.refresh_untitled_label();
-                                    formatted_tab_id = Some(tab.id);
+                                    formatted = Some((win_idx, edit));
                                     window.notice = label.into();
                                     if window.active == tab_pos {
                                         revalidate_win = Some(win_idx);
@@ -7830,11 +7820,10 @@ impl App {
                         window.update_title();
                         break;
                     }
-                    if let Some(tab_id) = formatted_tab_id {
-                        self.mark_search_results_stale(tab_id);
+                    if let Some((win_idx, edit)) = formatted {
+                        self.text_changed(win_idx, edit);
                     }
                     if let Some(win_idx) = revalidate_win {
-                        self.schedule_autosave(win_idx);
                         self.run_validation_for_active(win_idx);
                     }
                     if let Some((hwnd, msg)) = format_err {
@@ -8155,7 +8144,6 @@ impl App {
                 Err(_) => format_skipped = true,
             }
         }
-        let staged_changed = staged.is_some();
         let to_write = staged.as_deref().unwrap_or(&body);
         let effective_format = match policy {
             SaveEncodingPolicy::SwitchToUtf8 => tab.format.with_encoding(Encoding::Utf8),
@@ -8180,18 +8168,17 @@ impl App {
         }
         match document::save(&path, to_write, effective_format, expected) {
             Ok(stamp) => {
+                if let Some(formatted) = staged {
+                    let edit = self.windows[index].tabs[tab_index].edit;
+                    let caret = editor::selection(edit);
+                    editor::select(edit, 0, -1, false);
+                    editor::replace(edit, &formatted);
+                    let offset = caret.start.min(editor::length(edit));
+                    editor::select(edit, offset, offset, true);
+                    self.text_changed(index, edit);
+                }
                 let window = &mut self.windows[index];
                 let tab = &mut window.tabs[tab_index];
-                if let Some(formatted) = staged {
-                    let caret = editor::selection(tab.edit);
-                    editor::select(tab.edit, 0, -1, false);
-                    editor::replace(tab.edit, &formatted);
-                    editor::invalidate_line_index(tab.edit);
-                    let offset = caret.start.min(editor::length(tab.edit));
-                    editor::select(tab.edit, offset, offset, true);
-                    tab.edit_seq += 1;
-                    tab.draft_seq += 1;
-                }
                 if !same_target {
                     let by_ext = Language::detect(&path);
                     if by_ext != Language::Plain {
@@ -8217,7 +8204,6 @@ impl App {
                 }
                 tab.disk_conflict = false;
                 tab.external_changed = false;
-                let saved_tab_id = tab.id;
                 let saved_path = path.clone();
                 tab.label = file_label(&path);
                 tab.path = Some(path);
@@ -8243,9 +8229,6 @@ impl App {
                 let is_active = window.active == tab_index;
                 if is_active {
                     saved_win = Some(index);
-                }
-                if staged_changed {
-                    self.mark_search_results_stale(saved_tab_id);
                 }
                 self.settings.push_recent(&saved_path);
                 self.save_settings();
@@ -9780,7 +9763,6 @@ impl App {
         new_sel_end_byte: usize,
     ) {
         let hwnd = self.windows[index].hwnd;
-        let live_diagnostics = self.settings.live_diagnostics;
         let Some(tab) = self.windows[index].selected() else {
             return;
         };
@@ -9799,42 +9781,15 @@ impl App {
         let end_u16 = search::byte_to_utf16(&new_text, new_sel_end_byte);
         editor::select(edit, 0, -1, false);
         editor::replace(edit, &new_text);
-        editor::invalidate_line_index(edit);
         editor::select(edit, start_u16, end_u16, true);
         if let Some(msg) = notice {
             self.windows[index].notice = msg;
         }
-        let changed_tab_id = if let Some(tab) = self.windows[index].selected_mut() {
-            tab.draft_seq += 1;
-            tab.edit_seq += 1;
-            if !live_diagnostics {
-                tab.validation = ValidationState::Idle;
-            }
-            tab.refresh_untitled_label();
-            Some(tab.id)
-        } else {
-            None
-        };
-        if let Some(tab_id) = changed_tab_id {
-            self.nav_history.record_edit(NavLocation {
-                tab_id,
-                offset: start_u16,
-            });
-        }
-        self.windows[index].update_title();
-        if self.windows[index].active_gutter_width() != self.windows[index].gutter_width {
-            self.windows[index].layout();
-        }
-        if let Some(tab_id) = changed_tab_id {
-            self.mark_search_results_stale(tab_id);
-        }
-        self.schedule_autosave(index);
-        self.windows[index].schedule_validation();
+        self.text_changed(index, edit);
     }
 
     fn replace_query(&mut self, index: usize, all: bool) {
         let hwnd = self.windows[index].hwnd;
-        let live_diagnostics = self.settings.live_diagnostics;
         let options = self.windows[index].search_options();
         let query = self.windows[index].query_text();
         let replacement = self.windows[index].replacement_text();
@@ -9899,30 +9854,14 @@ impl App {
                 let caret = editor::selection(edit);
                 editor::select(edit, 0, -1, false);
                 editor::replace(edit, &output);
-                editor::invalidate_line_index(edit);
                 let offset = caret.start.min(editor::length(edit));
                 editor::select(edit, offset, offset, true);
-                let changed_tab_id = if let Some(tab) = self.windows[index].selected_mut() {
-                    if let Some(new_sel) = updated_sel {
-                        tab.search.in_selection = Some(new_sel);
-                    }
-                    tab.draft_seq += 1;
-                    tab.edit_seq += 1;
-                    if !live_diagnostics {
-                        tab.validation = ValidationState::Idle;
-                    }
-                    tab.refresh_untitled_label();
-                    Some(tab.id)
-                } else {
-                    None
-                };
-                if let Some(tab_id) = changed_tab_id {
-                    self.mark_search_results_stale(tab_id);
+                if let (Some(new_sel), Some(tab)) =
+                    (updated_sel, self.windows[index].selected_mut())
+                {
+                    tab.search.in_selection = Some(new_sel);
                 }
-                if self.windows[index].active_gutter_width() != self.windows[index].gutter_width {
-                    self.windows[index].layout();
-                }
-                self.schedule_autosave(index);
+                self.text_changed(index, edit);
             }
             self.windows[index].notice = if in_selection.is_some() {
                 format!(
@@ -9935,8 +9874,7 @@ impl App {
                     if count == 1 { "" } else { "es" }
                 )
             };
-            self.windows[index].update_title();
-            self.windows[index].schedule_validation();
+            refresh(hwnd);
         } else {
             let selected = editor::selection(edit);
             let within_sel = in_selection
@@ -9954,30 +9892,12 @@ impl App {
                 let new_u16 = expanded.encode_utf16().count() as i32;
                 let delta_u16 = new_u16 - old_u16;
                 editor::replace(edit, &expanded);
-                editor::invalidate_line_index(edit);
-                let changed_tab_id = if let Some(tab) = self.windows[index].selected_mut() {
+                if let Some(tab) = self.windows[index].selected_mut() {
                     if let Some((sel_s, sel_e)) = tab.search.in_selection {
                         tab.search.in_selection = Some((sel_s, (sel_e + delta_u16).max(sel_s)));
                     }
-                    tab.draft_seq += 1;
-                    tab.edit_seq += 1;
-                    if !live_diagnostics {
-                        tab.validation = ValidationState::Idle;
-                    }
-                    tab.refresh_untitled_label();
-                    Some(tab.id)
-                } else {
-                    None
-                };
-                if let Some(tab_id) = changed_tab_id {
-                    self.mark_search_results_stale(tab_id);
                 }
-                if self.windows[index].active_gutter_width() != self.windows[index].gutter_width {
-                    self.windows[index].layout();
-                }
-                self.schedule_autosave(index);
-                self.windows[index].update_title();
-                self.windows[index].schedule_validation();
+                self.text_changed(index, edit);
             }
             self.find(index, true);
         }
@@ -10800,11 +10720,10 @@ impl App {
     }
 
     fn insert_date_time(&mut self, index: usize) {
-        let live_diagnostics = self.settings.live_diagnostics;
         let Some(window) = self.windows.get_mut(index) else {
             return;
         };
-        let Some(tab) = window.selected_mut() else {
+        let Some(tab) = window.selected() else {
             return;
         };
         if tab.viewing() {
@@ -10822,22 +10741,8 @@ impl App {
             return;
         }
         editor::replace(edit, &stamp);
-        editor::invalidate_line_index(edit);
-        tab.draft_seq += 1;
-        tab.edit_seq += 1;
-        if !live_diagnostics {
-            tab.validation = ValidationState::Idle;
-        }
-        tab.refresh_untitled_label();
-        let tab_id = tab.id;
         window.notice = format!("Inserted {stamp}");
-        if window.active_gutter_width() != window.gutter_width {
-            window.layout();
-        }
-        window.update_title();
-        window.schedule_validation();
-        self.mark_search_results_stale(tab_id);
-        self.schedule_autosave(index);
+        self.text_changed(index, edit);
     }
 }
 
@@ -13767,7 +13672,6 @@ impl App {
                 self.change_dpi(index, w as u16 as u32, unsafe { &*(l as *const RECT) })
             }
             WM_TIMER if w == VALIDATE_TIMER => {
-                unsafe { KillTimer(hwnd, VALIDATE_TIMER) };
                 self.run_validation_for_active(index);
             }
             WM_TIMER if w == PREVIEW_TIMER => {
@@ -18093,6 +17997,98 @@ mod tests {
         assert!(app.windows[win].tabs[0].pinned);
 
         cleanup_app(app);
+    }
+
+    fn app_with(text: &str, language: Language) -> (App, usize, HWND) {
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        let tab = &mut app.windows[win].tabs[0];
+        tab.language = language;
+        tab.language_locked = true;
+        let edit = tab.edit;
+        editor::load(edit, text, false);
+        (app, win, edit)
+    }
+
+    fn wait_until(app: &mut App, mut done: impl FnMut(&App) -> bool) {
+        for _ in 0..500 {
+            app.finish_jobs();
+            if done(app) {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("background job did not finish");
+    }
+
+    #[test]
+    fn bl069_every_edit_path_updates_the_same_state() {
+        let before = "{\"b\": 1,\n\"a\": 2}";
+        type Edit = fn(&mut App, usize, HWND);
+        let paths: [(&str, Edit); 7] = [
+            ("typing", |app, win, edit| {
+                editor::replace(edit, "x");
+                app.on_editor_changed(win, edit);
+            }),
+            ("line action", |app, win, _| {
+                app.action(win, Action::DuplicateLine)
+            }),
+            ("date", |app, win, _| {
+                app.action(win, Action::InsertDateTime)
+            }),
+            ("replace all", |app, win, _| app.replace_query(win, true)),
+            ("replace one", |app, win, edit| {
+                editor::select(edit, 1, 4, false);
+                app.replace_query(win, false);
+            }),
+            ("format", |app, win, _| {
+                app.action(win, Action::Format);
+                wait_until(app, |app| !app.windows[win].tabs[0].formatting);
+            }),
+            ("format in background", |app, win, _| {
+                app.action(win, Action::Format);
+                app.new_tab(win, None);
+                wait_until(app, |app| !app.windows[win].tabs[0].formatting);
+            }),
+        ];
+        let mut missed = Vec::new();
+        for (name, run) in paths {
+            let (mut app, win, edit) = app_with(before, Language::Json);
+            app.windows[win].show_panel(Panel::Replace);
+            unsafe {
+                SetWindowTextW(app.windows[win].controls.query, wide("\"b\"").as_ptr());
+                SetWindowTextW(
+                    app.windows[win].controls.replacement,
+                    wide("\"c\"").as_ptr(),
+                );
+            }
+            app.find_all(win);
+            let tab = &mut app.windows[win].tabs[0];
+            assert!(!tab.search.results.as_ref().unwrap().stale);
+            tab.validation = ValidationState::Valid;
+            let (id, seqs) = (tab.id, (tab.edit_seq, tab.draft_seq, tab.validation_seq));
+
+            run(&mut app, win, edit);
+
+            let tab = &app.windows[win].tabs[0];
+            let last_edit = app.nav_history.last_edit.map(|loc| loc.tab_id);
+            let checks = [
+                ("text", editor::text(edit) != before),
+                ("edit_seq", tab.edit_seq > seqs.0),
+                ("draft_seq", tab.draft_seq > seqs.1),
+                ("validation_seq", tab.validation_seq > seqs.2),
+                (
+                    "validation",
+                    matches!(tab.validation, ValidationState::Idle),
+                ),
+                ("results", tab.search.results.as_ref().unwrap().stale),
+                ("last edit", last_edit == Some(id)),
+                ("label", tab.label != "Untitled"),
+            ];
+            missed.extend(checks.iter().filter(|c| !c.1).map(|c| (name, c.0)));
+            cleanup_app(app);
+        }
+        assert_eq!(missed, []);
     }
 
     #[test]
