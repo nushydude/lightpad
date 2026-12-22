@@ -13625,6 +13625,7 @@ impl App {
             (true, true, false, VK_O) => DocumentOutline,
             (true, true, false, VK_BACK) if !in_panel_input => GoToLastEdit,
             (false, false, true, VK_L) => ToggleInSelection,
+            (false, false, true, VK_BACK) if !in_panel_input => Undo,
             (true, _, false, VK_Z) if !in_panel_input => {
                 if shift {
                     Redo
@@ -18223,6 +18224,37 @@ mod tests {
         app.action(win, Action::Undo);
         app.action(win, Action::Undo);
         assert_eq!(editor::text(scratch), "");
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn alt_backspace_runs_the_undo_action() {
+        let mut app = App::new().unwrap();
+        app.set_theme_mode(ThemeMode::Dark);
+        let win = app.new_window(true, None).unwrap();
+        let edit = app.windows[win].selected().unwrap().edit;
+        editor::replace(edit, "keep");
+        editor::select(edit, 1, 3, false);
+        editor::replace(edit, "");
+        app.set_theme_mode(ThemeMode::Light);
+        let mut state = [0u8; 256];
+        state[VK_MENU as usize] = 0x80;
+        unsafe { SetKeyboardState(state.as_ptr()) };
+        let handled = app.shortcut(&MSG {
+            hwnd: edit,
+            message: WM_SYSKEYDOWN,
+            wParam: VK_BACK as usize,
+            lParam: 1 << 29,
+            time: 0,
+            pt: POINT { x: 0, y: 0 },
+        });
+        unsafe { SetKeyboardState([0u8; 256].as_ptr()) };
+        assert!(handled);
+        assert_eq!(editor::text(edit), "keep");
+        assert_eq!(
+            editor::ink(edit, 0, 4),
+            Some(highlight::default_color(false))
+        );
         cleanup_app(app);
     }
 
