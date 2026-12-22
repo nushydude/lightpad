@@ -693,6 +693,8 @@ struct Tab {
     formatting: bool,
     validation_seq: u64,
     validation: ValidationState,
+    /// Edited since the last validation and highlight pass started.
+    needs_validation: bool,
     has_highlights: bool,
     draft_id: Option<String>,
     draft_seq: u64,
@@ -704,7 +706,17 @@ struct Tab {
     search: TabSearchState,
 }
 
+/// Identifies the text a tab's editor holds: the edit revision and, in the paged viewer, the page.
+type TextRev = (u64, u64, bool);
+
 impl Tab {
+    fn text_rev(&self) -> TextRev {
+        match self.mode {
+            Mode::View { start, pretty, .. } => (self.edit_seq, start, pretty),
+            Mode::Edit { .. } => (self.edit_seq, 0, false),
+        }
+    }
+
     /// Whether the tab shows the file at `path`, which resolves to `canonical` if known.
     fn is_file(&self, path: &Path, canonical: Option<&Path>) -> bool {
         let Some(own) = &self.path else {
@@ -1119,9 +1131,10 @@ enum SplitMode {
         right_tab_id: u64,
         hunk_index: usize,
     },
-    SplitEditor {
-        right_tab_id: u64,
-    },
+    /// Two different tabs side by side.
+    TwoTabs { right_tab_id: u64 },
+    /// A second view of a tab, which stays on the right when another tab is opened on the left.
+    SplitEditor { right_tab_id: u64 },
 }
 
 struct Window {
@@ -1159,10 +1172,17 @@ struct Window {
     /// Read-only RichEdit showing the rendered Markdown beside the editor.
     preview: HWND,
     preview_font: HFONT,
-    /// Secondary RichEdit used for same-document split view (independent caret/scroll, shared buffer & undo).
+    /// Secondary RichEdit used for same-document split view. It mirrors the tab's own editor,
+    /// which holds the text and the undo history; only caret, selection and scroll are its own.
     split_clone: HWND,
     split_mode: SplitMode,
-    syncing_split_clone: bool,
+    /// The tab in the left pane while the active tab is the one in the right pane.
+    split_left: Option<u64>,
+    /// The clone, rather than the tab's own editor, is the pane that commands act on.
+    clone_focused: bool,
+    /// The tab whose text the clone holds, and the revision it matches while it is shown.
+    clone_tab: u64,
+    clone_rev: Option<TextRev>,
     /// User toggle (Ctrl+K V); the pane only shows for Markdown tabs.
     markdown_preview: bool,
     preview_shown: bool,
@@ -1198,6 +1218,14 @@ impl Drop for Window {
 impl Window {
     fn selected(&self) -> Option<&Tab> {
         self.tabs.get(self.active)
+    }
+
+    /// Every control that shows document text.
+    fn editors(&self) -> impl Iterator<Item = HWND> + '_ {
+        self.tabs
+            .iter()
+            .map(|tab| tab.edit)
+            .chain([self.split_clone])
     }
 
     fn selected_mut(&mut self) -> Option<&mut Tab> {
@@ -1681,6 +1709,23 @@ impl Window {
         unsafe { SetTimer(self.hwnd, VALIDATE_TIMER, VALIDATE_DEBOUNCE_MS, None) };
     }
 
+    /// A tab on screen that changed since it was last validated and coloured, the active one first.
+    fn stale_pane(&self) -> Option<usize> {
+        let left = self.split_left.and(self.left_tab()).map(|tab| tab.id);
+        let right = self.right_tab_id();
+        let shown = |tab: &Tab| Some(tab.id) == left || Some(tab.id) == right;
+        let stale = |pos: &usize| self.tabs.get(*pos).is_some_and(|tab| tab.needs_validation);
+        Some(self.active)
+            .filter(stale)
+            .or_else(|| (0..self.tabs.len()).find(|pos| stale(pos) && shown(&self.tabs[*pos])))
+    }
+
+    fn schedule_stale_pane(&self) {
+        if self.stale_pane().is_some() {
+            self.schedule_validation();
+        }
+    }
+
     fn schedule_live_search(&self) {
         if matches!(self.panel(), Panel::Find | Panel::Replace) {
             unsafe { SetTimer(self.hwnd, SEARCH_TIMER, SEARCH_DEBOUNCE_MS, None) };
@@ -1710,7 +1755,7 @@ impl Window {
         if !self.line_numbers {
             return 0;
         }
-        let Some(tab) = self.selected() else {
+        let Some(tab) = self.left_tab() else {
             return 0;
         };
         if tab.viewing() {
@@ -1754,17 +1799,7 @@ impl Window {
             highlight_tab_now(tab, self.syntax_highlight, dark);
         }
         editor::set_background(self.split_clone, p.paper, dark);
-        if let SplitMode::SplitEditor { right_tab_id } = self.split_mode {
-            let language = self
-                .tabs
-                .iter()
-                .find(|tab| tab.id == right_tab_id)
-                .map_or(Language::Plain, |tab| tab.language);
-            highlight_edit_now(self.split_clone, language, self.syntax_highlight, dark);
-        } else {
-            // Not shown; drop stale colours so the next split reloads it in this theme.
-            editor::load(self.split_clone, "", false);
-        }
+        self.highlight_clone();
         editor::set_background(self.preview, p.paper, dark);
         self.update_preview(true);
         if self.toast_text.is_some() && !self.toast.is_null() {
@@ -1793,6 +1828,7 @@ impl Window {
     }
 
     fn layout(&mut self) {
+        self.settle_split();
         let client = client(self.hwnd);
         let s = |value| self.chrome.scale(value);
         let panel_kind = self.panel();
@@ -1913,17 +1949,7 @@ impl Window {
         let editor_h = (avail_h - results_h).max(0);
         let gutter_w = self.active_gutter_width();
         self.gutter_width = gutter_w;
-        let split_right_id = match self.split_mode {
-            SplitMode::None => None,
-            SplitMode::Compare { right_tab_id, .. } | SplitMode::SplitEditor { right_tab_id } => {
-                if self.tabs.iter().any(|t| t.id == right_tab_id) {
-                    Some(right_tab_id)
-                } else {
-                    self.split_mode = SplitMode::None;
-                    None
-                }
-            }
-        };
+        let split_right_id = self.right_tab_id();
         let preview_on = split_right_id.is_none() && self.preview_visible();
         let right_pane_on = split_right_id.is_some() || preview_on;
         self.preview_shown = right_pane_on;
@@ -1949,13 +1975,13 @@ impl Window {
             self.preview_divider_rect = RECT::default();
             self.preview_split = gutter_w + edit_w;
         }
-        let active_id = self.selected().map(|t| t.id);
+        let left_id = self.left_tab().map(|t| t.id);
         let pad_h = if gutter_w > 0 { s(12) } else { s(18) };
         let preview_x = gutter_w + edit_w + divider_w;
         let right_w = (client.right - preview_x).max(1);
-        let show_clone = split_right_id.is_some() && split_right_id == active_id;
+        let show_clone = self.clone_tab().is_some();
         for tab in &self.tabs {
-            let is_left = Some(tab.id) == active_id;
+            let is_left = Some(tab.id) == left_id;
             let is_right_tab = split_right_id == Some(tab.id) && !is_left;
             if is_left {
                 place(tab.edit, gutter_w, editor_top, edit_w, editor_h, true);
@@ -2023,6 +2049,12 @@ impl Window {
             (results_h - hdr_h).max(0),
             show_results,
         );
+        if show_clone {
+            self.sync_clone();
+        } else {
+            self.clone_rev = None;
+            self.clone_focused = false;
+        }
         self.layout_toast();
         refresh(self.hwnd);
     }
@@ -2050,8 +2082,9 @@ impl Window {
         };
         if let (Some(anchor), Some(tab)) = (anchor, self.selected()) {
             if !tab.viewing() {
-                let pos = anchor.clamp(0, editor::length(tab.edit));
-                editor::select(tab.edit, pos, pos, false);
+                let edit = self.active_edit();
+                let pos = anchor.clamp(0, editor::length(edit));
+                editor::select(edit, pos, pos, false);
             }
         }
         self.notice.clear();
@@ -2062,25 +2095,83 @@ impl Window {
         }
     }
 
+    /// Opens a tab: in the left pane, or in the right one if it is already there.
     fn activate(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
         }
+        let old = self.selected().map(|tab| tab.id);
+        let new = Some(self.tabs[index].id);
+        let left = if old == new {
+            self.split_left
+        } else {
+            // Only a same-document split brings its tab back to the left, beside the clone.
+            let same_document = matches!(self.split_mode, SplitMode::SplitEditor { .. });
+            old.filter(|_| self.right_tab_id() == new && !same_document)
+        };
+        self.show_tab(index, left);
+        self.focus_editor();
+    }
+
+    /// Keeps the active tab after the one at `removed` is gone. If that was the active tab, the
+    /// other split pane or a neighbour takes over.
+    fn activate_after_removal(&mut self, removed: usize) {
+        let other_pane = self
+            .split_left
+            .filter(|_| removed == self.active)
+            .and_then(|id| self.tabs.iter().position(|tab| tab.id == id));
+        self.active = other_pane.unwrap_or_else(|| {
+            let shift = usize::from(removed < self.active);
+            (self.active - shift).min(self.tabs.len() - 1)
+        });
+        self.activate(self.active);
+    }
+
+    fn show_tab(&mut self, index: usize, left: Option<u64>) {
         self.cancel_live_search();
         self.save_active_search_ui();
-        if self.active != index {
-            if let Some(old) = self.selected() {
-                unsafe { ShowWindow(old.edit, SW_HIDE) };
-            }
-        }
+        self.clone_focused &= self.active == index;
+        self.split_left = left;
         self.active = index;
         self.notice.clear();
         self.sync_panel_for_mode();
         self.load_active_search_ui();
         self.layout();
         self.update_preview(false);
-        self.focus_editor();
         self.update_title();
+        self.schedule_stale_pane();
+    }
+
+    /// The focused pane is the one commands act on: its tab is the active tab.
+    fn focus_pane(&mut self, edit: HWND) {
+        let left = self.left_tab().map(|tab| tab.id);
+        let on_clone = edit == self.split_clone && self.clone_tab().is_some();
+        let index = if on_clone {
+            Some(self.active)
+        } else {
+            self.tabs.iter().position(|tab| tab.edit == edit)
+        };
+        let Some(index) = index else {
+            return;
+        };
+        if index == self.active {
+            if self.clone_focused != on_clone {
+                self.clone_focused = on_clone;
+                refresh(self.hwnd);
+            }
+        } else if Some(self.tabs[index].id) == left {
+            self.show_tab(index, None);
+        } else if Some(self.tabs[index].id) == self.right_tab_id() {
+            self.show_tab(index, left);
+        }
+    }
+
+    /// The editor whose caret and selection commands use.
+    fn active_edit(&self) -> HWND {
+        if self.clone_focused && self.clone_tab().is_some() {
+            return self.split_clone;
+        }
+        self.selected().map_or(null_mut(), |tab| tab.edit)
     }
 
     fn sync_panel_for_mode(&mut self) {
@@ -2096,18 +2187,66 @@ impl Window {
     }
 
     fn focus_editor(&self) {
-        if let Some(tab) = self.selected() {
-            unsafe { SetFocus(tab.edit) };
+        if self.selected().is_some() {
+            unsafe { SetFocus(self.active_edit()) };
+        }
+    }
+
+    fn right_tab_id(&self) -> Option<u64> {
+        match self.split_mode {
+            SplitMode::None => None,
+            SplitMode::Compare { right_tab_id, .. }
+            | SplitMode::TwoTabs { right_tab_id }
+            | SplitMode::SplitEditor { right_tab_id } => Some(right_tab_id),
+        }
+    }
+
+    /// The tab in the left (or only) pane; the active tab may be the one on the right.
+    fn left_tab(&self) -> Option<&Tab> {
+        self.split_left
+            .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
+            .or_else(|| self.selected())
+    }
+
+    /// The tab shown a second time by the clone.
+    fn clone_tab(&self) -> Option<&Tab> {
+        self.selected().filter(|tab| {
+            self.split_left.is_none()
+                && self.split_mode
+                    == SplitMode::SplitEditor {
+                        right_tab_id: tab.id,
+                    }
+        })
+    }
+
+    fn set_split(&mut self, mode: SplitMode) {
+        self.split_mode = mode;
+        self.split_left = None;
+        self.clone_focused = false;
+        self.layout();
+        self.update_preview(false);
+        self.focus_editor();
+    }
+
+    /// Ends a split whose tabs are gone, or that would show one tab twice without being a
+    /// same-document split.
+    fn settle_split(&mut self) {
+        let active = self.selected().map(|tab| tab.id);
+        let open = |id: u64| self.tabs.iter().any(|tab| tab.id == id);
+        let right = self.right_tab_id().filter(|&id| open(id));
+        let left = self
+            .split_left
+            .filter(|&id| right == active && Some(id) != right && open(id));
+        self.split_left = left;
+        let same_document = matches!(self.split_mode, SplitMode::SplitEditor { .. });
+        if right.is_none() || (right == active && left.is_none() && !same_document) {
+            self.split_mode = SplitMode::None;
         }
     }
 
     fn split_pane_active(&self) -> bool {
-        match self.split_mode {
-            SplitMode::None => false,
-            SplitMode::Compare { right_tab_id, .. } | SplitMode::SplitEditor { right_tab_id } => {
-                self.tabs.iter().any(|t| t.id == right_tab_id)
-            }
-        }
+        self.right_tab_id()
+            .is_some_and(|id| self.tabs.iter().any(|tab| tab.id == id))
     }
 
     /// Undo and redo bring text back in the colours it had, possibly from the other theme.
@@ -2118,46 +2257,85 @@ impl Window {
         }
     }
 
-    fn sync_split_clone_from_active(&mut self) {
-        let SplitMode::SplitEditor { right_tab_id } = self.split_mode else {
-            return;
-        };
-        let Some((tab_id, tab_edit, viewing, language)) = self
-            .selected()
-            .map(|t| (t.id, t.edit, t.viewing(), t.language))
-        else {
-            return;
-        };
-        if tab_id != right_tab_id || self.syncing_split_clone {
-            return;
+    /// Makes the clone show the text of its tab's editor and returns what changed, if known.
+    fn sync_clone(&mut self) -> Option<editor::Change> {
+        let tab = self.clone_tab()?;
+        let (id, edit, viewing, rev) = (tab.id, tab.edit, tab.viewing(), tab.text_rev());
+        if self.clone_tab == id && self.clone_rev == Some(rev) {
+            return None;
         }
-        let text = editor::text(tab_edit);
-        if editor::text(self.split_clone) == text {
-            return;
+        // A clone that is read-only still shows a page of a large file.
+        let mirrored = self
+            .clone_rev
+            .filter(|_| self.clone_tab == id && !viewing && !editor::is_read_only(self.split_clone))
+            .map(|old| editor::mirror(edit, self.split_clone, rev.0 == old.0 + 1));
+        let mut agree = true;
+        let change = if let Some(editor::Mirrored::Changed(change)) = mirrored {
+            Some(change)
+        } else if let Some(editor::Mirrored::Same) = mirrored {
+            None
+        } else {
+            let view = (self.clone_tab == id).then(|| editor::view_state(self.split_clone));
+            editor::load(self.split_clone, &editor::text(edit), viewing);
+            // Text with half a surrogate pair does not survive the conversion to a string.
+            agree = viewing
+                || !matches!(
+                    editor::mirror(edit, self.split_clone, false),
+                    editor::Mirrored::Differs
+                );
+            self.highlight_clone();
+            if let Some(view) = view {
+                editor::restore_view(self.split_clone, &view, None);
+            }
+            None
+        };
+        self.clone_tab = id;
+        self.clone_rev = agree.then_some(rev);
+        change
+    }
+
+    /// Repeats an edit made in the clone in its tab's editor, whose undo history it joins.
+    /// Returns that editor if its text changed.
+    fn take_clone_edit(&mut self) -> Option<HWND> {
+        let tab = self.clone_tab()?;
+        let (id, edit, rev) = (tab.id, tab.edit, tab.text_rev());
+        if tab.viewing() || self.clone_tab != id || self.clone_rev != Some(rev) {
+            // The clone was not showing this text, so its content must not replace the document.
+            self.clone_rev = None;
+            self.sync_clone();
+            return None;
         }
-        let old_sel = editor::selection(self.split_clone);
-        let old_vis = message(self.split_clone, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32;
-        self.syncing_split_clone = true;
-        editor::load(self.split_clone, &text, viewing);
+        self.clone_rev = match editor::mirror(self.split_clone, edit, true) {
+            editor::Mirrored::Same => return None,
+            // Both now hold the revision `text_changed` is about to record.
+            editor::Mirrored::Changed(_) => Some((rev.0 + 1, rev.1, rev.2)),
+            editor::Mirrored::Differs => None,
+        };
+        Some(edit)
+    }
+
+    /// Recolours the clone for the current language and theme.
+    fn highlight_clone(&self) {
+        let language = self.clone_tab().map_or(Language::Plain, |tab| tab.language);
         highlight_edit_now(self.split_clone, language, self.syntax_highlight, self.dark);
-        let max = editor::length(self.split_clone);
-        editor::select(
-            self.split_clone,
-            old_sel.start.clamp(0, max),
-            old_sel.end.clamp(0, max),
-            false,
-        );
-        let cur_vis = message(self.split_clone, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32;
-        let delta = old_vis - cur_vis;
-        if delta != 0 {
-            message(self.split_clone, EM_LINESCROLL, 0, delta as isize);
+    }
+
+    /// Colours a tab's editor, and the clone while it shows that tab.
+    fn apply_highlights(&mut self, tab_id: u64, spans: &[highlight::HighlightSpan]) {
+        let ink = highlight::default_color(self.dark);
+        if self.clone_tab().is_some_and(|tab| tab.id == tab_id) {
+            editor::apply_highlights(self.split_clone, spans, ink);
         }
-        self.syncing_split_clone = false;
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            editor::apply_highlights(tab.edit, spans, ink);
+            tab.has_highlights = !spans.is_empty();
+        }
     }
 
     fn preview_visible(&self) -> bool {
         self.markdown_preview
             && !self.preview.is_null()
+            && !self.split_pane_active()
             && self
                 .selected()
                 .is_some_and(|tab| !tab.viewing() && tab.language == Language::Markdown)
@@ -2194,7 +2372,7 @@ impl Window {
     /// Shows or hides the Markdown preview and re-renders it when the revision or width changed.
     fn update_preview(&mut self, force: bool) {
         let visible = self.preview_visible();
-        if visible != self.preview_shown {
+        if visible != (self.preview_shown && !self.split_pane_active()) {
             self.layout();
         }
         if !visible {
@@ -2316,8 +2494,8 @@ impl Window {
             } else if status.is_empty() {
                 status = match &tab.mode {
                     Mode::Edit { .. } => {
-                        let (line, column) = editor::caret(tab.edit, self.wrap);
-                        let range = editor::selection(tab.edit);
+                        let (line, column) = editor::caret(self.active_edit(), self.wrap);
+                        let range = editor::selection(self.active_edit());
                         let base = if range.end > range.start {
                             format!(
                                 "Ln {line}, Col {column}  ·  {} selected",
@@ -2326,7 +2504,7 @@ impl Window {
                         } else {
                             format!("Ln {line}, Col {column}")
                         };
-                        let cursors = editor::cursor_count(tab.edit);
+                        let cursors = editor::cursor_count(self.active_edit());
                         let base = if cursors > 1 {
                             format!("{base}  ·  {cursors} cursors (Esc for one)")
                         } else {
@@ -2368,11 +2546,9 @@ impl Window {
     }
 
     fn paint(&mut self, update_label: Option<&str>, updating: bool) {
-        if let Some(tab) = self.selected() {
-            if let Some(actual_zoom) = editor::zoom(tab.edit) {
-                if (25..=500).contains(&actual_zoom) {
-                    self.zoom = actual_zoom;
-                }
+        if let Some(actual_zoom) = editor::zoom(self.active_edit()) {
+            if (25..=500).contains(&actual_zoom) {
+                self.zoom = actual_zoom;
             }
         }
         let tab_labels: Vec<String> = self
@@ -2434,7 +2610,7 @@ impl Window {
         let editor_h = (status_top - editor_top - self.results_height()).max(0);
         let gutter_lines: Vec<editor::GutterLine>;
         let gutter = if self.gutter_width > 0 && editor_h > 0 {
-            if let Some(tab) = self.selected().filter(|t| !t.viewing()) {
+            if let Some(tab) = self.left_tab().filter(|t| !t.viewing()) {
                 let (lines, _) = editor::visible_lines(tab.edit, self.wrap, editor_h);
                 gutter_lines = lines;
                 let line_height = self.chrome.scale((19 * self.zoom as i32 + 50) / 100);
@@ -2506,13 +2682,10 @@ impl Window {
         let mut prefilled_from_selection = false;
         let is_viewing = self.selected().is_some_and(Tab::viewing);
         if matches!(panel, Panel::Find | Panel::Replace) {
-            let selected_info = self.selected().map(|tab| {
-                (
-                    editor::selection(tab.edit).start,
-                    editor::selected_text(tab.edit),
-                )
-            });
-            if let (Some((sel_start, selected)), Some(tab)) = (selected_info, self.selected_mut()) {
+            let edit = self.active_edit();
+            let sel_start = editor::selection(edit).start;
+            let selected = editor::selected_text(edit);
+            if let Some(tab) = self.selected_mut() {
                 tab.search.anchor = Some(sel_start);
                 if !selected.is_empty() && selected.chars().count() <= 8_192 {
                     let has_breaks = selected.contains('\n') || selected.contains('\r');
@@ -3051,6 +3224,7 @@ pub fn run() {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            with_app(App::sync_pane_focus);
             with_app(App::finish_jobs);
             drain_deferred();
             if with_app(|app| app.windows.is_empty()).unwrap_or(true) {
@@ -3871,11 +4045,10 @@ fn execute_modal_task(task: ModalTask, app_access: &mut impl AppAccess, ui: &mut
                         PickerPayload::Outline(offsets) => {
                             if let Some(&u16_off) = offsets.get(chosen_id) {
                                 app.record_nav_jump(index);
-                                if let Some(tab) = app.windows[index].selected() {
-                                    let clamped = u16_off.clamp(0, editor::length(tab.edit));
-                                    editor::select(tab.edit, clamped, clamped, true);
-                                    unsafe { SetFocus(tab.edit) };
-                                }
+                                let edit = app.windows[index].active_edit();
+                                let clamped = u16_off.clamp(0, editor::length(edit));
+                                editor::select(edit, clamped, clamped, true);
+                                unsafe { SetFocus(edit) };
                             }
                         }
                         PickerPayload::CompareTab(ids) => {
@@ -3885,11 +4058,9 @@ fn execute_modal_task(task: ModalTask, app_access: &mut impl AppAccess, ui: &mut
                         }
                         PickerPayload::SplitTab(ids) => {
                             if let Some(&right_id) = ids.get(chosen_id) {
-                                app.windows[index].split_mode = SplitMode::SplitEditor {
+                                app.windows[index].set_split(SplitMode::TwoTabs {
                                     right_tab_id: right_id,
-                                };
-                                app.windows[index].layout();
-                                refresh(app.windows[index].hwnd);
+                                });
                             }
                         }
                     }
@@ -6029,92 +6200,65 @@ impl App {
         }
     }
 
-    fn on_editor_changed(&mut self, index: usize, edit: HWND) {
+    /// Brings everything that depends on a tab's text up to date after `edit` changed.
+    /// Every edit to an open document goes through here, whoever made it.
+    /// Returns what changed in the split clone, if it shows that tab.
+    fn text_changed(&mut self, index: usize, edit: HWND) -> Option<editor::Change> {
         let live_diagnostics = self.settings.live_diagnostics;
-        let Some(window) = self.windows.get_mut(index) else {
-            return;
-        };
-        if edit == window.split_clone {
-            if window.syncing_split_clone {
-                return;
-            }
-            let SplitMode::SplitEditor { right_tab_id } = window.split_mode else {
-                return;
-            };
-            let Some(tab) = window.selected() else {
-                return;
-            };
-            if tab.id != right_tab_id || tab.viewing() {
-                return;
-            }
-            let primary_edit = tab.edit;
-            let new_text = editor::text(window.split_clone);
-            let old_primary_sel = editor::selection(primary_edit);
-            window.syncing_split_clone = true;
-            editor::select(primary_edit, 0, -1, false);
-            editor::replace(primary_edit, &new_text);
-            editor::invalidate_line_index(primary_edit);
-            let max = editor::length(primary_edit);
-            editor::select(
-                primary_edit,
-                old_primary_sel.start.clamp(0, max),
-                old_primary_sel.end.clamp(0, max),
-                false,
-            );
-            window.syncing_split_clone = false;
-            if let Some(tab) = window.selected_mut() {
-                tab.validation_seq += 1;
-                tab.draft_seq += 1;
-                tab.edit_seq += 1;
-                if !live_diagnostics {
-                    tab.validation = ValidationState::Idle;
-                }
-                tab.refresh_untitled_label();
-            }
-            window.update_title();
-            window.schedule_validation();
-            self.schedule_autosave(index);
-            return;
-        }
-        if window.selected().is_none_or(|tab| tab.edit != edit) {
-            if let Some(other) = window.tabs.iter_mut().find(|t| t.edit == edit) {
-                editor::invalidate_line_index(edit);
-                other.validation_seq += 1;
-                other.draft_seq += 1;
-                other.edit_seq += 1;
-                if !live_diagnostics {
-                    other.validation = ValidationState::Idle;
-                }
-                other.refresh_untitled_label();
-                window.update_title();
-                self.schedule_autosave(index);
-            }
-            return;
-        }
-        editor::invalidate_line_index(edit);
-        window.notice.clear();
-        window.sync_split_clone_from_active();
-        let changed_tab_id = if let Some(tab) = window.selected_mut() {
-            tab.validation_seq += 1;
-            tab.draft_seq += 1;
-            tab.edit_seq += 1;
-            if !live_diagnostics {
-                tab.validation = ValidationState::Idle;
-            }
-            tab.refresh_untitled_label();
-            Some(tab.id)
+        let window = self.windows.get_mut(index)?;
+        let edit = if edit == window.split_clone {
+            window.take_clone_edit()?
         } else {
-            None
+            edit
         };
+        let pos = window.tabs.iter().position(|tab| tab.edit == edit)?;
+        editor::invalidate_line_index(edit);
+        let tab = &mut window.tabs[pos];
+        tab.edit_seq += 1;
+        tab.draft_seq += 1;
+        tab.validation_seq += 1;
+        tab.needs_validation = true;
+        if !live_diagnostics {
+            tab.validation = ValidationState::Idle;
+        }
+        tab.refresh_untitled_label();
+        let tab_id = tab.id;
+        let change = window.sync_clone();
+        let caret_edit = if pos == window.active {
+            window.active_edit()
+        } else {
+            edit
+        };
+        let offset = editor::selection(caret_edit).start;
         if window.active_gutter_width() != window.gutter_width {
             window.layout();
         }
-        window.schedule_validation();
         window.update_title();
-        if let Some(tab_id) = changed_tab_id {
-            self.mark_search_results_stale(tab_id);
-        }
+        window.schedule_stale_pane();
+        self.nav_history.record_edit(NavLocation { tab_id, offset });
+        self.mark_search_results_stale(tab_id);
         self.schedule_autosave(index);
+        change
+    }
+
+    fn on_editor_changed(&mut self, index: usize, edit: HWND) -> Option<editor::Change> {
+        let window = self.windows.get_mut(index)?;
+        if edit == window.active_edit() || window.selected().is_some_and(|tab| tab.edit == edit) {
+            window.notice.clear();
+        }
+        self.text_changed(index, edit)
+    }
+
+    /// Follows the keyboard focus from one split pane to the other. Waits for the mouse button,
+    /// because the panes can move when the active tab changes.
+    fn sync_pane_focus(&mut self) {
+        let focus = unsafe { GetFocus() };
+        if focus.is_null() || unsafe { GetKeyState(VK_LBUTTON as i32) } < 0 {
+            return;
+        }
+        if let Some(index) = self.index(unsafe { GetAncestor(focus, GA_ROOT) }) {
+            self.windows[index].focus_pane(focus);
+        }
     }
 
     /// Saves the session before returning. For closing and other steps that rely on it.
@@ -6843,36 +6987,60 @@ impl App {
     }
 
     fn run_validation_for_active(&mut self, index: usize) {
+        if let Some(window) = self.windows.get(index) {
+            self.run_validation(index, window.active);
+        }
+    }
+
+    /// Validates and colours one tab, then sees to another pane that still needs it.
+    fn run_validation(&mut self, index: usize, pos: usize) {
+        if !self.submit_validation(index, pos) {
+            if let Some(window) = self.windows.get(index) {
+                window.schedule_stale_pane();
+            }
+        }
+    }
+
+    /// Returns whether the worker got the job. Until its result arrives the tab stays marked,
+    /// because a newer job replaces an unfinished one.
+    fn submit_validation(&mut self, index: usize, pos: usize) -> bool {
         let live_diagnostics = self.settings.live_diagnostics;
         let Some(window) = self.windows.get_mut(index) else {
-            return;
+            return false;
         };
         let syntax_highlight = window.syntax_highlight;
         let dark = window.dark;
         let hwnd = window.hwnd;
-        let Some(tab) = window.selected_mut() else {
-            return;
+        unsafe { KillTimer(hwnd, VALIDATE_TIMER) };
+        let Some(tab) = window.tabs.get_mut(pos) else {
+            return false;
         };
+        tab.needs_validation = false;
         if tab.viewing() {
             tab.validation = ValidationState::Idle;
             highlight_tab_now(tab, syntax_highlight, dark);
-            window.update_preview(false);
+            if pos == window.active {
+                window.highlight_clone();
+                window.update_preview(false);
+            }
             refresh(hwnd);
-            return;
+            return false;
         }
-        window.update_preview(false);
-        let Some(tab) = window.selected_mut() else {
-            return;
+        if pos == window.active {
+            window.update_preview(false);
+        }
+        let Some(tab) = window.tabs.get_mut(pos) else {
+            return false;
         };
         if tab.language == Language::Plain {
             self.validation_worker.cancel_current();
             tab.validation = ValidationState::Idle;
-            if tab.has_highlights {
-                editor::apply_highlights(tab.edit, &[], highlight::default_color(dark));
-                tab.has_highlights = false;
+            let (id, coloured) = (tab.id, tab.has_highlights);
+            if coloured {
+                window.apply_highlights(id, &[]);
             }
             refresh(hwnd);
-            return;
+            return false;
         }
         let u16_len = editor::length(tab.edit).max(0) as usize;
         let should_validate = live_diagnostics
@@ -6887,12 +7055,12 @@ impl App {
             if live_diagnostics || !tab.language.can_validate() || u16_len == 0 {
                 tab.validation = ValidationState::Idle;
             }
-            if tab.has_highlights {
-                editor::apply_highlights(tab.edit, &[], highlight::default_color(dark));
-                tab.has_highlights = false;
+            let (id, coloured) = (tab.id, tab.has_highlights);
+            if coloured {
+                window.apply_highlights(id, &[]);
             }
             refresh(hwnd);
-            return;
+            return false;
         }
 
         let text = editor::text(tab.edit);
@@ -6903,14 +7071,15 @@ impl App {
             if live_diagnostics {
                 tab.validation = ValidationState::Idle;
             }
-            if tab.has_highlights {
-                editor::apply_highlights(tab.edit, &[], highlight::default_color(dark));
-                tab.has_highlights = false;
+            let (id, coloured) = (tab.id, tab.has_highlights);
+            if coloured {
+                window.apply_highlights(id, &[]);
             }
             refresh(hwnd);
-            return;
+            return false;
         }
 
+        tab.needs_validation = true;
         tab.validation_seq += 1;
         let req = ValidationRequest {
             tab_id: tab.id,
@@ -6927,6 +7096,7 @@ impl App {
         refresh(hwnd);
         self.validation_worker
             .submit(req, &self.send, self.notify_hwnd as usize, self.main_thread);
+        true
     }
 
     fn validate_active_document_explicit(&mut self, index: usize) {
@@ -6976,7 +7146,7 @@ impl App {
         };
         let wrap = window.wrap;
         let Some(tab) = window.selected() else { return };
-        let edit = tab.edit;
+        let edit = window.active_edit();
         let detail = match &tab.validation {
             ValidationState::Error(diag) => {
                 if let Some(line) = diag.line.and_then(|l| i32::try_from(l).ok()) {
@@ -7198,6 +7368,7 @@ impl App {
         editor::set_background(split_clone, palette.paper, dark);
         editor::set_view(split_clone, self.settings.wrap, self.settings.zoom);
         editor::set_visual_aids(split_clone, editor::VisualAids::default());
+        editor::make_mirror(split_clone);
         let toast = unsafe {
             CreateWindowExW(
                 0,
@@ -7277,7 +7448,10 @@ impl App {
             preview_font,
             split_clone,
             split_mode: SplitMode::None,
-            syncing_split_clone: false,
+            split_left: None,
+            clone_focused: false,
+            clone_tab: 0,
+            clone_rev: None,
             markdown_preview: self.settings.markdown_preview,
             preview_shown: false,
             preview_split: 0,
@@ -7348,6 +7522,7 @@ impl App {
             formatting: false,
             validation_seq: 0,
             validation: ValidationState::Idle,
+            needs_validation: false,
             has_highlights: false,
             draft_id: None,
             draft_seq: 0,
@@ -7367,8 +7542,8 @@ impl App {
         }
         if auto_wrap && !window.wrap {
             window.wrap = true;
-            for existing in &window.tabs {
-                editor::set_view(existing.edit, window.wrap, window.zoom);
+            for edit in window.editors() {
+                editor::set_view(edit, window.wrap, window.zoom);
             }
         }
         editor::set_view(edit, window.wrap, window.zoom);
@@ -7480,6 +7655,7 @@ impl App {
             editor::load(tab.edit, &display, true);
             let is_pretty = *pretty;
             highlight_tab_now(tab, syntax_highlight, dark);
+            window.sync_clone();
             window.notice = if is_pretty {
                 "Pretty view enabled for current page".into()
             } else {
@@ -7740,8 +7916,8 @@ impl App {
                                     win.notice = format!("Reloaded {}", tab.label);
                                     if auto_wrap && !win.wrap {
                                         win.wrap = true;
-                                        for t in &win.tabs {
-                                            editor::set_view(t.edit, win.wrap, win.zoom);
+                                        for edit in win.editors() {
+                                            editor::set_view(edit, win.wrap, win.zoom);
                                         }
                                     }
                                     if win.active == tab_pos {
@@ -7819,8 +7995,8 @@ impl App {
                                 win.loaded_search_tab = None;
                                 if auto_wrap && !win.wrap {
                                     win.wrap = true;
-                                    for t in &win.tabs {
-                                        editor::set_view(t.edit, win.wrap, win.zoom);
+                                    for edit in win.editors() {
+                                        editor::set_view(edit, win.wrap, win.zoom);
                                     }
                                 }
                                 win.sync_panel_for_mode();
@@ -8096,7 +8272,7 @@ impl App {
                 } => {
                     let mut format_err: Option<(HWND, String)> = None;
                     let mut revalidate_win: Option<usize> = None;
-                    let mut formatted_tab_id: Option<u64> = None;
+                    let mut formatted: Option<(usize, HWND)> = None;
                     for (win_idx, window) in self.windows.iter_mut().enumerate() {
                         let Some(tab_pos) = window.tabs.iter().position(|tab| tab.id == id) else {
                             continue;
@@ -8114,16 +8290,9 @@ impl App {
                                     tab.validation = ValidationState::Valid;
                                 }
                                 Ok(after) => {
-                                    let caret = editor::selection(edit);
-                                    editor::select(edit, 0, -1, false);
-                                    editor::replace(edit, &after);
-                                    editor::invalidate_line_index(edit);
-                                    let offset = caret.start.min(editor::length(edit));
-                                    editor::select(edit, offset, offset, true);
-                                    tab.draft_seq += 1;
-                                    tab.edit_seq += 1;
-                                    tab.refresh_untitled_label();
-                                    formatted_tab_id = Some(tab.id);
+                                    editor::replace_text(edit, &after);
+                                    editor::collapse_selection(edit);
+                                    formatted = Some((win_idx, edit));
                                     window.notice = label.into();
                                     if window.active == tab_pos {
                                         revalidate_win = Some(win_idx);
@@ -8137,11 +8306,10 @@ impl App {
                         window.update_title();
                         break;
                     }
-                    if let Some(tab_id) = formatted_tab_id {
-                        self.mark_search_results_stale(tab_id);
+                    if let Some((win_idx, edit)) = formatted {
+                        self.text_changed(win_idx, edit);
                     }
                     if let Some(win_idx) = revalidate_win {
-                        self.schedule_autosave(win_idx);
                         self.run_validation_for_active(win_idx);
                     }
                     if let Some((hwnd, msg)) = format_err {
@@ -8159,7 +8327,6 @@ impl App {
                     let live_diagnostics = self.settings.live_diagnostics;
                     for window in &mut self.windows {
                         let syntax_highlight = window.syntax_highlight;
-                        let dark = window.dark;
                         let Some(tab) = window.tabs.iter_mut().find(|tab| tab.id == id) else {
                             continue;
                         };
@@ -8183,17 +8350,18 @@ impl App {
                             } else if live_diagnostics {
                                 tab.validation = ValidationState::Idle;
                             }
-                            if syntax_highlight && !explicit {
-                                editor::apply_highlights(
-                                    tab.edit,
-                                    &spans,
-                                    highlight::default_color(dark),
-                                );
-                                tab.has_highlights = !spans.is_empty();
+                            if !explicit {
+                                tab.needs_validation = false;
+                                if syntax_highlight {
+                                    window.apply_highlights(id, &spans);
+                                }
                             }
                             refresh(window.hwnd);
                         }
                         break;
+                    }
+                    for window in &self.windows {
+                        window.schedule_stale_pane();
                     }
                 }
                 Job::UpdateChecked {
@@ -8457,7 +8625,6 @@ impl App {
                 Err(_) => format_skipped = true,
             }
         }
-        let staged_changed = staged.is_some();
         let to_write = staged.as_deref().unwrap_or(&body);
         let effective_format = match policy {
             SaveEncodingPolicy::SwitchToUtf8 => tab.format.with_encoding(Encoding::Utf8),
@@ -8482,20 +8649,16 @@ impl App {
         }
         match document::save(&path, to_write, effective_format, expected) {
             Ok(stamp) => {
+                if let Some(formatted) = staged {
+                    let edit = self.windows[index].tabs[tab_index].edit;
+                    editor::replace_text(edit, &formatted);
+                    editor::collapse_selection(edit);
+                    self.text_changed(index, edit);
+                }
                 self.settle_autosave();
                 let canonical = std::fs::canonicalize(&path).ok();
                 let window = &mut self.windows[index];
                 let tab = &mut window.tabs[tab_index];
-                if let Some(formatted) = staged {
-                    let caret = editor::selection(tab.edit);
-                    editor::select(tab.edit, 0, -1, false);
-                    editor::replace(tab.edit, &formatted);
-                    editor::invalidate_line_index(tab.edit);
-                    let offset = caret.start.min(editor::length(tab.edit));
-                    editor::select(tab.edit, offset, offset, true);
-                    tab.edit_seq += 1;
-                    tab.draft_seq += 1;
-                }
                 if !same_target {
                     let by_ext = Language::detect(&path);
                     if by_ext != Language::Plain {
@@ -8521,7 +8684,6 @@ impl App {
                 }
                 tab.disk_conflict = false;
                 tab.external_changed = false;
-                let saved_tab_id = tab.id;
                 let saved_path = path.clone();
                 tab.label = file_label(&path);
                 tab.path = Some(path);
@@ -8548,9 +8710,6 @@ impl App {
                 let is_active = window.active == tab_index;
                 if is_active {
                     saved_win = Some(index);
-                }
-                if staged_changed {
-                    self.mark_search_results_stale(saved_tab_id);
                 }
                 self.settings.push_recent(&saved_path);
                 self.save_settings();
@@ -8633,12 +8792,7 @@ impl App {
             }
             self.destroy_window(index);
         } else {
-            let window = &mut self.windows[index];
-            let next = window
-                .active
-                .saturating_sub(usize::from(tab_index < window.active))
-                .min(window.tabs.len() - 1);
-            window.activate(next);
+            self.windows[index].activate_after_removal(tab_index);
             self.schedule_autosave(index);
         }
     }
@@ -9172,11 +9326,7 @@ impl App {
         } else if source.tabs.is_empty() {
             self.new_tab(from, None);
         } else {
-            let active = source
-                .active
-                .saturating_sub(usize::from(tab_index < source.active))
-                .min(source.tabs.len() - 1);
-            source.activate(active);
+            source.activate_after_removal(tab_index);
         }
         unsafe { SetForegroundWindow(target_handle) };
         if let Some(target) = self.index(target_handle) {
@@ -9295,6 +9445,7 @@ impl App {
         let syntax_highlight = self.windows[index].syntax_highlight;
         let dark = self.windows[index].dark;
         let query = ui_text(self.windows[index].controls.query);
+        let edit = self.windows[index].active_edit();
         let Some(tab) = self.windows[index].selected_mut() else {
             return;
         };
@@ -9334,16 +9485,14 @@ impl App {
                 return;
             }
             if let Ok(line) = i32::try_from(line_val) {
-                let Some(line_start) = editor::line_offset(tab.edit, wrap, line) else {
+                let Some(line_start) = editor::line_offset(edit, wrap, line) else {
                     self.windows[index].notice = "Line is outside the document".into();
                     refresh(hwnd);
                     return;
                 };
                 let target = if let Some(col_val) = col_val {
-                    let line_end = editor::line_offset(tab.edit, wrap, line + 1).map_or_else(
-                        || editor::length(tab.edit),
-                        |next| (next - 1).max(line_start),
-                    );
+                    let line_end = editor::line_offset(edit, wrap, line + 1)
+                        .map_or_else(|| editor::length(edit), |next| (next - 1).max(line_start));
                     let col_off = i32::try_from(col_val - 1).unwrap_or(i32::MAX);
                     line_start.saturating_add(col_off).min(line_end)
                 } else {
@@ -9351,10 +9500,10 @@ impl App {
                 };
                 let cur_loc = NavLocation {
                     tab_id: tab.id,
-                    offset: editor::selection(tab.edit).start,
+                    offset: editor::selection(edit).start,
                 };
                 self.nav_history.record_jump(cur_loc);
-                editor::select(tab.edit, target, target, true);
+                editor::select(edit, target, target, true);
             } else {
                 self.windows[index].notice = "Line is outside the document".into();
                 refresh(hwnd);
@@ -9374,8 +9523,9 @@ impl App {
             window.notice.clear();
             if let Some(tab) = window.selected() {
                 if let (Some(anchor), false) = (tab.search.anchor, tab.viewing()) {
-                    let pos = anchor.clamp(0, editor::length(tab.edit));
-                    editor::select(tab.edit, pos, pos, false);
+                    let edit = window.active_edit();
+                    let pos = anchor.clamp(0, editor::length(edit));
+                    editor::select(edit, pos, pos, false);
                 }
             }
             refresh(window.hwnd);
@@ -9395,7 +9545,7 @@ impl App {
         };
         let anchor_opt = tab.search.anchor;
         let in_selection = tab.search.in_selection;
-        let edit = tab.edit;
+        let edit = window.active_edit();
         let viewing = tab.viewing();
         let text = editor::text(edit);
         let max_u16 = editor::length(edit);
@@ -9438,10 +9588,10 @@ impl App {
         let Some(window) = self.windows.get_mut(index) else {
             return;
         };
+        let edit = window.active_edit();
         let Some(tab) = window.selected_mut() else {
             return;
         };
-        let edit = tab.edit;
         let sel = editor::selection(edit);
         let needle = if sel.end > sel.start {
             editor::selected_text(edit)
@@ -9492,6 +9642,7 @@ impl App {
                 return;
             }
         };
+        let edit = window.active_edit();
         let Some(tab) = window.selected_mut() else {
             return;
         };
@@ -9568,7 +9719,6 @@ impl App {
             return;
         }
 
-        let edit = tab.edit;
         let in_selection = tab.search.in_selection;
         let text = editor::text(edit);
         let max_u16 = editor::length(edit);
@@ -9889,16 +10039,15 @@ impl App {
         let hwnd = self.windows[target_win_idx].hwnd;
         let syntax_highlight = self.windows[target_win_idx].syntax_highlight;
         let dark = self.windows[target_win_idx].dark;
-        let tab = &mut self.windows[target_win_idx].tabs[target_tab_pos];
         match target {
             MatchTarget::Edit { start, end } => {
-                let max = editor::length(tab.edit);
-                let s = start.min(max);
-                let e = end.min(max);
-                editor::select(tab.edit, s, e, true);
-                unsafe { SetFocus(tab.edit) };
+                let edit = self.windows[target_win_idx].active_edit();
+                let max = editor::length(edit);
+                editor::select(edit, start.min(max), end.min(max), true);
+                unsafe { SetFocus(edit) };
             }
             MatchTarget::Large { offset } => {
+                let tab = &mut self.windows[target_win_idx].tabs[target_tab_pos];
                 match jump_and_highlight_large(
                     tab,
                     offset,
@@ -9917,6 +10066,7 @@ impl App {
                         self.push_alert(hwnd, error.to_string());
                     }
                 }
+                self.windows[target_win_idx].sync_clone();
             }
         }
         refresh(hwnd);
@@ -10084,7 +10234,6 @@ impl App {
         new_sel_end_byte: usize,
     ) {
         let hwnd = self.windows[index].hwnd;
-        let live_diagnostics = self.settings.live_diagnostics;
         let Some(tab) = self.windows[index].selected() else {
             return;
         };
@@ -10098,47 +10247,23 @@ impl App {
             );
             return;
         }
-        let edit = tab.edit;
+        let edit = self.windows[index].active_edit();
         let start_u16 = search::byte_to_utf16(&new_text, new_sel_start_byte);
         let end_u16 = search::byte_to_utf16(&new_text, new_sel_end_byte);
-        editor::select(edit, 0, -1, false);
-        editor::replace(edit, &new_text);
-        editor::invalidate_line_index(edit);
+        let changed = editor::replace_text(edit, &new_text);
         editor::select(edit, start_u16, end_u16, true);
         if let Some(msg) = notice {
             self.windows[index].notice = msg;
         }
-        let changed_tab_id = if let Some(tab) = self.windows[index].selected_mut() {
-            tab.draft_seq += 1;
-            tab.edit_seq += 1;
-            if !live_diagnostics {
-                tab.validation = ValidationState::Idle;
-            }
-            tab.refresh_untitled_label();
-            Some(tab.id)
+        if changed {
+            self.text_changed(index, edit);
         } else {
-            None
-        };
-        if let Some(tab_id) = changed_tab_id {
-            self.nav_history.record_edit(NavLocation {
-                tab_id,
-                offset: start_u16,
-            });
+            refresh(hwnd);
         }
-        self.windows[index].update_title();
-        if self.windows[index].active_gutter_width() != self.windows[index].gutter_width {
-            self.windows[index].layout();
-        }
-        if let Some(tab_id) = changed_tab_id {
-            self.mark_search_results_stale(tab_id);
-        }
-        self.schedule_autosave(index);
-        self.windows[index].schedule_validation();
     }
 
     fn replace_query(&mut self, index: usize, all: bool) {
         let hwnd = self.windows[index].hwnd;
-        let live_diagnostics = self.settings.live_diagnostics;
         let options = self.windows[index].search_options();
         let query = self.windows[index].query_text();
         let replacement = self.windows[index].replacement_text();
@@ -10158,7 +10283,7 @@ impl App {
                 return;
             }
         };
-        let edit = tab.edit;
+        let edit = self.windows[index].active_edit();
         let in_selection = tab.search.in_selection;
         let source = editor::text(edit);
         let max_u16 = editor::length(edit);
@@ -10200,33 +10325,14 @@ impl App {
                 }
             };
             if count > 0 && output != source {
-                let caret = editor::selection(edit);
-                editor::select(edit, 0, -1, false);
-                editor::replace(edit, &output);
-                editor::invalidate_line_index(edit);
-                let offset = caret.start.min(editor::length(edit));
-                editor::select(edit, offset, offset, true);
-                let changed_tab_id = if let Some(tab) = self.windows[index].selected_mut() {
-                    if let Some(new_sel) = updated_sel {
-                        tab.search.in_selection = Some(new_sel);
-                    }
-                    tab.draft_seq += 1;
-                    tab.edit_seq += 1;
-                    if !live_diagnostics {
-                        tab.validation = ValidationState::Idle;
-                    }
-                    tab.refresh_untitled_label();
-                    Some(tab.id)
-                } else {
-                    None
-                };
-                if let Some(tab_id) = changed_tab_id {
-                    self.mark_search_results_stale(tab_id);
+                editor::replace_text(edit, &output);
+                editor::collapse_selection(edit);
+                if let (Some(new_sel), Some(tab)) =
+                    (updated_sel, self.windows[index].selected_mut())
+                {
+                    tab.search.in_selection = Some(new_sel);
                 }
-                if self.windows[index].active_gutter_width() != self.windows[index].gutter_width {
-                    self.windows[index].layout();
-                }
-                self.schedule_autosave(index);
+                self.text_changed(index, edit);
             }
             self.windows[index].notice = if in_selection.is_some() {
                 format!(
@@ -10239,8 +10345,7 @@ impl App {
                     if count == 1 { "" } else { "es" }
                 )
             };
-            self.windows[index].update_title();
-            self.windows[index].schedule_validation();
+            refresh(hwnd);
         } else {
             let selected = editor::selection(edit);
             let within_sel = in_selection
@@ -10258,30 +10363,12 @@ impl App {
                 let new_u16 = expanded.encode_utf16().count() as i32;
                 let delta_u16 = new_u16 - old_u16;
                 editor::replace(edit, &expanded);
-                editor::invalidate_line_index(edit);
-                let changed_tab_id = if let Some(tab) = self.windows[index].selected_mut() {
+                if let Some(tab) = self.windows[index].selected_mut() {
                     if let Some((sel_s, sel_e)) = tab.search.in_selection {
                         tab.search.in_selection = Some((sel_s, (sel_e + delta_u16).max(sel_s)));
                     }
-                    tab.draft_seq += 1;
-                    tab.edit_seq += 1;
-                    if !live_diagnostics {
-                        tab.validation = ValidationState::Idle;
-                    }
-                    tab.refresh_untitled_label();
-                    Some(tab.id)
-                } else {
-                    None
-                };
-                if let Some(tab_id) = changed_tab_id {
-                    self.mark_search_results_stale(tab_id);
                 }
-                if self.windows[index].active_gutter_width() != self.windows[index].gutter_width {
-                    self.windows[index].layout();
-                }
-                self.schedule_autosave(index);
-                self.windows[index].update_title();
-                self.windows[index].schedule_validation();
+                self.text_changed(index, edit);
             }
             self.find(index, true);
         }
@@ -10387,13 +10474,14 @@ impl App {
     }
 
     fn word_count_text(&self, index: usize) -> Option<String> {
-        let tab = self.windows.get(index)?.selected()?;
-        let sel = editor::selection(tab.edit);
+        let window = self.windows.get(index)?;
+        let (tab, edit) = (window.selected()?, window.active_edit());
+        let sel = editor::selection(edit);
         let has_sel = sel.end > sel.start;
         match &tab.mode {
             Mode::Edit { .. } => {
                 if has_sel {
-                    let selected = editor::selected_text(tab.edit);
+                    let selected = editor::selected_text(edit);
                     let stats = document::count_text_stats(&selected);
                     Some(format!(
                         "Selection in {}\n\nWords: {}\nCharacters: {}\nCharacters (excluding whitespace): {}\nUTF-16 units: {}\nLines: {}",
@@ -10405,7 +10493,7 @@ impl App {
                         stats.lines
                     ))
                 } else {
-                    let text = editor::text(tab.edit);
+                    let text = editor::text(edit);
                     let stats = document::count_text_stats(&text);
                     Some(format!(
                         "Document: {}\n\nWords: {}\nCharacters: {}\nCharacters (excluding whitespace): {}\nUTF-16 units: {}\nLines: {}",
@@ -10426,7 +10514,7 @@ impl App {
                 ..
             } => {
                 if has_sel {
-                    let selected = editor::selected_text(tab.edit);
+                    let selected = editor::selected_text(edit);
                     let stats = document::count_text_stats(&selected);
                     Some(format!(
                         "Selection on current page ({}–{} of {} whole-file size)\n\nWords: {}\nCharacters: {}\nCharacters (excluding whitespace): {}\nUTF-16 units: {}\nLines: {}",
@@ -10459,8 +10547,9 @@ impl App {
     }
 
     fn document_info_text(&self, index: usize) -> Option<String> {
-        let tab = self.windows.get(index)?.selected()?;
-        let sel = editor::selection(tab.edit);
+        let window = self.windows.get(index)?;
+        let (tab, edit) = (window.selected()?, window.active_edit());
+        let sel = editor::selection(edit);
         let has_sel = sel.end > sel.start;
         let path_line = tab.path.as_ref().map_or_else(
             || "Untitled (unsaved)".to_owned(),
@@ -10470,10 +10559,10 @@ impl App {
         let proc_mem = process_memory_bytes().map_or_else(|| "Unavailable".to_owned(), byte_size);
         let stats_section = match &tab.mode {
             Mode::Edit { .. } => {
-                let doc_text = editor::text(tab.edit);
+                let doc_text = editor::text(edit);
                 let doc_stats = document::count_text_stats(&doc_text);
                 if has_sel {
-                    let sel_text = editor::selected_text(tab.edit);
+                    let sel_text = editor::selected_text(edit);
                     let sel_stats = document::count_text_stats(&sel_text);
                     format!(
                         "Document: {} words · {} characters ({} UTF-16) · {} lines\nSelection: {} words · {} characters ({} UTF-16) · {} lines",
@@ -10511,7 +10600,7 @@ impl App {
                     byte_size(*total),
                 );
                 if has_sel {
-                    let sel_text = editor::selected_text(tab.edit);
+                    let sel_text = editor::selected_text(edit);
                     let sel_stats = document::count_text_stats(&sel_text);
                     s.push_str(&format!(
                         "\nSelection (current page): {} words · {} characters · {} lines",
@@ -10547,7 +10636,7 @@ impl App {
         let can_format = editable && tab.language.can_format();
         let can_validate = editable && tab.language.can_validate();
         let is_md = editable && tab.language == Language::Markdown;
-        let multi = editable && editor::cursor_count(tab.edit) > 1;
+        let multi = editable && editor::cursor_count(window.active_edit()) > 1;
 
         let catalog: &[(&str, &str, Action, bool)] = &[
             ("File: New Tab", "Ctrl+N", New, true),
@@ -10913,11 +11002,10 @@ impl App {
     }
 
     fn start_compare_with_tab(&mut self, index: usize, right_tab_id: u64) {
-        self.windows[index].split_mode = SplitMode::Compare {
+        self.windows[index].set_split(SplitMode::Compare {
             right_tab_id,
             hunk_index: 0,
-        };
-        self.windows[index].layout();
+        });
         self.step_diff(index, true, true);
     }
 
@@ -10934,7 +11022,7 @@ impl App {
             refresh(win.hwnd);
             return;
         };
-        let Some(left_tab) = win.selected() else {
+        let Some(left_tab) = win.left_tab() else {
             return;
         };
         let Some(right_tab) = win.tabs.iter().find(|t| t.id == right_tab_id) else {
@@ -11010,11 +11098,14 @@ impl App {
     }
 
     fn record_nav_jump(&mut self, index: usize) {
-        if let Some(tab) = self.windows.get(index).and_then(|w| w.selected()) {
+        let Some(window) = self.windows.get(index) else {
+            return;
+        };
+        if let Some(tab) = window.selected() {
             if !tab.viewing() {
                 self.nav_history.record_jump(NavLocation {
                     tab_id: tab.id,
-                    offset: editor::selection(tab.edit).start,
+                    offset: editor::selection(window.active_edit()).start,
                 });
             }
         }
@@ -11029,11 +11120,11 @@ impl App {
             {
                 let hwnd = self.windows[w_idx].hwnd;
                 self.windows[w_idx].activate(t_idx);
-                let tab = &self.windows[w_idx].tabs[t_idx];
-                if !tab.viewing() {
-                    let clamped = loc.offset.clamp(0, editor::length(tab.edit));
-                    editor::select(tab.edit, clamped, clamped, true);
-                    unsafe { SetFocus(tab.edit) };
+                if !self.windows[w_idx].tabs[t_idx].viewing() {
+                    let edit = self.windows[w_idx].active_edit();
+                    let clamped = loc.offset.clamp(0, editor::length(edit));
+                    editor::select(edit, clamped, clamped, true);
+                    unsafe { SetFocus(edit) };
                 }
                 unsafe { SetForegroundWindow(hwnd) };
                 return true;
@@ -11043,16 +11134,13 @@ impl App {
     }
 
     fn navigate_history(&mut self, index: usize, forward: bool) {
-        let current = self
-            .windows
-            .get(index)
-            .and_then(|w| w.selected())
-            .and_then(|t| {
-                (!t.viewing()).then(|| NavLocation {
-                    tab_id: t.id,
-                    offset: editor::selection(t.edit).start,
-                })
-            });
+        let current = self.windows.get(index).and_then(|w| {
+            let tab = w.selected().filter(|tab| !tab.viewing())?;
+            Some(NavLocation {
+                tab_id: tab.id,
+                offset: editor::selection(w.active_edit()).start,
+            })
+        });
         loop {
             let next = if forward {
                 self.nav_history.forward.pop()
@@ -11104,18 +11192,17 @@ impl App {
     }
 
     fn insert_date_time(&mut self, index: usize) {
-        let live_diagnostics = self.settings.live_diagnostics;
         let Some(window) = self.windows.get_mut(index) else {
             return;
         };
-        let Some(tab) = window.selected_mut() else {
+        let Some(tab) = window.selected() else {
             return;
         };
         if tab.viewing() {
             return;
         }
         let stamp = format_local_datetime();
-        let edit = tab.edit;
+        let edit = window.active_edit();
         if editor::length(edit).max(0) as usize + stamp.encode_utf16().count() > editor::EDIT_LIMIT
         {
             let hwnd = window.hwnd;
@@ -11126,22 +11213,8 @@ impl App {
             return;
         }
         editor::replace(edit, &stamp);
-        editor::invalidate_line_index(edit);
-        tab.draft_seq += 1;
-        tab.edit_seq += 1;
-        if !live_diagnostics {
-            tab.validation = ValidationState::Idle;
-        }
-        tab.refresh_untitled_label();
-        let tab_id = tab.id;
         window.notice = format!("Inserted {stamp}");
-        if window.active_gutter_width() != window.gutter_width {
-            window.layout();
-        }
-        window.update_title();
-        window.schedule_validation();
-        self.mark_search_results_stale(tab_id);
-        self.schedule_autosave(index);
+        self.text_changed(index, edit);
     }
 }
 
@@ -11847,7 +11920,7 @@ impl App {
                 return Some(menu);
             }
             MenuKind::EditorContext => {
-                let has_sel = editor::has_selection(tab.edit);
+                let has_sel = editor::has_selection(window.active_edit());
                 let has_text = editor::length(tab.edit) > 0;
                 let undo_flags = if !tab.viewing() && editor::can_undo(tab.edit) {
                     0
@@ -12067,7 +12140,7 @@ impl App {
                 cursors.action(
                     RemoveLastCursor,
                     "Remove last cursor\tCtrl+U",
-                    if !tab.viewing() && editor::cursor_count(tab.edit) > 1 {
+                    if !tab.viewing() && editor::cursor_count(window.active_edit()) > 1 {
                         0
                     } else {
                         MF_GRAYED
@@ -12675,9 +12748,10 @@ impl App {
             NextMatch | PrevMatch => self.find(index, matches!(action, NextMatch)),
             AddNextOccurrence | SkipOccurrence | SelectAllOccurrences | RemoveLastCursor => {
                 let window = &mut self.windows[index];
-                let Some(edit) = window.selected().filter(|t| !t.viewing()).map(|t| t.edit) else {
+                if window.selected().is_none_or(Tab::viewing) {
                     return;
-                };
+                }
+                let edit = window.active_edit();
                 let (outcome, count) = match action {
                     AddNextOccurrence => editor::add_next_occurrence(edit),
                     SkipOccurrence => editor::skip_occurrence(edit),
@@ -12701,16 +12775,14 @@ impl App {
                 };
                 if matches!(win.split_mode, SplitMode::SplitEditor { right_tab_id } if right_tab_id == active_id)
                 {
-                    win.split_mode = SplitMode::None;
+                    win.set_split(SplitMode::None);
                     win.notice = "Split view closed".into();
                 } else {
-                    win.split_mode = SplitMode::SplitEditor {
+                    win.set_split(SplitMode::SplitEditor {
                         right_tab_id: active_id,
-                    };
-                    win.sync_split_clone_from_active();
+                    });
                     win.notice = "Split view enabled (shared buffer & undo)".into();
                 }
-                win.layout();
                 refresh(win.hwnd);
             }
             SplitWithTab => {
@@ -12745,9 +12817,8 @@ impl App {
             PrevDiff => self.step_diff(index, false, false),
             CloseSplit => {
                 let win = &mut self.windows[index];
-                win.split_mode = SplitMode::None;
+                win.set_split(SplitMode::None);
                 win.notice = "Split view closed".into();
-                win.layout();
                 refresh(win.hwnd);
             }
             ToggleMarkdownPreview => {
@@ -12768,6 +12839,7 @@ impl App {
             }
             ToggleInSelection => {
                 let win = &mut self.windows[index];
+                let edit = win.active_edit();
                 if let Some(tab) = win.selected_mut() {
                     if tab.viewing() {
                         return;
@@ -12776,7 +12848,7 @@ impl App {
                         tab.search.in_selection = None;
                         win.notice = "Searching full document".into();
                     } else {
-                        let sel = editor::selection(tab.edit);
+                        let sel = editor::selection(edit);
                         if sel.end > sel.start {
                             tab.search.in_selection = Some((sel.start, sel.end));
                             win.notice = "Find/Replace limited to selection".into();
@@ -12908,7 +12980,7 @@ impl App {
                 if tab.viewing() {
                     return;
                 }
-                let count = editor::add_cursor_vertical(tab.edit, up);
+                let count = editor::add_cursor_vertical(self.windows[index].active_edit(), up);
                 self.windows[index].notice = if count > 1 {
                     format!("{count} cursors active — Esc to exit")
                 } else {
@@ -12936,12 +13008,12 @@ impl App {
             | TrimTrailingWhitespace
             | ToUppercase
             | ToLowercase => {
-                let Some((edit, lang, viewing)) = self.windows[index]
-                    .selected()
-                    .map(|t| (t.edit, t.language, t.viewing()))
+                let window = &self.windows[index];
+                let Some((lang, viewing)) = window.selected().map(|t| (t.language, t.viewing()))
                 else {
                     return;
                 };
+                let edit = window.active_edit();
                 if viewing {
                     return;
                 }
@@ -13316,7 +13388,8 @@ impl App {
             _ => {
                 let window = &mut self.windows[index];
                 let Some(tab) = window.selected() else { return };
-                let edit = tab.edit;
+                let tab_edit = tab.edit;
+                let edit = window.active_edit();
                 let viewing = tab.viewing();
                 match action {
                     Undo | Redo | Cut | Copy | Paste | Delete | SelectAll | PreviewCopy
@@ -13324,22 +13397,25 @@ impl App {
                         let preview = window.preview;
                         let mut edited = false;
                         match action {
-                            Undo if !viewing => {
+                            Undo | Redo if !viewing => {
+                                let command = if matches!(action, Undo) {
+                                    EM_UNDO
+                                } else {
+                                    editor::REDO
+                                };
+                                let view = editor::view_state(tab_edit);
                                 let (ret, seen) =
-                                    probe_en_change(edit, || message(edit, EM_UNDO, 0, 0));
-                                edited = ret != 0 || seen;
-                                if edited {
+                                    probe_en_change(tab_edit, || message(tab_edit, command, 0, 0));
+                                if ret != 0 || seen {
                                     window.restore_default_ink();
-                                    window.sync_split_clone_from_active();
-                                }
-                            }
-                            Redo if !viewing => {
-                                let (ret, seen) =
-                                    probe_en_change(edit, || message(edit, editor::REDO, 0, 0));
-                                edited = ret != 0 || seen;
-                                if edited {
-                                    window.restore_default_ink();
-                                    window.sync_split_clone_from_active();
+                                    let change = self.on_editor_changed(index, tab_edit);
+                                    if edit != tab_edit {
+                                        // The caret goes to the undone edit in the focused pane.
+                                        let caret = editor::selection(tab_edit);
+                                        editor::select(edit, caret.start, caret.end, true);
+                                        editor::restore_view(tab_edit, &view, change);
+                                    }
+                                    return;
                                 }
                             }
                             Cut if !viewing => {
@@ -13405,8 +13481,8 @@ impl App {
                             ZoomReset => window.zoom = 100,
                             _ => {}
                         }
-                        for tab in &window.tabs {
-                            editor::set_view(tab.edit, window.wrap, window.zoom);
+                        for edit in window.editors() {
+                            editor::set_view(edit, window.wrap, window.zoom);
                         }
                         editor::set_view(window.preview, true, window.zoom);
                         window.update_preview(false);
@@ -13428,8 +13504,8 @@ impl App {
                         let win = &mut self.windows[index];
                         win.visual_aids.show_whitespace = !win.visual_aids.show_whitespace;
                         let aids = win.visual_aids;
-                        for t in &win.tabs {
-                            editor::set_visual_aids(t.edit, aids);
+                        for edit in win.editors() {
+                            editor::set_visual_aids(edit, aids);
                         }
                         win.notice = if aids.show_whitespace {
                             "Whitespace markers shown".into()
@@ -13443,8 +13519,8 @@ impl App {
                         win.visual_aids.highlight_current_line =
                             !win.visual_aids.highlight_current_line;
                         let aids = win.visual_aids;
-                        for t in &win.tabs {
-                            editor::set_visual_aids(t.edit, aids);
+                        for edit in win.editors() {
+                            editor::set_visual_aids(edit, aids);
                         }
                         refresh(win.hwnd);
                     }
@@ -13468,10 +13544,7 @@ impl App {
                         refresh(win.hwnd);
                     }
                     JumpMatchingBracket => {
-                        let Some(tab) = self.windows[index].selected() else {
-                            return;
-                        };
-                        if !editor::jump_matching_bracket(tab.edit) {
+                        if !editor::jump_matching_bracket(self.windows[index].active_edit()) {
                             self.windows[index].notice = "No matching bracket at cursor".into();
                             refresh(self.windows[index].hwnd);
                         }
@@ -13495,6 +13568,7 @@ impl App {
                         for tab in &mut window.tabs {
                             highlight_tab_now(tab, enabled, dark);
                         }
+                        window.highlight_clone();
                         window.notice = if enabled {
                             "Syntax highlighting enabled".into()
                         } else {
@@ -13555,6 +13629,7 @@ impl App {
                                 }
                             }
                         }
+                        window.sync_clone();
                         refresh(hwnd);
                         if page_err.is_none() {
                             self.schedule_autosave(index);
@@ -13583,6 +13658,7 @@ impl App {
         let alt = down(VK_MENU);
         let key = msg.wParam as u16;
         let window = &mut self.windows[index];
+        window.focus_pane(msg.hwnd);
         let in_panel_input = window.controls.is_text_input(msg.hwnd);
         let in_panel = window.controls.contains(msg.hwnd);
         if window.chord_pending {
@@ -13630,11 +13706,7 @@ impl App {
             return true;
         }
         if key == VK_ESCAPE {
-            if !in_panel
-                && window
-                    .selected()
-                    .is_some_and(|t| msg.hwnd == t.edit && editor::cursor_count(t.edit) > 1)
-            {
+            if !in_panel && msg.hwnd == window.active_edit() && editor::cursor_count(msg.hwnd) > 1 {
                 return false;
             }
             if window.panel() != Panel::Hidden {
@@ -13863,14 +13935,15 @@ impl App {
             }
         }
         if !in_panel && !control && !alt && key == VK_TAB {
+            let edit = window.active_edit();
             if let Some(tab) = window.selected() {
-                if !tab.viewing() && editor::cursor_count(tab.edit) <= 1 {
+                if !tab.viewing() && editor::cursor_count(edit) <= 1 {
                     if shift {
                         self.action(index, Action::OutdentLines);
                         return true;
                     }
-                    let sel = editor::selection(tab.edit);
-                    if sel.end > sel.start && editor::selected_text(tab.edit).contains('\n') {
+                    let sel = editor::selection(edit);
+                    if sel.end > sel.start && editor::selected_text(edit).contains('\n') {
                         self.action(index, Action::IndentLines);
                         return true;
                     }
@@ -13883,9 +13956,10 @@ impl App {
             && alt
             && matches!(key, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT)
         {
+            let edit = window.active_edit();
             if let Some(tab) = window.selected() {
-                if !tab.viewing() && (key != VK_DOWN || editor::has_box_selection(tab.edit)) {
-                    let count = editor::box_select_step(tab.edit, key);
+                if !tab.viewing() && (key != VK_DOWN || editor::has_box_selection(edit)) {
+                    let count = editor::box_select_step(edit, key);
                     if count > 1 {
                         self.windows[index].notice =
                             format!("Column selection ({count} lines) — Esc to exit");
@@ -13997,8 +14071,8 @@ impl App {
         let list_font = font(&window.chrome, w!("Consolas"), 13);
         let preview_font = font(&window.chrome, w!("Segoe UI"), 15);
         editor::set_font(window.preview, preview_font);
-        for tab in &window.tabs {
-            editor::set_font(tab.edit, edit_font);
+        for edit in window.editors() {
+            editor::set_font(edit, edit_font);
         }
         for control in window.controls.ui_handles() {
             message(control, WM_SETFONT, ui_font as usize, 1);
@@ -14070,8 +14144,8 @@ impl App {
                 self.change_dpi(index, w as u16 as u32, unsafe { &*(l as *const RECT) })
             }
             WM_TIMER if w == VALIDATE_TIMER => {
-                unsafe { KillTimer(hwnd, VALIDATE_TIMER) };
-                self.run_validation_for_active(index);
+                let window = &self.windows[index];
+                self.run_validation(index, window.stale_pane().unwrap_or(window.active));
             }
             WM_TIMER if w == PREVIEW_TIMER => {
                 unsafe { KillTimer(hwnd, PREVIEW_TIMER) };
@@ -14094,8 +14168,12 @@ impl App {
             }
             WM_TIMER if w == SEL_OVERLAY_TIMER => {
                 unsafe { KillTimer(hwnd, SEL_OVERLAY_TIMER) };
-                if let Some(tab) = self.windows[index].selected() {
-                    editor::refresh_selection_overlays(tab.edit, tab.language != Language::Plain);
+                let window = &self.windows[index];
+                if let Some(tab) = window.selected() {
+                    editor::refresh_selection_overlays(
+                        window.active_edit(),
+                        tab.language != Language::Plain,
+                    );
                 }
             }
             WM_ACTIVATE if (w as u16) as u32 != WA_INACTIVE => {
@@ -14308,7 +14386,7 @@ impl App {
                                 (client(hwnd).bottom - win.chrome.bottom()).max(editor_top);
                             let editor_h = (status_top - editor_top - win.results_height()).max(0);
                             if y >= editor_top && y < editor_top + editor_h {
-                                if let Some(tab) = win.selected() {
+                                if let Some(tab) = win.left_tab() {
                                     if !tab.viewing() {
                                         let local_y = y - editor_top;
                                         let (lines, _) =
@@ -14319,7 +14397,9 @@ impl App {
                                             local_y >= gl.y && local_y < gl.y + line_h.max(12)
                                         }) {
                                             editor::select_line(tab.edit, win.wrap, hit_line.line);
-                                            unsafe { SetFocus(tab.edit) };
+                                            let edit = tab.edit;
+                                            unsafe { SetFocus(edit) };
+                                            self.windows[index].focus_pane(edit);
                                             refresh(hwnd);
                                         }
                                     }
@@ -14422,7 +14502,7 @@ impl App {
                     }
                     _ if code == EN_VSCROLL
                         && self.windows[index]
-                            .selected()
+                            .left_tab()
                             .is_some_and(|tab| tab.edit as isize == l) =>
                     {
                         refresh(hwnd);
@@ -14457,8 +14537,9 @@ impl App {
             }
             WM_CONTEXTMENU => {
                 let target = w as HWND;
-                let window = &self.windows[index];
-                let kind = if window.selected().is_some_and(|t| t.edit == target) {
+                let window = &mut self.windows[index];
+                window.focus_pane(target);
+                let kind = if window.selected().is_some() && window.active_edit() == target {
                     MenuKind::EditorContext
                 } else if window.preview_shown && window.preview == target {
                     MenuKind::PreviewContext
@@ -18968,6 +19049,672 @@ mod tests {
         cleanup_app(app);
     }
 
+    fn app_with(text: &str, language: Language) -> (App, usize, HWND) {
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        let tab = &mut app.windows[win].tabs[0];
+        tab.language = language;
+        tab.language_locked = true;
+        let edit = tab.edit;
+        editor::load(edit, text, false);
+        (app, win, edit)
+    }
+
+    fn wait_until(app: &mut App, mut done: impl FnMut(&App) -> bool) {
+        for _ in 0..500 {
+            app.finish_jobs();
+            if done(app) {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("background job did not finish");
+    }
+
+    #[test]
+    fn bl069_every_edit_path_updates_the_same_state() {
+        let before = "{\"b\": 1,\n\"a\": 2}";
+        type Edit = fn(&mut App, usize, HWND);
+        let paths: [(&str, Edit); 7] = [
+            ("typing", |app, win, edit| {
+                editor::replace(edit, "x");
+                app.on_editor_changed(win, edit);
+            }),
+            ("line action", |app, win, _| {
+                app.action(win, Action::DuplicateLine)
+            }),
+            ("date", |app, win, _| {
+                app.action(win, Action::InsertDateTime)
+            }),
+            ("replace all", |app, win, _| app.replace_query(win, true)),
+            ("replace one", |app, win, edit| {
+                editor::select(edit, 1, 4, false);
+                app.replace_query(win, false);
+            }),
+            ("format", |app, win, _| {
+                app.action(win, Action::Format);
+                wait_until(app, |app| !app.windows[win].tabs[0].formatting);
+            }),
+            ("format in background", |app, win, _| {
+                app.action(win, Action::Format);
+                app.new_tab(win, None);
+                wait_until(app, |app| !app.windows[win].tabs[0].formatting);
+            }),
+        ];
+        let mut missed = Vec::new();
+        for (name, run) in paths {
+            let (mut app, win, edit) = app_with(before, Language::Json);
+            app.windows[win].show_panel(Panel::Replace);
+            unsafe {
+                SetWindowTextW(app.windows[win].controls.query, wide("\"b\"").as_ptr());
+                SetWindowTextW(
+                    app.windows[win].controls.replacement,
+                    wide("\"c\"").as_ptr(),
+                );
+            }
+            app.find_all(win);
+            let tab = &mut app.windows[win].tabs[0];
+            assert!(!tab.search.results.as_ref().unwrap().stale);
+            tab.validation = ValidationState::Valid;
+            let (id, seqs) = (tab.id, (tab.edit_seq, tab.draft_seq, tab.validation_seq));
+
+            run(&mut app, win, edit);
+
+            let tab = &app.windows[win].tabs[0];
+            let last_edit = app.nav_history.last_edit.map(|loc| loc.tab_id);
+            let checks = [
+                ("text", editor::text(edit) != before),
+                ("edit_seq", tab.edit_seq > seqs.0),
+                ("draft_seq", tab.draft_seq > seqs.1),
+                ("validation_seq", tab.validation_seq > seqs.2),
+                (
+                    "validation",
+                    matches!(tab.validation, ValidationState::Idle),
+                ),
+                ("results", tab.search.results.as_ref().unwrap().stale),
+                ("last edit", last_edit == Some(id)),
+                ("label", tab.label != "Untitled"),
+            ];
+            missed.extend(checks.iter().filter(|c| !c.1).map(|c| (name, c.0)));
+            cleanup_app(app);
+        }
+        assert_eq!(missed, []);
+    }
+
+    fn clone_visible(app: &App, win: usize) -> bool {
+        unsafe { GetWindowLongW(app.windows[win].split_clone, GWL_STYLE) as u32 & WS_VISIBLE != 0 }
+    }
+
+    #[test]
+    fn bl043_split_clone_never_overwrites_the_document() {
+        let mut bad = Vec::new();
+        let mut check = |name: &'static str, ok: bool| {
+            if !ok {
+                bad.push(name);
+            }
+        };
+        // A line action, a date and a minify in the document, each followed by a key in the clone.
+        let (mut app, win, edit) = app_with("[1,\n2]", Language::Json);
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        type Step = fn(&mut App, usize);
+        let steps: [(&str, Step); 3] = [
+            ("line action", |app, win| {
+                app.action(win, Action::DuplicateLine)
+            }),
+            ("undo", |app, win| app.action(win, Action::Undo)),
+            ("format", |app, win| {
+                app.action(win, Action::MinifyJson);
+                wait_until(app, |app| !app.windows[win].tabs[0].formatting);
+            }),
+        ];
+        for (name, step) in steps {
+            step(&mut app, win);
+            let expected = editor::text(edit);
+            check(name, editor::text(clone) == expected);
+            editor::select(clone, 0, 0, false);
+            editor::replace(clone, " ");
+            app.on_editor_changed(win, clone);
+            check(name, editor::text(edit) == format!(" {expected}"));
+            app.action(win, Action::Undo);
+            check(name, editor::text(edit) == expected);
+            check(name, editor::text(clone) == expected);
+        }
+        cleanup_app(app);
+
+        // The clone shows a tab that became active in the right pane.
+        let (mut app, win, _) = app_with("AAA", Language::Plain);
+        app.new_tab(win, None);
+        let (b, b_id) = (app.windows[win].tabs[1].edit, app.windows[win].tabs[1].id);
+        editor::load(b, "all of B", false);
+        app.windows[win].activate(0);
+        app.windows[win].split_mode = SplitMode::SplitEditor { right_tab_id: b_id };
+        app.windows[win].layout();
+        app.windows[win].activate(1);
+        let clone = app.windows[win].split_clone;
+        check("shown", clone_visible(&app, win));
+        check("shown text", editor::text(clone) == "all of B");
+        editor::replace(clone, "x");
+        app.on_editor_changed(win, clone);
+        check("typed after activate", editor::text(b) == "xall of B");
+
+        // Comparing never shows it, whichever tab is active.
+        app.windows[win].activate(0);
+        app.start_compare_with_tab(win, b_id);
+        app.windows[win].activate(1);
+        check("compare", !clone_visible(&app, win));
+        cleanup_app(app);
+        assert_eq!(bad, [""; 0]);
+    }
+
+    /// Keys and commands reach the app through its window procedure here, as in the real program.
+    #[test]
+    fn bl043_both_panes_and_the_file_agree_after_every_operation() {
+        fn app<T>(f: impl FnOnce(&mut App) -> T) -> T {
+            with_app(f).unwrap()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rs");
+        let original = "fn main() {\n    one();\n}\n// 😀 two 😀\nlast\n".repeat(4);
+        fs::write(&path, &original).unwrap();
+        let mut new_app = App::new().unwrap();
+        let win = new_app.new_window(true, None).unwrap();
+        assert!(new_app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        new_app.action(win, Action::SplitEditor);
+        let edit = new_app.windows[win].tabs[1].edit;
+        let clone = new_app.windows[win].split_clone;
+        APP.with(|slot| slot.replace(Some(new_app)));
+
+        let mut seed = 7u32;
+        let mut random = |limit: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % limit
+        };
+        // Sequences RichEdit treats as one character, and parts that join their neighbours.
+        let joined = [
+            "👩\u{200d}💻",
+            "👩\u{200d}👩\u{200d}👧",
+            "❤\u{fe0f}",
+            "\u{fe0f}",
+            "\u{200d}",
+            "👍🏽",
+            "🏽",
+            "1\u{fe0f}\u{20e3}",
+            "🇬🇧",
+            "🇫",
+            "e\u{301}",
+            "\u{301}",
+            "\u{1112}\u{1161}\u{11ab}",
+            "\u{1161}",
+            "한",
+            "क\u{94d}ष",
+            "🏴\u{E0067}\u{E007F}",
+            "世",
+            "й",
+        ];
+        let mut failed = None;
+        for step in 0..400 {
+            let pane = if random(2) == 0 { edit } else { clone };
+            if random(3) == 0 {
+                let at = random(editor::length(pane) as u32 + 1) as i32;
+                editor::select(pane, at, at + random(6) as i32, false);
+            }
+            let op = random(33);
+            let key = |key: u16| {
+                message(pane, WM_KEYDOWN, key as usize, 1);
+            };
+            match op {
+                0..=8 => {
+                    message(pane, WM_CHAR, (b'a' as u32 + random(26)) as usize, 1);
+                }
+                9 | 10 => {
+                    key(VK_BACK);
+                    message(pane, WM_CHAR, 8, 1);
+                }
+                11 => key(VK_DELETE),
+                12 => {
+                    key(VK_RETURN);
+                    message(pane, WM_CHAR, 13, 1);
+                }
+                13 => editor::replace(pane, "x\n{\\rtf1 é😀}\n"),
+                23..=30 => {
+                    let typed = joined[random(joined.len() as u32) as usize];
+                    for unit in typed.encode_utf16() {
+                        message(pane, WM_CHAR, unit as usize, 1);
+                    }
+                }
+                31 => editor::replace(pane, joined[random(joined.len() as u32) as usize]),
+                14..=16 => app(|app| app.action(win, Action::Undo)),
+                17 => app(|app| app.action(win, Action::Redo)),
+                18 => app(|app| app.action(win, Action::DuplicateLine)),
+                19 => app(|app| app.action(win, Action::DeleteLine)),
+                20 => app(|app| app.action(win, Action::ToggleComment)),
+                21 => app(|app| app.set_theme_mode(ThemeMode::Dark)),
+                22 => app(|app| app.windows[win].layout()),
+                _ => app(|app| {
+                    app.windows[win].activate(0);
+                    app.windows[win].activate(1);
+                }),
+            }
+            if editor::text(edit) != editor::text(clone) || editor::can_undo(clone) {
+                failed = Some((step, op, pane == clone));
+                break;
+            }
+        }
+        let mut app = APP.with(|slot| slot.borrow_mut().take()).unwrap();
+        assert_eq!(failed, None);
+
+        let last = editor::text(edit);
+        assert!(app.save(win, 1));
+        assert_eq!(fs::read_to_string(&path).unwrap(), last);
+
+        // Edits from either pane are in one history.
+        for (pane, text) in [(clone, "ab"), (edit, "c"), (clone, "d")] {
+            for unit in text.encode_utf16() {
+                editor::select(pane, 3, 5, false);
+                message(pane, WM_CHAR, unit as usize, 1);
+                app.on_editor_changed(win, pane);
+            }
+        }
+        assert_ne!(editor::text(edit), last);
+        for _ in 0..4 {
+            app.action(win, Action::Undo);
+            assert_eq!(editor::text(edit), editor::text(clone));
+        }
+        assert_eq!(editor::text(edit), last);
+
+        // Reload, a tab moved away and a closed tab.
+        fs::write(&path, "from disk").unwrap();
+        let (win_id, tab_id) = (app.windows[win].id, app.windows[win].tabs[1].id);
+        app.schedule_conflict_reload(win_id, tab_id);
+        wait_until(&mut app, |_| editor::text(edit) == "from disk");
+        assert_eq!(editor::text(clone), "from disk");
+        editor::replace(clone, "still ");
+        app.on_editor_changed(win, clone);
+        assert_eq!(editor::text(edit), editor::text(clone));
+        app.detach(win, 1, None);
+        assert_eq!(app.windows[win].split_mode, SplitMode::None);
+        assert!(!clone_visible(&app, win));
+        assert!(editor::text(edit).contains("still "));
+        app.new_tab(win, None);
+        app.action(win, Action::SplitEditor);
+        let id = app.windows[win].tabs[1].id;
+        app.remove_tab_by_id(app.windows[win].id, id);
+        assert_eq!(app.windows[win].split_mode, SplitMode::None);
+        assert!(!clone_visible(&app, win));
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl043_joined_characters_reach_both_panes_unchanged() {
+        let mut bad = Vec::new();
+        for (name, first, then) in [
+            ("heart", "❤\u{fe0f}", ""),
+            ("family", "👩\u{200d}👩", ""),
+            ("undo", "👩\u{200d}👩", "z"),
+            ("skin", "👍🏽", ""),
+            ("keycap", "1\u{fe0f}\u{20e3}", ""),
+            ("flag", "🇬🇧", ""),
+            ("accent", "e\u{301}", ""),
+            ("jamo", "\u{1112}\u{1161}\u{11ab}", ""),
+        ] {
+            for in_clone in [true, false] {
+                let (mut app, win, edit) = app_with("ab", Language::Plain);
+                app.action(win, Action::SplitEditor);
+                let clone = app.windows[win].split_clone;
+                let pane = if in_clone { clone } else { edit };
+                editor::select(pane, 1, 1, false);
+                APP.with(|slot| slot.replace(Some(app)));
+                let type_text = |text: &str| {
+                    for unit in text.encode_utf16() {
+                        message(pane, WM_CHAR, unit as usize, 1);
+                    }
+                };
+                type_text(first);
+                let typed = [editor::text(edit), editor::text(clone)];
+                let mut ok = typed.iter().all(|text| *text == format!("a{first}b"));
+                if !then.is_empty() {
+                    with_app(|app| app.action(win, Action::Undo));
+                    ok &= editor::text(edit) == editor::text(clone);
+                    type_text(then);
+                    let text = editor::text(edit);
+                    ok &= text == editor::text(clone) && text.matches(then).count() == 1;
+                }
+                if !ok {
+                    bad.push((name, in_clone, typed));
+                }
+                cleanup_app(APP.with(|slot| slot.borrow_mut().take()).unwrap());
+            }
+        }
+        assert_eq!(bad, []);
+    }
+
+    #[test]
+    fn bl043_an_emoji_typed_in_the_clone_is_undone_whole() {
+        let (mut app, win, edit) = app_with("ab", Language::Plain);
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        editor::select(clone, 1, 1, false);
+        APP.with(|slot| slot.replace(Some(app)));
+        let mut units = [0u16; 2];
+        '😀'.encode_utf16(&mut units);
+        message(clone, WM_CHAR, units[0] as usize, 1);
+        let half = editor::text(edit);
+        message(clone, WM_CHAR, units[1] as usize, 1);
+        let typed = editor::text(edit);
+        with_app(|app| app.action(win, Action::Undo));
+        let undone = [editor::text(edit), editor::text(clone)];
+        cleanup_app(APP.with(|slot| slot.borrow_mut().take()).unwrap());
+        assert_eq!((half.as_str(), typed.as_str()), ("ab", "a😀b"));
+        assert_eq!(undone, ["ab", "ab"]);
+    }
+
+    #[test]
+    fn bl043_clone_is_editable_after_a_viewed_file_becomes_a_document() {
+        let (mut app, win, edit) = app_with("page", Language::Plain);
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        let read_only =
+            |edit| unsafe { GetWindowLongW(edit, GWL_STYLE) } as u32 & ES_READONLY as u32 != 0;
+        // What the clone holds while its tab shows a page of a large file.
+        editor::load(clone, "page", true);
+        editor::load(edit, "small", false);
+        app.on_editor_changed(win, edit);
+        let result = (editor::text(clone), read_only(clone));
+        cleanup_app(app);
+        assert_eq!(result, ("small".into(), false));
+    }
+
+    #[test]
+    fn bl048_the_pane_left_behind_still_gets_its_colours() {
+        let mut coloured = Vec::new();
+        // An edit just before the focus moves, and one that arrives after it moved.
+        for edit_first in [true, false] {
+            let (mut app, win, left) = app_with("", Language::Rust);
+            app.new_tab(win, None);
+            app.windows[win].tabs[1].language = Language::Rust;
+            app.windows[win].tabs[1].language_locked = true;
+            let right = app.windows[win].tabs[1].edit;
+            app.windows[win].activate(0);
+            app.test_hooks.picker_choices.push_back(Some(0));
+            app.action(win, Action::SplitWithTab);
+            app.drain_deferred_for_test();
+            assert!(app.windows[win].right_tab_id().is_some());
+            app.windows[win].focus_pane(left);
+            for (edit, other) in [(left, right), (right, left)] {
+                if !edit_first {
+                    app.windows[win].focus_pane(other);
+                }
+                editor::replace(edit, "fn main() {}");
+                app.on_editor_changed(win, edit);
+                app.windows[win].focus_pane(other);
+            }
+            APP.with(|slot| slot.replace(Some(app)));
+            for _ in 0..150 {
+                let mut msg: MSG = unsafe { zeroed() };
+                while unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                    unsafe { DispatchMessageW(&msg) };
+                }
+                with_app(App::finish_jobs);
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let app = APP.with(|slot| slot.borrow_mut().take()).unwrap();
+            coloured.push([0, 1].map(|i| app.windows[win].tabs[i].has_highlights));
+            cleanup_app(app);
+        }
+        assert_eq!(coloured, [[true, true]; 2]);
+    }
+
+    #[test]
+    fn bl043_half_a_character_is_the_same_in_both_panes() {
+        let (mut app, win, edit) = app_with("a👩\u{200d}💻b", Language::Plain);
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        let units = |edit| (0..editor::length(edit)).map(move |at| editor::unit_at(edit, at));
+        let same = || units(edit).eq(units(clone));
+        editor::select(edit, 0, 0, false);
+        message(edit, WM_CHAR, 0xD83D, 1);
+        app.on_editor_changed(win, edit);
+        let typed = same();
+        app.new_tab(win, None);
+        app.windows[win].activate(0);
+        let shown = same();
+        let half = editor::unit_at(edit, 0);
+        cleanup_app(app);
+        assert_eq!((half, typed, shown), (Some(0xD83D), true, true));
+    }
+
+    /// Sends a key to `hwnd` through the shortcut handler and returns whether it was consumed.
+    fn press(app: &mut App, hwnd: HWND, modifiers: &[u16], key: u16) -> bool {
+        let mut state = [0u8; 256];
+        for &modifier in modifiers {
+            state[modifier as usize] = 0x80;
+        }
+        unsafe { SetKeyboardState(state.as_ptr()) };
+        let mut msg: MSG = unsafe { zeroed() };
+        msg.hwnd = hwnd;
+        msg.message = WM_KEYDOWN;
+        msg.wParam = key as usize;
+        let consumed = app.shortcut(&msg);
+        unsafe { SetKeyboardState([0u8; 256].as_ptr()) };
+        consumed
+    }
+
+    #[test]
+    fn bl048_commands_go_to_the_focused_pane() {
+        let mut bad = Vec::new();
+        let mut check = |name: &'static str, ok: bool| {
+            if !ok {
+                bad.push(name);
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = [VK_CONTROL];
+        let ctrl_shift = [VK_CONTROL, VK_SHIFT];
+        for compare in [false, true] {
+            let mut app = App::new().unwrap();
+            let win = app.new_window(true, None).unwrap();
+            for name in ["left.txt", "right.txt"] {
+                let path = dir.path().join(name);
+                fs::write(&path, format!("{name}\nneedle\nneedle")).unwrap();
+                assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+            }
+            app.windows[win].activate(1);
+            let [left, right] = [1, 2].map(|i| app.windows[win].tabs[i].edit);
+            let right_id = app.windows[win].tabs[2].id;
+            if compare {
+                app.start_compare_with_tab(win, right_id);
+            } else {
+                app.test_hooks.picker_choices.push_back(Some(1));
+                app.action(win, Action::SplitWithTab);
+                app.drain_deferred_for_test();
+            }
+            let visible =
+                |edit| unsafe { GetWindowLongW(edit, GWL_STYLE) } as u32 & WS_VISIBLE != 0;
+            check("both visible", visible(left) && visible(right));
+            for edit in [left, right] {
+                editor::select(edit, 0, 0, false);
+            }
+            press(&mut app, right, &ctrl_shift, VK_K);
+            check("line action", editor::text(right) == "needle\nneedle");
+            press(&mut app, right, &ctrl, VK_S);
+            app.drain_deferred_for_test();
+            let on_disk = |name: &str| fs::read_to_string(dir.path().join(name)).unwrap();
+            check("save", on_disk("right.txt") == "needle\nneedle");
+            check(
+                "left kept",
+                editor::text(left) == "left.txt\nneedle\nneedle",
+            );
+            check("still split", visible(left) && visible(right));
+            press(&mut app, right, &ctrl, VK_Z);
+            check("undo", editor::text(right) == "right.txt\nneedle\nneedle");
+            app.windows[win].update_title();
+            check(
+                "title",
+                ui_text(app.windows[win].hwnd).contains("right.txt"),
+            );
+            press(&mut app, right, &ctrl, VK_F);
+            unsafe { SetWindowTextW(app.windows[win].controls.query, wide("needle").as_ptr()) };
+            app.find(win, true);
+            check("find", editor::selected_text(right) == "needle");
+            check("find left", editor::selected_text(left).is_empty());
+            let window = &mut app.windows[win];
+            check("panel", visible(window.controls.query));
+            window.focus_editor();
+
+            // Back in the left pane.
+            press(&mut app, left, &ctrl_shift, VK_K);
+            check("left action", editor::text(left) == "needle\nneedle");
+            app.window_message(win, WM_CONTEXTMENU, right as usize, -1);
+            check("right menu", !app.deferred.is_empty());
+            app.deferred.clear();
+            app.action(win, Action::DeleteLine);
+            check("menu target", editor::text(right) == "right.txt\nneedle");
+            check("panes stay", visible(left) && visible(right));
+
+            // Closing the tab on the right leaves the left one.
+            app.remove_tab_by_id(app.windows[win].id, right_id);
+            let window = &app.windows[win];
+            check("left remains", window.selected().unwrap().edit == left);
+            check("split ended", !window.split_pane_active());
+            cleanup_app(app);
+        }
+
+        let (mut app, win, edit) = app_with("one\ntwo\nthree", Language::Plain);
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        editor::select(edit, 1, 1, false);
+        editor::select(clone, 5, 5, false);
+        press(&mut app, clone, &ctrl_shift, VK_K);
+        check("clone line action", editor::text(edit) == "one\nthree");
+        check("clone caret", editor::selection(clone).start == 4);
+        check("own caret", editor::selection(edit).start == 1);
+        press(&mut app, clone, &ctrl, VK_Z);
+        check("clone undo", editor::text(edit) == "one\ntwo\nthree");
+        check(
+            "undo caret",
+            (4..=9).contains(&editor::selection(clone).start),
+        );
+        check("own caret kept", editor::selection(edit).start == 1);
+        editor::select(clone, 4, 7, false);
+        let status = app.windows[win].chrome_snapshot(false).status;
+        check(
+            "status",
+            status.contains("Ln 2") && status.contains("3 selected"),
+        );
+        app.window_message(win, WM_CONTEXTMENU, clone as usize, -1);
+        check("clone menu", !app.deferred.is_empty());
+        app.deferred.clear();
+        app.action(win, Action::SelectAll);
+        check(
+            "select all",
+            editor::selected_text(clone) == "one\ntwo\nthree",
+        );
+        check("select all left", editor::selected_text(edit).is_empty());
+        app.action(win, Action::Delete);
+        check("delete", editor::text(edit).is_empty());
+        app.action(win, Action::Undo);
+        check("delete undone", editor::text(clone) == "one\ntwo\nthree");
+        unsafe { SetFocus(edit) };
+        app.sync_pane_focus();
+        check("focus left", app.windows[win].active_edit() == edit);
+        unsafe { SetFocus(clone) };
+        app.sync_pane_focus();
+        check("focus clone", app.windows[win].active_edit() == clone);
+        press(&mut app, edit, &ctrl_shift, VK_K);
+        check("left line action", editor::text(clone) == "two\nthree");
+        cleanup_app(app);
+        assert_eq!(bad, [""; 0]);
+    }
+
+    #[test]
+    fn bl052_commands_replace_only_what_changed() {
+        let mut bad = Vec::new();
+        let mut check = |command: &'static str, what: &'static str, ok: bool| {
+            if !ok {
+                bad.push((command, what));
+            }
+        };
+        let source = "{\"a\": 1,\n \"b\":   😀,\n\"c\": 3}".replace('😀', "\"😀\"");
+        let commands: [(&str, Action); 3] = [
+            ("duplicate", Action::DuplicateLine),
+            ("delete", Action::DeleteLine),
+            ("format", Action::Format),
+        ];
+        for (name, action) in commands
+            .into_iter()
+            .chain([("replace all", Action::Replace)])
+        {
+            let (mut app, win, edit) = app_with(&source, Language::Json);
+            let end = editor::length(edit);
+            let red = highlight::HighlightSpan {
+                start_u16: end - 1,
+                end_u16: end,
+                color: 0x0000_00FF,
+            };
+            editor::apply_highlights(edit, &[red], highlight::default_color(false));
+            editor::select(edit, 12, 12, false);
+            match action {
+                Action::Replace => {
+                    app.windows[win].show_panel(Panel::Replace);
+                    let controls = &app.windows[win].controls;
+                    unsafe {
+                        SetWindowTextW(controls.query, wide("\"b\"").as_ptr());
+                        SetWindowTextW(controls.replacement, wide("{\\rtf1 b}").as_ptr());
+                    }
+                    app.replace_query(win, true);
+                    check(name, "rtf", editor::text(edit).contains(" {\\rtf1 b}:"));
+                }
+                _ => app.action(win, action),
+            }
+            wait_until(&mut app, |app| !app.windows[win].tabs[0].formatting);
+            let edited = editor::text(edit);
+            check(name, "edited", edited != source);
+            if name != "format" {
+                let end = editor::length(edit);
+                let ink = editor::ink(edit, end - 1, end);
+                check(name, "untouched text", ink == Some(red.color));
+            }
+
+            app.action(win, Action::Undo);
+            check(name, "one undo step", editor::text(edit) == source);
+            check(name, "no more undo", !editor::can_undo(edit));
+            let caret = editor::selection(edit);
+            check(name, "caret", (caret.start, caret.end) == (12, 12));
+            app.action(win, Action::Redo);
+            check(name, "redo", editor::text(edit) == edited);
+            check(name, "redo caret", !editor::has_selection(edit));
+            cleanup_app(app);
+        }
+
+        // Nothing to change means nothing to save or undo.
+        let (mut app, win, edit) = app_with("UPPER", Language::Plain);
+        editor::select(edit, 0, 5, false);
+        app.action(win, Action::ToUppercase);
+        let clean = !editor::dirty(edit) && !editor::can_undo(edit);
+        check("uppercase", "clean", clean);
+
+        // Moving to another monitor updates the second pane too.
+        editor::load(edit, "a\nb", false);
+        app.action(win, Action::SplitEditor);
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: 900,
+            bottom: 700,
+        };
+        app.change_dpi(win, 144, &bounds);
+        let window = &app.windows[win];
+        let line_height = |edit| {
+            let y = |pos| message(edit, EM_POSFROMCHAR, pos, 0) >> 16;
+            y(2) - y(0)
+        };
+        let heights = [edit, window.split_clone].map(line_height);
+        check("dpi", "font", heights[0] > 0 && heights[0] == heights[1]);
+        cleanup_app(app);
+        assert_eq!(bad, []);
+    }
+
     #[test]
     fn phase4b_compare_tabs_and_split_editor_shared_undo() {
         let mut app = App::new().unwrap();
@@ -19136,20 +19883,8 @@ mod tests {
         let mut app = App::new().unwrap();
         let win = app.new_window(true, None).unwrap();
         let edit = app.windows[win].selected().unwrap().edit;
-        let press = |app: &mut App, modifiers: &[u16], key: u16| {
-            let mut state = [0u8; 256];
-            for &modifier in modifiers {
-                state[modifier as usize] = 0x80;
-            }
-            unsafe { SetKeyboardState(state.as_ptr()) };
-            let mut msg: MSG = unsafe { zeroed() };
-            msg.hwnd = edit;
-            msg.message = WM_KEYDOWN;
-            msg.wParam = key as usize;
-            let consumed = app.shortcut(&msg);
-            unsafe { SetKeyboardState([0u8; 256].as_ptr()) };
-            consumed
-        };
+        let press =
+            |app: &mut App, modifiers: &[u16], key: u16| self::press(app, edit, modifiers, key);
         let altgr = [VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU];
         let left = [VK_CONTROL, VK_LCONTROL, VK_MENU, VK_LMENU];
 

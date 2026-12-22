@@ -260,6 +260,11 @@ struct EditSubclassState {
     line_index: Option<LineIndex>,
     line_index_dirty: bool,
     line_index_builds: u64,
+    /// Selection and length before the typing message being handled, for `typed_change`.
+    typing: Option<(Selection, i32)>,
+    /// First half of a character being typed into a mirror, held until the second half arrives.
+    high_surrogate: Option<WPARAM>,
+    is_mirror: bool,
     box_anchor: Option<(usize, usize)>,
     box_active: Option<(usize, usize)>,
     box_dragging: bool,
@@ -506,7 +511,33 @@ unsafe extern "system" fn edit_subclass_proc(
         _ => {}
     }
 
+    if msg == WM_CHAR && is_mirror(hwnd) {
+        if (0xD800..0xDC00).contains(&w) {
+            unsafe { (*raw_ptr).high_surrogate = Some(w) };
+            return 0;
+        }
+        let high = unsafe { (*raw_ptr).high_surrogate.take() };
+        if let Some(high) = high.filter(|_| (0xDC00..0xE000).contains(&w)) {
+            // Only the second half reports a change, so the document gets the whole character.
+            let mask = message(hwnd, GET_EVENT_MASK, 0, 0);
+            message(hwnd, SET_EVENT_MASK, 0, 0);
+            unsafe { CallWindowProcW(orig_proc, hwnd, msg, high, l) };
+            message(hwnd, SET_EVENT_MASK, 0, mask);
+        }
+    }
+
+    // Handling a key sends other messages through here, which must leave `typing` alone.
+    let typing = is_typing_message(msg, w);
+    if typing {
+        let before = (selection(hwnd), length(hwnd));
+        unsafe { (*raw_ptr).typing = Some(before) };
+    }
     let result = unsafe { CallWindowProcW(orig_proc, hwnd, msg, w, l) };
+    if typing {
+        if let Some(state) = subclass_state(hwnd) {
+            state.typing = None;
+        }
+    }
     if mutates_text {
         invalidate_line_index(hwnd);
     }
@@ -881,6 +912,9 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
             line_index: None,
             line_index_dirty: true,
             line_index_builds: 0,
+            typing: None,
+            high_surrogate: None,
+            is_mirror: false,
             box_anchor: None,
             box_active: None,
             box_dragging: false,
@@ -1143,6 +1177,12 @@ pub fn select(control: HWND, start: i32, end: i32, scroll: bool) {
     }
 }
 
+/// Leaves only a caret at the start of the selection and scrolls to it.
+pub fn collapse_selection(control: HWND) {
+    let caret = selection(control).start;
+    select(control, caret, caret, true);
+}
+
 /// Feeds `units` to RichEdit as text only; `EM_SETTEXTEX` and `EM_REPLACESEL` would render a
 /// string that starts with `{\rtf1` instead of keeping its source.
 fn stream_plain(control: HWND, units: &[u16], flags: usize) {
@@ -1187,6 +1227,361 @@ pub fn replace(control: HWND, text: &str) {
     replace_selection(control, text.encode_utf16().collect());
     message(control, STOP_GROUP_TYPING, 0, 0);
     invalidate_line_index(control);
+}
+
+/// One replaced span in UTF-16 units: `start..old_end` became `start..new_end`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub start: i32,
+    pub old_end: i32,
+    pub new_end: i32,
+}
+
+impl Change {
+    /// Where a position in the old text is in the new one.
+    pub fn map(self, pos: i32) -> i32 {
+        if pos <= self.start {
+            pos
+        } else if pos >= self.old_end {
+            pos + self.new_end - self.old_end
+        } else {
+            pos.min(self.new_end)
+        }
+    }
+}
+
+/// The smallest span that turns `old` into `new` without cutting a surrogate pair.
+fn changed_span(old: &[u16], new: &[u16]) -> Option<Change> {
+    if old == new {
+        return None;
+    }
+    let inside_pair = |units: &[u16], at: usize| {
+        at > 0
+            && units
+                .get(at)
+                .is_some_and(|unit| (0xDC00..0xE000).contains(unit))
+            && (0xD800..0xDC00).contains(&units[at - 1])
+    };
+    let mut start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    if inside_pair(old, start) || inside_pair(new, start) {
+        start -= 1;
+    }
+    let mut tail = old[start..]
+        .iter()
+        .rev()
+        .zip(new[start..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if inside_pair(old, old.len() - tail) || inside_pair(new, new.len() - tail) {
+        tail -= 1;
+    }
+    Some(Change {
+        start: start as i32,
+        old_end: (old.len() - tail) as i32,
+        new_end: (new.len() - tail) as i32,
+    })
+}
+
+/// Whether RichEdit never joins `unit` with what is next to it. It moves the ends of a range out
+/// of emoji sequences, combining marks and the like, so only common units are listed.
+fn stands_alone(unit: u16) -> bool {
+    matches!(unit,
+        0..=0x2FF
+        | 0x370..=0x482
+        | 0x48A..=0x58F
+        | 0x5D0..=0x5EA
+        | 0x621..=0x64A
+        | 0x1E00..=0x1FFF
+        | 0x2010..=0x2027
+        | 0x2500..=0x257F
+        | 0x3000..=0x3029
+        | 0x3041..=0x3096
+        | 0x30A1..=0x30FA
+        | 0x4E00..=0x9FFF
+        | 0xAC00..=0xD7A3
+        | 0xFF01..=0xFF5E)
+}
+
+/// Grows `change` until RichEdit can replace exactly that span.
+fn widen(change: Change, old: &[u16], new: &[u16]) -> Change {
+    let safe = |units: &[u16], at: usize| {
+        at == 0 || at == units.len() || (stands_alone(units[at - 1]) && stands_alone(units[at]))
+    };
+    let mut start = change.start as usize;
+    while !safe(old, start) || !safe(new, start) {
+        start -= 1;
+    }
+    let mut tail = old.len() - change.old_end as usize;
+    while !safe(old, old.len() - tail) || !safe(new, new.len() - tail) {
+        tail -= 1;
+    }
+    Change {
+        start: start as i32,
+        old_end: (old.len() - tail) as i32,
+        new_end: (new.len() - tail) as i32,
+    }
+}
+
+/// One UTF-16 unit of the text. Asking for a range instead can return its neighbours, because
+/// RichEdit moves the ends of ranges.
+pub fn unit_at(control: HWND, at: i32) -> Option<u16> {
+    let line = message(control, EX_LINE_FROM_CHAR, 0, at as isize).max(0) as usize;
+    let offset = usize::try_from(at - message(control, EM_LINEINDEX, line, 0) as i32).ok()?;
+    let mut buffer = vec![0u16; offset + 2];
+    // The message takes the size of the buffer in its first unit.
+    buffer[0] = u16::try_from(buffer.len()).ok()?;
+    let copied = message(control, EM_GETLINE, line, buffer.as_mut_ptr() as isize);
+    (copied as usize > offset).then(|| buffer[offset])
+}
+
+/// The text of a short range, if all of it stands alone.
+fn simple_units(control: HWND, start: i32, end: i32) -> Option<Vec<u16>> {
+    if end - start > 16 {
+        return None;
+    }
+    (start..end)
+        .map(|at| unit_at(control, at).filter(|&unit| stands_alone(unit)))
+        .collect()
+}
+
+/// `widen`'s test for one place in a control, without reading the whole text.
+fn safe_boundary(control: HWND, at: i32) -> bool {
+    at == 0 || at == length(control) || simple_units(control, at - 1, at + 1).is_some()
+}
+
+/// The nearest place to `at` where text can be inserted without joining what follows it.
+fn insertable(text: &[u16], at: usize) -> usize {
+    let free = |&at: &usize| text.get(at).is_none_or(|&unit| stands_alone(unit));
+    let at = at.min(text.len());
+    (0..=at)
+        .rev()
+        .find(free)
+        .or_else(|| (at..=text.len()).find(free))
+        .unwrap_or(text.len())
+}
+
+/// The edit made by the typing message being handled, known without reading the document.
+fn typed_change(control: HWND) -> Option<Change> {
+    let (before, old_len) = subclass_state(control)?.typing.take()?;
+    let after = selection(control);
+    let new_len = length(control);
+    let start = before.start.min(after.start);
+    // A selection can include the final paragraph mark, which the length does not count.
+    let tail = (old_len - before.end).min(new_len - after.end).max(0);
+    let change = Change {
+        start,
+        old_end: old_len - tail,
+        new_end: new_len - tail,
+    };
+    (change.old_end >= start && change.new_end >= start).then_some(change)
+}
+
+/// Replaces a range as plain text (even if it starts with `{\rtf`) and moves the selection.
+/// Returns false, without an edit, if RichEdit moved the ends of the range.
+fn set_range(control: HWND, start: i32, end: i32, units: &[u16]) -> bool {
+    select(control, start, end, false);
+    let sel = selection(control);
+    if (sel.start, sel.end) != (start, end) {
+        return false;
+    }
+    if units.is_empty() {
+        replace_selection(control, Vec::new());
+    } else {
+        // Much faster than `EM_REPLACESEL` or TOM on text that needs font fallback.
+        stream_plain(control, units, SFF_SELECTION);
+    }
+    true
+}
+
+/// Selection and first visible character, so an edit can leave a view where it was.
+pub struct ViewState {
+    selection: Selection,
+    top: i32,
+}
+
+pub fn view_state(control: HWND) -> ViewState {
+    let line = message(control, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize;
+    ViewState {
+        selection: selection(control),
+        top: message(control, EM_LINEINDEX, line, 0).max(0) as i32,
+    }
+}
+
+pub fn restore_view(control: HWND, view: &ViewState, change: Option<Change>) {
+    let map = |pos| change.map_or(pos, |change| change.map(pos));
+    select(
+        control,
+        map(view.selection.start),
+        map(view.selection.end),
+        false,
+    );
+    let line = message(control, EX_LINE_FROM_CHAR, 0, map(view.top) as isize);
+    let current = message(control, EM_GETFIRSTVISIBLELINE, 0, 0);
+    if line != current {
+        message(control, EM_LINESCROLL, 0, line - current);
+    }
+}
+
+/// The first accent or emoji that a control joins to its neighbour loses text from the undo record
+/// of that edit, and RichEdit forgets the steps before it. This joins one where nothing is
+/// recorded, so that the edit itself can be undone; the steps before it are lost either way. It is
+/// not done for every control, as RichEdit can't select in lines of over 64K units afterwards.
+fn join_unrecorded(control: HWND, at: i32) {
+    type Undo = unsafe extern "system" fn(*mut *const usize, i32, *mut i32) -> i32;
+    type Release = unsafe extern "system" fn(*mut *const usize) -> u32;
+    let Some(doc) = text_document(control) else {
+        return;
+    };
+    unsafe {
+        let undo: Undo = std::mem::transmute(*(*doc).add(22));
+        if undo(doc, TOM_SUSPEND, null_mut()) >= 0 {
+            if set_range(control, at, at, &[b'x' as u16, 0x301]) {
+                set_range(control, at, at + 2, &[]);
+            }
+            undo(doc, TOM_RESUME, null_mut());
+        }
+        let release: Release = std::mem::transmute(*(*doc).add(2));
+        release(doc);
+    }
+}
+
+/// Replaces `span` with `units` as one undo step, keeping the selection and the view on the same
+/// text, which moved as `change` says. Undo and redo put the caret at `undo_caret`, which must
+/// be `insertable`; `None` is for a control that keeps no history.
+/// `whole` gets whether RichEdit replaced exactly that span. If the text came out wrong it returns
+/// what it should be, which then replaces everything. Returns whether the text is right.
+fn apply_change(
+    control: HWND,
+    change: Change,
+    span: Change,
+    units: &[u16],
+    undo_caret: Option<i32>,
+    whole: impl FnOnce(bool) -> Option<Vec<u16>>,
+) -> bool {
+    clear_cursors(control);
+    invalidate_line_index(control);
+    let view = view_state(control);
+    let mask = message(control, GET_EVENT_MASK, 0, 0);
+    message(control, WM_SETREDRAW, 0, 0);
+    message(control, SET_EVENT_MASK, 0, 0);
+    message(control, STOP_GROUP_TYPING, 0, 0);
+    if let Some(caret) = undo_caret.filter(|_| !units.iter().copied().all(stands_alone)) {
+        join_unrecorded(control, caret);
+    }
+    let right = {
+        let _group = EditCollection::begin(control);
+        let mut exact = true;
+        if let Some(caret) = undo_caret {
+            // Undo restores the caret of a selection edit but not of a range edit, so the step
+            // starts with a selection edit that cancels itself out.
+            if set_range(control, caret, caret, &[b'x' as u16]) {
+                exact = set_range(control, caret, caret + 1, &[]);
+            }
+        }
+        exact = set_range(control, span.start, span.old_end, units) && exact;
+        whole(exact).is_none_or(|text| {
+            select(control, 0, -1, false);
+            stream_plain(control, &text, SFF_SELECTION);
+            raw_utf16(control) == text
+        })
+    };
+    message(control, STOP_GROUP_TYPING, 0, 0);
+    restore_view(control, &view, Some(change));
+    message(control, SET_EVENT_MASK, 0, mask);
+    message(control, WM_SETREDRAW, 1, 0);
+    invalidate_line_index(control);
+    unsafe { InvalidateRect(control, null(), 0) };
+    right
+}
+
+/// Turns `old`, the whole text of `control`, into `new` and checks the result.
+fn apply_diff(
+    control: HWND,
+    change: Change,
+    old: Vec<u16>,
+    new: &[u16],
+    undo_caret: Option<i32>,
+) -> bool {
+    let span = widen(change, &old, new);
+    let undo_caret = undo_caret.map(|at| insertable(&old, at.max(0) as usize) as i32);
+    let units = &new[span.start as usize..span.new_end as usize];
+    drop(old);
+    apply_change(control, change, span, units, undo_caret, |_| {
+        (raw_utf16(control) != new).then(|| new.to_vec())
+    })
+}
+
+/// Turns the whole text into `new` by replacing only the span that differs, as one undo step.
+/// The caret and view stay on the same text, and undo puts the caret back where it was.
+/// Returns false when there is nothing to change.
+pub fn replace_text(control: HWND, new: &str) -> bool {
+    let new = normalize_breaks(&new.encode_utf16().collect::<Vec<_>>());
+    let old = raw_utf16(control);
+    let Some(change) = changed_span(&old, &new) else {
+        return false;
+    };
+    let caret = selection(control).start.min(old.len() as i32);
+    let undo_caret = (!is_mirror(control)).then_some(caret);
+    apply_diff(control, change, old, &new, undo_caret);
+    true
+}
+
+/// What `mirror` did.
+pub enum Mirrored {
+    Same,
+    Changed(Change),
+    /// The target was edited but does not hold the text of the source.
+    Differs,
+}
+
+/// Repeats in `target` what changed in `source`. `one_edit` promises that both held the same text
+/// until the current edit, so typing does not have to compare the documents.
+pub fn mirror(source: HWND, target: HWND, one_edit: bool) -> Mirrored {
+    let undo_caret = |change: Change| (!is_mirror(target)).then_some(change.old_end);
+    let done = |change, right| {
+        if right {
+            Mirrored::Changed(change)
+        } else {
+            Mirrored::Differs
+        }
+    };
+    if let Some(change) = typed_change(source).filter(|_| one_edit) {
+        let moved = change.old_end > change.start || change.new_end > change.start;
+        if moved
+            && length(target) - change.old_end == length(source) - change.new_end
+            && safe_boundary(source, change.start)
+            && safe_boundary(source, change.new_end)
+            && safe_boundary(target, change.start)
+            && safe_boundary(target, change.old_end)
+        {
+            if let Some(units) = simple_units(source, change.start, change.new_end) {
+                let whole = |exact: bool| {
+                    (!exact || length(target) != length(source)).then(|| raw_utf16(source))
+                };
+                let undo_caret = undo_caret(change);
+                let right = apply_change(target, change, change, &units, undo_caret, whole);
+                return done(change, right);
+            }
+        }
+    }
+    let (old, new) = (raw_utf16(target), raw_utf16(source));
+    let Some(change) = changed_span(&old, &new) else {
+        return Mirrored::Same;
+    };
+    let undo_caret = undo_caret(change);
+    done(change, apply_diff(target, change, old, &new, undo_caret))
+}
+
+/// Marks a control that shows another control's text: it keeps no undo history of its own.
+pub fn make_mirror(control: HWND) {
+    message(control, SET_UNDO_LIMIT, 0, 0);
+    if let Some(state) = subclass_state(control) {
+        state.is_mirror = true;
+    }
+}
+
+fn is_mirror(control: HWND) -> bool {
+    subclass_state(control).is_some_and(|state| state.is_mirror)
 }
 
 // Multi-cursor (VS Code style Ctrl+D) glue. RichEdit keeps the primary selection; the extra
@@ -1268,6 +1663,15 @@ fn is_mutating_message(msg: u32, w: WPARAM) -> bool {
     ) || (msg == WM_CHAR && (w >= 0x20 || matches!(w as u16, 0x08 | 0x09 | 0x0D)))
         || (msg == WM_KEYDOWN && is_mutating_keydown(w))
         || (msg == WM_SYSKEYDOWN && w as u16 == VK_BACK)
+}
+
+/// Keys whose edit always lies between the selection before and after them.
+fn is_typing_message(msg: u32, w: WPARAM) -> bool {
+    match msg {
+        WM_CHAR => (w >= 0x20 && !(0xD800..0xE000).contains(&w)) || matches!(w, 0x08 | 0x09 | 0x0D),
+        WM_KEYDOWN => matches!(w as u16, VK_BACK | VK_DELETE),
+        _ => false,
+    }
 }
 
 fn cursors_match_control(control: HWND, cursors: &Cursors, expected_len: i32) -> bool {
@@ -1543,7 +1947,7 @@ pub fn cursor_count(control: HWND) -> usize {
     multi_cursor_snapshot(control).map_or(1, |(cursors, _)| cursors.sels.len())
 }
 
-fn is_read_only(control: HWND) -> bool {
+pub fn is_read_only(control: HWND) -> bool {
     (unsafe { GetWindowLongW(control, GWL_STYLE) } as u32 & ES_READONLY as u32) != 0
 }
 
@@ -2798,7 +3202,13 @@ mod tests {
     }
 
     fn test_host() -> HWND {
+        #[link(name = "ole32")]
+        unsafe extern "system" {
+            fn OleInitialize(reserved: *const std::ffi::c_void) -> i32;
+        }
         unsafe {
+            // Without it RichEdit crashes when a control with CJK text is destroyed.
+            OleInitialize(null());
             windows_sys::Win32::System::LibraryLoader::LoadLibraryW(windows_sys::w!(
                 "Msftedit.dll"
             ));
@@ -3712,5 +4122,178 @@ mod tests {
         );
         assert_eq!(text(edit), "{ a: [1, 2] }");
         unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn changed_span_is_minimal_and_keeps_pairs_whole() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let span = |old: &str, new: &str| {
+            changed_span(&units(old), &units(new)).map(|c| (c.start, c.old_end, c.new_end))
+        };
+        assert_eq!(span("same", "same"), None);
+        assert_eq!(span("", "ab"), Some((0, 0, 2)));
+        assert_eq!(span("ab", ""), Some((0, 2, 0)));
+        assert_eq!(span("one two", "one 2 two"), Some((4, 4, 6)));
+        assert_eq!(span("aaa", "aaaa"), Some((3, 3, 4)));
+        assert_eq!(span("a\rb\rc", "a\rc"), Some((2, 4, 2)));
+        // The two emoji share their first unit, the last two their second one.
+        assert_eq!(span("x😀y", "x😁y"), Some((1, 3, 3)));
+        assert_eq!(span("x\u{1F600}y", "x\u{1FA00}y"), Some((1, 3, 3)));
+        assert_eq!(span("😀", "😀😀"), Some((2, 2, 4)));
+    }
+
+    #[test]
+    fn replace_text_keeps_rtf_source_breaks_and_nul_free_text_exact() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        let texts = [
+            "one\ntwo\n",
+            "one\n{\\rtf1\\ansi {\\b x}}\ntwo\n",
+            "{\\rtf1 all}",
+            "",
+            "\n\n😀\n",
+            "\n😁\n\n",
+            "crlf\r\nmixed\n",
+        ];
+        load(edit, texts[0], false);
+        for text_now in &texts[1..] {
+            let before = text(edit);
+            select(edit, 1, 1, false);
+            assert!(replace_text(edit, text_now));
+            assert_eq!(text(edit), text_now.replace("\r\n", "\n"));
+            message(edit, EM_UNDO, 0, 0);
+            assert_eq!(text(edit), before);
+            message(edit, REDO, 0, 0);
+            assert!(!replace_text(edit, text_now));
+        }
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn the_first_joined_character_in_an_editor_can_be_undone() {
+        let host = test_host();
+        let mut bad = Vec::new();
+        for (old, new) in [
+            ("cafe one\ncafe two\n", "cafe\u{301} one\ncafe\u{301} two\n"),
+            ("I ❤ you", "I ❤\u{fe0f} you"),
+            ("a\nb", "ae\u{301}\nb"),
+            ("ab cd", "ab ไทย cd"),
+            ("ab cd", "ab שלום cd"),
+            ("ab cd", "ab कि cd"),
+        ] {
+            // Only a control that never held such text shows the fault.
+            let edit = create(host, null_mut(), null_mut());
+            load(edit, old, false);
+            // The second round must keep the history that the first one made.
+            replace_text(edit, new);
+            replace_text(edit, old);
+            replace_text(edit, new);
+            let mut seen = vec![text(edit)];
+            for step in [EM_UNDO, EM_UNDO, EM_UNDO, REDO, REDO, REDO] {
+                message(edit, step, 0, 0);
+                seen.push(text(edit));
+            }
+            if seen != [new, old, new, old, new, old, new] {
+                bad.push((new, seen));
+            }
+            unsafe { DestroyWindow(edit) };
+        }
+        unsafe { DestroyWindow(host) };
+        assert_eq!(bad, []);
+    }
+
+    #[test]
+    fn replace_text_is_exact_around_joined_characters() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        let mut bad = Vec::new();
+        let mut check = |old: &str, new: &str, caret: i32| {
+            load(edit, old, false);
+            select(edit, caret, caret, false);
+            replace_text(edit, new);
+            let replaced = raw_utf16(edit);
+            let single = |at| unit_at(edit, at as i32);
+            if (0..replaced.len()).any(|at| single(at) != Some(replaced[at])) {
+                bad.push((old.to_owned(), new.to_owned(), -1));
+            }
+            message(edit, EM_UNDO, 0, 0);
+            let undone = raw_utf16(edit);
+            message(edit, REDO, 0, 0);
+            let units = |text: &str| normalize_breaks(&text.encode_utf16().collect::<Vec<_>>());
+            if replaced != units(new) || undone != units(old) || raw_utf16(edit) != replaced {
+                bad.push((old.to_owned(), new.to_owned(), caret));
+            }
+        };
+        for (old, new) in [
+            ("dev 👩\u{200d}💻 end", "dev 👩\u{200d}🔬 end"),
+            ("x❤\u{fe0f}y", "x❤y"),
+            ("x👍🏽y", "x👍y"),
+            ("x👩\u{200d}💻y", "x👩y"),
+            ("1\u{fe0f}\u{20e3} a", "2\u{fe0f}\u{20e3} a"),
+            ("🇧", "🏽1"),
+            ("\n\u{fe0f}a", "\n\n\u{fe0f}a"),
+        ] {
+            check(old, new, 0);
+            check(old, new, 1);
+        }
+        // Neighbours that RichEdit may treat as one character, in every kind of order.
+        let parts = [
+            "a",
+            "1",
+            " ",
+            "\n",
+            "\t",
+            "👩",
+            "\u{200d}",
+            "💻",
+            "❤",
+            "\u{fe0f}",
+            "🏽",
+            "\u{20e3}",
+            "🇬",
+            "🇧",
+            "\u{301}",
+            "\u{1112}",
+            "\u{1161}",
+            "\u{11ab}",
+            "한",
+            "क",
+            "\u{94d}",
+            "ष",
+            "\u{E0067}",
+            "\u{E007F}",
+            "א",
+            "\u{5b8}",
+            "世",
+            "й",
+            "か",
+            "\u{3099}",
+            "\u{600}",
+        ];
+        let mut seed = 7u32;
+        let mut random = |limit: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as usize % limit
+        };
+        for _ in 0..1500 {
+            let mut list: Vec<&str> = (0..random(9)).map(|_| parts[random(parts.len())]).collect();
+            let old = list.concat();
+            let at = random(list.len() + 1);
+            let end = at + random(list.len() - at + 1).min(2);
+            let new = (0..random(3)).map(|_| parts[random(parts.len())]);
+            list.splice(at..end, new.collect::<Vec<_>>());
+            check(
+                &old,
+                &list.concat(),
+                random(old.encode_utf16().count() + 1) as i32,
+            );
+        }
+        unsafe { DestroyWindow(host) };
+        assert!(
+            bad.is_empty(),
+            "{} wrong, first {:?}",
+            bad.len(),
+            &bad[..bad.len().min(5)]
+        );
     }
 }
