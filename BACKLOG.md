@@ -60,8 +60,6 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 |---|---|---|---|---|---|---|---|
 | BL-049 | P1 | perf | editor | M | in-progress | Highlight only changed or visible text | Measured: UI freezes about 0.8-1.0 s after each typing pause in a 100 KB or larger .rs file, while lexing takes 1-3 ms. apply_highlights (src/editor.rs:832) reformats everything with 2 messages per span. Also colouring stops at 12,000 spans (37 percent of an 8,000-line JSON file) and the restore flips the selection direction. |
 | BL-050 | P1 | perf | editor | S | in-progress | Stop copying the whole document on every keystroke | Measured: 41 ms per key at 7.5 MB, 5 ms at 1 MB. active_gutter_width (src/window.rs:1632) rebuilds LineIndex per edit. Use EM_GETLINECOUNT when wrap is off; avoid the second rebuild when wrap is on. |
-| BL-066 | P2 | feature | window | M | in-progress | Colour differences in Compare | Compare only moves carets on F7 and nothing is highlighted, although ARCHITECTURE.md claims aligned rows. Tint changed lines using the existing overlay; replace the 2,000-line fallback in src/diff.rs with bounded Myers and cache by edit_seq. |
-| BL-067 | P2 | feature | document | M | in-progress | Follow a growing log file (tail mode) | Fits the paged viewer: poll size while the tab is active, append new bytes, auto-scroll until the user scrolls up. Also fixes F5 returning to page 0 and logs failing to open while being written (src/document.rs:1018). |
 | BL-076 | P2 | arch | window | M | in-progress | Drive menus, palette and shortcuts from one command table | Split from BL-069. Menus, palette, shortcuts and Action::ALL are separate hand-kept lists in src/window.rs that already disagree. Do after BL-065. |
 | BL-081 | P2 | perf | window | M | open | Keep format on save from blocking the window | Format on save runs on the UI thread, and twice for Windows-1252 and Latin-1 files (check_save_encoding, then save_to_path_with_policy in src/window.rs). 1,200 nested JS arrays take 5.3 s. |
 | BL-071 | P3 | cleanup | window | L | open | Split window.rs into focused modules | 17,445 lines, about 3,200 of them tests. Extract dialogs, session restore, search UI and menus after the shared helpers land; split this item before starting. |
@@ -92,6 +90,8 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-067 | P2 | feature | document | M | done | Follow a growing log file (tail mode) | 2026-12-22: View > Follow end of file; F5 keeps the page; a log that grows while opening opens. |
+| BL-066 | P2 | feature | window | M | done | Colour differences in Compare | 2026-12-22: Changed lines are tinted in both panes; bounded Myers, cached. Rows are not aligned. |
 | BL-068 | P2 | ux | chrome | M | done | Close keyboard and high-contrast gaps | 2026-12-22: Tab order, Left/Right between menus, F6 for banner buttons, system colours in high contrast. UI Automation is BL-092. |
 | BL-064 | P2 | bug | chrome | S | done | Fix ignored fast clicks and the jumping tab strip | 2026-12-22: Fast second clicks count on tab and paging buttons; the strip moves only to reveal the active tab. |
 | BL-065 | P2 | bug | window | S | done | Fix small navigation and settings defects | 2026-12-22: Undo in the clone, per-window settings, F11, Ctrl+/ caret and Reveal through the shell API. |
