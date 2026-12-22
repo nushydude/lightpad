@@ -1322,26 +1322,42 @@ fn widen(change: Change, old: &[u16], new: &[u16]) -> Change {
     }
 }
 
+/// One UTF-16 unit of the text. Asking for a range instead can return its neighbours, because
+/// RichEdit moves the ends of ranges.
+pub fn unit_at(control: HWND, at: i32) -> Option<u16> {
+    let line = message(control, EX_LINE_FROM_CHAR, 0, at as isize).max(0) as usize;
+    let offset = usize::try_from(at - message(control, EM_LINEINDEX, line, 0) as i32).ok()?;
+    let mut buffer = vec![0u16; offset + 2];
+    // The message takes the size of the buffer in its first unit.
+    buffer[0] = u16::try_from(buffer.len()).ok()?;
+    let copied = message(control, EM_GETLINE, line, buffer.as_mut_ptr() as isize);
+    (copied as usize > offset).then(|| buffer[offset])
+}
+
+/// The text of a short range, if all of it stands alone.
+fn simple_units(control: HWND, start: i32, end: i32) -> Option<Vec<u16>> {
+    if end - start > 16 {
+        return None;
+    }
+    (start..end)
+        .map(|at| unit_at(control, at).filter(|&unit| stands_alone(unit)))
+        .collect()
+}
+
 /// `widen`'s test for one place in a control, without reading the whole text.
 fn safe_boundary(control: HWND, at: i32) -> bool {
-    at == 0
-        || at == length(control)
-        || range_units(control, at - 1, at + 1)
-            .is_some_and(|units| units.into_iter().all(stands_alone))
+    at == 0 || at == length(control) || simple_units(control, at - 1, at + 1).is_some()
 }
 
 /// The nearest place to `at` where text can be inserted without joining what follows it.
-fn insertable(control: HWND, at: i32) -> i32 {
-    let len = length(control);
-    let free = |&at: &i32| {
-        at == len || range_units(control, at, at + 1).is_some_and(|units| stands_alone(units[0]))
-    };
-    let at = at.min(len);
+fn insertable(text: &[u16], at: usize) -> usize {
+    let free = |&at: &usize| text.get(at).is_none_or(|&unit| stands_alone(unit));
+    let at = at.min(text.len());
     (0..=at)
         .rev()
         .find(free)
-        .or_else(|| (at..=len).find(free))
-        .unwrap_or(len)
+        .or_else(|| (at..=text.len()).find(free))
+        .unwrap_or(text.len())
 }
 
 /// The edit made by the typing message being handled, known without reading the document.
@@ -1368,8 +1384,9 @@ fn set_range(control: HWND, start: i32, end: i32, units: &[u16]) -> bool {
     if (sel.start, sel.end) != (start, end) {
         return false;
     }
-    if units.is_empty() {
-        message(control, EM_REPLACESEL, 1, windows_sys::w!("") as isize);
+    // A stream turns half a surrogate pair into a space.
+    if units.is_empty() || char::decode_utf16(units.iter().copied()).any(|unit| unit.is_err()) {
+        replace_selection(control, units.to_vec());
     } else {
         // Much faster than `EM_REPLACESEL` or TOM on text that needs font fallback.
         stream_plain(control, units, SFF_SELECTION);
@@ -1407,8 +1424,8 @@ pub fn restore_view(control: HWND, view: &ViewState, change: Option<Change>) {
 }
 
 /// Replaces `span` with `units` as one undo step, keeping the selection and the view on the same
-/// text, which moved as `change` says. Undo and redo put the caret at `undo_caret`; `None` is for a
-/// control that keeps no history.
+/// text, which moved as `change` says. Undo and redo put the caret at `undo_caret`, which must
+/// be `insertable`; `None` is for a control that keeps no history.
 /// `whole` gets whether RichEdit replaced exactly that span. If the text came out wrong it returns
 /// what it should be, which then replaces everything. Returns whether the text is right.
 fn apply_change(
@@ -1429,7 +1446,7 @@ fn apply_change(
     let right = {
         let _group = EditCollection::begin(control);
         let mut exact = true;
-        if let Some(caret) = undo_caret.map(|at| insertable(control, at)) {
+        if let Some(caret) = undo_caret {
             // Undo restores the caret of a selection edit but not of a range edit, so the step
             // starts with a selection edit that cancels itself out.
             if set_range(control, caret, caret, &[b'x' as u16]) {
@@ -1461,6 +1478,7 @@ fn apply_diff(
     undo_caret: Option<i32>,
 ) -> bool {
     let span = widen(change, &old, new);
+    let undo_caret = undo_caret.map(|at| insertable(&old, at.max(0) as usize) as i32);
     drop(old);
     let units = &new[span.start as usize..span.new_end as usize];
     apply_change(control, change, span, units, undo_caret, |_| {
@@ -1511,9 +1529,7 @@ pub fn mirror(source: HWND, target: HWND, one_edit: bool) -> Mirrored {
             && safe_boundary(target, change.start)
             && safe_boundary(target, change.old_end)
         {
-            let units = range_units(source, change.start, change.new_end)
-                .filter(|units| units.iter().copied().all(stands_alone));
-            if let Some(units) = units {
+            if let Some(units) = simple_units(source, change.start, change.new_end) {
                 let whole = |exact: bool| {
                     (!exact || length(target) != length(source)).then(|| raw_utf16(source))
                 };
@@ -1541,21 +1557,6 @@ pub fn make_mirror(control: HWND) {
 
 fn is_mirror(control: HWND) -> bool {
     subclass_state(control).is_some_and(|state| state.is_mirror)
-}
-
-/// The text of a range, or `None` if RichEdit moved its ends.
-fn range_units(control: HWND, start: i32, end: i32) -> Option<Vec<u16>> {
-    if end <= start {
-        return Some(Vec::new());
-    }
-    let mut buffer = vec![0u16; (end - start) as usize + 1];
-    let mut range = TextRange {
-        range: Selection { start, end },
-        text: buffer.as_mut_ptr(),
-    };
-    let copied = message(control, GET_TEXT_RANGE, 0, &mut range as *mut _ as isize);
-    buffer.truncate(copied.max(0) as usize);
-    (copied == (end - start) as isize).then_some(buffer)
 }
 
 // Multi-cursor (VS Code style Ctrl+D) glue. RichEdit keeps the primary selection; the extra
@@ -4153,6 +4154,10 @@ mod tests {
             select(edit, caret, caret, false);
             replace_text(edit, new);
             let replaced = raw_utf16(edit);
+            let single = |at| unit_at(edit, at as i32);
+            if (0..replaced.len()).any(|at| single(at) != Some(replaced[at])) {
+                bad.push((old.to_owned(), new.to_owned(), -1));
+            }
             message(edit, EM_UNDO, 0, 0);
             let undone = raw_utf16(edit);
             message(edit, REDO, 0, 0);

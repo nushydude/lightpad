@@ -2221,6 +2221,7 @@ impl Window {
             .clone_rev
             .filter(|_| self.clone_tab == id && !viewing && !editor::is_read_only(self.split_clone))
             .map(|old| editor::mirror(edit, self.split_clone, rev.0 == old.0 + 1));
+        let mut agree = true;
         let change = if let Some(editor::Mirrored::Changed(change)) = mirrored {
             Some(change)
         } else if let Some(editor::Mirrored::Same) = mirrored {
@@ -2228,6 +2229,12 @@ impl Window {
         } else {
             let view = (self.clone_tab == id).then(|| editor::view_state(self.split_clone));
             editor::load(self.split_clone, &editor::text(edit), viewing);
+            // Text with half a surrogate pair does not survive the conversion to a string.
+            agree = viewing
+                || !matches!(
+                    editor::mirror(edit, self.split_clone, false),
+                    editor::Mirrored::Differs
+                );
             self.highlight_clone();
             if let Some(view) = view {
                 editor::restore_view(self.split_clone, &view, None);
@@ -2235,7 +2242,7 @@ impl Window {
             None
         };
         self.clone_tab = id;
-        self.clone_rev = Some(rev);
+        self.clone_rev = agree.then_some(rev);
         change
     }
 
@@ -18734,6 +18741,25 @@ mod tests {
             cleanup_app(app);
         }
         assert_eq!(coloured, [[true, true]; 2]);
+    }
+
+    #[test]
+    fn bl043_half_a_character_is_the_same_in_both_panes() {
+        let (mut app, win, edit) = app_with("a👩\u{200d}💻b", Language::Plain);
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        let units = |edit| (0..editor::length(edit)).map(move |at| editor::unit_at(edit, at));
+        let same = || units(edit).eq(units(clone));
+        editor::select(edit, 0, 0, false);
+        message(edit, WM_CHAR, 0xD83D, 1);
+        app.on_editor_changed(win, edit);
+        let typed = same();
+        app.new_tab(win, None);
+        app.windows[win].activate(0);
+        let shown = same();
+        let half = editor::unit_at(edit, 0);
+        cleanup_app(app);
+        assert_eq!((half, typed, shown), (Some(0xD83D), true, true));
     }
 
     /// Sends a key to `hwnd` through the shortcut handler and returns whether it was consumed.
