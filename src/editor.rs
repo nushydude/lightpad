@@ -1162,6 +1162,12 @@ pub fn select(control: HWND, start: i32, end: i32, scroll: bool) {
     }
 }
 
+/// Leaves only a caret at the start of the selection and scrolls to it.
+pub fn collapse_selection(control: HWND) {
+    let caret = selection(control).start;
+    select(control, caret, caret, true);
+}
+
 /// Feeds `units` to RichEdit as text only; `EM_SETTEXTEX` and `EM_REPLACESEL` would render a
 /// string that starts with `{\rtf1` instead of keeping its source.
 fn stream_plain(control: HWND, units: &[u16], flags: usize) {
@@ -1368,6 +1374,23 @@ fn apply_change(control: HWND, change: Change, units: &[u16], undo_caret: Option
     message(control, WM_SETREDRAW, 1, 0);
     invalidate_line_index(control);
     unsafe { InvalidateRect(control, null(), 0) };
+}
+
+/// Turns the whole text into `new` by replacing only the span that differs, as one undo step.
+/// The caret and view stay on the same text, and undo puts the caret back where it was.
+/// Returns false when there is nothing to change.
+pub fn replace_text(control: HWND, new: &str) -> bool {
+    let new = normalize_breaks(&new.encode_utf16().collect::<Vec<_>>());
+    let old = raw_utf16(control);
+    let Some(change) = changed_span(&old, &new) else {
+        return false;
+    };
+    let caret = selection(control).start.min(old.len() as i32);
+    drop(old);
+    let units = &new[change.start as usize..change.new_end as usize];
+    let undo_caret = (!is_mirror(control)).then_some(caret);
+    apply_change(control, change, units, undo_caret);
+    true
 }
 
 /// Repeats in `target` what changed in `source`. `one_edit` promises that both held the same text
@@ -3948,6 +3971,51 @@ mod tests {
             },
         );
         assert_eq!(text(edit), "{ a: [1, 2] }");
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn changed_span_is_minimal_and_keeps_pairs_whole() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let span = |old: &str, new: &str| {
+            changed_span(&units(old), &units(new)).map(|c| (c.start, c.old_end, c.new_end))
+        };
+        assert_eq!(span("same", "same"), None);
+        assert_eq!(span("", "ab"), Some((0, 0, 2)));
+        assert_eq!(span("ab", ""), Some((0, 2, 0)));
+        assert_eq!(span("one two", "one 2 two"), Some((4, 4, 6)));
+        assert_eq!(span("aaa", "aaaa"), Some((3, 3, 4)));
+        assert_eq!(span("a\rb\rc", "a\rc"), Some((2, 4, 2)));
+        // The two emoji share their first unit, the last two their second one.
+        assert_eq!(span("x😀y", "x😁y"), Some((1, 3, 3)));
+        assert_eq!(span("x\u{1F600}y", "x\u{1FA00}y"), Some((1, 3, 3)));
+        assert_eq!(span("😀", "😀😀"), Some((2, 2, 4)));
+    }
+
+    #[test]
+    fn replace_text_keeps_rtf_source_breaks_and_nul_free_text_exact() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        let texts = [
+            "one\ntwo\n",
+            "one\n{\\rtf1\\ansi {\\b x}}\ntwo\n",
+            "{\\rtf1 all}",
+            "",
+            "\n\n😀\n",
+            "\n😁\n\n",
+            "crlf\r\nmixed\n",
+        ];
+        load(edit, texts[0], false);
+        for text_now in &texts[1..] {
+            let before = text(edit);
+            select(edit, 1, 1, false);
+            assert!(replace_text(edit, text_now));
+            assert_eq!(text(edit), text_now.replace("\r\n", "\n"));
+            message(edit, EM_UNDO, 0, 0);
+            assert_eq!(text(edit), before);
+            message(edit, REDO, 0, 0);
+            assert!(!replace_text(edit, text_now));
+        }
         unsafe { DestroyWindow(host) };
     }
 }

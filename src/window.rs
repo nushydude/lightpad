@@ -7932,11 +7932,8 @@ impl App {
                                     tab.validation = ValidationState::Valid;
                                 }
                                 Ok(after) => {
-                                    let caret = editor::selection(edit);
-                                    editor::select(edit, 0, -1, false);
-                                    editor::replace(edit, &after);
-                                    let offset = caret.start.min(editor::length(edit));
-                                    editor::select(edit, offset, offset, true);
+                                    editor::replace_text(edit, &after);
+                                    editor::collapse_selection(edit);
                                     formatted = Some((win_idx, edit));
                                     window.notice = label.into();
                                     if window.active == tab_pos {
@@ -8295,11 +8292,8 @@ impl App {
             Ok(stamp) => {
                 if let Some(formatted) = staged {
                     let edit = self.windows[index].tabs[tab_index].edit;
-                    let caret = editor::selection(edit);
-                    editor::select(edit, 0, -1, false);
-                    editor::replace(edit, &formatted);
-                    let offset = caret.start.min(editor::length(edit));
-                    editor::select(edit, offset, offset, true);
+                    editor::replace_text(edit, &formatted);
+                    editor::collapse_selection(edit);
                     self.text_changed(index, edit);
                 }
                 let window = &mut self.windows[index];
@@ -9895,13 +9889,16 @@ impl App {
         let edit = self.windows[index].active_edit();
         let start_u16 = search::byte_to_utf16(&new_text, new_sel_start_byte);
         let end_u16 = search::byte_to_utf16(&new_text, new_sel_end_byte);
-        editor::select(edit, 0, -1, false);
-        editor::replace(edit, &new_text);
+        let changed = editor::replace_text(edit, &new_text);
         editor::select(edit, start_u16, end_u16, true);
         if let Some(msg) = notice {
             self.windows[index].notice = msg;
         }
-        self.text_changed(index, edit);
+        if changed {
+            self.text_changed(index, edit);
+        } else {
+            refresh(hwnd);
+        }
     }
 
     fn replace_query(&mut self, index: usize, all: bool) {
@@ -9967,11 +9964,8 @@ impl App {
                 }
             };
             if count > 0 && output != source {
-                let caret = editor::selection(edit);
-                editor::select(edit, 0, -1, false);
-                editor::replace(edit, &output);
-                let offset = caret.start.min(editor::length(edit));
-                editor::select(edit, offset, offset, true);
+                editor::replace_text(edit, &output);
+                editor::collapse_selection(edit);
                 if let (Some(new_sel), Some(tab)) =
                     (updated_sel, self.windows[index].selected_mut())
                 {
@@ -18532,6 +18526,94 @@ mod tests {
         check("left line action", editor::text(clone) == "two\nthree");
         cleanup_app(app);
         assert_eq!(bad, [""; 0]);
+    }
+
+    #[test]
+    fn bl052_commands_replace_only_what_changed() {
+        let mut bad = Vec::new();
+        let mut check = |command: &'static str, what: &'static str, ok: bool| {
+            if !ok {
+                bad.push((command, what));
+            }
+        };
+        let source = "{\"a\": 1,\n \"b\":   😀,\n\"c\": 3}".replace('😀', "\"😀\"");
+        let commands: [(&str, Action); 3] = [
+            ("duplicate", Action::DuplicateLine),
+            ("delete", Action::DeleteLine),
+            ("format", Action::Format),
+        ];
+        for (name, action) in commands
+            .into_iter()
+            .chain([("replace all", Action::Replace)])
+        {
+            let (mut app, win, edit) = app_with(&source, Language::Json);
+            let end = editor::length(edit);
+            let red = highlight::HighlightSpan {
+                start_u16: end - 1,
+                end_u16: end,
+                color: 0x0000_00FF,
+            };
+            editor::apply_highlights(edit, &[red], highlight::default_color(false));
+            editor::select(edit, 12, 12, false);
+            match action {
+                Action::Replace => {
+                    app.windows[win].show_panel(Panel::Replace);
+                    let controls = &app.windows[win].controls;
+                    unsafe {
+                        SetWindowTextW(controls.query, wide("\"b\"").as_ptr());
+                        SetWindowTextW(controls.replacement, wide("{\\rtf1 b}").as_ptr());
+                    }
+                    app.replace_query(win, true);
+                    check(name, "rtf", editor::text(edit).contains(" {\\rtf1 b}:"));
+                }
+                _ => app.action(win, action),
+            }
+            wait_until(&mut app, |app| !app.windows[win].tabs[0].formatting);
+            let edited = editor::text(edit);
+            check(name, "edited", edited != source);
+            if name != "format" {
+                let end = editor::length(edit);
+                let ink = editor::ink(edit, end - 1, end);
+                check(name, "untouched text", ink == Some(red.color));
+            }
+
+            app.action(win, Action::Undo);
+            check(name, "one undo step", editor::text(edit) == source);
+            check(name, "no more undo", !editor::can_undo(edit));
+            let caret = editor::selection(edit);
+            check(name, "caret", (caret.start, caret.end) == (12, 12));
+            app.action(win, Action::Redo);
+            check(name, "redo", editor::text(edit) == edited);
+            check(name, "redo caret", !editor::has_selection(edit));
+            cleanup_app(app);
+        }
+
+        // Nothing to change means nothing to save or undo.
+        let (mut app, win, edit) = app_with("UPPER", Language::Plain);
+        editor::select(edit, 0, 5, false);
+        app.action(win, Action::ToUppercase);
+        let clean = !editor::dirty(edit) && !editor::can_undo(edit);
+        check("uppercase", "clean", clean);
+
+        // Moving to another monitor updates the second pane too.
+        editor::load(edit, "a\nb", false);
+        app.action(win, Action::SplitEditor);
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: 900,
+            bottom: 700,
+        };
+        app.change_dpi(win, 144, &bounds);
+        let window = &app.windows[win];
+        let line_height = |edit| {
+            let y = |pos| message(edit, EM_POSFROMCHAR, pos, 0) >> 16;
+            y(2) - y(0)
+        };
+        let heights = [edit, window.split_clone].map(line_height);
+        check("dpi", "font", heights[0] > 0 && heights[0] == heights[1]);
+        cleanup_app(app);
+        assert_eq!(bad, []);
     }
 
     #[test]
