@@ -111,6 +111,12 @@ impl LineIndex {
         i32::try_from(self.starts.len()).unwrap_or(i32::MAX)
     }
 
+    fn longest_line(&self) -> u32 {
+        let ends = self.starts[1..].iter().chain([&self.len]);
+        let lengths = self.starts.iter().zip(ends).map(|(start, end)| end - start);
+        lengths.max().unwrap_or(0)
+    }
+
     fn logical_caret(&self, pos: usize) -> (isize, isize) {
         let clamped = pos.min(self.len as usize) as u32;
         let line = self.starts.partition_point(|&start| start <= clamped);
@@ -314,12 +320,15 @@ struct EditSubclassState {
     line_index_dirty: bool,
     line_index_builds: u64,
     /// Selection and length before the typing message being handled, until its edit is noted.
-    typing: Option<(Selection, i32)>,
+    typing: Option<(Selection, i32, bool)>,
     /// The edit made by the typing message being handled, for `mirror`.
     typed: Option<Change>,
     /// First half of a character being typed into a mirror, held until the second half arrives.
     high_surrogate: Option<WPARAM>,
     is_mirror: bool,
+    unwrapped: bool,
+    /// Whether the control may have held characters that join, which changes it for good.
+    joined: bool,
     ink: Option<Ink>,
     box_anchor: Option<(usize, usize)>,
     box_active: Option<(usize, usize)>,
@@ -1012,6 +1021,8 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
             typed: None,
             high_surrogate: None,
             is_mirror: false,
+            unwrapped: false,
+            joined: false,
             ink: None,
             box_anchor: None,
             box_active: None,
@@ -1044,7 +1055,20 @@ pub fn set_padding(control: HWND, horizontal: i32, top: i32, bottom: i32) {
 
 pub fn set_view(control: HWND, wrap: bool, zoom: usize) {
     message(control, SET_TARGET, 0, isize::from(!wrap));
+    if let Some(state) = subclass_state(control) {
+        state.unwrapped = !wrap;
+    }
     message(control, SET_ZOOM, zoom, 100);
+}
+
+/// A little below the 64K units where RichEdit loses its place in characters that join.
+const HUGE: u32 = 60_000;
+
+/// Whether the control has a row in which undo can leave wrong text.
+fn has_huge_row(control: HWND) -> bool {
+    subclass_state(control).is_some_and(|state| state.unwrapped)
+        && with_line_index(control, LineIndex::longest_line) > HUGE
+        && subclass_state(control).is_some_and(|state| state.joined)
 }
 
 pub fn zoom(control: HWND) -> Option<usize> {
@@ -1672,7 +1696,11 @@ fn insertable(text: &[u16], at: usize) -> usize {
 }
 
 fn begin_typing(control: HWND) {
-    let before = (selection(control), length(control));
+    let (sel, len) = (selection(control), length(control));
+    let simple = [sel.start, sel.end.min(len)]
+        .iter()
+        .all(|&at| simple_units(control, (at - 1).max(0), (at + 1).min(len)).is_some());
+    let before = (sel, len, simple);
     if let Some(state) = subclass_state(control) {
         state.typing = Some(before);
     }
@@ -1738,14 +1766,17 @@ fn note_change(control: HWND, change: Change, units: Option<&[u16]>) {
         return;
     };
     match (units, &mut state.line_index) {
-        (Some(units), Some(index)) => index.splice(change, &units),
+        (Some(units), Some(index)) => {
+            state.joined |= !units.iter().copied().all(stands_alone);
+            index.splice(change, &units);
+        }
         _ => state.line_index_dirty = true,
     }
 }
 
 /// The edit made by the typing message being handled, known without reading the document.
 fn typed_change(control: HWND) -> Option<Change> {
-    let (before, old_len) = subclass_state(control)?.typing.take()?;
+    let (before, old_len, simple) = subclass_state(control)?.typing.take()?;
     let after = selection(control);
     let new_len = length(control);
     let start = before.start.min(after.start);
@@ -1758,7 +1789,8 @@ fn typed_change(control: HWND) -> Option<Change> {
     };
     // Next to characters that join, RichEdit can also change text outside the selection.
     let around = (start - 1).max(0)..(change.new_end + 1).min(new_len);
-    (change.old_end >= start
+    (simple
+        && change.old_end >= start
         && change.new_end >= start
         && simple_units(control, around.start, around.end).is_some())
     .then_some(change)
@@ -1847,6 +1879,12 @@ fn apply_change(
     whole: impl FnOnce(bool) -> Option<Vec<u16>>,
 ) -> bool {
     clear_cursors(control);
+    if !units.iter().copied().all(stands_alone) {
+        if let Some(state) = subclass_state(control) {
+            state.joined = true;
+        }
+    }
+    let huge_row = undo_caret.is_some() && has_huge_row(control);
     let index_dirty = subclass_state(control).is_none_or(|state| state.line_index_dirty);
     let mut rewritten = false;
     let view = view_state(control);
@@ -1860,9 +1898,10 @@ fn apply_change(
     let right = {
         let _group = EditCollection::begin(control);
         let mut exact = true;
-        if let Some(caret) = undo_caret {
+        if let Some(caret) = undo_caret.filter(|_| !huge_row) {
             // Undo restores the caret of a selection edit but not of a range edit, so the step
-            // starts with a selection edit that cancels itself out.
+            // starts with a selection edit that cancels itself out. In a huge row, undo could
+            // leave part of it behind.
             if set_range(control, caret, caret, &[b'x' as u16]) {
                 exact = set_range(control, caret, caret + 1, &[]);
             }
@@ -1900,7 +1939,26 @@ fn apply_diff(
     new: &[u16],
     undo_caret: Option<i32>,
 ) -> bool {
-    let span = widen(change, &old, new);
+    let mut span = widen(change, &old, new);
+    let row = |at: usize| {
+        let breaks = |&unit: &u16| unit == CR || unit == LF;
+        let end = old[at..].iter().position(breaks);
+        let start = old[..at].iter().rev().position(breaks);
+        start.unwrap_or(at) + end.unwrap_or(old.len() - at)
+    };
+    if span.start == span.old_end
+        && span.new_end - span.start < HUGE as i32
+        && row(span.start as usize) > HUGE as usize
+        && undo_caret.is_some()
+        && has_huge_row(control)
+    {
+        // Undo leaves an insertion before characters that join in such a row, but not a rewrite.
+        span = Change {
+            start: 0,
+            old_end: old.len() as i32,
+            new_end: new.len() as i32,
+        };
+    }
     let undo_caret = undo_caret.map(|at| insertable(&old, at.max(0) as usize) as i32);
     let units = &new[span.start as usize..span.new_end as usize];
     drop(old);
@@ -2016,6 +2074,7 @@ fn ensure_line_index(control: HWND) {
         let units = raw_utf16(control);
         let index = LineIndex::from_utf16(&units);
         if let Some(state) = subclass_state(control) {
+            state.joined |= !units.iter().copied().all(stands_alone);
             state.line_index = Some(index);
             state.line_index_dirty = false;
             state.line_index_builds += 1;
@@ -4552,11 +4611,65 @@ mod tests {
     }
 
     #[test]
+    fn bl052_undo_is_exact_in_a_very_long_line_next_to_joined_characters() {
+        let host = test_host();
+        let mut wrong = Vec::new();
+        let row = "a,".repeat(35_000);
+        for (old, new) in [
+            // The edit is far from the caret, spans the whole line, adds the first emoji, or
+            // repeats a long line that has one.
+            (
+                format!("a❤\u{fe0f} b\n{row}2]"),
+                format!("a❤\u{fe0f} b\n{row}3]"),
+            ),
+            (
+                format!("[a❤\u{fe0f} b,{row}2]"),
+                format!("// [a❤\u{fe0f} b,{row}3]"),
+            ),
+            (
+                format!("[a❤\u{fe0f} b,{row}2]"),
+                format!("// [a❤\u{fe0f} b,{row}2]"),
+            ),
+            (
+                format!("[a❤\u{fe0f} b,{row}2]\n"),
+                format!("[a❤\u{fe0f} b,{row}2]\n// "),
+            ),
+            (format!("{row}2]"), format!("{row}❤\u{fe0f}")),
+            (
+                format!("a❤\u{fe0f} b,{row}\n"),
+                format!("a❤\u{fe0f} b,{row}\na❤\u{fe0f} b,{row}\n"),
+            ),
+        ] {
+            for at in [100, 59_000, 90_000] {
+                // Known limit (BL-109): with the caret at the end, a huge insertion has no undo step.
+                if at == 90_000 && new.len() > old.len() + HUGE as usize {
+                    continue;
+                }
+                let edit = create(host, null_mut(), null_mut());
+                set_view(edit, false, 100);
+                unsafe { MoveWindow(edit, 0, 0, 400, 300, 0) };
+                load(edit, &old, false);
+                select(edit, at, at, false);
+                replace_text(edit, &new);
+                let edited = text(edit) == new;
+                message(edit, EM_UNDO, 0, 0);
+                let undone = text(edit) == old;
+                if !(edited && undone) {
+                    wrong.push((new.len(), at, edited, undone));
+                }
+                unsafe { DestroyWindow(edit) };
+            }
+        }
+        unsafe { DestroyWindow(host) };
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
     fn bl050_joining_characters_typed_over_a_selection_keep_the_line_index_right() {
         let host = test_host();
         let edit = create(host, null_mut(), null_mut());
         let mut bad = Vec::new();
-        for body in ["ab\ncd\nef", "a❤\nb\n\nc"] {
+        for body in ["ab\ncd\nef", "a❤\nb\n\nc", "ab\n🏽", "ab👍🏽cd"] {
             for unit in [0xFE0F, 0x200D, 0x301, 0x61, 0x0D] {
                 for start in 0..=body.encode_utf16().count() as i32 {
                     for end in start..=body.encode_utf16().count() as i32 {

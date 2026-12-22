@@ -86,6 +86,7 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 | BL-106 | P3 | bug | chrome | S | open | Paint the whole gap between panes | Seen in screenshots, also in v0.11: only 1 px of the 5 px divider is painted, so the rest keeps old pixels after a theme change. chrome.rs draws view.divider; fill preview_divider_rect first. |
 | BL-107 | P3 | cleanup | chrome | S | open | Match the declared Rust version to the code | From code: Cargo.toml says rust-version 1.86, but chrome.rs uses a let chain (if info_hovered && let Some(r)), which needs 1.88. Nest the two ifs or raise rust-version. |
 | BL-108 | P3 | cleanup | window | L | open | Break up the longest functions in window.rs | Left by BL-071, which moved code only: App::action (1,104 lines), finish_jobs (646), execute_modal_task (579) and window_message (499). This changes code, so split it by function. |
+| BL-109 | P3 | bug | editor | L | open | Undo and redo exactly in lines over 48K units with emoji | RichEdit's own undo loses its place there, in v0.12.0 too. The first undo of a Lightpad command is now right; redo, a second undo, undo of plain typing (from tests) and undo of inserting over 48K units with an emoji (wrap on, or caret at the end) can still give wrong text or do nothing. Wrapping during edit and undo fixed most cases but took 13 s at 300K units. See apply_diff in src/editor.rs. |
 
 ## Completed
 
