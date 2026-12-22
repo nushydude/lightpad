@@ -50,7 +50,7 @@ use crate::{
         self, Banner, Chrome, ChromeOptions, Gutter, Hit, HitInput, Palette, ParseState,
         StatusSegments, TopMenu,
     },
-    diff,
+    diff::{self, DiffSummary},
     document::{
         self, Encoding, Eol, FileFormat, Language, LargeFile, OpenEncodingHint, Opened, PAGE_BYTES,
         Page, Stamp,
@@ -80,9 +80,15 @@ const SEARCH_TIMER: usize = 4;
 const PREVIEW_TIMER: usize = 5;
 const TOAST_TIMER: usize = 6;
 const SEL_OVERLAY_TIMER: usize = 7;
+const COMPARE_TIMER: usize = 8;
 const SEL_OVERLAY_DEBOUNCE_MS: u32 = 120;
 const VALIDATE_DEBOUNCE_MS: u32 = 250;
 const PROGRESS_REFRESH_MS: u32 = 120;
+const COMPARE_DEBOUNCE_MS: u32 = 250;
+/// Two texts of up to this many UTF-16 units together are compared again on every edit.
+const COMPARE_LIVE_UNITS: i32 = 64 * 1024;
+/// Larger pairs than this are compared on another thread.
+const COMPARE_UI_UNITS: i32 = 512 * 1024;
 const AUTOSAVE_DEBOUNCE_MS: u32 = 5_000;
 const AUTOSAVE_MAX_WAIT: Duration = Duration::from_secs(15);
 const AUTOSAVE_MAX_BACKOFF: Duration = Duration::from_secs(240);
@@ -707,13 +713,18 @@ struct Tab {
 }
 
 /// Identifies the text a tab's editor holds: the edit revision and, in the paged viewer, the page.
-type TextRev = (u64, u64, bool);
+type TextRev = (u64, u64, u64, bool);
+
+/// The texts in the two panes of a comparison.
+type ComparedText = [(u64, TextRev); 2];
 
 impl Tab {
     fn text_rev(&self) -> TextRev {
         match self.mode {
-            Mode::View { start, pretty, .. } => (self.edit_seq, start, pretty),
-            Mode::Edit { .. } => (self.edit_seq, 0, false),
+            Mode::View {
+                start, end, pretty, ..
+            } => (self.edit_seq, start, end, pretty),
+            Mode::Edit { .. } => (self.edit_seq, 0, 0, false),
         }
     }
 
@@ -907,6 +918,11 @@ enum Job {
     UpdateInstalled {
         window: u64,
         result: Result<PathBuf, String>,
+    },
+    Compared {
+        window: u64,
+        text: ComparedText,
+        summary: DiffSummary,
     },
 }
 
@@ -1137,6 +1153,21 @@ enum SplitMode {
     SplitEditor { right_tab_id: u64 },
 }
 
+/// The comparison on screen.
+struct Comparison {
+    text: ComparedText,
+    edits: [HWND; 2],
+    summary: DiffSummary,
+}
+
+/// A step to the next or previous difference, or to the first one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffStep {
+    First,
+    Next,
+    Previous,
+}
+
 struct Window {
     id: u64,
     hwnd: HWND,
@@ -1200,6 +1231,11 @@ struct Window {
     toast_text: Option<String>,
     visual_aids: editor::VisualAids,
     distraction_free_backup: Option<bool>,
+    comparison: Option<Comparison>,
+    /// Another thread is comparing two texts.
+    comparing: bool,
+    /// A step that waits for that thread.
+    pending_step: Option<DiffStep>,
 }
 
 impl Drop for Window {
@@ -2054,6 +2090,7 @@ impl Window {
         } else {
             self.clone_rev = None;
             self.clone_focused = false;
+            self.sync_comparison();
         }
         self.layout_toast();
         refresh(self.hwnd);
@@ -2257,8 +2294,69 @@ impl Window {
         }
     }
 
+    /// What the panes of a comparison show, or `None` when nothing is being compared.
+    fn compared_text(&self) -> Option<(ComparedText, [HWND; 2])> {
+        let SplitMode::Compare { right_tab_id, .. } = self.split_mode else {
+            return None;
+        };
+        let right = self.tabs.iter().find(|tab| tab.id == right_tab_id)?;
+        let sides = [self.left_tab()?, right];
+        Some((
+            sides.map(|tab| (tab.id, tab.text_rev())),
+            sides.map(|tab| tab.edit),
+        ))
+    }
+
+    /// Drops the colours of a comparison that has ended, and has a changed one done again: at once
+    /// if it is small, else after a pause.
+    fn sync_comparison(&mut self) {
+        let shown = self.compared_text();
+        // Another page has nothing to do with the old colours, but an edit moves few of them.
+        let page = |(tab, rev): (u64, TextRev)| (tab, rev.1, rev.3);
+        let ended = |old: &Comparison| {
+            shown.is_none_or(|(text, edits)| {
+                edits != old.edits || text.map(page) != old.text.map(page)
+            })
+        };
+        if let Some(old) = self.comparison.take_if(|old| ended(old)) {
+            for edit in old.edits {
+                editor::set_diff_bands(edit, Vec::new());
+            }
+        }
+        let Some((text, edits)) = shown else {
+            self.pending_step = None;
+            return;
+        };
+        if self.comparison.as_ref().is_some_and(|c| c.text == text) {
+            return;
+        }
+        if compared_units(edits) <= COMPARE_LIVE_UNITS {
+            self.compare_now(text, edits);
+        } else {
+            unsafe { SetTimer(self.hwnd, COMPARE_TIMER, COMPARE_DEBOUNCE_MS, None) };
+        }
+    }
+
+    fn compare_now(&mut self, text: ComparedText, edits: [HWND; 2]) {
+        let [left, right] = edits.map(editor::raw_utf16);
+        self.show_comparison(text, edits, diff::diff_units(&left, &right));
+    }
+
+    fn show_comparison(&mut self, text: ComparedText, edits: [HWND; 2], summary: DiffSummary) {
+        for (edit, bands) in edits.into_iter().zip(summary.bands()) {
+            editor::set_diff_bands(edit, bands);
+        }
+        self.comparison = Some(Comparison {
+            text,
+            edits,
+            summary,
+        });
+    }
+
     /// Makes the clone show the text of its tab's editor and returns what changed, if known.
+    /// A comparison of that text is brought up to date too.
     fn sync_clone(&mut self) -> Option<editor::Change> {
+        self.sync_comparison();
         let tab = self.clone_tab()?;
         let (id, edit, viewing, rev) = (tab.id, tab.edit, tab.viewing(), tab.text_rev());
         if self.clone_tab == id && self.clone_rev == Some(rev) {
@@ -2308,7 +2406,7 @@ impl Window {
         self.clone_rev = match editor::mirror(self.split_clone, edit, true) {
             editor::Mirrored::Same => return None,
             // Both now hold the revision `text_changed` is about to record.
-            editor::Mirrored::Changed(_) => Some((rev.0 + 1, rev.1, rev.2)),
+            editor::Mirrored::Changed(_) => Some((rev.0 + 1, rev.1, rev.2, rev.3)),
             editor::Mirrored::Differs => None,
         };
         Some(edit)
@@ -5384,6 +5482,11 @@ fn show_recovery_close_dialog(
     choice
 }
 
+fn compared_units(edits: [HWND; 2]) -> i32 {
+    let [left, right] = edits.map(editor::length);
+    left.saturating_add(right)
+}
+
 fn refresh(hwnd: HWND) {
     unsafe { InvalidateRect(hwnd, null(), 0) };
 }
@@ -7466,6 +7569,9 @@ impl App {
             toast_text: None,
             visual_aids: editor::VisualAids::default(),
             distraction_free_backup: None,
+            comparison: None,
+            comparing: false,
+            pending_step: None,
         });
         if self.settings.always_on_top {
             self.windows[index].apply_always_on_top();
@@ -8121,6 +8227,27 @@ impl App {
                     }
                     if let Some((hwnd, msg)) = search_err {
                         self.push_alert(hwnd, msg);
+                    }
+                }
+                Job::Compared {
+                    window,
+                    text,
+                    summary,
+                } => {
+                    let Some(index) = self.index_by_id(window) else {
+                        continue;
+                    };
+                    let win = &mut self.windows[index];
+                    win.comparing = false;
+                    match win.compared_text() {
+                        Some((shown, edits)) if shown == text => {
+                            win.show_comparison(text, edits, summary);
+                        }
+                        // The text has changed since, so compare it again after a pause.
+                        _ => win.sync_comparison(),
+                    }
+                    if let Some(step) = win.pending_step.take() {
+                        self.step_diff(index, step);
                     }
                 }
                 Job::SearchedAll {
@@ -11006,47 +11133,87 @@ impl App {
             right_tab_id,
             hunk_index: 0,
         });
-        self.step_diff(index, true, true);
+        self.step_diff(index, DiffStep::First);
     }
 
-    fn step_diff(&mut self, index: usize, forward: bool, initial: bool) {
+    /// Compares what the panes show unless that is done already. Returns false if the result
+    /// has to come from another thread.
+    fn update_comparison(&mut self, index: usize) -> bool {
+        let window = &mut self.windows[index];
+        unsafe { KillTimer(window.hwnd, COMPARE_TIMER) };
+        let Some((text, edits)) = window.compared_text() else {
+            return false;
+        };
+        if window.comparison.as_ref().is_some_and(|c| c.text == text) {
+            return true;
+        }
+        if compared_units(edits) <= COMPARE_UI_UNITS {
+            window.compare_now(text, edits);
+            return true;
+        }
+        if !window.comparing {
+            window.comparing = true;
+            let id = window.id;
+            let [left, right] = edits.map(editor::raw_utf16);
+            let send = self.send.clone();
+            let notify = self.notify_hwnd as usize;
+            let ui = self.main_thread;
+            thread::spawn(move || {
+                let summary = diff::diff_units(&left, &right);
+                let job = Job::Compared {
+                    window: id,
+                    text,
+                    summary,
+                };
+                if send.send(job).is_ok() {
+                    wake_ui(notify as HWND, ui);
+                }
+            });
+        }
+        false
+    }
+
+    fn step_diff(&mut self, index: usize, step: DiffStep) {
         let Some(win) = self.windows.get_mut(index) else {
             return;
         };
-        let SplitMode::Compare {
-            right_tab_id,
-            hunk_index,
-        } = win.split_mode
-        else {
+        if !matches!(win.split_mode, SplitMode::Compare { .. }) {
             win.notice = "Start a side-by-side comparison first".into();
             refresh(win.hwnd);
             return;
-        };
-        let Some(left_tab) = win.left_tab() else {
-            return;
-        };
-        let Some(right_tab) = win.tabs.iter().find(|t| t.id == right_tab_id) else {
+        }
+        if win.compared_text().is_none() {
             win.split_mode = SplitMode::None;
             win.layout();
             return;
+        }
+        let ready = self.update_comparison(index);
+        let win = &mut self.windows[index];
+        win.pending_step = (!ready).then_some(step);
+        let (
+            SplitMode::Compare {
+                right_tab_id,
+                hunk_index,
+            },
+            Some(comparison),
+            true,
+        ) = (win.split_mode, &win.comparison, ready)
+        else {
+            win.notice = "Comparing…".into();
+            refresh(win.hwnd);
+            return;
         };
-        let left_edit = left_tab.edit;
-        let right_edit = right_tab.edit;
-        let left_text = editor::text(left_edit);
-        let right_text = editor::text(right_edit);
-        let summary = diff::diff_lines(&left_text, &right_text);
+        let summary = &comparison.summary;
         if summary.is_identical() {
             win.notice = "Buffers are identical (0 differences)".into();
             refresh(win.hwnd);
             return;
         }
         let total = summary.hunks.len();
-        let next_idx = if initial {
-            0
-        } else if forward {
-            (hunk_index + 1) % total
-        } else {
-            (hunk_index + total - 1) % total
+        let next_idx = match step {
+            DiffStep::First => 0,
+            DiffStep::Next => (hunk_index + 1) % total,
+            DiffStep::Previous => (hunk_index + total - 1) % total,
         };
         win.split_mode = SplitMode::Compare {
             right_tab_id,
@@ -11054,11 +11221,14 @@ impl App {
         };
         let hunk = &summary.hunks[next_idx];
         let wrap = win.wrap;
-        if let Some(off) = editor::line_offset(left_edit, wrap, hunk.left_line as i32) {
-            editor::select(left_edit, off, off, true);
-        }
-        if let Some(off) = editor::line_offset(right_edit, wrap, hunk.right_line as i32) {
-            editor::select(right_edit, off, off, true);
+        for (edit, line) in comparison
+            .edits
+            .into_iter()
+            .zip([hunk.left_line, hunk.right_line])
+        {
+            if let Some(off) = editor::line_offset(edit, wrap, line as i32) {
+                editor::select(edit, off, off, true);
+            }
         }
         win.notice = format!(
             "Diff {} of {} · Ln {} ↔ Ln {} (+{} -{} ~{})",
@@ -12813,8 +12983,8 @@ impl App {
                     kind: PickerKind::CompareTab,
                 });
             }
-            NextDiff => self.step_diff(index, true, false),
-            PrevDiff => self.step_diff(index, false, false),
+            NextDiff => self.step_diff(index, DiffStep::Next),
+            PrevDiff => self.step_diff(index, DiffStep::Previous),
             CloseSplit => {
                 let win = &mut self.windows[index];
                 win.set_split(SplitMode::None);
@@ -14165,6 +14335,9 @@ impl App {
             }
             WM_TIMER if w == TOAST_TIMER => {
                 self.windows[index].hide_toast();
+            }
+            WM_TIMER if w == COMPARE_TIMER => {
+                self.update_comparison(index);
             }
             WM_TIMER if w == SEL_OVERLAY_TIMER => {
                 unsafe { KillTimer(hwnd, SEL_OVERLAY_TIMER) };
@@ -19713,6 +19886,143 @@ mod tests {
         check("dpi", "font", heights[0] > 0 && heights[0] == heights[1]);
         cleanup_app(app);
         assert_eq!(bad, []);
+    }
+
+    /// Two tabs with these texts, compared, with `left` in the active one.
+    fn compare_texts(app: &mut App, left: &str, right: &str) -> (usize, [HWND; 2]) {
+        let win = app.new_window(true, None).unwrap();
+        assert!(app.new_tab(win, None));
+        let edits = [0, 1].map(|pos| app.windows[win].tabs[pos].edit);
+        editor::load(edits[0], left, false);
+        editor::load(edits[1], right, false);
+        app.windows[win].activate(0);
+        app.action(win, Action::CompareWithTab);
+        (win, edits)
+    }
+
+    fn wait_for(app: &mut App, what: &str, mut done: impl FnMut(&mut App) -> bool) {
+        for _ in 0..1_000 {
+            app.finish_jobs();
+            if done(app) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[test]
+    fn bl066_compare_colours_both_panes_and_follows_edits() {
+        let mut app = App::new().unwrap();
+        let (win, [left, right]) =
+            compare_texts(&mut app, "same\nold\ngone\nlast", "same\nnew\nlast\nmore");
+        let lines = |edit| -> Vec<(DiffKind, usize, usize)> {
+            let bands = editor::diff_bands(edit);
+            bands.iter().map(|b| (b.kind, b.start, b.end)).collect()
+        };
+        use diff::DiffKind::{self, Added, Changed, Removed};
+        assert_eq!(lines(left), [(Changed, 2, 3), (Removed, 3, 4)]);
+        assert_eq!(lines(right), [(Changed, 2, 3), (Added, 4, 5)]);
+        assert!(!editor::dirty(left) && !editor::can_undo(left));
+
+        // F7 uses the comparison that is already there.
+        let cached = &mut app.windows[win].comparison.as_mut().unwrap().summary;
+        cached.added_lines = 77;
+        app.action(win, Action::NextDiff);
+        let notice = &app.windows[win].notice;
+        assert!(notice.contains("Diff 2 of 2") && notice.contains("+77"));
+
+        // An edit in either pane brings both up to date, and so does undoing it.
+        editor::select(right, 0, 0, false);
+        editor::replace(right, "top\n");
+        app.on_editor_changed(win, right);
+        assert_eq!(
+            lines(right),
+            [(Added, 1, 2), (Changed, 3, 4), (Added, 5, 6)]
+        );
+        app.windows[win].focus_pane(right);
+        assert_eq!(lines(right).len(), 3);
+        app.action(win, Action::Undo);
+        assert_eq!(lines(right), [(Changed, 2, 3), (Added, 4, 5)]);
+        editor::select(left, 0, -1, false);
+        editor::replace(left, "same\nnew\nlast\nmore");
+        app.on_editor_changed(win, left);
+        assert_eq!((lines(left), lines(right)), (vec![], vec![]));
+        app.action(win, Action::NextDiff);
+        assert!(app.windows[win].notice.contains("identical"));
+
+        // The colours go when the comparison does.
+        editor::replace(left, "\nx");
+        app.on_editor_changed(win, left);
+        assert_eq!(lines(left).len(), 1);
+        app.action(win, Action::CloseSplit);
+        assert_eq!((lines(left), lines(right)), (vec![], vec![]));
+        assert!(app.windows[win].comparison.is_none());
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl066_long_texts_are_compared_after_a_pause_or_on_another_thread() {
+        let mut app = App::new().unwrap();
+        let text = |lines: usize| -> String { (0..lines).map(|i| format!("line {i}\n")).collect() };
+        let bands = |edit| editor::diff_bands(edit).len();
+
+        // Too long for every key, short enough for the UI thread.
+        let medium = text(10_000);
+        let (win, [left, right]) = compare_texts(&mut app, &medium, &medium);
+        assert!(app.windows[win].notice.contains("identical"));
+        editor::select(left, 0, 0, false);
+        editor::replace(left, "x");
+        app.on_editor_changed(win, left);
+        assert_eq!(bands(right), 0);
+        let hwnd = app.windows[win].hwnd;
+        app.window_message(win, WM_TIMER, COMPARE_TIMER, 0);
+        assert_eq!((bands(left), bands(right)), (1, 1));
+        assert!(!app.windows[win].comparing);
+
+        // Longer ones never run here, and the step waits for the result.
+        let long = text(60_000);
+        editor::load(left, &format!("{long}left"), false);
+        editor::load(right, &format!("{long}right"), false);
+        app.on_editor_changed(win, left);
+        app.on_editor_changed(win, right);
+        app.action(win, Action::NextDiff);
+        assert_eq!(app.windows[win].notice, "Comparing…");
+        // The text changes before the result arrives.
+        editor::select(left, 0, 0, false);
+        editor::replace(left, "x");
+        app.on_editor_changed(win, left);
+        app.action(win, Action::NextDiff);
+        wait_for(&mut app, "the comparison", |app| {
+            app.windows[win].notice.contains("of 2")
+        });
+        assert_eq!((bands(left), bands(right)), (2, 2));
+        assert!(!app.windows[win].comparing && app.windows[win].hwnd == hwnd);
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl066_compare_follows_the_page_of_a_large_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.log");
+        let line = "a line of the log\n";
+        let mut body = line.repeat(500_000);
+        body.replace_range(0..1, "A");
+        fs::write(&path, body).unwrap();
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        let plain = app.windows[win].tabs[0].edit;
+        editor::load(plain, &line.repeat(3), false);
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        let paged = app.windows[win].tabs[1].edit;
+        app.action(win, Action::CompareWithTab);
+        assert!(app.windows[win].notice.contains("Diff 1 of"));
+        assert!(!editor::diff_bands(paged).is_empty());
+        app.action(win, Action::NextPage);
+        assert!(editor::diff_bands(paged).is_empty());
+        app.window_message(win, WM_TIMER, COMPARE_TIMER, 0);
+        assert!(!editor::diff_bands(paged).is_empty());
+        cleanup_app(app);
     }
 
     #[test]
