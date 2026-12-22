@@ -1661,6 +1661,23 @@ impl Window {
         unsafe { SetTimer(self.hwnd, VALIDATE_TIMER, VALIDATE_DEBOUNCE_MS, None) };
     }
 
+    /// A tab on screen that changed since it was last validated and coloured, the active one first.
+    fn stale_pane(&self) -> Option<usize> {
+        let left = self.split_left.and(self.left_tab()).map(|tab| tab.id);
+        let right = self.right_tab_id();
+        let shown = |tab: &Tab| Some(tab.id) == left || Some(tab.id) == right;
+        let stale = |pos: &usize| self.tabs.get(*pos).is_some_and(|tab| tab.needs_validation);
+        Some(self.active)
+            .filter(stale)
+            .or_else(|| (0..self.tabs.len()).find(|pos| stale(pos) && shown(&self.tabs[*pos])))
+    }
+
+    fn schedule_stale_pane(&self) {
+        if self.stale_pane().is_some() {
+            self.schedule_validation();
+        }
+    }
+
     fn schedule_live_search(&self) {
         if matches!(self.panel(), Panel::Find | Panel::Replace) {
             unsafe { SetTimer(self.hwnd, SEARCH_TIMER, SEARCH_DEBOUNCE_MS, None) };
@@ -2074,9 +2091,7 @@ impl Window {
         self.layout();
         self.update_preview(false);
         self.update_title();
-        if self.selected().is_some_and(|tab| tab.needs_validation) {
-            self.schedule_validation();
-        }
+        self.schedule_stale_pane();
     }
 
     /// The focused pane is the one commands act on: its tab is the active tab.
@@ -6012,9 +6027,7 @@ impl App {
             window.layout();
         }
         window.update_title();
-        if pos == window.active {
-            window.schedule_validation();
-        }
+        window.schedule_stale_pane();
         self.nav_history.record_edit(NavLocation { tab_id, offset });
         self.mark_search_results_stale(tab_id);
         self.schedule_autosave(index);
@@ -6714,29 +6727,50 @@ impl App {
     }
 
     fn run_validation_for_active(&mut self, index: usize) {
+        if let Some(window) = self.windows.get(index) {
+            self.run_validation(index, window.active);
+        }
+    }
+
+    /// Validates and colours one tab, then sees to another pane that still needs it.
+    fn run_validation(&mut self, index: usize, pos: usize) {
+        if !self.submit_validation(index, pos) {
+            if let Some(window) = self.windows.get(index) {
+                window.schedule_stale_pane();
+            }
+        }
+    }
+
+    /// Returns whether the worker got the job. Until its result arrives the tab stays marked,
+    /// because a newer job replaces an unfinished one.
+    fn submit_validation(&mut self, index: usize, pos: usize) -> bool {
         let live_diagnostics = self.settings.live_diagnostics;
         let Some(window) = self.windows.get_mut(index) else {
-            return;
+            return false;
         };
         let syntax_highlight = window.syntax_highlight;
         let dark = window.dark;
         let hwnd = window.hwnd;
         unsafe { KillTimer(hwnd, VALIDATE_TIMER) };
-        let Some(tab) = window.selected_mut() else {
-            return;
+        let Some(tab) = window.tabs.get_mut(pos) else {
+            return false;
         };
         tab.needs_validation = false;
         if tab.viewing() {
             tab.validation = ValidationState::Idle;
             highlight_tab_now(tab, syntax_highlight, dark);
-            window.highlight_clone();
-            window.update_preview(false);
+            if pos == window.active {
+                window.highlight_clone();
+                window.update_preview(false);
+            }
             refresh(hwnd);
-            return;
+            return false;
         }
-        window.update_preview(false);
-        let Some(tab) = window.selected_mut() else {
-            return;
+        if pos == window.active {
+            window.update_preview(false);
+        }
+        let Some(tab) = window.tabs.get_mut(pos) else {
+            return false;
         };
         if tab.language == Language::Plain {
             self.validation_worker.cancel_current();
@@ -6746,7 +6780,7 @@ impl App {
                 window.apply_highlights(id, &[]);
             }
             refresh(hwnd);
-            return;
+            return false;
         }
         let u16_len = editor::length(tab.edit).max(0) as usize;
         let should_validate = live_diagnostics
@@ -6766,7 +6800,7 @@ impl App {
                 window.apply_highlights(id, &[]);
             }
             refresh(hwnd);
-            return;
+            return false;
         }
 
         let text = editor::text(tab.edit);
@@ -6782,9 +6816,10 @@ impl App {
                 window.apply_highlights(id, &[]);
             }
             refresh(hwnd);
-            return;
+            return false;
         }
 
+        tab.needs_validation = true;
         tab.validation_seq += 1;
         let req = ValidationRequest {
             tab_id: tab.id,
@@ -6801,6 +6836,7 @@ impl App {
         refresh(hwnd);
         self.validation_worker
             .submit(req, &self.send, self.notify_hwnd as usize, self.main_thread);
+        true
     }
 
     fn validate_active_document_explicit(&mut self, index: usize) {
@@ -8043,12 +8079,18 @@ impl App {
                             } else if live_diagnostics {
                                 tab.validation = ValidationState::Idle;
                             }
-                            if syntax_highlight && !explicit {
-                                window.apply_highlights(id, &spans);
+                            if !explicit {
+                                tab.needs_validation = false;
+                                if syntax_highlight {
+                                    window.apply_highlights(id, &spans);
+                                }
                             }
                             refresh(window.hwnd);
                         }
                         break;
+                    }
+                    for window in &self.windows {
+                        window.schedule_stale_pane();
                     }
                 }
                 Job::UpdateChecked {
@@ -13835,7 +13877,8 @@ impl App {
                 self.change_dpi(index, w as u16 as u32, unsafe { &*(l as *const RECT) })
             }
             WM_TIMER if w == VALIDATE_TIMER => {
-                self.run_validation_for_active(index);
+                let window = &self.windows[index];
+                self.run_validation(index, window.stale_pane().unwrap_or(window.active));
             }
             WM_TIMER if w == PREVIEW_TIMER => {
                 unsafe { KillTimer(hwnd, PREVIEW_TIMER) };
@@ -18651,6 +18694,46 @@ mod tests {
         let result = (editor::text(clone), read_only(clone));
         cleanup_app(app);
         assert_eq!(result, ("small".into(), false));
+    }
+
+    #[test]
+    fn bl048_the_pane_left_behind_still_gets_its_colours() {
+        let mut coloured = Vec::new();
+        // An edit just before the focus moves, and one that arrives after it moved.
+        for edit_first in [true, false] {
+            let (mut app, win, left) = app_with("", Language::Rust);
+            app.new_tab(win, None);
+            app.windows[win].tabs[1].language = Language::Rust;
+            app.windows[win].tabs[1].language_locked = true;
+            let right = app.windows[win].tabs[1].edit;
+            app.windows[win].activate(0);
+            app.test_hooks.picker_choices.push_back(Some(0));
+            app.action(win, Action::SplitWithTab);
+            app.drain_deferred_for_test();
+            assert!(app.windows[win].right_tab_id().is_some());
+            app.windows[win].focus_pane(left);
+            for (edit, other) in [(left, right), (right, left)] {
+                if !edit_first {
+                    app.windows[win].focus_pane(other);
+                }
+                editor::replace(edit, "fn main() {}");
+                app.on_editor_changed(win, edit);
+                app.windows[win].focus_pane(other);
+            }
+            APP.with(|slot| slot.replace(Some(app)));
+            for _ in 0..150 {
+                let mut msg: MSG = unsafe { zeroed() };
+                while unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                    unsafe { DispatchMessageW(&msg) };
+                }
+                with_app(App::finish_jobs);
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let app = APP.with(|slot| slot.borrow_mut().take()).unwrap();
+            coloured.push([0, 1].map(|i| app.windows[win].tabs[i].has_highlights));
+            cleanup_app(app);
+        }
+        assert_eq!(coloured, [[true, true]; 2]);
     }
 
     /// Sends a key to `hwnd` through the shortcut handler and returns whether it was consumed.
