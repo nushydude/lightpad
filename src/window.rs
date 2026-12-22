@@ -1778,8 +1778,8 @@ impl Window {
         if tab.viewing() {
             return 0;
         }
-        let logical_lines = editor::logical_line_count(tab.edit).max(1);
-        self.chrome.gutter_width(logical_lines)
+        self.chrome
+            .gutter_width(editor::line_count(tab.edit, self.wrap))
     }
 
     fn apply_theme(&mut self, dark: bool) {
@@ -6579,6 +6579,7 @@ impl App {
     fn text_changed(&mut self, index: usize, edit: HWND) -> Option<editor::Change> {
         let live_diagnostics = self.settings.live_diagnostics;
         let window = self.windows.get_mut(index)?;
+        editor::text_edited(edit);
         let pane = edit;
         let edit = if edit == window.split_clone {
             window.take_clone_edit()?
@@ -6586,7 +6587,6 @@ impl App {
             edit
         };
         let pos = window.tabs.iter().position(|tab| tab.edit == edit)?;
-        editor::invalidate_line_index(edit);
         let tab = &mut window.tabs[pos];
         tab.edit_seq += 1;
         tab.draft_seq += 1;
@@ -17807,7 +17807,7 @@ mod tests {
             vis_lines > 1,
             "expected wrapped line to span >1 visual lines"
         );
-        assert_eq!(editor::logical_line_count(edit), 1);
+        assert_eq!(editor::line_count(edit, true), 1);
         assert_eq!(
             app.windows[win].active_gutter_width(),
             app.windows[win].chrome.gutter_width(1)
@@ -17817,7 +17817,7 @@ mod tests {
         let many_logical = "line\n".repeat(1_000);
         editor::load(edit, &many_logical, false);
         app.on_editor_changed(win, edit);
-        assert_eq!(editor::logical_line_count(edit), 1_001);
+        assert_eq!(editor::line_count(edit, true), 1_001);
         assert_eq!(
             app.windows[win].active_gutter_width(),
             app.windows[win].chrome.gutter_width(1_001)
@@ -19777,6 +19777,9 @@ mod tests {
         let win = new_app.new_window(true, None).unwrap();
         assert!(new_app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
         new_app.action(win, Action::SplitEditor);
+        if !new_app.windows[win].wrap {
+            new_app.action(win, Action::Wrap);
+        }
         let edit = new_app.windows[win].tabs[1].edit;
         let clone = new_app.windows[win].split_clone;
         APP.with(|slot| slot.replace(Some(new_app)));
@@ -19852,7 +19855,8 @@ mod tests {
                     app.windows[win].activate(1);
                 }),
             }
-            if editor::text(edit) != editor::text(clone) || editor::can_undo(clone) {
+            let indexed = [edit, clone].into_iter().all(editor::line_index_is_right);
+            if !indexed || editor::text(edit) != editor::text(clone) || editor::can_undo(clone) {
                 failed = Some((step, op, pane == clone));
                 break;
             }
@@ -19898,6 +19902,161 @@ mod tests {
         app.remove_tab_by_id(app.windows[win].id, id);
         assert_eq!(app.windows[win].split_mode, SplitMode::None);
         assert!(!clone_visible(&app, win));
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl050_a_key_never_reads_the_whole_document() {
+        let mut read = Vec::new();
+        for wrap in [false, true] {
+            for split in [false, true] {
+                let body = format!("{:20}let a = (b + c); // \"d\"\n", "").repeat(2_000);
+                let (mut app, win, edit) = app_with(&body, Language::Rust);
+                if app.windows[win].wrap != wrap {
+                    app.action(win, Action::Wrap);
+                }
+                if split {
+                    app.action(win, Action::SplitEditor);
+                }
+                let clone = app.windows[win].split_clone;
+                APP.with(|slot| slot.replace(Some(app)));
+                for pane in [edit, clone].into_iter().take(1 + usize::from(split)) {
+                    let at = if pane == edit { 20_010 } else { 40_010 };
+                    editor::select(pane, at, at, true);
+                    // Painting needs the index of a wrapped document once.
+                    editor::line_count(edit, wrap);
+                    editor::line_count(clone, wrap);
+                    let lines = editor::line_count(edit, wrap);
+                    for (name, msg, key) in [
+                        ("char", WM_CHAR, 'x' as usize),
+                        ("backspace", WM_KEYDOWN, VK_BACK as usize),
+                        ("delete", WM_KEYDOWN, VK_DELETE as usize),
+                        ("enter", WM_KEYDOWN, VK_RETURN as usize),
+                        ("bracket", WM_CHAR, ')' as usize),
+                    ] {
+                        let before = editor::FULL_READS.get();
+                        message(pane, msg, key, 1);
+                        with_app(|app| {
+                            let window = &app.windows[win];
+                            editor::visible_lines(edit, wrap, 600);
+                            window.chrome_snapshot(false);
+                            editor::refresh_selection_overlays(window.active_edit(), true);
+                        });
+                        if editor::FULL_READS.get() != before {
+                            read.push((name, wrap, split, pane == clone));
+                        }
+                    }
+                    assert_eq!(editor::line_count(edit, wrap), lines + 1);
+                    assert!(editor::line_index_is_right(edit));
+                    assert!(editor::line_index_is_right(clone));
+                }
+                cleanup_app(APP.with(|slot| slot.borrow_mut().take()).unwrap());
+            }
+        }
+        assert_eq!(read, []);
+    }
+
+    #[test]
+    fn bl049_time_to_apply_new_colours() {
+        let body =
+            "    fn item(x: u32) -> Option<u32> { let y = \"abc\"; None } // note\n".repeat(1_500);
+        let (mut app, win, edit) = app_with(&body, Language::Rust);
+        let middle = editor::length(edit) / 2;
+        editor::select(edit, middle, middle, true);
+        let mut times = Vec::new();
+        for _ in 0..9 {
+            message(edit, WM_CHAR, 'x' as usize, 1);
+            app.on_editor_changed(win, edit);
+            app.run_validation_for_active(win);
+            // Time only the turn that applies the result.
+            let mut last = Duration::ZERO;
+            while app.windows[win].tabs[0].needs_validation {
+                thread::sleep(Duration::from_millis(5));
+                let start = Instant::now();
+                app.finish_jobs();
+                last = start.elapsed();
+            }
+            times.push(last);
+        }
+        times.sort();
+        println!(
+            "colours applied in {:?} (median), {:?} (worst)",
+            times[4], times[8]
+        );
+        // Far above the usual time, as other programs can slow this down.
+        assert!(times[4] < Duration::from_millis(500));
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl049_both_panes_keep_their_colours_through_edits() {
+        let line = "let a = \"b\"; // é😀\n";
+        let (mut app, win, edit) = app_with(&line.repeat(4_000), Language::Rust);
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        let check = |app: &App, place: &str| {
+            let window = &app.windows[win];
+            let spans =
+                highlight::tokenize(window.tabs[0].language, &editor::text(edit), window.dark);
+            for pane in [edit, clone] {
+                editor::settle_colours(pane);
+                let (shown, wrong) =
+                    editor::check_colours(pane, &spans, highlight::default_color(window.dark));
+                assert!(shown > 0, "nothing shown: {place}");
+                assert_eq!(wrong, [], "{place}, clone={}", pane == clone);
+            }
+        };
+        let validate = |app: &mut App| {
+            app.run_validation_for_active(win);
+            wait_until(app, |app| !app.windows[win].tabs[0].needs_validation);
+        };
+        app.windows[win].tabs[0].needs_validation = true;
+        validate(&mut app);
+        check(&app, "opened");
+        let middle = editor::length(edit) / 2;
+        editor::select(clone, middle, middle, true);
+        check(&app, "panes apart");
+
+        // The clone shows text below the edits.
+        APP.with(|slot| slot.replace(Some(app)));
+        editor::select(edit, 0, 0, true);
+        for unit in "let new = 1;".encode_utf16() {
+            message(edit, WM_CHAR, unit as usize, 1);
+        }
+        for _ in 0..70 {
+            message(edit, WM_KEYDOWN, VK_RETURN as usize, 1);
+            message(edit, WM_CHAR, 13, 1);
+        }
+        // Text that was not on screen before is coloured without waiting for the new spans.
+        let end = editor::length(clone);
+        editor::select(clone, end, end, true);
+        editor::settle_colours(clone);
+        let mut app = APP.with(|slot| slot.borrow_mut().take()).unwrap();
+        assert!(app.windows[win].tabs[0].needs_validation);
+        editor::select(edit, 40 * 90, 40 * 90, true);
+        check(&app, "typed");
+        validate(&mut app);
+        check(&app, "typed, new spans");
+
+        editor::select(edit, 0, 0, true);
+        editor::replace(edit, "/* ");
+        app.on_editor_changed(win, edit);
+        validate(&mut app);
+        check(&app, "all a comment");
+        app.action(win, Action::Undo);
+        validate(&mut app);
+        check(&app, "undone");
+        app.set_theme_mode(ThemeMode::Dark);
+        check(&app, "dark");
+        app.windows[win].tabs[0].language = Language::Python;
+        validate(&mut app);
+        check(&app, "language");
+        app.action(win, Action::ToggleSyntax);
+        let ink = Some(highlight::default_color(true));
+        for pane in [edit, clone] {
+            editor::settle_colours(pane);
+            assert_eq!(editor::ink(pane, 0, editor::length(pane)), ink);
+        }
         cleanup_app(app);
     }
 
