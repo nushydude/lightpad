@@ -5058,9 +5058,9 @@ fn bl050_a_key_never_reads_the_whole_document() {
             for pane in [edit, clone].into_iter().take(1 + usize::from(split)) {
                 let at = if pane == edit { 20_010 } else { 40_010 };
                 editor::select(pane, at, at, true);
-                // Painting needs the index of a wrapped document once.
-                editor::line_count(edit, wrap);
-                editor::line_count(clone, wrap);
+                // The index is built once, by painting or the first key, and then kept.
+                editor::line_count(edit, true);
+                editor::line_count(clone, true);
                 let lines = editor::line_count(edit, wrap);
                 for (name, msg, key) in [
                     ("char", WM_CHAR, 'x' as usize),
@@ -5839,6 +5839,49 @@ fn bl067_follow_scrolls_with_new_text_until_the_user_scrolls_up() {
     assert!(editor::rests_at_end(edit));
     app.action(win, Action::FollowFile);
     assert!(app.windows[win].tabs[1].follow.is_none() && !app.windows[win].follow_timer);
+    cleanup_app(app);
+}
+
+#[test]
+fn bl067_moving_on_while_the_file_cannot_be_read_cancels_the_jump_to_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, away) = (dir.path().join("app.log"), dir.path().join("away.log"));
+    let mut app = App::new().unwrap();
+    let (win, _) = paged_log(&mut app, &path);
+    let page = |app: &App| app.windows[win].tabs[1].text_rev().1;
+    fs::rename(&path, &away).unwrap();
+    app.action(win, Action::FollowFile);
+    poll_once(&mut app, win);
+    assert!(app.windows[win].follows_end());
+
+    app.action(win, Action::NextPage);
+    wait_for(&mut app, "the page", |app| page(app) != 0);
+    let read = page(&app);
+    assert!(!app.windows[win].follows_end());
+    fs::rename(&away, &path).unwrap();
+    poll_once(&mut app, win);
+    poll_once(&mut app, win);
+    assert_eq!(page(&app), read);
+    cleanup_app(app);
+}
+
+#[test]
+fn bl067_the_second_pane_gets_followed_text_without_a_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.log");
+    let mut app = App::new().unwrap();
+    let (win, edit) = paged_log(&mut app, &path);
+    app.action(win, Action::SplitEditor);
+    app.action(win, Action::FollowFile);
+    poll_once(&mut app, win);
+    let clone = app.windows[win].split_clone;
+    assert_eq!(editor::text(clone), editor::text(edit));
+    append_to(&path, "one more 😀\n");
+    editor::FULL_READS.set(0);
+    poll_once(&mut app, win);
+    assert_eq!(editor::FULL_READS.get(), 0);
+    assert!(editor::text(edit).ends_with("one more 😀\n"));
+    assert_eq!(editor::text(clone), editor::text(edit));
     cleanup_app(app);
 }
 

@@ -7,6 +7,8 @@ use super::*;
 pub(super) struct Follow {
     /// Go to the end, wherever the view is.
     pub(super) jump: bool,
+    /// The page, pane and view when the jump began to wait. It is dropped if the user moves on.
+    pub(super) jump_from: Option<(u64, HWND, editor::ViewPlace)>,
     /// The page last shown because it was the end of the file, which may have grown since.
     tail_page: Option<u64>,
     /// The pane that was last scrolled to the end, and its view then. A pane that has become too
@@ -196,7 +198,18 @@ impl Window {
                         && !editor::has_selection(edit)
                 })
         };
-        follow.jump
+        let waits = || {
+            follow
+                .jump_from
+                .is_none_or(|(page, pane, (old_width, old_height, old_top))| {
+                    let (width, height, top) = editor::view_place(edit);
+                    page == *start
+                        && (pane != edit
+                            || (width, height) != (old_width, old_height)
+                            || top == old_top)
+                })
+        };
+        (follow.jump && waits())
             || ((end == total || follow.tail_page == Some(*start))
                 && (editor::rests_at_end(edit) || rested()))
     }
@@ -226,9 +239,12 @@ impl Window {
         let (syntax_highlight, dark) = (self.syntax_highlight, self.dark);
         let active = self.active_edit();
         let clone = self.clone_tab().map(|_| self.split_clone);
+        let clone_rev = self.clone_rev;
+        let clone_tab = self.clone_tab;
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
+        let clone_is_current = clone_tab == tab.id && clone_rev == Some(tab.text_rev());
         let Mode::View {
             file,
             bom,
@@ -278,6 +294,10 @@ impl Window {
                 *end = page.end;
                 *raw_text = page.text;
                 editor::append(tab.edit, &added);
+                if let Some(clone) = clone.filter(|_| clone_is_current) {
+                    editor::append(clone, &added);
+                    self.clone_rev = Some(tab.text_rev());
+                }
             } else {
                 let view = editor::view_state(tab.edit);
                 put_page(tab, page, indent, syntax_highlight, dark);
@@ -525,9 +545,17 @@ impl App {
     pub(super) fn poll_followed(&mut self, index: usize) {
         let window = &mut self.windows[index];
         let to_end = window.follows_end();
+        let edit = window.active_edit();
         let Some(tab) = window.selected_mut() else {
             return;
         };
+        if let (Some(follow), Mode::View { start, .. }) = (&mut tab.follow, &tab.mode) {
+            follow.jump &= to_end;
+            if follow.jump {
+                let place = || (*start, edit, editor::view_place(edit));
+                follow.jump_from.get_or_insert_with(place);
+            }
+        }
         let (Some(_), false, Some(path)) = (&tab.follow, tab.polling, &tab.path) else {
             return;
         };

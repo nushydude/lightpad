@@ -3645,7 +3645,10 @@ impl App {
                                     let auto_wrap = fill_tab(tab, path, loaded, indent);
                                     restore = spec.restore_pos.map(|pos| (tab.edit, pos));
                                     if let Some(follow) = &mut tab.follow {
-                                        follow.jump |= followed_end;
+                                        if followed_end {
+                                            follow.jump = true;
+                                            follow.jump_from = None;
+                                        }
                                     }
                                     tab.saved_draft_seq = tab.draft_seq;
                                     reloaded_tab_id = Some(tab.id);
