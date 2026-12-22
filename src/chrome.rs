@@ -716,15 +716,20 @@ impl Chrome {
         (reload, keep)
     }
 
-    fn recovery_failed_buttons(&self, width: i32, can_open: bool) -> (Option<RECT>, RECT, RECT) {
+    /// Open and Discard act on old drafts, so they are left out when there are none.
+    fn recovery_failed_buttons(
+        &self,
+        width: i32,
+        has_drafts: bool,
+    ) -> (Option<RECT>, Option<RECT>, RECT) {
         let s = |v| self.scale(v);
         let top = self.top() + s(5);
         let bottom = self.top() + self.banner_height() - s(5);
         let mut right = (width - s(12)).max(0);
 
         let dismiss = self.banner_button_right(&mut right, s(76), top, bottom);
-        let discard = self.banner_button_right(&mut right, s(92), top, bottom);
-        let open = can_open.then(|| self.banner_button_right(&mut right, s(92), top, bottom));
+        let discard = has_drafts.then(|| self.banner_button_right(&mut right, s(92), top, bottom));
+        let open = has_drafts.then(|| self.banner_button_right(&mut right, s(92), top, bottom));
         (open, discard, dismiss)
     }
 
@@ -956,7 +961,7 @@ impl Chrome {
                     if open.is_some_and(|r| contains(&r, input.x, input.y)) {
                         return Hit::RecoveryOpen;
                     }
-                    if contains(&discard, input.x, input.y) {
+                    if discard.is_some_and(|r| contains(&r, input.x, input.y)) {
                         return Hit::RecoveryDiscard;
                     }
                     if contains(&dismiss, input.x, input.y) {
@@ -1797,7 +1802,7 @@ impl Chrome {
                             RECT {
                                 left: s(14),
                                 top: self.top(),
-                                right: (open_r.unwrap_or(discard_r).left - s(10)).max(s(14)),
+                                right: (open_r.unwrap_or(dismiss_r).left - s(10)).max(s(14)),
                                 bottom: banner_bottom - s(1),
                             },
                             p.err_ink,
@@ -1813,14 +1818,16 @@ impl Chrome {
                                 p,
                             );
                         }
-                        self.draw_banner_button(
-                            dc,
-                            discard_r,
-                            "Discard Old",
-                            view.hover == Hit::RecoveryDiscard,
-                            BannerBtnStyle::Danger,
-                            p,
-                        );
+                        if let Some(discard_r) = discard_r {
+                            self.draw_banner_button(
+                                dc,
+                                discard_r,
+                                "Discard Old",
+                                view.hover == Hit::RecoveryDiscard,
+                                BannerBtnStyle::Danger,
+                                p,
+                            );
+                        }
                         self.draw_banner_button(
                             dc,
                             dismiss_r,
@@ -2469,8 +2476,9 @@ mod tests {
                 can_open: true,
             };
             let (rec_open, rec_discard, rec_dismiss) = chrome.recovery_failed_buttons(width, true);
-            let rec_open = rec_open.unwrap();
-            assert!(chrome.recovery_failed_buttons(width, false).0.is_none());
+            let (rec_open, rec_discard) = (rec_open.unwrap(), rec_discard.unwrap());
+            let (no_open, no_discard, _) = chrome.recovery_failed_buttons(width, false);
+            assert!(no_open.is_none() && no_discard.is_none());
             assert!(rec_open.right < rec_discard.left);
             assert_eq!(
                 chrome.hit(
