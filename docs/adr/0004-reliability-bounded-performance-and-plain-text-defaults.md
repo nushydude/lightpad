@@ -27,6 +27,7 @@ As Lightpad expanded with Hot Exit session recovery, background file/search work
 3. **Streaming O(1) search, cached `LineIndex`, and bounded operations (`src/search.rs`, `src/editor.rs`, `src/document.rs`, `src/markdown_preview.rs`)**:
    - Stream matches via `CompiledQuery::for_each_match`, cap retained Find All hits in `find_all_bounded` (`MAX_SEARCH_ALL_HITS = 2_000`) while reporting exact total counts, and pre-check cumulative UTF-16 output length in `replace_all_bounded` against `editor::EDIT_LIMIT` before allocating past the cap.
    - Cache a generation-bound UTF-16 `LineIndex` in `EditSubclassState`, invalidating it only on text-mutating messages/edits so scroll, paint, zoom, resize, and caret queries stay O(log N) without re-scanning the buffer.
+   - *Updated 2026-12-22 (BL-050)*: a typed key updates the index in place. Next to characters that RichEdit joins (emoji, accents) the edit can't be derived safely, so the index is rebuilt.
    - Guard multi-cursor cut/paste (`cut_cursors_with` / `paste_cursors_with`) so clipboard write failures preserve text/selections and notify via `WM_APP_CLIPBOARD_FAILED`.
    - Keep `MAX_PREVIEW_BYTES = 2 MiB`, `MAX_LIVE_VALIDATE_BYTES = 1 MiB`, and `MAX_HIGHLIGHT_BYTES = 512 KiB`; in `LargeFile`, support `Encoding::Windows1252` distinctly from `ISO-8859-1`, align single-byte forward paging, provide cross-chunk lookbehind/lookahead regex context (`scan_regex_chunks`), and compute exact jump coordinates via `map_raw_range_to_utf16`.
 

@@ -13,6 +13,7 @@ This directory records notable architectural, packaging, UX, and Windows OS-inte
 | [ADR-0005](0005-saving-by-copying-metadata-and-renaming.md) | Saving by Copying Metadata and Renaming | Accepted | 2026-12-22 |
 | [ADR-0006](0006-split-editor-as-a-mirror.md) | Split Editor as a Mirror, and the Focused Pane as Active Tab | Accepted | 2026-12-22 |
 | [ADR-0007](0007-system-colours-in-high-contrast.md) | System Colours in High Contrast | Accepted | 2026-12-22 |
+| [ADR-0008](0008-colour-only-what-is-on-screen.md) | Colour Only What Is on Screen | Accepted | 2026-12-22 |
 
 ## Creating a New ADR
 
