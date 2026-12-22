@@ -172,6 +172,10 @@ pub fn delete_draft(base_dir: &Path, draft_id: &str) {
     }
 }
 
+pub fn draft_exists(base_dir: &Path, draft_id: &str) -> bool {
+    draft_path(base_dir, draft_id).is_some_and(|path| path.is_file())
+}
+
 pub fn list_draft_ids(base_dir: &Path) -> HashSet<String> {
     let mut ids = HashSet::new();
     let dir = drafts_dir(base_dir);
@@ -193,6 +197,53 @@ pub fn list_draft_ids(base_dir: &Path) -> HashSet<String> {
         }
     }
     ids
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SnapshotOutcome {
+    Ok,
+    StorageUnavailable,
+    DraftWriteFailed(Vec<String>),
+    ManifestWriteFailed(String),
+}
+
+pub struct NewDraft {
+    pub id: String,
+    pub label: String,
+    pub text: String,
+}
+
+/// One snapshot, ready to be written on any thread.
+pub struct Checkpoint {
+    pub base_dir: PathBuf,
+    pub session: Session,
+    pub drafts: Vec<NewDraft>,
+    pub preserve: HashSet<String>,
+}
+
+impl Checkpoint {
+    /// Writes the new drafts, then the manifest naming them, then prunes what it replaced. A
+    /// failure leaves the previous snapshot as it was.
+    pub fn write(self) -> SnapshotOutcome {
+        let mut errors = Vec::new();
+        for draft in &self.drafts {
+            if let Err(err) = write_draft(&self.base_dir, &draft.id, &draft.text) {
+                errors.push(format!("{}: {err}", draft.label));
+            }
+        }
+        let outcome = if errors.is_empty() {
+            match save_session_preserving(&self.base_dir, &self.session, &self.preserve) {
+                Ok(()) => return SnapshotOutcome::Ok,
+                Err(err) => SnapshotOutcome::ManifestWriteFailed(err.to_string()),
+            }
+        } else {
+            SnapshotOutcome::DraftWriteFailed(errors)
+        };
+        for draft in &self.drafts {
+            delete_draft(&self.base_dir, &draft.id);
+        }
+        outcome
+    }
 }
 
 pub fn save_session_preserving(
