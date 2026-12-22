@@ -245,6 +245,7 @@ pub struct HitInput<'a> {
     pub y: i32,
     pub tab_count: usize,
     pub active: usize,
+    pub first_tab: usize,
     pub can_format: bool,
     pub has_parse: bool,
     pub has_update: bool,
@@ -266,6 +267,7 @@ pub struct Gutter<'a> {
 pub struct View<'a> {
     pub tabs: &'a [Tab<'a>],
     pub active: usize,
+    pub first_tab: usize,
     pub hover: Hit,
     pub open_menu: Option<TopMenu>,
     pub status: &'a str,
@@ -560,8 +562,19 @@ impl Chrome {
         }
     }
 
+    /// The first tab to show when `first` was, scrolled only as far as the active tab needs.
+    pub fn first_tab(&self, width: i32, count: usize, active: usize, first: usize) -> usize {
+        self.visible_tabs(width, count, active, first).0
+    }
+
     // Keep a contiguous window of tabs visible, leaving room for the inline `+` button.
-    fn visible_tabs(&self, width: i32, count: usize, active: usize) -> (usize, usize, i32, bool) {
+    fn visible_tabs(
+        &self,
+        width: i32,
+        count: usize,
+        active: usize,
+        first: usize,
+    ) -> (usize, usize, i32, bool) {
         let left_margin = self.scale(8);
         let plus_reserve = self.scale(38);
         let right_margin = self.scale(10);
@@ -573,10 +586,9 @@ impl Chrome {
         let available = (base_available - overflow_reserve).max(0);
         let capacity = (available / minimum).max(1) as usize;
         let shown = count.min(capacity);
-        let start = active
-            .min(count.saturating_sub(1))
-            .saturating_add(1)
-            .saturating_sub(shown)
+        let active = active.min(count.saturating_sub(1));
+        let start = first
+            .clamp((active + 1).saturating_sub(shown.max(1)), active)
             .min(count.saturating_sub(shown));
         let tab_width = if shown == 0 {
             0
@@ -884,7 +896,7 @@ impl Chrome {
         }
         if input.y < self.top() {
             let (start, shown, tab_width, overflow) =
-                self.visible_tabs(input.width, input.tab_count, input.active);
+                self.visible_tabs(input.width, input.tab_count, input.active, input.first_tab);
             if overflow && contains(&self.overflow_rect(input.width), input.x, input.y) {
                 return Hit::TabsOverflow;
             }
@@ -1025,6 +1037,7 @@ impl Chrome {
             y,
             tab_count,
             active,
+            first_tab: 0,
             can_format,
             has_parse,
             has_update,
@@ -1454,7 +1467,7 @@ impl Chrome {
             );
 
             let (start, shown, tab_width, overflow) =
-                self.visible_tabs(width, view.tabs.len(), view.active);
+                self.visible_tabs(width, view.tabs.len(), view.active, view.first_tab);
             for (i, tab) in view.tabs.iter().enumerate().skip(start).take(shown) {
                 let r = self.tab_rect(i, start, tab_width);
                 let is_active = i == view.active;
@@ -2536,6 +2549,7 @@ mod tests {
             y: 16,
             tab_count: 1,
             active: 0,
+            first_tab: 0,
             can_format: false,
             has_parse: false,
             has_update: false,
@@ -2602,6 +2616,7 @@ mod tests {
                 y: 0,
                 tab_count: 1,
                 active: 0,
+                first_tab: 0,
                 can_format: false,
                 has_parse: false,
                 has_update: false,

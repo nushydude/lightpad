@@ -1149,6 +1149,8 @@ struct Window {
     dark: bool,
     tabs: Vec<Tab>,
     active: usize,
+    /// The leftmost tab in the strip, which scrolls only to reveal the active tab.
+    first_tab: usize,
     closed_tabs: Vec<ClosedTab>,
     controls: Controls,
     cross_tab_results: Option<SearchResults>,
@@ -1830,6 +1832,12 @@ impl Window {
     fn layout(&mut self) {
         self.settle_split();
         let client = client(self.hwnd);
+        // A minimised window has no width, and must not lose its place.
+        if client.right > 0 {
+            self.first_tab =
+                self.chrome
+                    .first_tab(client.right, self.tabs.len(), self.active, self.first_tab);
+        }
         let s = |value| self.chrome.scale(value);
         let panel_kind = self.panel();
         let panel = panel_kind != Panel::Hidden;
@@ -2641,6 +2649,7 @@ impl Window {
             &crate::chrome::View {
                 tabs: &tabs,
                 active: self.active,
+                first_tab: self.first_tab,
                 hover: self.hover,
                 open_menu: self.open_menu,
                 status: &snap.status,
@@ -7424,6 +7433,7 @@ impl App {
             dark,
             tabs: Vec::new(),
             active: 0,
+            first_tab: 0,
             closed_tabs: Vec::new(),
             controls,
             cross_tab_results: None,
@@ -9394,6 +9404,7 @@ impl App {
             y,
             tab_count: window.tabs.len(),
             active: window.active,
+            first_tab: window.first_tab,
             can_format: snap.can_format,
             has_parse: snap.has_parse,
             has_update: self.available_update.is_some(),
@@ -9418,10 +9429,16 @@ impl App {
         let mut point = POINT { x, y };
         unsafe { ClientToScreen(window.hwnd, &mut point) };
         let hovered = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
-        if let Some(target) = self.index(hovered) {
+        // Another program's window over this strip does not turn the drop into a detach.
+        let own = &self.windows[index];
+        let over_bar =
+            (0..client(own.hwnd).right).contains(&x) && (0..own.chrome.top()).contains(&y);
+        if let Some(target) = self.index(hovered).or(over_bar.then_some(index)) {
             let mut local = point;
-            unsafe { ScreenToClient(hovered, &mut local) };
-            let hit = self.hit_window(target, local.x, local.y);
+            unsafe { ScreenToClient(self.windows[target].hwnd, &mut local) };
+            // Above the strip, the drop still goes to the tab below the pointer.
+            let hit_y = local.y.max(self.windows[target].chrome.menu_bar_height());
+            let hit = self.hit_window(target, local.x, hit_y);
             let before = match hit {
                 Hit::Tab(tab) | Hit::Close(tab) => Some(tab),
                 _ => None,
@@ -14276,14 +14293,24 @@ impl App {
                 unsafe { SetCursor(LoadCursorW(null_mut(), cursor)) };
                 return Some(1);
             }
-            WM_LBUTTONDBLCLK => {
-                if self.hit_window(index, x, y) == Hit::PreviewDivider {
+            WM_LBUTTONDBLCLK => match self.hit_window(index, x, y) {
+                Hit::PreviewDivider => {
                     let window = &mut self.windows[index];
                     window.preview_ratio = 0.5;
                     window.layout();
                     window.update_preview(false);
                 }
-            }
+                // Repeatable buttons take the second click of a quick pair as one more click.
+                // Menus and one-time answers do not: a double-click there is a single request.
+                Hit::New
+                | Hit::Tab(_)
+                | Hit::Close(_)
+                | Hit::ViewPrev
+                | Hit::ViewNext
+                | Hit::ViewPretty
+                | Hit::ViewWrap => return self.window_message(index, WM_LBUTTONDOWN, w, l),
+                _ => {}
+            },
             WM_LBUTTONUP => {
                 if self.windows[index].dragging_split {
                     self.windows[index].dragging_split = false;
@@ -19965,5 +19992,178 @@ mod tests {
         // Distraction-free mode hides the top bar, so top_menu_rects returns None.
         chrome.set_distraction_free(true);
         assert!(chrome.top_menu_rects().is_none());
+    }
+
+    /// The tabs in the strip, left to right, each with the x of a point on its label.
+    fn strip(app: &App, win: usize) -> Vec<(usize, i32)> {
+        let y = strip_y(app, win);
+        let mut tabs: Vec<(usize, i32)> = Vec::new();
+        for x in (0..client(app.windows[win].hwnd).right).step_by(8) {
+            if let Hit::Tab(tab) = app.hit_window(win, x, y) {
+                if tabs.last().is_none_or(|&(last, _)| last != tab) {
+                    tabs.push((tab, x + 40));
+                }
+            }
+        }
+        tabs
+    }
+
+    fn strip_y(app: &App, win: usize) -> i32 {
+        let chrome = &app.windows[win].chrome;
+        (chrome.menu_bar_height() + chrome.top()) / 2
+    }
+
+    fn find_hit(app: &App, win: usize, y: i32, hit: Hit) -> i32 {
+        (0..client(app.windows[win].hwnd).right)
+            .step_by(8)
+            .find(|&x| app.hit_window(win, x, y) == hit)
+            .unwrap_or_else(|| panic!("{hit:?} is not at y={y}"))
+            + 4
+    }
+
+    fn mouse(app: &mut App, win: usize, id: u32, x: i32, y: i32) {
+        app.window_message(win, id, 0, ((y << 16) | (x & 0xffff)) as LPARAM);
+        app.drain_deferred_for_test();
+    }
+
+    /// What Windows sends for two quick clicks on the same spot.
+    fn fast_clicks(app: &mut App, win: usize, x: i32, y: i32) {
+        for id in [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP] {
+            mouse(app, win, id, x, y);
+        }
+    }
+
+    #[test]
+    fn bl064_a_fast_second_click_counts_on_close_plus_and_paging() {
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        for _ in 0..14 {
+            app.new_tab(win, None);
+        }
+        let y = strip_y(&app, win);
+        let ids = |app: &App| -> Vec<u64> { app.windows[win].tabs.iter().map(|t| t.id).collect() };
+
+        let plus = find_hit(&app, win, y, Hit::New);
+        fast_clicks(&mut app, win, plus, y);
+        assert_eq!(ids(&app).len(), 17);
+
+        // As with two single clicks, the second one closes the tab that slid under the pointer.
+        app.windows[win].activate(0);
+        let before = ids(&app);
+        let close = find_hit(&app, win, y, Hit::Close(1));
+        fast_clicks(&mut app, win, close, y);
+        assert_eq!(ids(&app), [&before[..1], &before[3..]].concat());
+
+        // Double-clicking the empty strip or bar still does nothing.
+        let before = ids(&app);
+        let width = client(app.windows[win].hwnd).right;
+        fast_clicks(&mut app, win, width - 3, y);
+        fast_clicks(&mut app, win, width / 2, 2);
+        assert_eq!(ids(&app), before);
+        assert_eq!(app.windows[win].active, 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.log");
+        fs::write(&big, "log line\n".repeat(1024 * 1024)).unwrap();
+        assert!(app.new_tab(win, Some((big.clone(), load(&big).unwrap()))));
+        let start = |app: &App| match app.windows[win].selected().unwrap().mode {
+            Mode::View { start, .. } => start,
+            Mode::Edit { .. } => panic!("not paged"),
+        };
+        app.action(win, Action::NextPage);
+        let one = start(&app);
+        app.action(win, Action::NextPage);
+        let two = start(&app);
+        app.action(win, Action::PrevPage);
+        app.action(win, Action::PrevPage);
+        assert!(start(&app) == 0 && one > 0 && two > one);
+        let banner = app.windows[win].chrome.top() + app.windows[win].banner_height() / 2;
+        let next = find_hit(&app, win, banner, Hit::ViewNext);
+        fast_clicks(&mut app, win, next, banner);
+        assert_eq!(start(&app), two);
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl064_the_strip_scrolls_only_to_reveal_the_active_tab() {
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        for _ in 0..14 {
+            app.new_tab(win, None);
+        }
+        let shows_active = |app: &App, tabs: &[(usize, i32)]| {
+            tabs.iter().any(|&(tab, _)| tab == app.windows[win].active)
+                && tabs.last().unwrap().0 < app.windows[win].tabs.len()
+        };
+        let y = strip_y(&app, win);
+        let tabs = strip(&app, win);
+        assert!(tabs.len() > 2 && tabs.last().unwrap().0 == 14);
+
+        // Clicking a visible tab leaves the strip where it is, so letting go a little further
+        // along or above cannot drop the tab somewhere else.
+        let order: Vec<u64> = app.windows[win].tabs.iter().map(|t| t.id).collect();
+        let (first, x) = tabs[0];
+        for (up_x, up_y) in [(x, y), (x + 15, y), (x, 10)] {
+            mouse(&mut app, win, WM_LBUTTONDOWN, x, y);
+            assert_eq!(app.windows[win].active, first);
+            assert_eq!(strip(&app, win), tabs);
+            mouse(&mut app, win, WM_LBUTTONUP, up_x, up_y);
+            let now: Vec<u64> = app.windows[win].tabs.iter().map(|t| t.id).collect();
+            assert_eq!(now, order);
+        }
+
+        // One step left scrolls by one tab, and the end by as little as shows it.
+        app.windows[win].activate(first - 1);
+        assert_eq!(strip(&app, win)[0].0, first - 1);
+        app.windows[win].activate(first + 1);
+        assert_eq!(strip(&app, win)[0].0, first - 1);
+        app.windows[win].activate(14);
+        assert_eq!(strip(&app, win), tabs);
+
+        // Resizing, minimising, another DPI and closed tabs keep the strip full and in range.
+        app.windows[win].activate(first);
+        let hwnd = app.windows[win].hwnd;
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut rect) };
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        let resize = |app: &mut App, width: i32| {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    width,
+                    height,
+                    SWP_NOMOVE | SWP_NOACTIVATE,
+                )
+            };
+            app.window_message(win, WM_SIZE, 0, 0);
+        };
+        resize(&mut app, width * 3 / 4);
+        assert_eq!(strip(&app, win)[0].0, first);
+        resize(&mut app, width);
+        assert_eq!(strip(&app, win), tabs);
+        app.windows[win].activate(first + 2);
+        unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+        app.window_message(win, WM_SIZE, 0, 0);
+        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        app.window_message(win, WM_SIZE, 0, 0);
+        assert_eq!(strip(&app, win), tabs);
+        let dpi = app.windows[win].chrome.dpi();
+        for dpi in [dpi * 2, dpi] {
+            app.change_dpi(win, dpi, &rect);
+            assert!(shows_active(&app, &strip(&app, win)));
+        }
+        let full = tabs.len();
+        while app.windows[win].tabs.len() > 1 {
+            let last = app.windows[win].tabs.len() - 1;
+            app.queue_close_tab(win, last);
+            app.drain_deferred_for_test();
+            let tabs = strip(&app, win);
+            assert!(shows_active(&app, &tabs));
+            assert!(tabs.len() >= full.min(last));
+        }
+        cleanup_app(app);
     }
 }
