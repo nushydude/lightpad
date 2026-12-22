@@ -812,7 +812,25 @@ pub fn set_background(control: HWND, color: u32, dark: bool) {
     unsafe { InvalidateRect(control, null(), 1) };
 }
 
+/// RichEdit's process-wide font cache is not safe to fill from several threads (it crashes in
+/// `GetCharWidth32W`). The app has one UI thread; tests each have their own, so the first control
+/// a test thread creates makes the others wait until that thread ends.
+#[cfg(test)]
+fn serialize_richedit_tests() {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+    static LOCK: Mutex<()> = Mutex::new(());
+    thread_local! {
+        static HELD: std::cell::RefCell<Option<MutexGuard<'static, ()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    HELD.with_borrow_mut(|held| {
+        held.get_or_insert_with(|| LOCK.lock().unwrap_or_else(PoisonError::into_inner));
+    });
+}
+
 pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
+    #[cfg(test)]
+    serialize_richedit_tests();
     let control = unsafe {
         CreateWindowExW(
             0,
@@ -2385,6 +2403,8 @@ pub struct EnLink {
 }
 
 pub fn create_preview(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
+    #[cfg(test)]
+    serialize_richedit_tests();
     let control = unsafe {
         CreateWindowExW(
             0,
