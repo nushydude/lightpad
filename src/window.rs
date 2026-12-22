@@ -2201,9 +2201,15 @@ impl Window {
         if self.clone_tab == id && self.clone_rev == Some(rev) {
             return None;
         }
-        let old = self.clone_rev.filter(|_| self.clone_tab == id && !viewing);
-        let change = if let Some(old) = old {
-            editor::mirror(edit, self.split_clone, rev.0 == old.0 + 1)
+        // A clone that is read-only still shows a page of a large file.
+        let mirrored = self
+            .clone_rev
+            .filter(|_| self.clone_tab == id && !viewing && !editor::is_read_only(self.split_clone))
+            .map(|old| editor::mirror(edit, self.split_clone, rev.0 == old.0 + 1));
+        let change = if let Some(editor::Mirrored::Changed(change)) = mirrored {
+            Some(change)
+        } else if let Some(editor::Mirrored::Same) = mirrored {
+            None
         } else {
             let view = (self.clone_tab == id).then(|| editor::view_state(self.split_clone));
             editor::load(self.split_clone, &editor::text(edit), viewing);
@@ -2229,10 +2235,12 @@ impl Window {
             self.sync_clone();
             return None;
         }
-        editor::mirror(self.split_clone, edit, true)?;
-        // Both now hold the revision `text_changed` is about to record.
-        let agree = editor::length(edit) == editor::length(self.split_clone);
-        self.clone_rev = agree.then_some((rev.0 + 1, rev.1, rev.2));
+        self.clone_rev = match editor::mirror(self.split_clone, edit, true) {
+            editor::Mirrored::Same => return None,
+            // Both now hold the revision `text_changed` is about to record.
+            editor::Mirrored::Changed(_) => Some((rev.0 + 1, rev.1, rev.2)),
+            editor::Mirrored::Differs => None,
+        };
         Some(edit)
     }
 
@@ -18450,14 +18458,36 @@ mod tests {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             (seed >> 16) % limit
         };
+        // Sequences RichEdit treats as one character, and parts that join their neighbours.
+        let joined = [
+            "👩\u{200d}💻",
+            "👩\u{200d}👩\u{200d}👧",
+            "❤\u{fe0f}",
+            "\u{fe0f}",
+            "\u{200d}",
+            "👍🏽",
+            "🏽",
+            "1\u{fe0f}\u{20e3}",
+            "🇬🇧",
+            "🇫",
+            "e\u{301}",
+            "\u{301}",
+            "\u{1112}\u{1161}\u{11ab}",
+            "\u{1161}",
+            "한",
+            "क\u{94d}ष",
+            "🏴\u{E0067}\u{E007F}",
+            "世",
+            "й",
+        ];
         let mut failed = None;
-        for step in 0..250 {
+        for step in 0..400 {
             let pane = if random(2) == 0 { edit } else { clone };
             if random(3) == 0 {
                 let at = random(editor::length(pane) as u32 + 1) as i32;
                 editor::select(pane, at, at + random(6) as i32, false);
             }
-            let op = random(24);
+            let op = random(33);
             let key = |key: u16| {
                 message(pane, WM_KEYDOWN, key as usize, 1);
             };
@@ -18475,6 +18505,13 @@ mod tests {
                     message(pane, WM_CHAR, 13, 1);
                 }
                 13 => editor::replace(pane, "x\n{\\rtf1 é😀}\n"),
+                23..=30 => {
+                    let typed = joined[random(joined.len() as u32) as usize];
+                    for unit in typed.encode_utf16() {
+                        message(pane, WM_CHAR, unit as usize, 1);
+                    }
+                }
+                31 => editor::replace(pane, joined[random(joined.len() as u32) as usize]),
                 14..=16 => app(|app| app.action(win, Action::Undo)),
                 17 => app(|app| app.action(win, Action::Redo)),
                 18 => app(|app| app.action(win, Action::DuplicateLine)),
@@ -18534,6 +18571,86 @@ mod tests {
         assert_eq!(app.windows[win].split_mode, SplitMode::None);
         assert!(!clone_visible(&app, win));
         cleanup_app(app);
+    }
+
+    #[test]
+    fn bl043_joined_characters_reach_both_panes_unchanged() {
+        let mut bad = Vec::new();
+        for (name, first, then) in [
+            ("heart", "❤\u{fe0f}", ""),
+            ("family", "👩\u{200d}👩", ""),
+            ("undo", "👩\u{200d}👩", "z"),
+            ("skin", "👍🏽", ""),
+            ("keycap", "1\u{fe0f}\u{20e3}", ""),
+            ("flag", "🇬🇧", ""),
+            ("accent", "e\u{301}", ""),
+            ("jamo", "\u{1112}\u{1161}\u{11ab}", ""),
+        ] {
+            for in_clone in [true, false] {
+                let (mut app, win, edit) = app_with("ab", Language::Plain);
+                app.action(win, Action::SplitEditor);
+                let clone = app.windows[win].split_clone;
+                let pane = if in_clone { clone } else { edit };
+                editor::select(pane, 1, 1, false);
+                APP.with(|slot| slot.replace(Some(app)));
+                let type_text = |text: &str| {
+                    for unit in text.encode_utf16() {
+                        message(pane, WM_CHAR, unit as usize, 1);
+                    }
+                };
+                type_text(first);
+                let typed = [editor::text(edit), editor::text(clone)];
+                let mut ok = typed.iter().all(|text| *text == format!("a{first}b"));
+                if !then.is_empty() {
+                    with_app(|app| app.action(win, Action::Undo));
+                    ok &= editor::text(edit) == editor::text(clone);
+                    type_text(then);
+                    let text = editor::text(edit);
+                    ok &= text == editor::text(clone) && text.matches(then).count() == 1;
+                }
+                if !ok {
+                    bad.push((name, in_clone, typed));
+                }
+                cleanup_app(APP.with(|slot| slot.borrow_mut().take()).unwrap());
+            }
+        }
+        assert_eq!(bad, []);
+    }
+
+    #[test]
+    fn bl043_an_emoji_typed_in_the_clone_is_undone_whole() {
+        let (mut app, win, edit) = app_with("ab", Language::Plain);
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        editor::select(clone, 1, 1, false);
+        APP.with(|slot| slot.replace(Some(app)));
+        let mut units = [0u16; 2];
+        '😀'.encode_utf16(&mut units);
+        message(clone, WM_CHAR, units[0] as usize, 1);
+        let half = editor::text(edit);
+        message(clone, WM_CHAR, units[1] as usize, 1);
+        let typed = editor::text(edit);
+        with_app(|app| app.action(win, Action::Undo));
+        let undone = [editor::text(edit), editor::text(clone)];
+        cleanup_app(APP.with(|slot| slot.borrow_mut().take()).unwrap());
+        assert_eq!((half.as_str(), typed.as_str()), ("ab", "a😀b"));
+        assert_eq!(undone, ["ab", "ab"]);
+    }
+
+    #[test]
+    fn bl043_clone_is_editable_after_a_viewed_file_becomes_a_document() {
+        let (mut app, win, edit) = app_with("page", Language::Plain);
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        let read_only =
+            |edit| unsafe { GetWindowLongW(edit, GWL_STYLE) } as u32 & ES_READONLY as u32 != 0;
+        // What the clone holds while its tab shows a page of a large file.
+        editor::load(clone, "page", true);
+        editor::load(edit, "small", false);
+        app.on_editor_changed(win, edit);
+        let result = (editor::text(clone), read_only(clone));
+        cleanup_app(app);
+        assert_eq!(result, ("small".into(), false));
     }
 
     /// Sends a key to `hwnd` through the shortcut handler and returns whether it was consumed.
