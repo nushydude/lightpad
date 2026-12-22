@@ -58,7 +58,6 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 
 | ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 |---|---|---|---|---|---|---|---|
-| BL-076 | P2 | arch | window | M | in-progress | Drive menus, palette and shortcuts from one command table | Split from BL-069. Menus, palette, shortcuts and Action::ALL are separate hand-kept lists in src/window.rs that already disagree. Do after BL-065. |
 | BL-081 | P2 | perf | window | M | open | Keep format on save from blocking the window | Format on save runs on the UI thread, and twice for Windows-1252 and Latin-1 files (check_save_encoding, then save_to_path_with_policy in src/window.rs). 1,200 nested JS arrays take 5.3 s. |
 | BL-071 | P3 | cleanup | window | L | in-progress | Split window.rs into focused modules | 17,445 lines, about 3,200 of them tests. Extract dialogs, session restore, search UI and menus after the shared helpers land; split this item before starting. |
 | BL-073 | P3 | cleanup | window | S | open | Stop tests racing on the system clipboard | aud001_reopened_untitled_undo_redo_cut_paste_and_periodic_checkpoint failed once when several test runs shared the clipboard; cargo test also overwrites the developer's clipboard. |
@@ -96,6 +95,7 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-076 | P2 | arch | window | M | done | Drive menus, palette and shortcuts from one command table | 2026-12-22: src/commands.rs is the one table for labels, shortcuts and scopes. |
 | BL-050 | P1 | perf | editor | S | done | Stop copying the whole document on every keystroke | 2026-12-22: No whole-document read per key. Live: 1.9 ms per key at 7.5 MB, was about 37 ms. |
 | BL-049 | P1 | perf | editor | M | done | Highlight only changed or visible text | 2026-12-22: Only what is on screen is coloured. Live: worst stall after typing in a 100 KB .rs file 3 ms. |
 | BL-067 | P2 | feature | document | M | done | Follow a growing log file (tail mode) | 2026-12-22: View > Follow end of file; F5 keeps the page; a log that grows while opening opens. |
