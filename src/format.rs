@@ -90,8 +90,8 @@ pub fn catch_panic<T>(input: &str, run: impl FnOnce(&str) -> T) -> Option<T> {
     .ok()
 }
 
-/// Runs a third-party parser over `input` so that neither a panic nor deep nesting takes the
-/// app down with it.
+/// Runs a third-party parser over `input` so that a panic is an ordinary error and nesting in
+/// realistic files cannot overflow the stack. Tens of thousands of levels still can.
 fn isolated<T: Send>(input: &str, run: impl FnOnce(&str) -> T + Send) -> Result<T, String> {
     thread::scope(|scope| {
         thread::Builder::new()

@@ -3126,9 +3126,9 @@ impl ModalUi for Win32ModalUi {
         centered_message_box(
             hwnd,
             &format!(
-                "{label} contains special characters that Lightpad can't edit, such as U+2028 or \
-                 U+FFFD. Saving replaces them with spaces or line breaks.\n\n\
-                 To leave the original file as it is, cancel and use Save As."
+                "{label} contains special characters that Lightpad can't keep, such as U+2028 or \
+                 U+FFFD. The saved file will have spaces or line breaks in their place.\n\n\
+                 Save anyway?"
             ),
             "Lightpad",
             MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
