@@ -30,6 +30,7 @@ use windows_sys::Win32::{
         ProcessStatus::{
             K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
         },
+        Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy},
         Threading::{
             CreateMutexW, GetCurrentProcess, GetCurrentThreadId, ReleaseMutex, WaitForSingleObject,
         },
@@ -620,19 +621,10 @@ struct OpenBatch {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestKind {
-    Open {
-        batch_id: u64,
-        forced_encoding: Option<Encoding>,
-    },
-    Reload {
-        tab_id: u64,
-    },
-    PagedFind {
-        tab_id: u64,
-    },
-    PagedFindAll {
-        tab_id: u64,
-    },
+    Open { batch_id: u64 },
+    Reload { tab_id: u64 },
+    PagedFind { tab_id: u64 },
+    PagedFindAll { tab_id: u64 },
 }
 
 struct ActiveRequest {
@@ -692,12 +684,54 @@ struct Tab {
     saved_draft_seq: u64,
     disk_conflict: bool,
     external_changed: bool,
-    ignored_disk_stamp: Option<Stamp>,
+    warned_stamp: Option<Stamp>,
     pinned: bool,
     search: TabSearchState,
 }
 
 impl Tab {
+    /// Raises the banner if the file no longer matches the tab, recording the state it warns about.
+    fn check_disk(&mut self) -> bool {
+        if self.disk_conflict || self.external_changed {
+            return false;
+        }
+        let (Some(path), Mode::Edit { stamp: Some(saved) }) = (&self.path, &self.mode) else {
+            return false;
+        };
+        let Ok(disk) = Stamp::read_path(path) else {
+            return false;
+        };
+        if &disk == saved {
+            return false;
+        }
+        self.warned_stamp = Some(disk);
+        self.disk_conflict = self.dirty();
+        self.external_changed = !self.disk_conflict;
+        true
+    }
+
+    /// Keeps the buffer over the disk state the banner warned about, so a save may replace
+    /// that state but no later one. The buffer counts as unsaved until written.
+    fn keep_buffer(&mut self) {
+        // The user chose the buffer, so a reload still in flight must not replace it.
+        self.reload_token += 1;
+        let warned = self.warned_stamp.take();
+        if !(self.disk_conflict || self.external_changed) {
+            return;
+        }
+        self.disk_conflict = false;
+        self.external_changed = false;
+        if let Mode::Edit { stamp } = &mut self.mode {
+            if warned.is_some() && *stamp != warned {
+                *stamp = warned;
+                self.draft_seq += 1;
+                message(self.edit, EM_SETMODIFY, 1, 0);
+            }
+        }
+        // Whatever was written since the warning needs a warning of its own.
+        self.check_disk();
+    }
+
     fn viewing(&self) -> bool {
         matches!(self.mode, Mode::View { .. })
     }
@@ -1063,7 +1097,7 @@ struct Window {
     pending: usize,
     open_batch: Option<OpenBatch>,
     active_requests: HashMap<u64, ActiveRequest>,
-    recovery_banner: Option<String>,
+    recovery_banner: Option<(String, bool)>,
     wrap: bool,
     line_numbers: bool,
     syntax_highlight: bool,
@@ -1571,8 +1605,13 @@ impl Window {
                 );
             }
         }
-        if let Some(message) = &self.recovery_banner {
-            return (Some(message.clone()), BannerKind::RecoveryFailed);
+        if let Some((message, can_open)) = &self.recovery_banner {
+            return (
+                Some(message.clone()),
+                BannerKind::RecoveryFailed {
+                    can_open: *can_open,
+                },
+            );
         }
         (None, BannerKind::None)
     }
@@ -2331,7 +2370,9 @@ impl Window {
             },
             (Some(label), BannerKind::Conflict) => Banner::Conflict { label },
             (Some(message), BannerKind::ExternalChanged) => Banner::ExternalChanged { message },
-            (Some(message), BannerKind::RecoveryFailed) => Banner::RecoveryFailed { message },
+            (Some(message), BannerKind::RecoveryFailed { can_open }) => {
+                Banner::RecoveryFailed { message, can_open }
+            }
             _ => Banner::None,
         };
         let parse_state = match (snap.parse_text.as_deref(), snap.parse_is_err) {
@@ -2472,7 +2513,9 @@ enum BannerKind {
     Progress(Option<f64>),
     Conflict,
     ExternalChanged,
-    RecoveryFailed,
+    RecoveryFailed {
+        can_open: bool,
+    },
     LargeFile {
         can_prev: bool,
         can_next: bool,
@@ -3321,15 +3364,20 @@ fn execute_modal_task(task: ModalTask, app_access: &mut impl AppAccess, ui: &mut
                 .access(|app| app.prepare_save(window_id, tab_id, save_as))
                 .flatten();
             let is_clean = matches!(prep, Some(SavePrep::Clean));
-            let target_path = match prep {
-                Some(SavePrep::Clean) => None,
-                Some(SavePrep::Ready { path }) => Some(path),
-                Some(SavePrep::Prompt { hwnd, initial }) => ui.save_dialog(hwnd, &initial),
-                None => None,
+            let target = match prep {
+                Some(SavePrep::Ready { path }) => Some((path, None)),
+                Some(SavePrep::Prompt { hwnd, initial }) => {
+                    ui.save_dialog(hwnd, &initial).map(|path| {
+                        // The dialog asked before overwriting, so its answer covers this state.
+                        let confirmed = Stamp::observed(&path);
+                        (path, Some(confirmed))
+                    })
+                }
+                Some(SavePrep::Clean) | None => None,
             };
             let saved = if is_clean {
                 true
-            } else if let Some(path) = target_path {
+            } else if let Some((path, confirmed)) = target {
                 let lossy_info = app_access
                     .access(|app| app.check_save_encoding(window_id, tab_id, &path))
                     .flatten();
@@ -3355,7 +3403,9 @@ fn execute_modal_task(task: ModalTask, app_access: &mut impl AppAccess, ui: &mut
                 };
                 match policy {
                     Some(policy) => app_access
-                        .access(|app| app.commit_save_with_policy(window_id, tab_id, path, policy))
+                        .access(|app| {
+                            app.commit_save_with_policy(window_id, tab_id, path, confirmed, policy)
+                        })
                         .is_some_and(|outcome| outcome.clean),
                     None => false,
                 }
@@ -3811,6 +3861,11 @@ fn probe_en_change<R>(edit: HWND, f: impl FnOnce() -> R) -> (R, bool) {
     let res = f();
     EN_CHANGE_PROBE.set(None);
     (res, EN_CHANGE_HIT.take())
+}
+
+fn count_drafts(count: usize) -> String {
+    let word = if count == 1 { "draft" } else { "drafts" };
+    format!("{count} unsaved {word}")
 }
 
 fn format_snapshot_error(outcome: &SnapshotOutcome) -> String {
@@ -5573,8 +5628,13 @@ impl App {
         })
     }
 
+    fn recovery_banner(&self) -> Option<(String, bool)> {
+        let can_open = !self.preserved_draft_ids.is_empty();
+        self.recovery_alert.clone().map(|text| (text, can_open))
+    }
+
     fn sync_recovery_banner(&mut self) {
-        let banner = self.recovery_alert.clone();
+        let banner = self.recovery_banner();
         for win in &mut self.windows {
             if win.recovery_banner != banner {
                 win.recovery_banner = banner.clone();
@@ -5589,7 +5649,6 @@ impl App {
             Ok(None) => "",
             Err(_) => " (manifest backup failed)",
         };
-        self.preserved_draft_ids = session::list_draft_ids(dir);
         let reason = match status {
             SessionLoad::UnsupportedVersion(v) => {
                 format!(
@@ -5629,32 +5688,77 @@ impl App {
         self.recovery_alert = None;
         self.sync_recovery_banner();
         if let Some(dir) = self.session_dir.clone() {
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() {
-                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                            if name.starts_with("session.recovered-backup")
-                                && name.ends_with(".json")
-                            {
-                                let _ = std::fs::remove_file(&path);
-                            }
-                        }
-                    }
-                }
-            }
-            if self.settings.restore_session {
-                let _ = self.snapshot_session(false);
-            } else {
-                for id in &discarded {
-                    session::delete_draft(&dir, id);
-                }
+            session::delete_backups(&dir);
+            let _ = self.snapshot_session(false);
+            for id in &discarded {
+                session::delete_draft(&dir, id);
             }
         }
         if let Some(win) = self.windows.get_mut(index) {
             win.notice = "Discarded old recovery artifacts".into();
             refresh(win.hwnd);
         }
+    }
+
+    fn open_preserved_drafts(&mut self, index: usize) {
+        let Some(dir) = self.session_dir.clone() else {
+            return;
+        };
+        let mut details = session::backup_tabs(&dir);
+        let mut ids: Vec<String> = self.preserved_draft_ids.iter().cloned().collect();
+        // IDs start with a timestamp: the newest draft of a file gets its path.
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        let mut opened = 0usize;
+        for id in ids {
+            let text = match session::read_draft(&dir, &id) {
+                Ok(text) => text,
+                Err(err) => {
+                    if err.kind() == io::ErrorKind::NotFound {
+                        self.preserved_draft_ids.remove(&id);
+                    }
+                    continue;
+                }
+            };
+            let mut saved = details.remove(&id).unwrap_or_else(|| SavedTab {
+                draft_id: None,
+                path: None,
+                label: "Untitled".into(),
+                language: Language::Plain,
+                language_locked: false,
+                format: FileFormat::default(),
+                disk_encoding: None,
+                dirty: true,
+                caret_start: 0,
+                caret_end: 0,
+                stamp: None,
+                large_offset: None,
+                large_pretty: false,
+                pinned: false,
+            });
+            saved.draft_id = Some(id.clone());
+            if let Some(path) = &saved.path {
+                if self.find_open_path(Path::new(path)).is_some() {
+                    saved.path = None;
+                }
+            }
+            if self.restore_draft_tab(index, saved, &text) {
+                self.preserved_draft_ids.remove(&id);
+                opened += 1;
+            }
+        }
+        let outcome = self.snapshot_session(false);
+        let left = self.preserved_draft_ids.len();
+        if left == 0 && self.settings.restore_session && outcome == SnapshotOutcome::Ok {
+            session::delete_backups(&dir);
+        }
+        self.recovery_alert =
+            (left > 0).then(|| format!("Couldn't open {}; kept on disk", count_drafts(left)));
+        self.sync_recovery_banner();
+        self.windows[index].notice = format!("Opened {}", count_drafts(opened));
+        self.windows[index].update_title();
+        self.windows[index].layout();
+        self.run_validation_for_active(index);
+        refresh(self.windows[index].hwnd);
     }
 
     fn schedule_autosave(&mut self, index: usize) {
@@ -5899,11 +6003,8 @@ impl App {
             version: session::SESSION_VERSION,
             windows: windows_out,
         };
-        let save_result = if self.preserved_draft_ids.is_empty() {
-            session::save_session(&base_dir, &session)
-        } else {
-            session::save_session_preserving(&base_dir, &session, &self.preserved_draft_ids)
-        };
+        let save_result =
+            session::save_session_preserving(&base_dir, &session, &self.preserved_draft_ids);
         if let Err(err) = save_result {
             for (_, fresh_id, _) in staged_drafts {
                 session::delete_draft(&base_dir, &fresh_id);
@@ -5932,8 +6033,58 @@ impl App {
         SnapshotOutcome::Ok
     }
 
+    fn restore_draft_tab(&mut self, index: usize, saved: SavedTab, text: &str) -> bool {
+        if !self.new_tab(index, None) {
+            return false;
+        }
+        let syntax_highlight = self.windows[index].syntax_highlight;
+        let dark = self.windows[index].dark;
+        let Some(tab) = self.windows[index].selected_mut() else {
+            return false;
+        };
+        tab.label = saved.label;
+        tab.language = saved.language;
+        tab.language_locked = saved.language_locked;
+        tab.format = saved.format;
+        tab.draft_id = saved.draft_id;
+        tab.draft_seq = 1;
+        tab.saved_draft_seq = 1;
+        tab.edit_seq = 1;
+        editor::load(tab.edit, text, false);
+        if let Some(path) = saved.path.map(PathBuf::from) {
+            let stamp = saved.stamp.as_ref().map(SavedStamp::to_stamp);
+            let disk = Stamp::observed(&path);
+            tab.disk_conflict = match &stamp {
+                Some(saved) => saved != &disk,
+                None => Stamp::read_path(&path).is_err(),
+            };
+            tab.warned_stamp = tab.disk_conflict.then_some(disk);
+            tab.path = Some(path);
+            tab.disk_encoding = saved.disk_encoding.or(Some(saved.format.encoding()));
+            tab.mode = Mode::Edit { stamp };
+        } else {
+            tab.refresh_untitled_label();
+        }
+        if tab.path.is_some() || saved.dirty || !text.is_empty() {
+            message(tab.edit, EM_SETMODIFY, 1, 0);
+        }
+        highlight_tab_now(tab, syntax_highlight, dark);
+        let max = editor::length(tab.edit);
+        editor::select(
+            tab.edit,
+            saved.caret_start.clamp(0, max),
+            saved.caret_end.clamp(0, max),
+            true,
+        );
+        true
+    }
+
     fn restore_session(&mut self, cli_paths: Vec<PathBuf>) -> Option<usize> {
         let base_dir = self.session_dir.clone();
+        // Every draft on disk that no tab reopens below stays preserved, whatever the reason.
+        if let Some(dir) = base_dir.as_deref() {
+            self.preserved_draft_ids = session::list_draft_ids(dir);
+        }
         let saved = if self.settings.restore_session {
             if let Some(dir) = base_dir.as_deref() {
                 match session::load_session(dir) {
@@ -5961,7 +6112,16 @@ impl App {
         let mut unreadable_files = 0usize;
         let mut missing_drafts = 0usize;
 
+        let mut saved_draft_ids = Vec::new();
+
         if let Some(session) = saved {
+            saved_draft_ids.extend(
+                session
+                    .windows
+                    .iter()
+                    .flat_map(|win| &win.tabs)
+                    .filter_map(|tab| tab.draft_id.clone()),
+            );
             for saved_win in session.windows {
                 if saved_win.tabs.is_empty() {
                     continue;
@@ -5984,46 +6144,12 @@ impl App {
                                     .map(|dir| session::read_draft(dir, draft_id));
                                 match draft_res {
                                     Some(Ok(text)) => {
-                                        if self.new_tab(win_idx, None) {
-                                            if let Some(tab) = self.windows[win_idx].selected_mut()
-                                            {
-                                                tab.label = saved_tab.label;
-                                                tab.language = saved_tab.language;
-                                                tab.language_locked = saved_tab.language_locked;
-                                                tab.format = saved_tab.format;
-                                                tab.draft_id = saved_tab.draft_id;
-                                                tab.draft_seq = 1;
-                                                tab.saved_draft_seq = 1;
-                                                tab.edit_seq = 1;
-                                                editor::load(tab.edit, &text, false);
-                                                tab.refresh_untitled_label();
-                                                if saved_tab.dirty || !text.is_empty() {
-                                                    message(tab.edit, EM_SETMODIFY, 1, 0);
-                                                }
-                                                highlight_tab_now(tab, syntax_highlight, dark);
-                                                let max = editor::length(tab.edit);
-                                                editor::select(
-                                                    tab.edit,
-                                                    saved_tab.caret_start.clamp(0, max),
-                                                    saved_tab.caret_end.clamp(0, max),
-                                                    true,
-                                                );
-                                            }
-                                            restored_tabs += 1;
-                                            restored_drafts += 1;
-                                            true
-                                        } else {
-                                            false
-                                        }
+                                        let ok = self.restore_draft_tab(win_idx, saved_tab, &text);
+                                        restored_tabs += usize::from(ok);
+                                        restored_drafts += usize::from(ok);
+                                        ok
                                     }
-                                    Some(Err(err)) => {
-                                        missing_drafts += 1;
-                                        if err.kind() != io::ErrorKind::NotFound {
-                                            self.preserved_draft_ids.insert(draft_id.clone());
-                                        }
-                                        false
-                                    }
-                                    None => {
+                                    Some(Err(_)) | None => {
                                         missing_drafts += 1;
                                         false
                                     }
@@ -6084,52 +6210,12 @@ impl App {
                                 .as_deref()
                                 .map(|dir| session::read_draft(dir, draft_id));
                             if let Some(Ok(text)) = draft_res {
-                                let orig_stamp = saved_tab.stamp.as_ref().map(SavedStamp::to_stamp);
-                                let disk_conflict = match (&orig_stamp, Stamp::read_path(&path)) {
-                                    (Some(a), Ok(b)) => a != &b,
-                                    (Some(_), Err(_)) | (None, Err(_)) => true,
-                                    (None, Ok(_)) => false,
-                                };
-                                if self.new_tab(win_idx, None) {
-                                    if let Some(tab) = self.windows[win_idx].selected_mut() {
-                                        tab.path = Some(path);
-                                        tab.label = saved_tab.label;
-                                        tab.language = saved_tab.language;
-                                        tab.language_locked = saved_tab.language_locked;
-                                        tab.format = saved_tab.format;
-                                        tab.disk_encoding = saved_tab
-                                            .disk_encoding
-                                            .or(Some(saved_tab.format.encoding()));
-                                        tab.mode = Mode::Edit { stamp: orig_stamp };
-                                        tab.draft_id = saved_tab.draft_id;
-                                        tab.draft_seq = 1;
-                                        tab.saved_draft_seq = 1;
-                                        tab.edit_seq = 1;
-                                        tab.disk_conflict = disk_conflict;
-                                        editor::load(tab.edit, &text, false);
-                                        message(tab.edit, EM_SETMODIFY, 1, 0);
-                                        highlight_tab_now(tab, syntax_highlight, dark);
-                                        let max = editor::length(tab.edit);
-                                        editor::select(
-                                            tab.edit,
-                                            saved_tab.caret_start.clamp(0, max),
-                                            saved_tab.caret_end.clamp(0, max),
-                                            true,
-                                        );
-                                    }
-                                    restored_tabs += 1;
-                                    restored_drafts += 1;
-                                    true
-                                } else {
-                                    false
-                                }
+                                let ok = self.restore_draft_tab(win_idx, saved_tab, &text);
+                                restored_tabs += usize::from(ok);
+                                restored_drafts += usize::from(ok);
+                                ok
                             } else {
                                 missing_drafts += 1;
-                                if let Some(Err(err)) = draft_res {
-                                    if err.kind() != io::ErrorKind::NotFound {
-                                        self.preserved_draft_ids.insert(draft_id.to_owned());
-                                    }
-                                }
                                 let preferred = saved_tab
                                     .disk_encoding
                                     .or(Some(saved_tab.format.encoding()));
@@ -6219,6 +6305,20 @@ impl App {
         if self.windows.is_empty() {
             self.new_window(true, None)?;
         }
+        for tab in self.windows.iter().flat_map(|win| &win.tabs) {
+            if let Some(id) = &tab.draft_id {
+                self.preserved_draft_ids.remove(id);
+            }
+        }
+        if let Some(dir) = base_dir.as_deref() {
+            // The next snapshot drops these tabs, so keep their details with the drafts.
+            if saved_draft_ids
+                .iter()
+                .any(|id| self.preserved_draft_ids.contains(id))
+            {
+                let _ = session::backup_manifest(dir);
+            }
+        }
         if missing_drafts > 0 && self.recovery_alert.is_none() {
             let word = if missing_drafts == 1 {
                 "draft"
@@ -6227,6 +6327,12 @@ impl App {
             };
             self.recovery_alert = Some(format!(
                 "{missing_drafts} saved {word} couldn't be restored from disk"
+            ));
+        }
+        if !self.preserved_draft_ids.is_empty() && self.recovery_alert.is_none() {
+            self.recovery_alert = Some(format!(
+                "{} kept from an earlier session",
+                count_drafts(self.preserved_draft_ids.len())
             ));
         }
         self.sync_recovery_banner();
@@ -6370,7 +6476,7 @@ impl App {
                 },
             )
         };
-        self.open_into(index, vec![target.0], Some(target.1), None);
+        self.open_into(index, vec![target.0], Some(target.1));
     }
 
     fn check_active_tab_external_change(&mut self, index: usize) {
@@ -6389,35 +6495,7 @@ impl App {
         }) {
             return;
         }
-        let mut changed_layout = false;
-        if let Some(tab) = window.selected_mut() {
-            if tab.viewing() || tab.disk_conflict || tab.external_changed {
-                return;
-            }
-            let Some(path) = tab.path.as_deref() else {
-                return;
-            };
-            let Mode::Edit {
-                stamp: Some(saved_stamp),
-            } = &tab.mode
-            else {
-                return;
-            };
-            if let Ok(disk_stamp) = Stamp::read_path(path) {
-                if &disk_stamp != saved_stamp
-                    && tab.ignored_disk_stamp.as_ref() != Some(&disk_stamp)
-                {
-                    if tab.dirty() {
-                        tab.disk_conflict = true;
-                        tab.external_changed = false;
-                    } else {
-                        tab.external_changed = true;
-                    }
-                    changed_layout = true;
-                }
-            }
-        }
-        if changed_layout {
+        if window.selected_mut().is_some_and(Tab::check_disk) {
             window.layout();
         }
     }
@@ -6888,7 +6966,7 @@ impl App {
             pending: 0,
             open_batch: None,
             active_requests: HashMap::new(),
-            recovery_banner: self.recovery_alert.clone(),
+            recovery_banner: self.recovery_banner(),
             wrap: self.settings.wrap,
             line_numbers: self.settings.line_numbers,
             syntax_highlight: self.settings.syntax_highlight,
@@ -6979,7 +7057,7 @@ impl App {
             saved_draft_seq: 0,
             disk_conflict: false,
             external_changed: false,
-            ignored_disk_stamp: None,
+            warned_stamp: None,
             pinned: false,
             search: TabSearchState::default(),
         };
@@ -7115,20 +7193,10 @@ impl App {
     }
 
     fn open_paths(&mut self, index: usize, paths: Vec<PathBuf>) {
-        self.open_into(index, paths, None, None);
+        self.open_into(index, paths, None);
     }
 
-    fn open_path_with_encoding(&mut self, index: usize, path: PathBuf, encoding: Encoding) {
-        self.open_into(index, vec![path], None, Some(encoding));
-    }
-
-    fn open_into(
-        &mut self,
-        index: usize,
-        paths: Vec<PathBuf>,
-        replace: Option<ReloadSpec>,
-        open_forced_encoding: Option<Encoding>,
-    ) {
+    fn open_into(&mut self, index: usize, paths: Vec<PathBuf>, replace: Option<ReloadSpec>) {
         if paths.is_empty() {
             return;
         }
@@ -7158,10 +7226,7 @@ impl App {
                 Some(spec) => RequestKind::Reload {
                     tab_id: spec.tab_id,
                 },
-                None => RequestKind::Open {
-                    batch_id,
-                    forced_encoding: open_forced_encoding,
-                },
+                None => RequestKind::Open { batch_id },
             };
             self.windows[index].active_requests.insert(
                 req_id,
@@ -7191,9 +7256,7 @@ impl App {
         let send = self.send.clone();
         let notify = self.notify_hwnd as usize;
         let ui = self.main_thread;
-        let forced_encoding = replace
-            .and_then(|spec| spec.forced_encoding)
-            .or(open_forced_encoding);
+        let forced_encoding = replace.and_then(|spec| spec.forced_encoding);
         let preferred_encoding = replace.and_then(|spec| spec.preferred_encoding);
         thread::spawn(move || {
             for (path, request_id, item_cancelled) in queued {
@@ -7202,32 +7265,44 @@ impl App {
                 }
                 done.store(0, Ordering::Relaxed);
                 total.store(0, Ordering::Relaxed);
-                let data = if forced_encoding.is_some() || preferred_encoding.is_none() {
-                    load_with_encoding_progress(
-                        &path,
-                        forced_encoding,
-                        || {
-                            item_cancelled.load(Ordering::Relaxed)
-                                || batch_cancelled.load(Ordering::Relaxed)
-                        },
-                        |d, t| {
-                            done.store(d, Ordering::Relaxed);
-                            total.store(t, Ordering::Relaxed);
-                        },
-                    )
+                let is_cancelled = || {
+                    item_cancelled.load(Ordering::Relaxed)
+                        || batch_cancelled.load(Ordering::Relaxed)
+                };
+                let on_progress = |d, t| {
+                    done.store(d, Ordering::Relaxed);
+                    total.store(t, Ordering::Relaxed);
+                };
+                let data = if forced_encoding.is_some() {
+                    load_with_encoding_progress(&path, forced_encoding, is_cancelled, on_progress)
                 } else {
                     load_with_preferred_encoding_progress(
                         &path,
                         preferred_encoding,
-                        || {
-                            item_cancelled.load(Ordering::Relaxed)
-                                || batch_cancelled.load(Ordering::Relaxed)
-                        },
-                        |d, t| {
-                            done.store(d, Ordering::Relaxed);
-                            total.store(t, Ordering::Relaxed);
-                        },
+                        is_cancelled,
+                        on_progress,
                     )
+                };
+                // Retry here: probing can read megabytes, which must not happen on the UI thread.
+                let data = match data {
+                    Err(error)
+                        if error.kind() == io::ErrorKind::InvalidData && replace.is_none() =>
+                    {
+                        let fallback = document::probe_open_failure(&path).map(|hint| match hint {
+                            OpenEncodingHint::LegacySingleByte => Encoding::Windows1252,
+                            OpenEncodingHint::BomlessUtf16 { suggested } => suggested,
+                        });
+                        match fallback {
+                            Some(_) => load_with_encoding_progress(
+                                &path,
+                                fallback,
+                                is_cancelled,
+                                on_progress,
+                            ),
+                            None => Err(error),
+                        }
+                    }
+                    data => data,
                 };
                 if send
                     .send(Job::Opened {
@@ -7253,35 +7328,23 @@ impl App {
         &mut self,
         origin_window_id: u64,
         request_id: u64,
-    ) -> Option<(usize, bool, Option<Encoding>)> {
+    ) -> Option<(usize, bool)> {
         if let Some(win_idx) = self.index_by_id(origin_window_id) {
             if let Some(req) = self.windows[win_idx].active_requests.remove(&request_id) {
                 let cancelled = req.cancelled.load(Ordering::Relaxed);
-                let forced = match req.kind {
-                    RequestKind::Open {
-                        forced_encoding, ..
-                    } => forced_encoding,
-                    _ => None,
-                };
                 self.windows[win_idx].sync_pending_ui();
                 self.windows[win_idx].stop_progress_timer_if_idle();
                 self.windows[win_idx].layout();
-                return Some((win_idx, cancelled, forced));
+                return Some((win_idx, cancelled));
             }
         }
         for (win_idx, win) in self.windows.iter_mut().enumerate() {
             if let Some(req) = win.active_requests.remove(&request_id) {
                 let cancelled = req.cancelled.load(Ordering::Relaxed);
-                let forced = match req.kind {
-                    RequestKind::Open {
-                        forced_encoding, ..
-                    } => forced_encoding,
-                    _ => None,
-                };
                 win.sync_pending_ui();
                 win.stop_progress_timer_if_idle();
                 win.layout();
-                return Some((win_idx, cancelled, forced));
+                return Some((win_idx, cancelled));
             }
         }
         None
@@ -7298,8 +7361,7 @@ impl App {
                     replace,
                 } => {
                     if let Some(spec) = replace {
-                        let Some((_, req_cancelled, _)) =
-                            self.take_open_request(window, request_id)
+                        let Some((_, req_cancelled)) = self.take_open_request(window, request_id)
                         else {
                             continue;
                         };
@@ -7416,8 +7478,7 @@ impl App {
                         }
                         continue;
                     }
-                    let Some((index, req_cancelled, open_forced)) =
-                        self.take_open_request(window, request_id)
+                    let Some((index, req_cancelled)) = self.take_open_request(window, request_id)
                     else {
                         continue;
                     };
@@ -7472,17 +7533,6 @@ impl App {
                         }
                         Err(error) => {
                             let hwnd = self.windows[index].hwnd;
-                            if open_forced.is_none() && error.kind() == io::ErrorKind::InvalidData {
-                                if let Some(hint) = document::probe_open_failure(&path) {
-                                    let fallback = match hint {
-                                        OpenEncodingHint::LegacySingleByte => Encoding::Windows1252,
-                                        OpenEncodingHint::BomlessUtf16 { suggested } => suggested,
-                                    };
-                                    self.open_path_with_encoding(index, path, fallback);
-                                    self.windows[index].layout();
-                                    continue;
-                                }
-                            }
                             self.push_alert(
                                 hwnd,
                                 format!("Couldn't open {}.\n\n{error}", path.display()),
@@ -7954,7 +8004,7 @@ impl App {
                 hwnd: window.hwnd,
                 initial,
             })
-        } else if !tab.dirty() {
+        } else if !tab.dirty() && !tab.path.as_deref().is_some_and(document::is_deleted) {
             Some(SavePrep::Clean)
         } else {
             Some(SavePrep::Ready {
@@ -8011,6 +8061,7 @@ impl App {
         window_id: u64,
         tab_id: u64,
         path: PathBuf,
+        confirmed: Option<Stamp>,
         policy: SaveEncodingPolicy,
     ) -> SaveOutcome {
         let Some(index) = self.index_by_id(window_id) else {
@@ -8025,12 +8076,12 @@ impl App {
                 clean: false,
             };
         };
-        self.save_to_path_with_policy(index, tab_index, path, policy)
+        self.save_to_path_with_policy(index, tab_index, path, confirmed, policy)
     }
 
     #[cfg(test)]
     fn save_to_path(&mut self, index: usize, tab_index: usize, path: PathBuf) -> bool {
-        self.save_to_path_with_policy(index, tab_index, path, SaveEncodingPolicy::Strict)
+        self.save_to_path_with_policy(index, tab_index, path, None, SaveEncodingPolicy::Strict)
             .clean
     }
 
@@ -8039,6 +8090,7 @@ impl App {
         index: usize,
         tab_index: usize,
         path: PathBuf,
+        confirmed: Option<Stamp>,
         policy: SaveEncodingPolicy,
     ) -> SaveOutcome {
         let window = &self.windows[index];
@@ -8080,7 +8132,9 @@ impl App {
             }
         };
         let target_ext = path.extension().and_then(|e| e.to_str()).map(str::to_owned);
-        let expected = if same_target { stamp.as_ref() } else { None };
+        let expected = confirmed
+            .as_ref()
+            .or(if same_target { stamp.as_ref() } else { None });
         let body = editor::text(tab.edit);
         let mut staged: Option<String> = None;
         let mut format_skipped = false;
@@ -8163,7 +8217,6 @@ impl App {
                 }
                 tab.disk_conflict = false;
                 tab.external_changed = false;
-                tab.ignored_disk_stamp = None;
                 let saved_tab_id = tab.id;
                 let saved_path = path.clone();
                 tab.label = file_label(&path);
@@ -8203,7 +8256,11 @@ impl App {
                 SaveOutcome { wrote: true, clean }
             }
             Err(error) => {
+                let window = &mut self.windows[index];
                 let hwnd = window.hwnd;
+                if window.tabs[tab_index].check_disk() {
+                    window.layout();
+                }
                 self.push_alert(
                     hwnd,
                     format!("Couldn't save {}.\n\n{error}", path.display()),
@@ -8265,19 +8322,7 @@ impl App {
             self.windows[index].cancel_pending();
             if self.windows.len() == 1 && !self.shutting_down_for_update {
                 if let Some(dir) = &self.session_dir {
-                    if self.preserved_draft_ids.is_empty() {
-                        session::clear_session(dir);
-                    } else {
-                        let empty = Session {
-                            version: session::SESSION_VERSION,
-                            windows: Vec::new(),
-                        };
-                        let _ = session::save_session_preserving(
-                            dir,
-                            &empty,
-                            &self.preserved_draft_ids,
-                        );
-                    }
+                    session::clear_session(dir, &self.preserved_draft_ids);
                 }
             }
             self.destroy_window(index);
@@ -8686,6 +8731,21 @@ impl App {
         unsafe { PostQuitMessage(0) };
     }
 
+    fn end_session_blocker(&mut self, hwnd: HWND) -> Option<&'static str> {
+        let mut tabs = self.windows.iter().flat_map(|win| &win.tabs);
+        if !self.settings.restore_session {
+            return tabs
+                .any(Tab::dirty)
+                .then_some("Lightpad has unsaved changes. Save or close them first.");
+        }
+        let has_unsaved = tabs.any(Tab::needs_recovery);
+        // Every window is asked in turn; only the first needs to rewrite all drafts.
+        let first = self.windows.first().is_some_and(|win| win.hwnd == hwnd);
+        let saved = self.snapshot_session(first) == SnapshotOutcome::Ok;
+        (has_unsaved && !saved)
+            .then_some("Lightpad couldn't save your unsaved changes for the next start.")
+    }
+
     fn exit_app(&mut self) {
         let has_unsaved = self
             .windows
@@ -8718,6 +8778,11 @@ impl App {
         }
         let mut window = self.windows.remove(index);
         window.cancel_pending();
+        if let (false, Some(dir)) = (self.settings.restore_session, &self.session_dir) {
+            for id in window.tabs.iter().filter_map(|tab| tab.draft_id.as_ref()) {
+                session::delete_draft(dir, id);
+            }
+        }
         unsafe {
             DestroyWindow(window.hwnd);
             if self.windows.is_empty() {
@@ -8858,7 +8923,9 @@ impl App {
             },
             (Some(label), BannerKind::Conflict) => Banner::Conflict { label },
             (Some(message), BannerKind::ExternalChanged) => Banner::ExternalChanged { message },
-            (Some(message), BannerKind::RecoveryFailed) => Banner::RecoveryFailed { message },
+            (Some(message), BannerKind::RecoveryFailed { can_open }) => {
+                Banner::RecoveryFailed { message, can_open }
+            }
             _ => Banner::None,
         };
         let status_segments = window.selected().map(|tab| StatusSegments {
@@ -10908,7 +10975,6 @@ fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Indent) -> boo
     tab.validation_seq += 1;
     tab.disk_conflict = false;
     tab.external_changed = false;
-    tab.ignored_disk_stamp = None;
     tab.draft_id = None;
     tab.draft_seq += 1;
     tab.edit_seq += 1;
@@ -12214,11 +12280,8 @@ impl App {
                     let _ = self.snapshot_session(true);
                     self.windows[index].notice = "Session & draft restore enabled".into();
                 } else {
-                    self.preserved_draft_ids.clear();
-                    self.recovery_alert = None;
-                    self.sync_recovery_banner();
                     if let Some(dir) = &self.session_dir {
-                        session::clear_session(dir);
+                        session::clear_session(dir, &self.preserved_draft_ids);
                     }
                     for win in &mut self.windows {
                         for tab in &mut win.tabs {
@@ -12785,16 +12848,13 @@ impl App {
                 }
             }
             ExternalKeep => {
-                let disk_stamp = self.windows[index]
-                    .selected()
-                    .and_then(|t| t.path.as_deref())
-                    .and_then(|p| Stamp::read_path(p).ok());
                 if let Some(tab) = self.windows[index].selected_mut() {
-                    tab.external_changed = false;
-                    tab.ignored_disk_stamp = disk_stamp;
+                    tab.keep_buffer();
                 }
                 self.windows[index].notice = "Keeping current buffer".into();
+                self.windows[index].update_title();
                 self.windows[index].layout();
+                self.schedule_autosave(index);
             }
             ConflictReload => self.force_reload_active_tab(index),
             ConflictSaveCopy => {
@@ -12812,15 +12872,11 @@ impl App {
                 }
             }
             ConflictKeep => {
-                let disk_stamp = self.windows[index]
-                    .selected()
-                    .and_then(|t| t.path.as_deref())
-                    .and_then(|p| Stamp::read_path(p).ok());
                 if let Some(tab) = self.windows[index].selected_mut() {
-                    tab.disk_conflict = false;
-                    tab.ignored_disk_stamp = disk_stamp;
+                    tab.keep_buffer();
                 }
                 self.windows[index].notice = "Keeping draft".into();
+                self.windows[index].update_title();
                 self.windows[index].layout();
                 self.schedule_autosave(index);
             }
@@ -13826,6 +13882,7 @@ impl App {
                             | Hit::ExternalReload
                             | Hit::ExternalKeep
                             | Hit::RecoveryDiscard
+                            | Hit::RecoveryOpen
                             | Hit::RecoveryDismiss
                             | Hit::StatusInfo
                             | Hit::StatusEncoding
@@ -13890,6 +13947,7 @@ impl App {
                     (WM_LBUTTONDOWN, Hit::RecoveryDiscard) => {
                         self.discard_preserved_recovery(index)
                     }
+                    (WM_LBUTTONDOWN, Hit::RecoveryOpen) => self.open_preserved_drafts(index),
                     (WM_LBUTTONDOWN, Hit::RecoveryDismiss) => self.dismiss_recovery_banner(index),
                     (WM_LBUTTONDOWN, Hit::StatusInfo) => self.action(index, Action::DocumentInfo),
                     (WM_LBUTTONDOWN, Hit::StatusEncoding) => {
@@ -14201,6 +14259,29 @@ unsafe extern "system" fn notify_proc(hwnd: HWND, id: u32, w: WPARAM, l: LPARAM)
     unsafe { DefWindowProcW(hwnd, id, w, l) }
 }
 
+/// Windows is about to end the session: save everything, or block while edits would be lost.
+fn end_session_message(hwnd: HWND, id: u32, w: WPARAM) -> LRESULT {
+    unsafe { ShutdownBlockReasonDestroy(hwnd) };
+    if id == WM_ENDSESSION {
+        if w != 0 {
+            with_app(|app| {
+                app.save_settings();
+                app.snapshot_session(false)
+            });
+        }
+        return 0;
+    }
+    let reason = APP.with(|slot| match slot.try_borrow_mut() {
+        Ok(mut app) => app.as_mut().and_then(|app| app.end_session_blocker(hwnd)),
+        Err(_) => Some("Lightpad is busy and may have unsaved changes."),
+    });
+    if let Some(reason) = reason {
+        unsafe { ShutdownBlockReasonCreate(hwnd, wide(reason).as_ptr()) };
+        return 0;
+    }
+    1
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, id: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if id == WM_COMMAND
         && ((w >> 16) as u16 as u32) == EN_CHANGE
@@ -14208,6 +14289,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, id: u32, w: WPARAM, l: LPARAM)
     {
         EN_CHANGE_HIT.set(true);
         return 0;
+    }
+    if id == WM_QUERYENDSESSION || id == WM_ENDSESSION {
+        return end_session_message(hwnd, id, w);
     }
     if id == WM_GETMINMAXINFO && l != 0 {
         let info = unsafe { &mut *(l as *mut MINMAXINFO) };
@@ -14228,6 +14312,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, id: u32, w: WPARAM, l: LPARAM)
 mod tests {
     use super::*;
     use std::fs;
+    use windows_sys::Win32::System::Shutdown::ShutdownBlockReasonQuery;
 
     #[test]
     fn native_editing_survives_detach_reattach_and_save() {
@@ -14812,10 +14897,7 @@ mod tests {
         app.windows[main].active_requests.insert(
             req_id,
             ActiveRequest {
-                kind: RequestKind::Open {
-                    batch_id: req_id,
-                    forced_encoding: None,
-                },
+                kind: RequestKind::Open { batch_id: req_id },
                 cancelled: Arc::new(AtomicBool::new(false)),
             },
         );
@@ -15315,7 +15397,7 @@ mod tests {
             assert!(app.preserved_draft_ids.contains(orphan_id));
             assert!(matches!(
                 app.windows[win].banner_data().1,
-                BannerKind::RecoveryFailed
+                BannerKind::RecoveryFailed { .. }
             ));
             assert!(session_dir.join("session.recovered-backup.json").exists());
 
@@ -15335,7 +15417,7 @@ mod tests {
             assert!(app.recovery_alert.is_none());
             assert!(!matches!(
                 app.windows[win].banner_data().1,
-                BannerKind::RecoveryFailed
+                BannerKind::RecoveryFailed { .. }
             ));
             assert_eq!(app.snapshot_session(true), SnapshotOutcome::Ok);
             assert_eq!(
@@ -15351,6 +15433,245 @@ mod tests {
 
             cleanup_app(app);
         }
+    }
+
+    fn preserved_draft_launch(session_dir: &Path) -> (App, usize) {
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.to_path_buf());
+        let win = app.restore_session(Vec::new()).unwrap();
+        let edit = app.windows[win].tabs[0].edit;
+        editor::replace(edit, "note");
+        app.on_editor_changed(win, edit);
+        assert_eq!(app.snapshot_session(false), SnapshotOutcome::Ok);
+        (app, win)
+    }
+
+    #[test]
+    fn bl044_preserved_drafts_survive_later_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        session::write_draft(&session_dir, "d-orphan-1", "precious").unwrap();
+        fs::write(session_dir.join("session.json"), "{").unwrap();
+
+        for launch in 1..=3 {
+            let (mut app, win) = preserved_draft_launch(&session_dir);
+            assert_eq!(
+                session::read_draft(&session_dir, "d-orphan-1").ok(),
+                Some("precious".into()),
+                "launch {launch}"
+            );
+            assert!(matches!(
+                app.windows[win].banner_data().1,
+                BannerKind::RecoveryFailed { .. }
+            ));
+            app.dismiss_recovery_banner(win);
+            // Closing the last tab clears the session but not the preserved draft.
+            if launch == 2 {
+                while let Some(tab) = app.windows.first().and_then(|w| w.tabs.first()) {
+                    let tab_id = tab.id;
+                    app.remove_tab_by_id(app.windows[0].id, tab_id);
+                }
+            }
+            cleanup_app(app);
+        }
+    }
+
+    #[test]
+    fn bl044_open_preserved_drafts_restores_details_and_stops_offering() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let file = dir.path().join("notes.md");
+        fs::write(&file, "on disk").unwrap();
+        session::write_draft(&session_dir, "d-1", "older edit").unwrap();
+        session::write_draft(&session_dir, "d-2", "newer edit").unwrap();
+        session::write_draft(&session_dir, "d-3", "loose").unwrap();
+        let tab = |id: &str| SavedTab {
+            draft_id: Some(id.into()),
+            path: Some(file.to_string_lossy().into_owned()),
+            label: "notes.md".into(),
+            language: Language::Markdown,
+            language_locked: true,
+            format: FileFormat::default(),
+            disk_encoding: None,
+            dirty: true,
+            caret_start: 2,
+            caret_end: 2,
+            stamp: None,
+            large_offset: None,
+            large_pretty: false,
+            pinned: false,
+        };
+        let future = Session {
+            version: 99,
+            windows: vec![SavedWindow {
+                active: 0,
+                tabs: vec![tab("d-1"), tab("d-2")],
+            }],
+        };
+        fs::write(
+            session_dir.join("session.json"),
+            serde_json::to_vec(&future).unwrap(),
+        )
+        .unwrap();
+
+        // Offered again on the second launch, and opened there.
+        let (app, _) = preserved_draft_launch(&session_dir);
+        cleanup_app(app);
+        let (mut app, win) = preserved_draft_launch(&session_dir);
+        assert!(matches!(
+            app.windows[win].banner_data().1,
+            BannerKind::RecoveryFailed { can_open: true }
+        ));
+        app.open_preserved_drafts(win);
+        assert!(app.preserved_draft_ids.is_empty());
+        assert!(app.windows[win].recovery_banner.is_none());
+        assert!(!session_dir.join("session.recovered-backup.json").exists());
+        let find = |app: &App, text: &str| {
+            let tabs = &app.windows[0].tabs;
+            let tab = tabs.iter().find(|t| editor::text(t.edit) == text).unwrap();
+            assert!(tab.dirty());
+            (tab.path.clone(), tab.language)
+        };
+        // Two drafts of one file: only the newest takes the path.
+        let check = |app: &App| {
+            assert_eq!(
+                find(app, "newer edit"),
+                (Some(file.clone()), Language::Markdown)
+            );
+            assert_eq!(find(app, "older edit"), (None, Language::Markdown));
+            assert_eq!(find(app, "loose"), (None, Language::Plain));
+        };
+        check(&app);
+        cleanup_app(app);
+
+        // The session owns them now: restored as ordinary tabs with no banner.
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        app.restore_session(Vec::new()).unwrap();
+        check(&app);
+        assert!(app.recovery_alert.is_none());
+        let loose = app.windows[0].tabs.iter();
+        let loose = loose
+            .filter(|t| editor::text(t.edit) == "loose")
+            .map(|t| t.id)
+            .next()
+            .unwrap();
+        app.remove_tab_by_id(app.windows[0].id, loose);
+        assert!(session::read_draft(&session_dir, "d-3").is_err());
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl044_unreadable_and_restore_off_drafts_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let draft = session_dir.join("drafts").join("d-1.txt");
+        let (mut app, win) = preserved_draft_launch(&session_dir);
+        let id = app.windows[win].tabs[0].draft_id.clone().unwrap();
+        cleanup_app(app);
+        // A draft that can't be read this time stays, with its tab details.
+        let owned = session_dir.join("drafts").join(format!("{id}.txt"));
+        fs::write(&owned, b"\xff\xfe").unwrap();
+        (app, _) = preserved_draft_launch(&session_dir);
+        assert!(owned.exists());
+        assert!(session::backup_tabs(&session_dir).contains_key(&id));
+        app.open_preserved_drafts(0);
+        assert!(app.preserved_draft_ids.contains(&id));
+        assert!(app.recovery_alert.is_some());
+        fs::write(&owned, "readable again").unwrap();
+
+        // Turning session restore off keeps unopened drafts; they can still be opened.
+        app.action(0, Action::ToggleRestoreSession);
+        assert!(owned.exists());
+        cleanup_app(app);
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        app.settings.restore_session = false;
+        fs::write(&draft, "second").unwrap();
+        let win = app.restore_session(Vec::new()).unwrap();
+        app.open_preserved_drafts(win);
+        assert_eq!(app.windows[win].tabs.len(), 3);
+        assert!(owned.exists() && draft.exists());
+        // Closing the window has asked about them, so they are not offered again.
+        cleanup_app(app);
+        assert!(!owned.exists() && !draft.exists());
+    }
+
+    #[test]
+    fn bl045_end_session_saves_drafts_or_blocks() {
+        let send = |hwnd, id, w| unsafe { SendMessageW(hwnd, id, w, 0) };
+        let blocked = |hwnd| {
+            let mut len = 0u32;
+            unsafe { ShutdownBlockReasonQuery(hwnd, null_mut(), &mut len) != 0 }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        let first = app.new_window(true, None).unwrap();
+        let second = app.new_window(true, None).unwrap();
+        let hwnds = [app.windows[first].hwnd, app.windows[second].hwnd];
+        let edits = [first, second].map(|i| app.windows[i].tabs[0].edit);
+        for edit in edits {
+            editor::replace(edit, "unsaved");
+        }
+        APP.with(|slot| slot.replace(Some(app)));
+        let drafts = || {
+            let session = session::load_session(&session_dir).unwrap();
+            let mut texts: Vec<String> = session
+                .windows
+                .iter()
+                .flat_map(|w| &w.tabs)
+                .map(|t| session::read_draft(&session_dir, t.draft_id.as_ref().unwrap()).unwrap())
+                .collect();
+            texts.sort();
+            texts
+        };
+
+        // Restore on: every window agrees and all windows' edits are on disk.
+        for hwnd in hwnds {
+            assert_eq!(send(hwnd, WM_QUERYENDSESSION, 0), 1);
+            assert!(!blocked(hwnd));
+        }
+        assert_eq!(drafts(), ["unsaved", "unsaved"]);
+
+        // An edit made between the query and the end of the session is saved too.
+        editor::replace(edits[1], " later");
+        with_app(|app| app.on_editor_changed(1, edits[1]));
+        for hwnd in hwnds {
+            send(hwnd, WM_ENDSESSION, 1);
+        }
+        assert_eq!(drafts(), ["unsaved", "unsaved later"]);
+
+        // A failed snapshot blocks with a reason; a cancelled shutdown removes it.
+        with_app(|app| app.session_dir = None);
+        assert_eq!(send(hwnds[0], WM_QUERYENDSESSION, 0), 0);
+        assert!(blocked(hwnds[0]));
+        send(hwnds[0], WM_ENDSESSION, 0);
+        assert!(!blocked(hwnds[0]));
+
+        // Restore off: dirty tabs block, and the reason goes once nothing is unsaved.
+        with_app(|app| {
+            app.session_dir = Some(session_dir.clone());
+            app.settings.restore_session = false;
+        });
+        assert_eq!(send(hwnds[1], WM_QUERYENDSESSION, 0), 0);
+        assert!(blocked(hwnds[1]));
+        for edit in edits {
+            message(edit, EM_SETMODIFY, 0, 0);
+        }
+        assert_eq!(send(hwnds[1], WM_QUERYENDSESSION, 0), 1);
+        assert!(!blocked(hwnds[1]));
+
+        // App state in use: edits cannot be checked, so do not agree to end.
+        APP.with(|slot| {
+            let _busy = slot.borrow_mut();
+            assert_eq!(send(hwnds[0], WM_QUERYENDSESSION, 0), 0);
+            assert!(blocked(hwnds[0]));
+            send(hwnds[0], WM_ENDSESSION, 0);
+            assert!(!blocked(hwnds[0]));
+        });
+        cleanup_app(APP.with(|slot| slot.borrow_mut().take()).unwrap());
     }
 
     #[test]
@@ -15823,30 +16144,21 @@ mod tests {
         app.windows[win].active_requests.insert(
             req_a1,
             ActiveRequest {
-                kind: RequestKind::Open {
-                    batch_id: batch_a,
-                    forced_encoding: None,
-                },
+                kind: RequestKind::Open { batch_id: batch_a },
                 cancelled: Arc::clone(&flag_a1),
             },
         );
         app.windows[win].active_requests.insert(
             req_a2,
             ActiveRequest {
-                kind: RequestKind::Open {
-                    batch_id: batch_a,
-                    forced_encoding: None,
-                },
+                kind: RequestKind::Open { batch_id: batch_a },
                 cancelled: Arc::clone(&flag_a2),
             },
         );
         app.windows[win].active_requests.insert(
             req_b,
             ActiveRequest {
-                kind: RequestKind::Open {
-                    batch_id: batch_b,
-                    forced_encoding: None,
-                },
+                kind: RequestKind::Open { batch_id: batch_b },
                 cancelled: Arc::clone(&flag_b),
             },
         );
@@ -15862,10 +16174,7 @@ mod tests {
         app.windows[win].active_requests.insert(
             req_c,
             ActiveRequest {
-                kind: RequestKind::Open {
-                    batch_id: batch_c,
-                    forced_encoding: None,
-                },
+                kind: RequestKind::Open { batch_id: batch_c },
                 cancelled: Arc::clone(&flag_c),
             },
         );
@@ -16571,20 +16880,7 @@ mod tests {
         assert!(app.windows[win].tabs[0].external_changed);
         assert!(!app.windows[win].tabs[0].disk_conflict);
 
-        // Keep Current clears banner and suppresses immediate re-prompt for same disk stamp.
-        app.action(win, Action::ExternalKeep);
-        assert!(!app.windows[win].tabs[0].external_changed);
-        app.check_active_tab_external_change(win);
-        assert!(!app.windows[win].tabs[0].external_changed);
-
-        // Another external write triggers ExternalChanged again; Reload preserves caret.
-        fs::write(
-            &path,
-            "line 1\nline 2\nline 3\nline 4\nline 5\nline 6 external!\nline 7 more!\n",
-        )
-        .unwrap();
-        app.check_active_tab_external_change(win);
-        assert!(app.windows[win].tabs[0].external_changed);
+        // Reload preserves the caret.
         app.action(win, Action::ExternalReload);
         for _ in 0..50 {
             app.finish_jobs();
@@ -16594,11 +16890,26 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!app.windows[win].tabs[0].external_changed);
-        assert!(editor::text(edit).contains("line 7 more!"));
+        assert!(editor::text(edit).contains("line 6 external!"));
         assert_eq!(
             editor::selection(edit),
             editor::Selection { start: 7, end: 13 }
         );
+
+        // Another external write prompts again. Keep Current clears the banner, does not
+        // re-prompt for the same disk stamp, and leaves the tab unsaved.
+        fs::write(
+            &path,
+            "line 1\nline 2\nline 3\nline 4\nline 5\nline 6 external!\nline 7 more!\n",
+        )
+        .unwrap();
+        app.check_active_tab_external_change(win);
+        assert!(app.windows[win].tabs[0].external_changed);
+        app.action(win, Action::ExternalKeep);
+        assert!(!app.windows[win].tabs[0].external_changed);
+        app.check_active_tab_external_change(win);
+        assert!(!app.windows[win].tabs[0].external_changed);
+        assert!(app.windows[win].tabs[0].dirty());
 
         // Dirty tab + external write -> disk_conflict = true (Banner::Conflict).
         editor::select(edit, 0, 0, false);
@@ -16610,6 +16921,425 @@ mod tests {
         assert!(!app.windows[win].tabs[0].external_changed);
 
         cleanup_app(app);
+    }
+
+    #[test]
+    fn bl046_keep_editing_and_confirmed_overwrite_save_only_over_the_accepted_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kept.txt");
+        fs::write(&path, "v1\n").unwrap();
+        let mut app = App::new().unwrap();
+        app.settings.restore_session = false;
+        let win = app.new_window(false, None).unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        let win_id = app.windows[win].id;
+        let tab_id = app.windows[win].tabs[0].id;
+        let edit = app.windows[win].tabs[0].edit;
+        let type_text = |app: &mut App, text: &str| {
+            editor::select(edit, 0, -1, false);
+            editor::replace(edit, text);
+            app.on_editor_changed(win, edit);
+        };
+
+        // Without Keep the changed file is refused; Keep accepts it, and only it.
+        type_text(&mut app, "mine");
+        fs::write(&path, "outside edit\n").unwrap();
+        assert!(!app.save(win, 0));
+        app.check_active_tab_external_change(win);
+        assert!(app.windows[win].tabs[0].disk_conflict);
+        app.action(win, Action::ConflictKeep);
+        fs::write(&path, "outside edit number two\n").unwrap();
+        assert!(!app.save(win, 0));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "outside edit number two\n"
+        );
+        app.check_active_tab_external_change(win);
+        assert!(app.windows[win].tabs[0].disk_conflict);
+        app.action(win, Action::ConflictKeep);
+        app.check_active_tab_external_change(win);
+        assert!(!app.windows[win].tabs[0].disk_conflict);
+        assert!(app.save(win, 0));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+
+        // Keep Current on a clean tab also lets later edits save.
+        fs::write(&path, "changed under a clean tab\n").unwrap();
+        app.check_active_tab_external_change(win);
+        app.action(win, Action::ExternalKeep);
+        type_text(&mut app, "mine 2");
+        assert!(app.save(win, 0));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine 2");
+
+        // A deleted file is recreated, but not over one that reappeared since.
+        type_text(&mut app, "mine 3");
+        fs::remove_file(&path).unwrap();
+        assert!(app.save(win, 0));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine 3");
+        type_text(&mut app, "mine 4");
+        fs::remove_file(&path).unwrap();
+        app.action(win, Action::ConflictKeep);
+        fs::write(&path, "someone else's new file\n").unwrap();
+        assert!(!app.save(win, 0));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "someone else's new file\n"
+        );
+
+        // Save As to the same path was confirmed by the dialog's overwrite prompt.
+        app.test_hooks.save_paths.push_back(Some(path.clone()));
+        app.deferred.push_back(ModalTask::SaveFlow {
+            window_id: win_id,
+            tab_id,
+            save_as: true,
+            then: AfterSave::None,
+        });
+        app.drain_deferred_for_test();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine 4");
+        assert!(!app.windows[win].tabs[0].dirty());
+
+        // The confirmation covers the file as it was then, including "no such file".
+        let other = dir.path().join("other.txt");
+        for before in [None, Some("before")] {
+            if let Some(text) = before {
+                fs::write(&other, text).unwrap();
+            }
+            let confirmed = Some(Stamp::observed(&other));
+            fs::write(&other, "written after confirming").unwrap();
+            let outcome = app.commit_save_with_policy(
+                win_id,
+                tab_id,
+                other.clone(),
+                confirmed,
+                SaveEncodingPolicy::Strict,
+            );
+            assert!(!outcome.wrote);
+            assert_eq!(
+                fs::read_to_string(&other).unwrap(),
+                "written after confirming"
+            );
+        }
+
+        // Closing the window saves over the accepted state too.
+        type_text(&mut app, "mine 5");
+        fs::write(&path, "outside again\n").unwrap();
+        app.check_active_tab_external_change(win);
+        app.action(win, Action::ConflictKeep);
+        app.test_hooks.save_prompts.push_back(IDYES);
+        app.queue_close_window(win);
+        app.drain_deferred_for_test();
+        assert!(app.windows.is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine 5");
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl046_kept_buffer_counts_as_dirty_until_it_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let path = dir.path().join("kept.txt");
+        fs::write(&path, "buffer text\n").unwrap();
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        let win = app.new_window(false, None).unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        let win_id = app.windows[win].id;
+        let tab_id = app.windows[win].tabs[0].id;
+        let edit = app.windows[win].tabs[0].edit;
+
+        // Keep Current on an unedited tab: undo, redo and selection survive, and neither
+        // undo nor redo can make the tab look saved.
+        editor::replace(edit, "typed ");
+        app.on_editor_changed(win, edit);
+        app.action(win, Action::Undo);
+        message(edit, EM_SETMODIFY, 0, 0);
+        assert!(!app.windows[win].tabs[0].dirty());
+        editor::select(edit, 2, 5, false);
+        fs::write(&path, "outside edit\n").unwrap();
+        app.check_active_tab_external_change(win);
+        assert!(app.windows[win].tabs[0].external_changed);
+        app.action(win, Action::ExternalKeep);
+        assert!(app.windows[win].tabs[0].dirty());
+        assert_eq!(
+            editor::selection(edit),
+            editor::Selection { start: 2, end: 5 }
+        );
+        for (action, text) in [
+            (Action::Redo, "typed buffer text\n"),
+            (Action::Undo, "buffer text\n"),
+        ] {
+            app.action(win, action);
+            assert_eq!(editor::text(edit), text);
+            assert!(app.windows[win].tabs[0].dirty());
+        }
+
+        // Paged views have no editable buffer to keep.
+        let big = dir.path().join("big.log");
+        fs::write(&big, vec![b' '; document::LARGE_FILE_BYTES as usize + 1]).unwrap();
+        assert!(app.new_tab(win, Some((big.clone(), load(&big).unwrap()))));
+        fs::write(&big, "shrunk").unwrap();
+        app.action(win, Action::ExternalKeep);
+        app.action(win, Action::ConflictKeep);
+        assert!(!app.windows[win].tabs[1].dirty());
+        let big_id = app.windows[win].tabs[1].id;
+        app.remove_tab_by_id(win_id, big_id);
+
+        // Hot Exit drafts it: a restart brings back the buffer, not the disk text.
+        assert_eq!(app.snapshot_session(false), SnapshotOutcome::Ok);
+        {
+            let mut restarted = App::new().unwrap();
+            restarted.session_dir = Some(session_dir.clone());
+            let win = restarted.restore_session(Vec::new()).unwrap();
+            let tab = &restarted.windows[win].tabs[0];
+            assert_eq!(editor::text(tab.edit), "buffer text\n");
+            assert!(tab.dirty() && !tab.disk_conflict);
+            cleanup_app(restarted);
+        }
+
+        // Closing the tab prompts; cancelling leaves it open.
+        app.test_hooks.save_prompts.push_back(IDCANCEL);
+        app.deferred.push_back(ModalTask::CloseTabFlow {
+            window_id: win_id,
+            tab_id,
+        });
+        app.drain_deferred_for_test();
+        assert_eq!(app.windows[win].tabs.len(), 1);
+
+        // Ctrl+S writes it, and only then is it clean.
+        app.deferred.push_back(ModalTask::SaveFlow {
+            window_id: win_id,
+            tab_id,
+            save_as: false,
+            then: AfterSave::None,
+        });
+        app.drain_deferred_for_test();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "buffer text\n");
+        assert!(!app.windows[win].tabs[0].dirty());
+
+        // Keep Editing, then undoing back to the text as opened, still differs from disk.
+        editor::select(edit, 0, 0, false);
+        editor::replace(edit, "more ");
+        app.on_editor_changed(win, edit);
+        fs::write(&path, "outside again\n").unwrap();
+        app.check_active_tab_external_change(win);
+        app.action(win, Action::ConflictKeep);
+        app.action(win, Action::Undo);
+        assert_eq!(editor::text(edit), "buffer text\n");
+        assert!(app.windows[win].tabs[0].dirty());
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl046_keep_accepts_the_state_warned_about_not_the_one_at_click_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let path = dir.path().join("kept.txt");
+        for (dirty, keep) in [(true, Action::ConflictKeep), (false, Action::ExternalKeep)] {
+            fs::write(&path, "v1\n").unwrap();
+            let mut app = App::new().unwrap();
+            let win = app.new_window(false, None).unwrap();
+            assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+            if dirty {
+                let edit = app.windows[win].tabs[0].edit;
+                editor::replace(edit, "mine ");
+                app.on_editor_changed(win, edit);
+            }
+            fs::write(&path, "state X\n").unwrap();
+            app.check_active_tab_external_change(win);
+            fs::write(&path, "state Y, never shown\n").unwrap();
+            app.action(win, keep);
+            assert!(!app.save(win, 0));
+            assert_eq!(fs::read_to_string(&path).unwrap(), "state Y, never shown\n");
+            // Y got its own warning straight away, and keeping over that one is enough.
+            assert!(app.windows[win].tabs[0].disk_conflict);
+            app.action(win, Action::ConflictKeep);
+            assert!(!app.windows[win].tabs[0].disk_conflict);
+            assert!(app.save(win, 0));
+            cleanup_app(app);
+        }
+
+        // A refused save raises the conflict itself, for the state that refused it.
+        fs::write(&path, "v1\n").unwrap();
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        let win = app.new_window(false, None).unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        let edit = app.windows[win].tabs[0].edit;
+        editor::replace(edit, "mine ");
+        app.on_editor_changed(win, edit);
+        fs::write(&path, "state X\n").unwrap();
+        assert!(!app.save(win, 0));
+        assert!(app.windows[win].tabs[0].disk_conflict);
+        fs::write(&path, "state Y, never shown\n").unwrap();
+        app.action(win, Action::ConflictKeep);
+        assert!(!app.save(win, 0));
+        assert_eq!(app.snapshot_session(true), SnapshotOutcome::Ok);
+        cleanup_app(app);
+
+        // Hot Exit restore warns about the state it found, including a missing file.
+        for missing in [false, true] {
+            if missing {
+                fs::remove_file(&path).unwrap();
+            } else {
+                fs::write(&path, "changed while closed\n").unwrap();
+            }
+            let mut app = App::new().unwrap();
+            app.session_dir = Some(session_dir.clone());
+            let win = app.restore_session(Vec::new()).unwrap();
+            assert!(app.windows[win].tabs[0].disk_conflict);
+            fs::write(&path, "written after the warning\n").unwrap();
+            app.action(win, Action::ConflictKeep);
+            assert!(!app.save(win, 0));
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                "written after the warning\n"
+            );
+            cleanup_app(app);
+        }
+    }
+
+    #[test]
+    fn bl046_keep_cancels_a_running_reload_even_if_the_original_file_is_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kept.txt");
+        fs::write(&path, "v1\n").unwrap();
+        let original_time = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut app = App::new().unwrap();
+        let win = app.new_window(false, None).unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        let edit = app.windows[win].tabs[0].edit;
+        editor::replace(edit, "mine ");
+        app.on_editor_changed(win, edit);
+        fs::write(&path, "outside edit\n").unwrap();
+        app.check_active_tab_external_change(win);
+        app.test_hooks.conflict_reload_confirms.push_back(true);
+        app.action(win, Action::ConflictReload);
+        app.drain_deferred_for_test();
+        // The reload has read the file, but the UI has not taken its result yet.
+        let job = app.receive.recv_timeout(Duration::from_secs(10)).unwrap();
+        fs::write(&path, "v1\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(original_time)
+            .unwrap();
+        app.action(win, Action::ConflictKeep);
+        app.send.send(job).unwrap();
+        app.finish_jobs();
+        assert_eq!(editor::text(edit), "mine v1\n");
+        assert!(app.windows[win].tabs[0].dirty());
+        app.action(win, Action::Undo);
+        assert_eq!(editor::text(edit), "v1\n");
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl046_explicit_save_recreates_a_clean_file_that_was_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gone.txt");
+        fs::write(&path, "still here\n").unwrap();
+        let mut app = App::new().unwrap();
+        app.settings.restore_session = false;
+        let win = app.new_window(true, None).unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        let window_id = app.windows[win].id;
+        let index = app.windows[win].active;
+        let tab_id = app.windows[win].tabs[index].id;
+        let save = |app: &mut App| {
+            app.deferred.push_back(ModalTask::SaveFlow {
+                window_id,
+                tab_id,
+                save_as: false,
+                then: AfterSave::None,
+            });
+            app.drain_deferred_for_test();
+        };
+
+        fs::remove_file(&path).unwrap();
+        save(&mut app);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "still here\n");
+
+        // A clean tab over an existing file is still not rewritten, even a changed one.
+        fs::write(&path, "outside edit\n").unwrap();
+        save(&mut app);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "outside edit\n");
+
+        // Closing a clean tab neither prompts nor recreates the file.
+        fs::remove_file(&path).unwrap();
+        app.new_tab(win, None);
+        let before = app.windows[win].tabs.len();
+        app.deferred
+            .push_back(ModalTask::CloseTabFlow { window_id, tab_id });
+        app.drain_deferred_for_test();
+        assert_eq!(app.windows[win].tabs.len(), before - 1);
+        assert!(!path.exists());
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl059_encoding_fallback_is_resolved_by_the_open_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        for (name, bytes, text, encoding) in [
+            (
+                "legacy.txt",
+                &b"caf\xe9\n"[..],
+                "caf\u{e9}\n",
+                Encoding::Windows1252,
+            ),
+            ("wide.txt", &b"H\0i\0!\0"[..], "Hi!", Encoding::Utf16Le),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            app.open_paths(win, vec![path]);
+            // The UI thread gets one finished job, with nothing left to read or retry.
+            let job = app.receive.recv_timeout(Duration::from_secs(10)).unwrap();
+            app.send.send(job).unwrap();
+            app.finish_jobs();
+            assert!(app.windows[win].active_requests.is_empty());
+            let tab = app.windows[win].selected().unwrap();
+            assert_eq!(editor::text(tab.edit), text);
+            assert_eq!(tab.format.encoding(), encoding);
+        }
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl046_hot_exit_after_keep_only_conflicts_when_the_file_changes_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let path = dir.path().join("kept.txt");
+        fs::write(&path, "v1\n").unwrap();
+        {
+            let mut app = App::new().unwrap();
+            app.session_dir = Some(session_dir.clone());
+            let win = app.new_window(false, None).unwrap();
+            assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+            let edit = app.windows[win].tabs[0].edit;
+            editor::replace(edit, "mine ");
+            app.on_editor_changed(win, edit);
+            fs::write(&path, "outside edit\n").unwrap();
+            app.check_active_tab_external_change(win);
+            app.action(win, Action::ConflictKeep);
+            assert_eq!(app.snapshot_session(true), SnapshotOutcome::Ok);
+            cleanup_app(app);
+        }
+        for conflict in [false, true] {
+            if conflict {
+                fs::write(&path, "changed while closed\n").unwrap();
+            }
+            let mut app = App::new().unwrap();
+            app.session_dir = Some(session_dir.clone());
+            let win = app.restore_session(Vec::new()).unwrap();
+            assert!(app.windows[win].tabs[0].dirty());
+            assert_eq!(app.windows[win].tabs[0].disk_conflict, conflict);
+            if conflict {
+                assert!(!app.save(win, 0));
+                assert_eq!(fs::read_to_string(&path).unwrap(), "changed while closed\n");
+            }
+            cleanup_app(app);
+        }
     }
 
     #[test]
