@@ -1262,7 +1262,7 @@ pub fn save(
         _ if in_place => return write_in_place(path, tmp.as_file_mut(), expected),
         _ => tmp.persist(path).map_err(|e| e.error)?,
     };
-    discard.0 = None;
+    discard.file = None;
     if let Some(old) = &old {
         // The new text is already in place, so failing here must not fail the save.
         let info = FILE_BASIC_INFO {
@@ -1288,17 +1288,28 @@ pub fn save(
 
 /// Deletes the temporary file of a failed save. Its handle is opened while the file still has
 /// its own permissions, as those copied from the original may not allow deleting it.
-struct DeleteOnDrop(Option<File>);
+struct DeleteOnDrop {
+    file: Option<File>,
+    path: PathBuf,
+}
 
 impl DeleteOnDrop {
     fn new(path: &Path) -> Self {
-        Self(File::options().access_mode(DELETE).open(path).ok())
+        Self {
+            file: File::options().access_mode(DELETE).open(path).ok(),
+            path: path.to_owned(),
+        }
     }
 }
 
 impl Drop for DeleteOnDrop {
     fn drop(&mut self) {
-        if let Some(file) = &self.0 {
+        let Some(file) = &self.file else {
+            return;
+        };
+        // The handle follows a rename. If one took effect but was reported as failed, this file is
+        // now the user's document and its temporary name is gone.
+        if fs::symlink_metadata(&self.path).is_ok() {
             let info = FILE_DISPOSITION_INFO { DeleteFile: true };
             unsafe {
                 SetFileInformationByHandle(
@@ -2814,6 +2825,22 @@ mod tests {
             .output()
             .unwrap();
         assert!(output.status.success(), "icacls {args:?}: {output:?}");
+    }
+
+    #[test]
+    fn bl058_discarding_the_temporary_file_spares_a_renamed_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let [tmp, doc] = ["t.tmp", "doc.txt"].map(|name| dir.path().join(name));
+        fs::write(&tmp, "new text").unwrap();
+        let discard = DeleteOnDrop::new(&tmp);
+        assert!(discard.file.is_some());
+        fs::rename(&tmp, &doc).unwrap();
+        drop(discard);
+        assert_eq!(fs::read_to_string(&doc).unwrap(), "new text");
+
+        fs::write(&tmp, "unused").unwrap();
+        drop(DeleteOnDrop::new(&tmp));
+        assert!(!tmp.exists());
     }
 
     #[test]
