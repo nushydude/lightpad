@@ -87,18 +87,20 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 | BL-107 | P3 | cleanup | chrome | S | open | Match the declared Rust version to the code | From code: Cargo.toml says rust-version 1.86, but chrome.rs uses a let chain (if info_hovered && let Some(r)), which needs 1.88. Nest the two ifs or raise rust-version. |
 | BL-108 | P3 | cleanup | window | L | open | Break up the longest functions in window.rs | Left by BL-071, which moved code only: App::action (1,104 lines), finish_jobs (646), execute_modal_task (579) and window_message (499). This changes code, so split it by function. |
 | BL-109 | P3 | bug | editor | L | open | Undo and redo exactly in lines over 48K units with emoji | RichEdit's own undo loses its place there, in v0.12.0 too. The first undo of most Lightpad commands is now right, without the old caret position; joining lines into such a row (Minify JSON), redo, a second undo, undo after turning wrap off, undo of plain typing (from tests) and undo of inserting over 48K units with an emoji (wrap on, or caret at the end) can still give wrong text or do nothing. Wrapping during edit and undo fixed most cases but took 13 s at 300K units. See apply_diff in src/editor.rs. |
+| BL-110 | P3 | bug | search | S | open | Count every match of a regex in paged files | Seen, also in v0.12.0: "[^"]*" finds 339,622 of 339,624 strings in a 9 MB file, so a match at a chunk edge is probably paired wrongly. scan_regex_chunks in src/document.rs. |
+| BL-111 | P3 | perf | editor | S | open | Make Select all occurrences linear | Measured, debug build, also in v0.12.0: Ctrl+Shift+L on a letter takes 38, 93 and 300 ms at 25, 50 and 100 KB. |
 
 ## Completed
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
-| BL-071 | P3 | cleanup | window | L | done | Split window.rs into focused modules | 2026-12-22: 2026-12-22: Split into src/window/ by BL-100 to BL-105, moving code only; window.rs is 7,376 lines. The long functions left are BL-108. |
-| BL-105 | P3 | cleanup | window | M | done | Move tabs, paging and comparison to window/tabs.rs and window/panes.rs | 2026-12-22: 2026-12-22: Moved code only. src/window/tabs.rs and panes.rs, 2,222 lines. |
-| BL-104 | P3 | cleanup | window | M | done | Move session and close flows to window/session_flow.rs | 2026-12-22: 2026-12-22: Moved code only. src/window/session_flow.rs, 1,345 lines. |
-| BL-103 | P3 | cleanup | window | M | done | Move search UI to window/search_ui.rs | 2026-12-22: 2026-12-22: Moved code only. src/window/search_ui.rs, 1,573 lines. |
-| BL-102 | P3 | cleanup | window | S | done | Move menus to window/menus.rs | 2026-12-22: 2026-12-22: Moved code only. src/window/menus.rs, 887 lines. |
-| BL-101 | P3 | cleanup | window | S | done | Move window dialogs to window/dialogs.rs | 2026-12-22: 2026-12-22: Moved code only. src/window/dialogs.rs, 1,597 lines. |
-| BL-100 | P3 | cleanup | window | S | done | Move window tests to window/tests.rs | 2026-12-22: 2026-12-22: Moved code only. 7,045 lines in src/window/tests.rs. |
+| BL-071 | P3 | cleanup | window | L | done | Split window.rs into focused modules | 2026-12-22: Split into src/window/ by BL-100 to BL-105, moving code only; window.rs is 7,376 lines. The long functions left are BL-108. |
+| BL-105 | P3 | cleanup | window | M | done | Move tabs, paging and comparison to window/tabs.rs and window/panes.rs | 2026-12-22: Moved code only. src/window/tabs.rs and panes.rs, 2,222 lines. |
+| BL-104 | P3 | cleanup | window | M | done | Move session and close flows to window/session_flow.rs | 2026-12-22: Moved code only. src/window/session_flow.rs, 1,345 lines. |
+| BL-103 | P3 | cleanup | window | M | done | Move search UI to window/search_ui.rs | 2026-12-22: Moved code only. src/window/search_ui.rs, 1,573 lines. |
+| BL-102 | P3 | cleanup | window | S | done | Move menus to window/menus.rs | 2026-12-22: Moved code only. src/window/menus.rs, 887 lines. |
+| BL-101 | P3 | cleanup | window | S | done | Move window dialogs to window/dialogs.rs | 2026-12-22: Moved code only. src/window/dialogs.rs, 1,597 lines. |
+| BL-100 | P3 | cleanup | window | S | done | Move window tests to window/tests.rs | 2026-12-22: Moved code only. 7,045 lines in src/window/tests.rs. |
 | BL-076 | P2 | arch | window | M | done | Drive menus, palette and shortcuts from one command table | 2026-12-22: src/commands.rs is the one table for labels, shortcuts and scopes. |
 | BL-050 | P1 | perf | editor | S | done | Stop copying the whole document on every keystroke | 2026-12-22: No whole-document read per key. Live: 1.9 ms per key at 7.5 MB, was about 37 ms. |
 | BL-049 | P1 | perf | editor | M | done | Highlight only changed or visible text | 2026-12-22: Only what is on screen is coloured. Live: worst stall after typing in a 100 KB .rs file 3 ms. |
