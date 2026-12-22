@@ -58,8 +58,6 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 
 | ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 |---|---|---|---|---|---|---|---|
-| BL-049 | P1 | perf | editor | M | in-progress | Highlight only changed or visible text | Measured: UI freezes about 0.8-1.0 s after each typing pause in a 100 KB or larger .rs file, while lexing takes 1-3 ms. apply_highlights (src/editor.rs:832) reformats everything with 2 messages per span. Also colouring stops at 12,000 spans (37 percent of an 8,000-line JSON file) and the restore flips the selection direction. |
-| BL-050 | P1 | perf | editor | S | in-progress | Stop copying the whole document on every keystroke | Measured: 41 ms per key at 7.5 MB, 5 ms at 1 MB. active_gutter_width (src/window.rs:1632) rebuilds LineIndex per edit. Use EM_GETLINECOUNT when wrap is off; avoid the second rebuild when wrap is on. |
 | BL-076 | P2 | arch | window | M | in-progress | Drive menus, palette and shortcuts from one command table | Split from BL-069. Menus, palette, shortcuts and Action::ALL are separate hand-kept lists in src/window.rs that already disagree. Do after BL-065. |
 | BL-081 | P2 | perf | window | M | open | Keep format on save from blocking the window | Format on save runs on the UI thread, and twice for Windows-1252 and Latin-1 files (check_save_encoding, then save_to_path_with_policy in src/window.rs). 1,200 nested JS arrays take 5.3 s. |
 | BL-071 | P3 | cleanup | window | L | open | Split window.rs into focused modules | 17,445 lines, about 3,200 of them tests. Extract dialogs, session restore, search UI and menus after the shared helpers land; split this item before starting. |
@@ -85,11 +83,15 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 | BL-095 | P3 | ux | window | S | open | Say so when Reveal in Explorer fails | From code: nothing happens and nothing is said if the file was deleted or renamed. shell_assoc.rs reveal_in_explorer. |
 | BL-096 | P3 | ux | editor | S | open | Use system colours for editor overlays in high contrast | Compare tints, occurrences, brackets and the current line keep fixed blended colours in high contrast. editor.rs overlay painting; chrome::contrast(). |
 | BL-097 | P3 | bug | editor | S | open | Restore the exact caret when undoing a line command from the second pane | From BL-065: after Ctrl+/ in the clone, undo puts the caret at the start of the changed span, not at its old column. |
+| BL-098 | P3 | bug | scripts | S | open | Make tests that fake held keys independent of real input | Found: SetKeyboardState is reset by real keyboard or focus activity, so tests such as shift_enter_inserts_an_ordinary_line_break fail now and then, and a failed RichEdit test then ends the process with an access violation. See also BL-073. |
+| BL-099 | P3 | perf | window | S | open | Colour undo and redo without recolouring plain documents | From code: Window::restore_default_ink recolours a whole plain-text document on every undo and redo. Not measured on large files. |
 
 ## Completed
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-050 | P1 | perf | editor | S | done | Stop copying the whole document on every keystroke | 2026-12-22: No whole-document read per key. Live: 1.9 ms per key at 7.5 MB, was about 37 ms. |
+| BL-049 | P1 | perf | editor | M | done | Highlight only changed or visible text | 2026-12-22: Only what is on screen is coloured. Live: worst stall after typing in a 100 KB .rs file 3 ms. |
 | BL-067 | P2 | feature | document | M | done | Follow a growing log file (tail mode) | 2026-12-22: View > Follow end of file; F5 keeps the page; a log that grows while opening opens. |
 | BL-066 | P2 | feature | window | M | done | Colour differences in Compare | 2026-12-22: Changed lines are tinted in both panes; bounded Myers, cached. Rows are not aligned. |
 | BL-068 | P2 | ux | chrome | M | done | Close keyboard and high-contrast gaps | 2026-12-22: Tab order, Left/Right between menus, F6 for banner buttons, system colours in high contrast. UI Automation is BL-092. |
