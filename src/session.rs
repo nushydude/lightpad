@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -47,6 +47,9 @@ impl SavedStamp {
 pub struct SavedTab {
     pub draft_id: Option<String>,
     pub path: Option<String>,
+    /// `path` as last resolved, to recognise the file before the tab has been read again.
+    #[serde(default)]
+    pub canonical: Option<String>,
     pub label: String,
     pub language: Language,
     pub language_locked: bool,
@@ -75,7 +78,17 @@ pub struct Session {
     pub windows: Vec<SavedWindow>,
 }
 
+/// Replaces `path` in one step. For settings; recovery data goes through `durable_write`.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_file(path, bytes, false)
+}
+
+/// Like `atomic_write`, and the bytes are on the disk before the new name is.
+fn durable_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_file(path, bytes, true)
+}
+
+fn replace_file(path: &Path, bytes: &[u8], flush: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -83,7 +96,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let write_res = (|| -> io::Result<()> {
         let mut file = File::create(&tmp)?;
         file.write_all(bytes)?;
-        file.flush()?;
+        if flush {
+            file.sync_all()?;
+        }
         Ok(())
     })();
     if let Err(err) = write_res {
@@ -141,7 +156,7 @@ pub fn write_draft(base_dir: &Path, draft_id: &str, text: &str) -> io::Result<()
             "Invalid draft identifier",
         ));
     };
-    atomic_write(&path, text.as_bytes())
+    durable_write(&path, text.as_bytes())
 }
 
 pub fn read_draft(base_dir: &Path, draft_id: &str) -> io::Result<String> {
@@ -160,7 +175,17 @@ pub fn delete_draft(base_dir: &Path, draft_id: &str) {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+pub fn draft_exists(base_dir: &Path, draft_id: &str) -> bool {
+    draft_path(base_dir, draft_id).is_some_and(|path| path.is_file())
+}
+
+/// Whether the draft does not exist, as opposed to not being readable at the moment.
+pub fn draft_is_gone(base_dir: &Path, draft_id: &str) -> bool {
+    draft_path(base_dir, draft_id).is_none_or(|path| {
+        fs::metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+    })
+}
+
 pub fn list_draft_ids(base_dir: &Path) -> HashSet<String> {
     let mut ids = HashSet::new();
     let dir = drafts_dir(base_dir);
@@ -184,6 +209,53 @@ pub fn list_draft_ids(base_dir: &Path) -> HashSet<String> {
     ids
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SnapshotOutcome {
+    Ok,
+    StorageUnavailable,
+    DraftWriteFailed(Vec<String>),
+    ManifestWriteFailed(String),
+}
+
+pub struct NewDraft {
+    pub id: String,
+    pub label: String,
+    pub text: String,
+}
+
+/// One snapshot, ready to be written on any thread.
+pub struct Checkpoint {
+    pub base_dir: PathBuf,
+    pub session: Session,
+    pub drafts: Vec<NewDraft>,
+    pub preserve: HashSet<String>,
+}
+
+impl Checkpoint {
+    /// Writes the new drafts, then the manifest naming them, then prunes what it replaced. A
+    /// failure leaves the previous snapshot as it was.
+    pub fn write(self) -> SnapshotOutcome {
+        let mut errors = Vec::new();
+        for draft in &self.drafts {
+            if let Err(err) = write_draft(&self.base_dir, &draft.id, &draft.text) {
+                errors.push(format!("{}: {err}", draft.label));
+            }
+        }
+        let outcome = if errors.is_empty() {
+            match save_session_preserving(&self.base_dir, &self.session, &self.preserve) {
+                Ok(()) => return SnapshotOutcome::Ok,
+                Err(err) => SnapshotOutcome::ManifestWriteFailed(err.to_string()),
+            }
+        } else {
+            SnapshotOutcome::DraftWriteFailed(errors)
+        };
+        for draft in &self.drafts {
+            delete_draft(&self.base_dir, &draft.id);
+        }
+        outcome
+    }
+}
+
 pub fn save_session_preserving(
     base_dir: &Path,
     session: &Session,
@@ -191,41 +263,38 @@ pub fn save_session_preserving(
 ) -> io::Result<()> {
     let path = base_dir.join("session.json");
     let body = serde_json::to_vec_pretty(session).map_err(io::Error::other)?;
-    atomic_write(&path, &body)?;
+    durable_write(&path, &body)?;
 
-    let mut keep_files = HashSet::new();
-    for win in &session.windows {
-        for tab in &win.tabs {
-            if let Some(id) = &tab.draft_id {
-                if is_safe_draft_id(id) {
-                    keep_files.insert(format!("{id}.txt"));
-                }
-            }
-        }
-    }
-    for id in preserve_drafts {
-        if is_safe_draft_id(id) {
-            keep_files.insert(format!("{id}.txt"));
-        }
-    }
-    let dir = drafts_dir(base_dir);
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let entry_path = entry.path();
-            if entry_path.is_file() {
-                let keep = entry_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|name| keep_files.contains(name));
-                if !keep {
-                    let _ = fs::remove_file(entry_path);
-                }
-            }
-        }
-    }
+    let mut keep = preserve_drafts.clone();
+    keep.extend(
+        session
+            .windows
+            .iter()
+            .flat_map(|win| &win.tabs)
+            .filter_map(|tab| tab.draft_id.clone()),
+    );
+    prune_drafts(base_dir, &keep);
     Ok(())
 }
 
+fn prune_drafts(base_dir: &Path, keep: &HashSet<String>) {
+    let Ok(entries) = fs::read_dir(drafts_dir(base_dir)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let kept = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".txt"))
+            .is_some_and(|id| keep.contains(id));
+        if !kept && path.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn save_session(base_dir: &Path, session: &Session) -> io::Result<()> {
     save_session_preserving(base_dir, session, &HashSet::new())
 }
@@ -275,7 +344,6 @@ pub fn load_session(base_dir: &Path) -> Option<Session> {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn quarantine_manifest(base_dir: &Path) -> io::Result<Option<PathBuf>> {
     match load_session_status(base_dir) {
         SessionLoad::Missing | SessionLoad::Loaded(_) => return Ok(None),
@@ -283,7 +351,10 @@ pub fn quarantine_manifest(base_dir: &Path) -> io::Result<Option<PathBuf>> {
         | SessionLoad::Malformed(_)
         | SessionLoad::UnsupportedVersion(_) => {}
     }
+    backup_manifest(base_dir)
+}
 
+pub fn backup_manifest(base_dir: &Path) -> io::Result<Option<PathBuf>> {
     let src = base_dir.join("session.json");
     let bytes = match fs::read(&src) {
         Ok(bytes) => bytes,
@@ -304,22 +375,57 @@ pub fn quarantine_manifest(base_dir: &Path) -> io::Result<Option<PathBuf>> {
     } else {
         primary
     };
-    atomic_write(&dest, &bytes)?;
+    durable_write(&dest, &bytes)?;
     Ok(Some(dest))
 }
 
-pub fn clear_session(base_dir: &Path) {
-    let _ = fs::remove_file(base_dir.join("session.json"));
-    let _ = fs::remove_file(base_dir.join("session.tmp"));
-    let dir = drafts_dir(base_dir);
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                let _ = fs::remove_file(p);
+fn backup_paths(base_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(base_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                name.starts_with("session.recovered-backup") && name.ends_with(".json")
+            })
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+pub fn delete_backups(base_dir: &Path) {
+    for path in backup_paths(base_dir) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Tab details by draft ID from every backed-up manifest, skipping whatever doesn't parse.
+pub fn backup_tabs(base_dir: &Path) -> HashMap<String, SavedTab> {
+    let mut found = HashMap::new();
+    for path in backup_paths(base_dir) {
+        let Some(manifest) = fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        else {
+            continue;
+        };
+        let windows = manifest["windows"].as_array().into_iter().flatten();
+        for tab in windows.flat_map(|win| win["tabs"].as_array().into_iter().flatten()) {
+            if let Ok(tab) = SavedTab::deserialize(tab) {
+                if let Some(id) = tab.draft_id.clone() {
+                    found.insert(id, tab);
+                }
             }
         }
     }
+    found
+}
+
+pub fn clear_session(base_dir: &Path, preserve_drafts: &HashSet<String>) {
+    let _ = fs::remove_file(base_dir.join("session.json"));
+    let _ = fs::remove_file(base_dir.join("session.tmp"));
+    prune_drafts(base_dir, preserve_drafts);
 }
 
 #[cfg(test)]
@@ -358,6 +464,7 @@ mod tests {
                     SavedTab {
                         draft_id: Some(id1.clone()),
                         path: None,
+                        canonical: None,
                         label: "Untitled".into(),
                         language: Language::Plain,
                         language_locked: false,
@@ -374,6 +481,7 @@ mod tests {
                     SavedTab {
                         draft_id: None,
                         path: Some(r"C:\Temp\clean.json".into()),
+                        canonical: None,
                         label: "clean.json".into(),
                         language: Language::Json,
                         language_locked: true,
@@ -390,6 +498,7 @@ mod tests {
                     SavedTab {
                         draft_id: Some(id2.clone()),
                         path: Some(r"C:\Temp\dirty.xml".into()),
+                        canonical: None,
                         label: "dirty.xml".into(),
                         language: Language::Xml,
                         language_locked: true,
@@ -406,6 +515,7 @@ mod tests {
                     SavedTab {
                         draft_id: None,
                         path: Some(r"C:\Temp\huge.xml".into()),
+                        canonical: None,
                         label: "huge.xml".into(),
                         language: Language::Xml,
                         language_locked: true,
@@ -431,7 +541,7 @@ mod tests {
         // Orphan draft file was pruned on save.
         assert!(read_draft(base, orphan).is_err());
 
-        clear_session(base);
+        clear_session(base, &HashSet::new());
         assert!(load_session(base).is_none());
         assert!(read_draft(base, &id1).is_err());
     }
@@ -523,6 +633,7 @@ mod tests {
                 tabs: vec![SavedTab {
                     draft_id: Some(active_id.clone()),
                     path: None,
+                    canonical: None,
                     label: "Untitled".into(),
                     language: Language::Plain,
                     language_locked: false,

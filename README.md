@@ -51,9 +51,21 @@ Syntax highlighting, per-tab language badges, one-click **Format**, and opt-in *
 
 ### 🔔 Never Overwrite Outside Changes
 
-Lightpad checks the file when you return to the window, with no background polling. Clean files offer a one-click **Reload**. Edited files show a **Conflict** banner with **Reload from disk**, **Save a Copy** and **Keep Editing**.
+Lightpad checks the file when you return to the window, with no background polling. Clean files offer a one-click **Reload**. Edited files show a **Conflict** banner with **Reload from disk**, **Save a Copy** and **Keep Editing**. Press **F6** to reach a banner's buttons from the keyboard.
 
 ![Lightpad external file change detection banner](docs/screenshots/external-change-banner.png)
+
+### 🔍 Compare Two Tabs
+
+Put two open tabs side by side with removed, added and changed lines tinted. Both panes stay editable.
+
+![Lightpad comparing two Rust files side by side](docs/screenshots/compare-dark.png)
+
+### 📜 Follow a Growing Log
+
+Open a log over 8 MiB, choose **View → Follow end of file**, and new lines appear as they are written.
+
+![Lightpad following the end of a large log file](docs/screenshots/follow-end-of-file.png)
 
 ## Download & Updates
 
@@ -98,19 +110,20 @@ Open files through **File → Open…**, by dragging them from Explorer onto a L
 | Ctrl+L | Select and expand by whole lines |
 | Ctrl+Shift+\\ | Jump to matching bracket (`() [] {} <>`) |
 | Ctrl+K V | Toggle side-by-side Markdown preview |
-| Ctrl+\\ | Split active editor view (shared buffer & undo) |
+| Ctrl+\\ | Split active editor view (shared buffer & undo; commands act on the focused pane) |
 | F7 / Shift+F7 | Next / previous difference in side-by-side tab comparison |
 | Ctrl+Shift+P / Ctrl+P / Ctrl+Shift+O | Command palette / Quick switch tab / Document outline |
 | Alt+Left / Alt+Right / Ctrl+Shift+Backspace | Navigate back / forward / jump to last edit (editable tabs) |
-| F11 | Toggle distraction-free mode |
+| F11 | Toggle distraction-free mode (warning and progress banners stay visible) |
 | Ctrl+F / Ctrl+Shift+F / Ctrl+H | Find / Find all / Replace (independent per tab; new tabs start hidden) |
 | Alt+L | Toggle Find/Replace in selection (when Find panel is open) |
 | F3 / Shift+F3 / Ctrl+F3 | Next / previous match / find next from selection |
 | Ctrl+G | Go to line (`line` or `line:column`) or byte offset |
 | Alt+Shift+F | Format the active document |
 | Ctrl++ / Ctrl+- / Ctrl+0 | Zoom in / zoom out / reset |
-| F5 | Reload document from disk |
-| F10 / Alt+F,E,S,O,V,T,H | Open top menu bar dropdowns |
+| F5 | Reload document from disk (a paged file stays on its page) |
+| F6 / Shift+F6 | Move to the first / last button of the banner, then Tab or arrows and Enter |
+| F10 / Alt+F,E,S,O,V,T,H | Open top menu bar dropdowns (Left / Right move between them) |
 
 Drag tabs along the strip to reorder them, right-click a tab to **Pin/Unpin** (pinned tabs stay grouped on the left and are protected from **Close other tabs** / **Close tabs to the right**), click `+` inline to open a new tab, drag a tab out of the strip (or use **Tabs → Detach tab** / the tab context menu) to detach it, or drop it onto another Lightpad window to attach it there.
 
@@ -123,9 +136,10 @@ Drag tabs along the strip to reorder them, right-click a tab to **Pin/Unpin** (p
 - **Context Menu & Copy Confirmation Toast**: Right-clicking (or pressing `Shift+F10` / the Context Menu key) in the editor opens a classic editing menu (**Undo**, **Redo**, **Cut**, **Copy**, **Paste**, **Delete**, **Select all**, **Find…**, **Replace…**, **Word wrap**), and right-clicking in the Markdown preview offers **Copy** and **Select all**—preserving active multi-cursor selections. Copying text via the context menu, **Edit → Copy**, or `Ctrl+C` / `Ctrl+Insert` shows a brief click-through confirmation pill (`✓ Copied N chars`) in the bottom-right corner.
 - **Side-by-Side Markdown Preview**: Press **Ctrl+K V** (or choose **View → Markdown preview (side by side)**) to open a live, scroll-synced preview beside Markdown tabs. Headings, emphasis, strikethrough, task lists, accent-bordered blockquotes, fenced code blocks with language headers, native styled tables with column alignment, horizontal rules, emoji/Unicode glyphs, clickable web/relative file links, and in-document `#heading` links render natively without a browser engine (drag the split divider to resize or double-click it to reset; documents over 2 MiB pause live preview).
 - **VS Code-Style Multi-Cursor & Column Editing**: Press **Ctrl+D** to select the word under the caret and add each next match as an additional cursor (`Ctrl+Shift+L` selects all occurrences, `Ctrl+K Ctrl+D` skips a match, `Ctrl+U` removes the last cursor, `Ctrl+Alt+Up/Down` adds vertical cursors, `Alt+Drag` or `Alt+Shift+Arrow` creates rectangular column selections, and `Esc` or clicking returns to one cursor). Typing, deletion, auto-indented line breaks, `Tab`/`Shift+Tab` block indent/outdent, navigation, copy/cut (preserving text if the clipboard is busy), and line-matched multi-cursor paste apply across every cursor as a single undoable step.
-- **Per-Tab Find & Replace**: Each open tab maintains its own Find/Replace panel visibility, query, replacement text, search flags (`Aa`, `\b` whole word, `.*`, `Multi`, and `Alt+L` Find/Replace in selection), and Find All results drawer (bounded to 2,000 displayed hits with exact total match count, and revision-checked on jump). Up/Down arrows recall separate bounded session histories for Find and Replace while preserving multiline navigation, and `Ctrl+F3` finds the next literal occurrence of the selection without opening the panel. Switching tabs restores that file's search state, and newly opened files always start with the Find UI hidden.
+- **Per-Tab Find & Replace**: Each open tab maintains its own Find/Replace panel visibility, query, replacement text, search flags (`Aa`, `\b` whole word, `.*`, `Multi`, and `Alt+L` Find/Replace in selection), and Find All results drawer (bounded to 2,000 displayed hits with exact total match count, and revision-checked on jump). Up/Down arrows recall separate bounded session histories for Find and Replace while preserving multiline navigation, and `Ctrl+F3` finds the next literal occurrence of the selection without opening the panel. Tab reaches every search option and the results list, where Enter jumps to a hit. Switching tabs restores that file's search state, and newly opened files always start with the Find UI hidden.
 - **Navigation, Pickers & Visual Aids**: Press **Ctrl+Shift+P** for the fuzzy Command Palette (reflecting live command availability), **Ctrl+P** to Quick Switch across open tabs (disambiguating duplicate filenames), and **Ctrl+Shift+O** for Document Outline (Markdown headings and JSON/JSONC structure). Use **Alt+Left / Alt+Right** and **Ctrl+Shift+Backspace** to jump through recent cursor/edit history across tabs. **View** also provides matching-bracket highlights (`Ctrl+Shift+\` to jump), debounced selection-occurrence highlights, visible whitespace markers (**Show whitespace**), subtle current-line highlighting (**Highlight current line**), and **Distraction-free mode** (`F11`).
-- **Split Editor & Side-by-Side Tab Comparison**: Press **Ctrl+\\** (or **View → Split editor**) to view the active document in two synchronized panes with independent scroll/selection and shared undo/redo, choose **View → Split with tab…** to edit two open tabs side by side, or choose **View → Compare with tab…** to inspect in-memory differences between any two open tabs with `F7` / `Shift+F7` hunk navigation.
+- **Split Editor & Side-by-Side Tab Comparison**: Press **Ctrl+\\** (or **View → Split editor**) to view the active document in two synchronized panes with independent scroll/selection and shared undo/redo, choose **View → Split with tab…** to edit two open tabs side by side, or choose **View → Compare with tab…** to see the differences between any two open tabs: changed lines are amber, lines only on the left red, and lines only on the right green, with `F7` / `Shift+F7` to step through them. Paste, save, undo, find and every other command act on the pane you are typing in.
+- **High contrast**: Lightpad uses the system colours while a Windows contrast theme is on, and returns to your chosen theme afterwards.
 
 ### File Icons & Windows Integration
 
@@ -135,10 +149,10 @@ Drag tabs along the strip to reorder them, right-click a tab to **Pin/Unpin** (p
 
 ## Files and Limits
 
-- **Encoding & Line Endings**: Supports `UTF-8`, `UTF-8 BOM`, `UTF-16 LE`, `UTF-16 BE`, `Windows-1252`, and `ISO-8859-1` across both editable buffers and paged large files. Declared XML/HTML/CSS legacy encodings are honored consistently above and below 8 MiB (with BOM and manual overrides taking precedence), BOM-less invalid UTF-8 and BOM-less UTF-16 text files open automatically as Windows-1252 or the detected UTF-16 byte order while rejecting binary files, and Save/Save As checks the final staged text in legacy encodings (offering UTF-8, explicit lossy save while keeping divergent buffers dirty, or cancel). Reloads and clean/paged session restores retain the chosen disk encoding while honoring changed BOMs. Use **File → Reopen with Encoding**, **File → Save with Encoding**, or **File → Line Endings** (`CRLF`, `LF`, `CR`)—or click the status bar **Encoding** / **EOL** pills.
-- **External Change Detection**: Activating a window checks the active tab against its on-disk size and timestamp. Clean files show a non-destructive banner to **Reload** (preserving caret/scroll position) or **Keep Current**; dirty files show a **Conflict** banner with **Reload from disk**, **Save a Copy**, and **Keep Editing** (all also available under **File** for keyboard access).
-- **Atomic Saves & Reliable Hot Exit**: Saves write a temporary file alongside the destination, flush to disk, and replace the destination after a size and modification-time check catches outside edits. Hot Exit commits drafts before updating `session.json` atomically, quarantines malformed/unsupported manifests to `session.recovered-backup.json` without deleting drafts, and offers **Retry**, **Save As…**, or **Discard** if recovery persistence fails during close or update restart.
-- **Large-File Paged Viewer & Limits**: Editable buffers support up to 64M UTF-16 code units (128 MiB; syntax highlighting up to 512 KiB, live parse validation up to 1 MiB, Markdown preview up to 2 MiB, Replace All output pre-checked against the 64M UTF-16 code-unit limit). Files above 8 MiB open instantly in a read-only paged viewer with 256 KiB per page (`◀ Prev`, `Next ▶`, `Jump…`, `Pretty`, `Wrap`), full-file regex boundary context, exact byte-to-UTF-16 jump mapping, and single-byte forward paging. Press **Ctrl+G** to jump by byte offset, percentage (e.g. `25%`), or size (e.g. `100MB`).
+- **Encoding & Line Endings**: Supports `UTF-8`, `UTF-8 BOM`, `UTF-16 LE`, `UTF-16 BE`, `Windows-1252`, and `ISO-8859-1` across both editable buffers and paged large files. Declared XML/HTML/CSS legacy encodings are honored consistently above and below 8 MiB (with BOM and manual overrides taking precedence), BOM-less invalid UTF-8 and BOM-less UTF-16 text files open automatically as Windows-1252 or the detected UTF-16 byte order while rejecting binary files, and BOM-less UTF-16 files are saved without one. Files with mixed line endings are marked `(mixed)` and ask before the first save makes them uniform, as do files with characters the editor can't hold. Files always open as plain text, including `.rtf` source, and pasting is always plain text. Save/Save As checks the final staged text in legacy encodings (offering UTF-8, explicit lossy save while keeping divergent buffers dirty, or cancel). Reloads and clean/paged session restores retain the chosen disk encoding while honoring changed BOMs. Use **File → Reopen with Encoding**, **File → Save with Encoding**, or **File → Line Endings** (`CRLF`, `LF`, `CR`)—or click the status bar **Encoding** / **EOL** pills.
+- **External Change Detection**: Activating a window checks the active tab against its on-disk size and timestamp. Clean files show a non-destructive banner to **Reload** (preserving caret/scroll position) or **Keep Current**, which leaves the tab unsaved so that the next save replaces the file on disk; dirty files show a **Conflict** banner with **Reload from disk**, **Save a Copy**, and **Keep Editing** (all also available under **File** for keyboard access).
+- **Atomic Saves & Reliable Hot Exit**: Saves write a temporary file alongside the destination, flush to disk, and replace the destination after a size and modification-time check catches outside edits. Permissions, attributes and alternate data streams are kept; a file with hard links is written in place, with a backup beside it until the write is complete. Unsaved work is backed up in the background while you type, at window close, and at sign-out or shutdown; a banner says so if it can't be. Hot Exit commits drafts before updating `session.json` atomically, quarantines malformed/unsupported manifests to `session.recovered-backup.json` without deleting drafts, and offers **Retry**, **Save As…**, or **Discard** if recovery persistence fails during close or update restart. Drafts that no tab reopened are kept and offered at each start until you choose **Open Drafts** or **Discard Old**. After a restart only the active tab is read, and the others when you first open them. A tab whose file is unavailable stays open with a **Reload** button instead of being dropped.
+- **Large-File Paged Viewer & Limits**: Editable buffers support up to 64M UTF-16 code units (128 MiB; syntax highlighting up to 512 KiB, live parse validation up to 1 MiB, Markdown preview up to 2 MiB, Replace All output pre-checked against the 64M UTF-16 code-unit limit). Files above 8 MiB open instantly in a read-only paged viewer with 256 KiB per page (`◀ Prev`, `Next ▶`, `Jump…`, `Pretty`, `Wrap`), full-file regex boundary context, exact byte-to-UTF-16 jump mapping, and single-byte forward paging. Press **Ctrl+G** to jump by byte offset, percentage (e.g. `25%`), or size (e.g. `100MB`). **View → Follow end of file** keeps showing what is added to a growing log until you scroll up; scroll back to the end to resume. Syntax colours are off while following.
 - **Cancellable Progress**: File opening and full-file searches show live progress bars and can be cancelled at any time via **Cancel** or **Escape** (tracked by request ID so stale/cancelled jobs cannot overwrite newer tabs or lose paged file handles).
 
 ## Releasing

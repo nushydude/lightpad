@@ -1,14 +1,38 @@
 //! File decoding, newline preservation, and bounded read-only access to large files.
 //!
 //! Editable files are limited to 8 MiB. Large-file offsets refer to bytes in the
-//! original file (including any BOM); pages contain at most 64 KiB of source data.
-//! Only UTF-8 and BOM-marked UTF-16 are supported. Search is case-sensitive.
+//! original file (including any BOM); pages contain at most 256 KiB of source data.
+//! Every encoding that can be edited can also be paged.
 use std::{
+    ffi::OsString,
     fs::{self, File},
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
-    path::Path,
+    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+use windows_sys::Win32::{
+    Foundation::{
+        ERROR_CALL_NOT_IMPLEMENTED, ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION,
+        ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, FILETIME, INVALID_HANDLE_VALUE,
+    },
+    Security::{
+        DACL_SECURITY_INFORMATION, GetFileSecurityW, GetSecurityDescriptorControl,
+        SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SetFileSecurityW,
+        SetSecurityDescriptorControl,
+    },
+    Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_ENCRYPTED,
+        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_SYSTEM,
+        FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        FileBasicInfo, FileDispositionInfo, FindClose, FindFirstStreamW, FindNextStreamW,
+        FindStreamInfoStandard, GetFileInformationByHandle, SetFileInformationByHandle,
+        WIN32_FIND_STREAM_DATA,
+    },
+};
+
+use crate::editor::wide;
 
 pub const PAGE_BYTES: u64 = 256 * 1024;
 pub const LARGE_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -327,11 +351,26 @@ impl Eol {
 pub struct FileFormat {
     encoding: Encoding,
     eol: Eol,
+    /// The file also has other line endings, which a save rewrites as `eol`.
+    #[serde(default)]
+    mixed_eol: bool,
+    /// UTF-16 that was opened without a BOM and is saved without one.
+    #[serde(default)]
+    no_bom: bool,
+    /// The file has characters the editor could not load as they are, so a save changes them.
+    #[serde(default)]
+    altered_on_load: bool,
 }
 impl FileFormat {
     #[cfg_attr(not(test), allow(dead_code))]
     pub const fn new(encoding: Encoding, eol: Eol) -> Self {
-        Self { encoding, eol }
+        Self {
+            encoding,
+            eol,
+            mixed_eol: false,
+            no_bom: false,
+            altered_on_load: false,
+        }
     }
     #[cfg_attr(not(test), allow(dead_code))]
     pub const fn encoding(self) -> Encoding {
@@ -347,13 +386,37 @@ impl FileFormat {
     }
     #[cfg_attr(not(test), allow(dead_code))]
     pub const fn with_eol(self, eol: Eol) -> Self {
-        Self { eol, ..self }
+        Self {
+            eol,
+            mixed_eol: false,
+            ..self
+        }
+    }
+    pub const fn mixed_eol(self) -> bool {
+        self.mixed_eol
+    }
+    pub const fn altered_on_load(self) -> bool {
+        self.altered_on_load
+    }
+    /// The format of a file just written in this one.
+    pub const fn saved(self) -> Self {
+        Self {
+            mixed_eol: false,
+            no_bom: self.no_bom && matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be),
+            altered_on_load: false,
+            ..self
+        }
     }
     pub const fn label(self) -> &'static str {
         self.encoding.label()
     }
     pub const fn eol_label(self) -> &'static str {
-        self.eol.label()
+        match (self.mixed_eol, self.eol) {
+            (false, eol) => eol.label(),
+            (true, Eol::Lf) => "LF (mixed)",
+            (true, Eol::CrLf) => "CRLF (mixed)",
+            (true, Eol::Cr) => "CR (mixed)",
+        }
     }
 }
 #[cfg_attr(not(test), allow(dead_code))]
@@ -415,7 +478,24 @@ pub struct Stamp {
     len: u64,
     modified: Option<SystemTime>,
 }
+/// Whether `path` is definitely gone. Unreachable shares also report `NotFound`, so this
+/// accepts only "file not found" and "path not found".
+pub fn is_deleted(path: &Path) -> bool {
+    fs::metadata(path).is_err_and(|err| matches!(err.raw_os_error(), Some(2 | 3)))
+}
+
 impl Stamp {
+    /// Matches no file on disk, so saving against it can only create one.
+    const MISSING: Self = Self {
+        len: u64::MAX,
+        modified: None,
+    };
+
+    /// The state of `path` to show or confirm to the user, including "no such file".
+    pub fn observed(path: &Path) -> Self {
+        Self::read(path).unwrap_or(Self::MISSING)
+    }
+
     fn read(path: &Path) -> io::Result<Self> {
         Ok(Self::from_metadata(&fs::metadata(path)?))
     }
@@ -460,6 +540,30 @@ pub struct LargeFile {
     encoding: Encoding,
     bom: u64,
     format: FileFormat,
+    /// The last bytes before `len`, to tell a file that grew from another one in its place.
+    tail: Vec<u8>,
+}
+/// What a view shows of a file that may be growing.
+pub struct FollowFrom {
+    len: u64,
+    encoding: Encoding,
+    bom: u64,
+    format: FileFormat,
+    tail: Vec<u8>,
+    start: u64,
+    end: u64,
+    to_end: bool,
+}
+pub enum Followed {
+    Unchanged,
+    /// The file was replaced or cut short, but the view stays on the old text.
+    Restarted,
+    Grown {
+        file: LargeFile,
+        /// The page to show now, if the view changes.
+        page: Option<Page>,
+        restarted: bool,
+    },
 }
 pub struct Page {
     pub start: u64,
@@ -545,22 +649,20 @@ pub fn count_unrepresentable_chars(text: &str, encoding: Encoding) -> usize {
 }
 
 fn decode(bytes: &[u8], enc: Encoding) -> io::Result<String> {
-    let text = match enc {
+    let text = decode_with_nuls(bytes, enc)?;
+    if text.contains('\0') {
+        return Err(invalid("Binary files are not supported"));
+    }
+    Ok(text)
+}
+
+fn decode_with_nuls(bytes: &[u8], enc: Encoding) -> io::Result<String> {
+    Ok(match enc {
         Encoding::Utf8 | Encoding::Utf8Bom => std::str::from_utf8(bytes)
             .map_err(|_| invalid("File is not valid UTF-8"))?
             .to_owned(),
-        Encoding::Latin1 => {
-            if bytes.contains(&0) {
-                return Err(invalid("Binary files are not supported"));
-            }
-            bytes.iter().map(|&b| b as char).collect()
-        }
-        Encoding::Windows1252 => {
-            if bytes.contains(&0) {
-                return Err(invalid("Binary files are not supported"));
-            }
-            bytes.iter().map(|&b| decode_windows1252_byte(b)).collect()
-        }
+        Encoding::Latin1 => bytes.iter().map(|&b| b as char).collect(),
+        Encoding::Windows1252 => bytes.iter().map(|&b| decode_windows1252_byte(b)).collect(),
         Encoding::Utf16Le | Encoding::Utf16Be => {
             if bytes.len() % 2 != 0 {
                 return Err(invalid("File has incomplete UTF-16 data"));
@@ -575,17 +677,42 @@ fn decode(bytes: &[u8], enc: Encoding) -> io::Result<String> {
             String::from_utf16(&words.collect::<Vec<_>>())
                 .map_err(|_| invalid("File is not valid UTF-16"))?
         }
-    };
-    if text.contains('\0') {
-        return Err(invalid("Binary files are not supported"));
+    })
+}
+
+/// The length of `bytes` without a character that is cut off at the end.
+fn whole_chars(bytes: &[u8], enc: Encoding) -> usize {
+    let len = bytes.len();
+    match enc {
+        Encoding::Utf8 | Encoding::Utf8Bom => {
+            for at in (len.saturating_sub(3)..len).rev() {
+                let expected = match bytes[at] {
+                    0x80..=0xbf => continue,
+                    0xc2..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf4 => 4,
+                    _ => 1,
+                };
+                return if at + expected > len { at } else { len };
+            }
+            len
+        }
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            let even = len - len % 2;
+            if even >= 2 && (0xd800..=0xdbff).contains(&utf16_word(&bytes[even - 2..even], enc)) {
+                even - 2
+            } else {
+                even
+            }
+        }
+        Encoding::Windows1252 | Encoding::Latin1 => len,
     }
-    Ok(text)
 }
 
 fn decode_large_slice(bytes: &[u8], enc: Encoding) -> io::Result<(String, bool)> {
-    match decode(bytes, enc) {
+    match decode_with_nuls(bytes, enc) {
         Ok(text) => Ok((text, false)),
-        Err(_) if matches!(enc, Encoding::Utf8 | Encoding::Utf8Bom) && !bytes.contains(&0) => {
+        Err(_) if matches!(enc, Encoding::Utf8 | Encoding::Utf8Bom) => {
             // Large files whose initial sample was valid UTF-8 may contain invalid UTF-8
             // bytes deeper in the file; replace invalid sequences honestly with U+FFFD and
             // flag `had_invalid_utf8` so the UI can surface the encoding ambiguity.
@@ -741,19 +868,64 @@ fn normalize(text: String) -> String {
     output.push_str(&text[start..]);
     output
 }
-fn detect_eol(text: &str) -> Eol {
-    for (i, b) in text.bytes().enumerate() {
-        if b == b'\r' {
-            return if text.as_bytes().get(i + 1) == Some(&b'\n') {
-                Eol::CrLf
-            } else {
-                Eol::Cr
-            };
-        } else if b == b'\n' {
-            return Eol::Lf;
+/// The most common line ending of `text`, or the first of equally common ones, and whether
+/// there are others.
+fn detect_eol(text: &str) -> (Eol, bool) {
+    let bytes = text.as_bytes();
+    let ending_at = |at: usize| match bytes[at] {
+        b'\n' => Eol::Lf,
+        _ if bytes.get(at + 1) == Some(&b'\n') => Eol::CrLf,
+        _ => Eol::Cr,
+    };
+    let Some(first) = memchr::memchr2(b'\r', b'\n', bytes).map(ending_at) else {
+        return (Eol::Lf, false);
+    };
+    let (mut crlf, mut cr) = (0, 0);
+    for at in memchr::memchr_iter(b'\r', bytes) {
+        match ending_at(at) {
+            Eol::CrLf => crlf += 1,
+            _ => cr += 1,
         }
     }
-    Eol::Lf
+    let lf = memchr::memchr_iter(b'\n', bytes).count() - crlf;
+    let counts = [(Eol::Lf, lf), (Eol::CrLf, crlf), (Eol::Cr, cr)];
+    let most = lf.max(crlf).max(cr);
+    let eol = if counts.contains(&(first, most)) {
+        first
+    } else {
+        counts
+            .into_iter()
+            .find(|&(_, count)| count == most)
+            .map_or(first, |(eol, _)| eol)
+    };
+    (eol, most < lf + crlf + cr)
+}
+
+/// Whether RichEdit changes `text`, whichever message loads it: U+2028 becomes a vertical tab,
+/// U+2029 a line break, and U+0007, U+FDD0..=U+FDEF and U+FFF9..=U+FFFF become spaces.
+fn is_altered_on_load(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    memchr::memchr3_iter(0x07, 0xe2, 0xef, bytes).any(|at| {
+        matches!(
+            bytes[at..],
+            [0x07, ..]
+                | [0xe2, 0x80, 0xa8 | 0xa9, ..]
+                | [0xef, 0xb7, 0x90..=0xaf, ..]
+                | [0xef, 0xbf, 0xb9..=0xbf, ..]
+        )
+    })
+}
+
+/// The format of a file opened as `encoding`, after skipping `bom` bytes.
+fn opened_format(text: &str, encoding: Encoding, bom: usize) -> FileFormat {
+    let (eol, mixed_eol) = detect_eol(text);
+    FileFormat {
+        encoding,
+        eol,
+        mixed_eol,
+        no_bom: bom == 0 && matches!(encoding, Encoding::Utf16Le | Encoding::Utf16Be),
+        altered_on_load: is_altered_on_load(text),
+    }
 }
 #[cfg(test)]
 pub fn open(path: &Path) -> io::Result<Opened> {
@@ -783,6 +955,29 @@ fn forced_encoding_and_bom(prefix: &[u8], forced: Encoding) -> (Encoding, usize)
 pub enum OpenEncodingHint {
     LegacySingleByte,
     BomlessUtf16 { suggested: Encoding },
+}
+
+/// Whether `sample` is valid UTF-8, allowing for a character cut off by truncation.
+fn is_utf8_sample(sample: &[u8], truncated: bool) -> bool {
+    match std::str::from_utf8(sample) {
+        Ok(_) => true,
+        Err(err) => truncated && err.error_len().is_none(),
+    }
+}
+
+/// Tells 8-bit text with stray NULs from UTF-16, where few byte pairs are both text.
+/// Japanese UTF-16 comes closest (hiragana is 0x30 plus a printable byte), but it is not
+/// valid UTF-8, so only valid UTF-8 gets the looser limit.
+fn is_single_byte_text(sample: &[u8], truncated: bool) -> bool {
+    let utf8 = is_utf8_sample(sample, truncated);
+    let is_text = |b: u8| {
+        b.is_ascii_graphic() || matches!(b, b' ' | b'\t' | b'\r' | b'\n') || (utf8 && b >= 0x80)
+    };
+    let text_pairs = sample
+        .chunks_exact(2)
+        .filter(|pair| is_text(pair[0]) && is_text(pair[1]))
+        .count();
+    text_pairs * 4 > sample.len() / 2 * if utf8 { 2 } else { 3 }
 }
 
 fn score_utf16_candidate(sample: &[u8], enc: Encoding, truncated: bool) -> Option<usize> {
@@ -826,7 +1021,13 @@ pub fn probe_open_failure(path: &Path) -> Option<OpenEncodingHint> {
     if len == 0 {
         return None;
     }
-    let sample_cap = (len as usize).min(64 * 1024);
+    const SAMPLE_BYTES: usize = 64 * 1024;
+    // Files that would be opened whole are checked whole, as a late byte can fail them.
+    let sample_cap = if len > LARGE_FILE_BYTES {
+        SAMPLE_BYTES
+    } else {
+        len as usize
+    };
     let mut sample = vec![0u8; sample_cap];
     let mut used = 0;
     while used < sample_cap {
@@ -840,15 +1041,15 @@ pub fn probe_open_failure(path: &Path) -> Option<OpenEncodingHint> {
     if sample.is_empty() || detect_bom(&sample).is_some() {
         return None;
     }
-    let truncated = (sample.len() as u64) < len;
+    let legacy = !is_utf8_sample(&sample, (sample.len() as u64) < len);
     if !sample.contains(&0) {
-        let max_trim = if truncated { 3.min(sample.len()) } else { 0 };
-        let valid_utf8 =
-            (0..=max_trim).any(|trim| std::str::from_utf8(&sample[..sample.len() - trim]).is_ok());
-        if !valid_utf8 {
-            return Some(OpenEncodingHint::LegacySingleByte);
-        }
-        return None;
+        return legacy.then_some(OpenEncodingHint::LegacySingleByte);
+    }
+    sample.truncate(SAMPLE_BYTES);
+    let truncated = (sample.len() as u64) < len;
+    if is_single_byte_text(&sample, truncated) {
+        // Only paged files can show NULs, so there is nothing to offer for a small one.
+        return (legacy && len > LARGE_FILE_BYTES).then_some(OpenEncodingHint::LegacySingleByte);
     }
     if len < 2 || len % 2 != 0 {
         return None;
@@ -917,6 +1118,78 @@ pub fn open_with_preferred_encoding(
     }
 }
 
+/// Whether the file on disk begins with `bytes`.
+fn starts_with(file: &mut File, bytes: &[u8]) -> io::Result<bool> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut chunk = [0u8; 64 * 1024];
+    for expected in bytes.chunks(chunk.len()) {
+        let read = &mut chunk[..expected.len()];
+        match file.read_exact(read) {
+            Ok(()) if read == expected => {}
+            Err(err) if err.kind() != io::ErrorKind::UnexpectedEof => return Err(err),
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// Looks for text added to the file at `path` since `from`. Blocks on the disk.
+pub fn follow(path: &Path, from: &FollowFrom) -> io::Result<Followed> {
+    const ROOM: u64 = PAGE_BYTES - 16;
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut now = LargeFile {
+        file,
+        len,
+        encoding: from.encoding,
+        bom: from.bom,
+        format: from.format,
+        tail: Vec::new(),
+    };
+    let seen = from.len - from.tail.len() as u64;
+    let restarted = len < from.len || now.read_at(seen, from.tail.len())? != from.tail;
+    if restarted {
+        if !from.to_end {
+            return Ok(Followed::Restarted);
+        }
+        let prefix = now.read_at(0, 3)?;
+        let (encoding, bom) = detect_bom(&prefix).unwrap_or(match from.encoding {
+            Encoding::Utf8Bom => (Encoding::Utf8, 0),
+            encoding => (encoding, 0),
+        });
+        now.encoding = encoding;
+        now.bom = bom as u64;
+        now.format = FileFormat {
+            no_bom: bom == 0 && matches!(encoding, Encoding::Utf16Le | Encoding::Utf16Be),
+            ..from.format.with_encoding(encoding)
+        };
+    }
+    now.drop_partial_char()?;
+    let at_end = from.end >= from.len;
+    if !restarted && now.len <= from.len && (at_end || !from.to_end) {
+        return Ok(Followed::Unchanged);
+    }
+    now.remember_tail()?;
+    let start = if from.to_end {
+        if !restarted && now.len.saturating_sub(from.start) <= ROOM {
+            Some(from.start)
+        } else if now.len - now.bom <= ROOM {
+            Some(now.bom)
+        } else {
+            // Room for more text, so that the page does not change with every new line.
+            Some(now.line_start_after(now.len - PAGE_BYTES / 2)?)
+        }
+    } else {
+        at_end.then_some(from.start)
+    };
+    let page = start.map(|start| now.page(start)).transpose()?;
+    Ok(Followed::Grown {
+        file: now,
+        page,
+        restarted,
+    })
+}
+
 pub fn open_with_encoding(
     path: &Path,
     forced_encoding: Option<Encoding>,
@@ -952,10 +1225,6 @@ pub fn open_with_encoding(
         None => encoding(&prefix[..n]),
     };
     if stamp.len > LARGE_FILE_BYTES {
-        if matches!(enc, Encoding::Utf16Le | Encoding::Utf16Be) && (stamp.len - bom as u64) % 2 != 0
-        {
-            return Err(invalid("File has incomplete UTF-16 data"));
-        }
         file.seek(SeekFrom::Start(bom as u64))?;
         let mut sample = vec![0; (64 * 1024).min(PAGE_BYTES as usize)];
         let n = file.read(&mut sample)?;
@@ -973,7 +1242,7 @@ pub fn open_with_encoding(
         let mut decoded = None;
         let mut last_err = None;
         for trim in 0..=4.min(sample.len()) {
-            match decode(&sample[..sample.len() - trim], enc) {
+            match decode_with_nuls(&sample[..sample.len() - trim], enc) {
                 Ok(text) => {
                     decoded = Some(text);
                     break;
@@ -989,15 +1258,34 @@ pub fn open_with_encoding(
             Some(text) => text,
             None => return Err(last_err.unwrap_or_else(|| invalid("File is not supported text"))),
         };
-        let eol = detect_eol(&text);
+        // Pages can show stray NULs, but BOM-less UTF-16 and binaries are not text.
+        let utf16 = matches!(enc, Encoding::Utf16Le | Encoding::Utf16Be);
+        if text.contains('\0') && (utf16 || !is_single_byte_text(&sample, true)) {
+            return Err(invalid("Binary files are not supported"));
+        }
+        // The sample may have cut a CRLF in half.
+        let whole_lines = if bom as u64 + (n as u64) < stamp.len {
+            text.strip_suffix('\r').unwrap_or(&text)
+        } else {
+            &text
+        };
         on_progress(stamp.len, stamp.len);
-        return Ok(Opened::Large(LargeFile {
+        // A writer may be halfway through a UTF-16 unit.
+        let odd = if utf16 {
+            (stamp.len - bom as u64) % 2
+        } else {
+            0
+        };
+        let mut opened = LargeFile {
             file,
-            len: stamp.len,
+            len: stamp.len - odd,
             encoding: enc,
             bom: bom as u64,
-            format: FileFormat { encoding: enc, eol },
-        }));
+            format: opened_format(whole_lines, enc, bom),
+            tail: Vec::new(),
+        };
+        opened.remember_tail()?;
+        return Ok(Opened::Large(opened));
     }
     file.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::with_capacity(stamp.len as usize + 1);
@@ -1015,10 +1303,16 @@ pub fn open_with_encoding(
         bytes.extend_from_slice(&chunk[..read]);
         on_progress((bytes.len() as u64).min(stamp.len), stamp.len);
     }
-    if bytes.len() as u64 != stamp.len || Stamp::read(path)? != stamp {
-        return Err(io::Error::other("File changed while opening it"));
+    // A log that only grew is opened as it was at first. The tab keeps that stamp, so it counts
+    // as changed on disk.
+    let changed = bytes.len() as u64 != stamp.len || Stamp::read(path)? != stamp;
+    if changed {
+        bytes.truncate(stamp.len as usize);
+        if bytes.len() as u64 != stamp.len || !starts_with(&mut file, &bytes)? {
+            return Err(io::Error::other("File changed while opening it"));
+        }
     }
-    let payload = bytes
+    let mut payload = bytes
         .get(bom..)
         .ok_or_else(|| invalid("Missing text after BOM"))?;
     let mut enc = enc;
@@ -1027,11 +1321,11 @@ pub fn open_with_encoding(
             enc = declared;
         }
     }
+    if changed {
+        payload = &payload[..whole_chars(payload, enc)];
+    }
     let text = decode(payload, enc)?;
-    let format = FileFormat {
-        encoding: enc,
-        eol: detect_eol(&text),
-    };
+    let format = opened_format(&text, enc, bom);
     Ok(Opened::Text {
         text: normalize(text),
         format,
@@ -1087,11 +1381,13 @@ pub fn save(
             tmp.write_all(contents.as_bytes())?;
         }
         Encoding::Utf16Le | Encoding::Utf16Be => {
-            tmp.write_all(if format.encoding == Encoding::Utf16Le {
-                &[0xff, 0xfe]
-            } else {
-                &[0xfe, 0xff]
-            })?;
+            if !format.no_bom {
+                tmp.write_all(if format.encoding == Encoding::Utf16Le {
+                    &[0xff, 0xfe]
+                } else {
+                    &[0xfe, 0xff]
+                })?;
+            }
             let mut writer = BufWriter::new(&mut tmp);
             for word in contents.encode_utf16() {
                 writer.write_all(&if format.encoding == Encoding::Utf16Le {
@@ -1105,14 +1401,297 @@ pub fn save(
     }
     tmp.flush()?;
     tmp.as_file().sync_all()?;
-    if let Some(expected) = expected {
-        if Stamp::read(path).ok().as_ref() != Some(expected) {
-            return Err(io::Error::other("File has changed on disk"));
+    let mut discard = DeleteOnDrop::new(tmp.path());
+    // Carried over before the check below, so nothing slow sits between the check and the rename.
+    let old = file_info(path).ok();
+    let in_place = match &old {
+        Some(old) => old.nNumberOfLinks > 1 || carry_metadata(path, old, &tmp).is_err(),
+        None => false,
+    };
+    let saved = match expected.map(|expected| (expected, Stamp::read(path))) {
+        // Deleted since it was opened: recreate it, but never over a newcomer.
+        Some((_, Err(err))) if err.kind() == io::ErrorKind::NotFound => {
+            tmp.persist_noclobber(path).map_err(|e| {
+                if e.error.kind() == io::ErrorKind::AlreadyExists {
+                    changed_on_disk()
+                } else {
+                    e.error
+                }
+            })?
         }
+        Some((expected, disk)) if disk.as_ref().ok() != Some(expected) => {
+            return Err(changed_on_disk());
+        }
+        _ if in_place => return write_in_place(path, tmp.as_file_mut(), expected),
+        _ => tmp.persist(path).map_err(|e| e.error)?,
+    };
+    discard.file = None;
+    if let Some(old) = &old {
+        // The new text is already in place, so failing here must not fail the save.
+        let info = FILE_BASIC_INFO {
+            CreationTime: filetime(old.ftCreationTime),
+            FileAttributes: FILE_ATTRIBUTE_ARCHIVE
+                | old.dwFileAttributes
+                    & (FILE_ATTRIBUTE_HIDDEN
+                        | FILE_ATTRIBUTE_SYSTEM
+                        | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED),
+            ..Default::default()
+        };
+        unsafe {
+            SetFileInformationByHandle(
+                saved.as_raw_handle(),
+                FileBasicInfo,
+                (&raw const info).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        };
     }
-    let saved = tmp.persist(path).map_err(|e| e.error)?;
     Ok(Stamp::from_metadata(&saved.metadata()?))
 }
+
+/// Deletes the temporary file of a failed save. Its handle is opened while the file still has
+/// its own permissions, as those copied from the original may not allow deleting it.
+struct DeleteOnDrop {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl DeleteOnDrop {
+    fn new(path: &Path) -> Self {
+        Self {
+            file: File::options().access_mode(DELETE).open(path).ok(),
+            path: path.to_owned(),
+        }
+    }
+}
+
+impl Drop for DeleteOnDrop {
+    fn drop(&mut self) {
+        let Some(file) = &self.file else {
+            return;
+        };
+        // The handle follows a rename. If one took effect but was reported as failed, this file is
+        // now the user's document and its temporary name is gone.
+        if fs::symlink_metadata(&self.path).is_ok() {
+            let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+            unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileDispositionInfo,
+                    (&raw const info).cast(),
+                    size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            };
+        }
+    }
+}
+
+fn changed_on_disk() -> io::Error {
+    io::Error::other("File has changed on disk")
+}
+
+fn filetime(time: FILETIME) -> i64 {
+    (i64::from(time.dwHighDateTime) << 32) | i64::from(time.dwLowDateTime)
+}
+
+fn file_info(path: &Path) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    let file = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    match unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(info),
+    }
+}
+
+/// Copies what a rename over `path` would lose: named streams and permissions. Fails if
+/// something exists but cannot be copied, never because the file system has no such thing.
+///
+/// ReplaceFileW would do this too, but it renames twice, so a crash in between leaves nothing
+/// under the original name.
+fn carry_metadata(
+    path: &Path,
+    old: &BY_HANDLE_FILE_INFORMATION,
+    tmp: &tempfile::NamedTempFile,
+) -> io::Result<()> {
+    if old.dwFileAttributes & FILE_ATTRIBUTE_ENCRYPTED != 0
+        && file_info(tmp.path())?.dwFileAttributes & FILE_ATTRIBUTE_ENCRYPTED == 0
+    {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    for name in named_streams(path)? {
+        let on = |base: &Path| {
+            let mut stream = base.as_os_str().to_owned();
+            stream.push(&name);
+            PathBuf::from(stream)
+        };
+        let mut copy = File::create(on(tmp.path()))?;
+        io::copy(&mut File::open(on(path))?, &mut copy)?;
+        copy.sync_all()?;
+    }
+    if let Some(mut dacl) = read_dacl(path)? {
+        if read_dacl(tmp.path())?.as_ref() != Some(&dacl) {
+            write_dacl(tmp.path(), &mut dacl)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_unsupported(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error().map(|code| code as u32),
+        Some(
+            ERROR_INVALID_FUNCTION
+                | ERROR_NOT_SUPPORTED
+                | ERROR_INVALID_PARAMETER
+                | ERROR_CALL_NOT_IMPLEMENTED
+        )
+    )
+}
+
+/// The alternate data streams of `path`, as `:name:$DATA`.
+fn named_streams(path: &Path) -> io::Result<Vec<OsString>> {
+    let mut data = WIN32_FIND_STREAM_DATA::default();
+    let find = unsafe {
+        FindFirstStreamW(
+            wide(path).as_ptr(),
+            FindStreamInfoStandard,
+            (&raw mut data).cast(),
+            0,
+        )
+    };
+    let mut names = Vec::new();
+    let mut more = find != INVALID_HANDLE_VALUE;
+    while more {
+        let len = data.cStreamName.iter().position(|&unit| unit == 0);
+        let name = OsString::from_wide(&data.cStreamName[..len.unwrap_or(data.cStreamName.len())]);
+        if name != "::$DATA" {
+            names.push(name);
+        }
+        more = unsafe { FindNextStreamW(find, (&raw mut data).cast()) } != 0;
+    }
+    let err = io::Error::last_os_error();
+    if find != INVALID_HANDLE_VALUE {
+        unsafe { FindClose(find) };
+    }
+    if err.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) || is_unsupported(&err) {
+        Ok(names)
+    } else {
+        Err(err)
+    }
+}
+
+/// A security descriptor holding only the permissions of `path`, or `None` where the file
+/// system has none.
+fn read_dacl(path: &Path) -> io::Result<Option<Vec<u64>>> {
+    let name = wide(path);
+    let mut dacl: Vec<u64> = Vec::new();
+    loop {
+        let mut needed = 0;
+        let size = (dacl.len() * size_of::<u64>()) as u32;
+        if unsafe {
+            GetFileSecurityW(
+                name.as_ptr(),
+                DACL_SECURITY_INFORMATION,
+                dacl.as_mut_ptr().cast(),
+                size,
+                &mut needed,
+            )
+        } != 0
+        {
+            return Ok(Some(dacl));
+        }
+        let err = io::Error::last_os_error();
+        if needed > size {
+            dacl = vec![0; (needed as usize).div_ceil(size_of::<u64>())];
+        } else if is_unsupported(&err) {
+            return Ok(None);
+        } else {
+            return Err(err);
+        }
+    }
+}
+
+fn write_dacl(path: &Path, dacl: &mut [u64]) -> io::Result<()> {
+    let descriptor = dacl.as_mut_ptr().cast();
+    let (mut control, mut revision) = (0, 0);
+    unsafe {
+        GetSecurityDescriptorControl(descriptor, &mut control, &mut revision);
+        if control & SE_DACL_AUTO_INHERITED != 0 {
+            // Without this request the file would stop following its folder's permissions.
+            SetSecurityDescriptorControl(
+                descriptor,
+                SE_DACL_AUTO_INHERIT_REQ,
+                SE_DACL_AUTO_INHERIT_REQ,
+            );
+        }
+        if SetFileSecurityW(wide(path).as_ptr(), DACL_SECURITY_INFORMATION, descriptor) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Rewrites `path` itself, for files a rename would detach from their other hard links or
+/// strip of metadata. A crash can leave the file half written, so until it is complete both
+/// the new text (the caller's temporary file) and the old (a `.bak`) stay on disk beside it.
+fn write_in_place(
+    path: &Path,
+    new: &mut (impl Read + Seek),
+    expected: Option<&Stamp>,
+) -> io::Result<Stamp> {
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)?;
+    let old = Stamp::from_metadata(&file.metadata()?);
+    if expected.is_some_and(|expected| *expected != old) {
+        return Err(changed_on_disk());
+    }
+    let mut prefix = path.file_name().unwrap_or_default().to_owned();
+    prefix.push(".");
+    let mut backup = tempfile::Builder::new()
+        .prefix(&prefix)
+        .suffix(".bak")
+        .tempfile_in(path.parent().unwrap_or(Path::new("")))?;
+    io::copy(&mut file, &mut backup)?;
+    backup.as_file().sync_all()?;
+    let len = new.seek(SeekFrom::End(0))?;
+    let mut overwrite = |source: &mut dyn ReadSeek, len: u64, old_len: u64| {
+        if len > old_len {
+            // Claims the space first, so a full disk is noticed before any text is lost.
+            file.set_len(len)?;
+        }
+        source.rewind()?;
+        file.rewind()?;
+        io::copy(source, &mut file)?;
+        file.set_len(len)?;
+        file.sync_all()
+    };
+    if let Err(err) = overwrite(new, len, old.len) {
+        if overwrite(backup.as_file_mut(), old.len, old.len).is_err() {
+            // The only copy of the old text, so it stays even if `keep` fails.
+            backup.disable_cleanup(true);
+            let kept = backup.path().to_owned();
+            let _ = backup.keep();
+            return Err(io::Error::other(format!(
+                "{err}\n\nThe previous contents are in {}",
+                kept.display()
+            )));
+        } else if let Some(modified) = old.modified {
+            // The text is what it was, so the tab must not see a changed file.
+            let _ = file.set_modified(modified);
+        }
+        return Err(err);
+    }
+    Ok(Stamp::from_metadata(&file.metadata()?))
+}
+
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
 impl LargeFile {
     pub fn len(&self) -> u64 {
         self.len
@@ -1122,6 +1701,50 @@ impl LargeFile {
     }
     pub fn format(&self) -> FileFormat {
         self.format
+    }
+    /// A starting point for `follow`, for a view that shows `start..end`. With `to_end` the view
+    /// moves to the end of the file, and otherwise stays where it is.
+    pub fn follow_from(&self, start: u64, end: u64, to_end: bool) -> FollowFrom {
+        FollowFrom {
+            len: self.len,
+            encoding: self.encoding,
+            bom: self.bom,
+            format: self.format,
+            tail: self.tail.clone(),
+            start,
+            end,
+            to_end,
+        }
+    }
+    fn remember_tail(&mut self) -> io::Result<()> {
+        let count = self.len.min(256);
+        self.tail = self.read_at(self.len - count, count as usize)?;
+        Ok(())
+    }
+    /// Leaves out a character that is not written completely yet.
+    fn drop_partial_char(&mut self) -> io::Result<()> {
+        let text = self.len.saturating_sub(self.bom);
+        // The parity of the count keeps UTF-16 units aligned.
+        let count = text.min(4 + text % 2);
+        let end = self.read_at(self.len - count, count as usize)?;
+        let whole = whole_chars(&end, self.encoding) as u64;
+        self.len = self.len - count + whole;
+        Ok(())
+    }
+    /// The start of the first line after `from`, or `from` if there is none close by.
+    fn line_start_after(&mut self, from: u64) -> io::Result<u64> {
+        let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
+        let from = from - if utf16 { (from - self.bom) % 2 } else { 0 };
+        let count = (self.len - from).min(PAGE_BYTES / 4) as usize;
+        let data = self.read_at(from, count)?;
+        let line_end = if utf16 {
+            data.chunks_exact(2)
+                .position(|unit| utf16_word(unit, self.encoding) == b'\n' as u16)
+                .map(|at| at * 2 + 2)
+        } else {
+            memchr::memchr(b'\n', &data).map(|at| at + 1)
+        };
+        Ok(from + line_end.unwrap_or(0) as u64)
     }
     fn read_at(&mut self, start: u64, count: usize) -> io::Result<Vec<u8>> {
         self.file.seek(SeekFrom::Start(start))?;
@@ -1230,7 +1853,11 @@ impl LargeFile {
         }
         let (decoded_text, had_invalid_utf8) =
             decode_large_slice(&data[offset..end], self.encoding)?;
-        let text = normalize(decoded_text);
+        let mut text = normalize(decoded_text);
+        if text.contains('\0') {
+            // RichEdit cannot hold a NUL. Pages are read-only, so this never reaches the file.
+            text = text.replace('\0', "\u{FFFD}");
+        }
         Ok(Page {
             start,
             end: before + end as u64,
@@ -1351,7 +1978,7 @@ impl LargeFile {
         if !lf.is_empty() {
             variants.push(lf);
         }
-        if self.format.eol == Eol::Cr {
+        if self.format.eol == Eol::Cr || self.format.mixed_eol {
             if let Some(cr) =
                 self.encode_single_pattern(&normalized.replace('\n', "\r"), match_case)
             {
@@ -1361,6 +1988,18 @@ impl LargeFile {
             }
         }
         variants
+    }
+
+    /// Whether a match ending where `buffer` does may stop between CR and LF. The next chunk
+    /// finds it again, whole.
+    fn may_split_crlf(&self, buffer: &[u8], match_end: usize, buffer_end: u64) -> bool {
+        match_end == buffer.len()
+            && buffer_end < self.len
+            && buffer.ends_with(match self.encoding {
+                Encoding::Utf16Le => b"\r\0",
+                Encoding::Utf16Be => b"\0\r",
+                _ => b"\r",
+            })
     }
 
     fn lower_search_buf(&self, src: &[u8], dst: &mut Vec<u8>) {
@@ -1455,7 +2094,8 @@ impl LargeFile {
             pos += 1;
         }
         let chunk_bytes: u64 = 1024 * 1024;
-        let carry_len = max_pat_len.saturating_sub(1);
+        // An odd carry would misalign the code units of every later chunk.
+        let carry_len = max_pat_len.saturating_sub(if utf16 { 2 } else { 1 });
         let mut buffer = Vec::with_capacity(chunk_bytes as usize + carry_len);
         let mut scratch = Vec::new();
         self.file.seek(SeekFrom::Start(pos))?;
@@ -1483,7 +2123,9 @@ impl LargeFile {
             let mut cursor = 0;
             while let Some((found, pat_len)) = find_earliest(&finders, &haystack[cursor..]) {
                 let candidate = base + (cursor + found) as u64;
-                if !utf16 || (candidate - self.bom) % 2 == 0 {
+                if (!utf16 || (candidate - self.bom) % 2 == 0)
+                    && !self.may_split_crlf(&buffer, cursor + found + pat_len, pos + read as u64)
+                {
                     return Ok(Some((candidate, pat_len)));
                 }
                 cursor += found + 1;
@@ -1551,7 +2193,8 @@ impl LargeFile {
         let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
         let mut pos = self.bom.min(self.len);
         let chunk_bytes: u64 = 1024 * 1024;
-        let carry_len = max_pat_len.saturating_sub(1);
+        // An odd carry would misalign the code units of every later chunk.
+        let carry_len = max_pat_len.saturating_sub(if utf16 { 2 } else { 1 });
         let mut buffer = Vec::with_capacity(chunk_bytes as usize + carry_len);
         let mut scratch = Vec::new();
         let mut matches = Vec::new();
@@ -1584,7 +2227,10 @@ impl LargeFile {
             while let Some((found, pat_len)) = find_earliest(&finders, &haystack[cursor..]) {
                 let rel = cursor + found;
                 let candidate = base + rel as u64;
-                if (!utf16 || (candidate - self.bom) % 2 == 0) && candidate >= last_match_end {
+                if (!utf16 || (candidate - self.bom) % 2 == 0)
+                    && candidate >= last_match_end
+                    && !self.may_split_crlf(&buffer, rel + pat_len, pos + read as u64)
+                {
                     total += 1;
                     last_match_end = candidate + pat_len as u64;
                     if matches.len() < max_results {
@@ -1808,6 +2454,12 @@ impl LargeFile {
             }
 
             while scan_pos <= norm_cow.len() {
+                if cancelled() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Search cancelled",
+                    ));
+                }
                 let Some(m) = re.find_at(&norm_cow, scan_pos) else {
                     break;
                 };
@@ -1968,6 +2620,7 @@ fn snippet_from_buffer_with_encoding(
     raw.chars()
         .map(|c| match c {
             '\r' | '\n' | '\t' => ' ',
+            '\0' => '\u{FFFD}',
             _ => c,
         })
         .collect::<String>()
@@ -1990,7 +2643,9 @@ fn next_norm_step(raw: &[u8], ri: usize, enc: Encoding) -> Option<(usize, usize,
             if ri >= raw.len() {
                 return None;
             }
-            let (ch, ch_raw_len) = match std::str::from_utf8(&raw[ri..]) {
+            // One character is at most 4 bytes; validating more makes a full walk quadratic.
+            let head = &raw[ri..raw.len().min(ri + 4)];
+            let (ch, ch_raw_len) = match std::str::from_utf8(head) {
                 Ok(valid) => {
                     let ch = valid.chars().next().unwrap();
                     (ch, ch.len_utf8())
@@ -1998,14 +2653,14 @@ fn next_norm_step(raw: &[u8], ri: usize, enc: Encoding) -> Option<(usize, usize,
                 Err(err) => {
                     let ok = err.valid_up_to();
                     if ok > 0 {
-                        let ch = std::str::from_utf8(&raw[ri..ri + ok])
+                        let ch = std::str::from_utf8(&head[..ok])
                             .unwrap()
                             .chars()
                             .next()
                             .unwrap();
                         (ch, ch.len_utf8())
                     } else {
-                        let bad_len = err.error_len().unwrap_or_else(|| raw.len() - ri);
+                        let bad_len = err.error_len().unwrap_or(head.len());
                         ('\u{FFFD}', bad_len)
                     }
                 }
@@ -2176,6 +2831,414 @@ mod tests {
             [0xff, 0xfe, b'a', 0, 13, 0, 10, 0, b'b', 0]
         );
     }
+    #[test]
+    fn bl058_save_keeps_streams_attributes_creation_time_and_permissions() {
+        use std::os::windows::fs::{FileTimesExt, MetadataExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt");
+        fs::write(&path, "old").unwrap();
+        let stream = |name: &str| PathBuf::from(format!("{}:{name}", path.display()));
+        fs::write(stream("Zone.Identifier"), "[ZoneTransfer]\r\nZoneId=3").unwrap();
+        fs::write(stream("big"), vec![7; 200_000]).unwrap();
+        let created = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_created(created))
+            .unwrap();
+        let run = |program: &str, args: &[&str]| {
+            let ok = std::process::Command::new(program)
+                .args(args)
+                .arg(&path)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "{program}");
+        };
+        run("attrib", &["+h", "+s"]);
+
+        // First with inherited permissions plus one of its own, then cut off from the folder.
+        for extra in [["/deny", "*S-1-5-32-546:(W)"], ["/inheritance:d", "/q"]] {
+            let status = std::process::Command::new("icacls")
+                .arg(&path)
+                .args(extra)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success());
+            let before = read_dacl(&path).unwrap().unwrap();
+            let stamp = Stamp::read(&path).unwrap();
+            let saved = save(&path, "new text", FileFormat::default(), Some(&stamp)).unwrap();
+
+            assert_eq!(fs::read(&path).unwrap(), b"new text");
+            assert_eq!(saved, Stamp::read(&path).unwrap());
+            assert_eq!(
+                fs::read(stream("Zone.Identifier")).unwrap(),
+                b"[ZoneTransfer]\r\nZoneId=3"
+            );
+            assert_eq!(fs::read(stream("big")).unwrap(), vec![7; 200_000]);
+            let metadata = fs::metadata(&path).unwrap();
+            assert_eq!(metadata.created().unwrap(), created);
+            assert_eq!(metadata.file_attributes() & 0x6, 0x6, "hidden and system");
+            assert_eq!(read_dacl(&path).unwrap().unwrap(), before);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn bl058_save_writes_through_hard_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt");
+        let link = dir.path().join("link.txt");
+        fs::write(&path, "old").unwrap();
+        fs::hard_link(&path, &link).unwrap();
+        for text in ["longer than before", "short"] {
+            let stamp = Stamp::read(&path).unwrap();
+            let saved = save(&path, text, FileFormat::default(), Some(&stamp)).unwrap();
+            assert_eq!(fs::read_to_string(&link).unwrap(), text);
+            assert_eq!(saved, Stamp::read(&path).unwrap());
+        }
+        // The accepted disk state still decides, and nothing is left behind.
+        let stale = Stamp::read(&path).unwrap();
+        fs::write(&link, "changed elsewhere").unwrap();
+        assert!(save(&path, "ours", FileFormat::default(), Some(&stale)).is_err());
+        assert!(write_in_place(&path, &mut io::Cursor::new(b"ours"), Some(&stale)).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "changed elsewhere");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn bl058_failed_in_place_write_restores_the_old_text() {
+        struct Failing(u64);
+        impl Read for Failing {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0 >= 100_000 {
+                    return Err(io::Error::other("disk error"));
+                }
+                self.0 += buf.len() as u64;
+                buf.fill(b'n');
+                Ok(buf.len())
+            }
+        }
+        impl Seek for Failing {
+            fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+                Ok(300_000)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt");
+        let old: Vec<u8> = (0..200_000u32).map(|i| b'a' + (i % 26) as u8).collect();
+        fs::write(&path, &old).unwrap();
+        let stamp = Stamp::read(&path).unwrap();
+        let err = write_in_place(&path, &mut Failing(0), Some(&stamp)).unwrap_err();
+        assert_eq!(Stamp::read(&path).unwrap(), stamp);
+        assert_eq!(err.to_string(), "disk error");
+        assert_eq!(fs::read(&path).unwrap(), old);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn bl058_failed_save_leaves_the_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt");
+        fs::write(&path, "old").unwrap();
+        let stamp = Stamp::read(&path).unwrap();
+        for hard_linked in [false, true] {
+            if hard_linked {
+                fs::hard_link(&path, dir.path().join("link.txt")).unwrap();
+            }
+            let files = fs::read_dir(dir.path()).unwrap().count();
+            let reader = File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&path)
+                .unwrap();
+            assert!(save(&path, "new", FileFormat::default(), Some(&stamp)).is_err());
+            drop(reader);
+            let mut permissions = fs::metadata(&path).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&path, permissions.clone()).unwrap();
+            assert!(save(&path, "new", FileFormat::default(), Some(&stamp)).is_err());
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            fs::set_permissions(&path, permissions).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), files);
+        }
+    }
+    #[test]
+    fn bl078_only_characters_richedit_changes_are_detected() {
+        let altered =
+            |c: u32| matches!(c, 0x07 | 0x2028 | 0x2029 | 0xfdd0..=0xfdef | 0xfff9..=0xffff);
+        for c in (0..0x1_1000).filter_map(char::from_u32) {
+            assert_eq!(
+                is_altered_on_load(&format!("a{c}b")),
+                altered(c as u32),
+                "{:x}",
+                c as u32
+            );
+        }
+    }
+
+    #[test]
+    fn bl060_mixed_line_endings_are_detected_and_the_most_common_wins() {
+        for (text, expected) in [
+            ("", (Eol::Lf, false)),
+            ("a", (Eol::Lf, false)),
+            ("a\nb\n", (Eol::Lf, false)),
+            ("a\r\nb\r\n", (Eol::CrLf, false)),
+            ("a\rb\r", (Eol::Cr, false)),
+            ("a\nb\r\nc\r\n", (Eol::CrLf, true)),
+            ("a\r\nb\nc\n", (Eol::Lf, true)),
+            ("a\r\nb\nc", (Eol::CrLf, true)),
+            ("a\nb\r\nc\r", (Eol::Lf, true)),
+            ("a\n\r", (Eol::Lf, true)),
+            ("a\r\r\nb\r\n", (Eol::CrLf, true)),
+        ] {
+            assert_eq!(detect_eol(text), expected, "{text:?}");
+        }
+        let format = opened_format("a\nb\r\nc\r\n", Encoding::Utf8, 0);
+        assert_eq!(format.eol_label(), "CRLF (mixed)");
+        assert_eq!(format.saved().eol_label(), "CRLF");
+        assert_eq!(format.with_eol(Eol::Lf).eol_label(), "LF");
+    }
+
+    #[test]
+    fn bl060_utf16_without_a_bom_is_saved_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt");
+        let bytes = [b'a', 0, 13, 0, 10, 0, b'b', 0];
+        fs::write(&path, bytes).unwrap();
+        let open = || {
+            let Opened::Text { text, format, .. } =
+                open_with_preferred_encoding(&path, Some(Encoding::Utf16Le), || false, |_, _| {})
+                    .unwrap()
+            else {
+                panic!()
+            };
+            (text, format)
+        };
+        let (text, format) = open();
+        save(&path, &text, format, None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        save(&path, &text, format.with_encoding(Encoding::Utf16Be), None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), [0, b'a', 0, 13, 0, 10, 0, b'b']);
+        // A format kept through UTF-8 is an ordinary UTF-16 file again.
+        let format = format.with_encoding(Encoding::Utf8).saved();
+        save(&path, "a", format.with_encoding(Encoding::Utf16Le), None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe, b'a', 0]);
+        assert!(!open().1.no_bom);
+    }
+
+    #[test]
+    fn bl060_format_from_an_older_session_still_loads() {
+        let format: FileFormat =
+            serde_json::from_str(r#"{"encoding":"utf16le","eol":"crlf"}"#).unwrap();
+        assert_eq!(format, FileFormat::new(Encoding::Utf16Le, Eol::CrLf));
+    }
+
+    fn icacls(path: &Path, args: &[&str]) {
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "icacls {args:?}: {output:?}");
+    }
+
+    #[test]
+    fn bl058_discarding_the_temporary_file_spares_a_renamed_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let [tmp, doc] = ["t.tmp", "doc.txt"].map(|name| dir.path().join(name));
+        fs::write(&tmp, "new text").unwrap();
+        let discard = DeleteOnDrop::new(&tmp);
+        assert!(discard.file.is_some());
+        fs::rename(&tmp, &doc).unwrap();
+        drop(discard);
+        assert_eq!(fs::read_to_string(&doc).unwrap(), "new text");
+
+        fs::write(&tmp, "unused").unwrap();
+        drop(DeleteOnDrop::new(&tmp));
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn bl058_failed_save_leaves_no_temporary_file_when_deleting_is_not_allowed() {
+        struct ResetAcl(PathBuf);
+        impl Drop for ResetAcl {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("icacls")
+                    .arg(&self.0)
+                    .args(["/reset", "/T", "/C", "/Q"])
+                    .output();
+            }
+        }
+        let user = std::env::var("USERNAME").unwrap();
+        for file_rights in ["(RX)", "(RX,W)"] {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("folder");
+            fs::create_dir(&folder).unwrap();
+            let [path, other] = ["x.txt", "other.txt"].map(|name| folder.join(name));
+            let _reset = ResetAcl(folder.clone());
+            for file in [&path, &other] {
+                fs::write(file, "old").unwrap();
+                icacls(
+                    file,
+                    &[
+                        "/inheritance:r",
+                        "/grant:r",
+                        &format!("{user}:{file_rights}"),
+                    ],
+                );
+            }
+            icacls(
+                &folder,
+                &[
+                    "/inheritance:r",
+                    "/grant:r",
+                    &format!("{user}:(RX,WD,AD,WEA,WA)"),
+                    "*S-1-3-0:(OI)(CI)(IO)F",
+                ],
+            );
+            // An administrator with the restore privilege, as on GitHub's runners, may replace the
+            // file whatever its permissions say. Then saving is right to succeed.
+            let new = folder.join("new.tmp");
+            fs::write(&new, "new").unwrap();
+            if fs::rename(&new, &other).is_ok() {
+                eprintln!("skipped: this account can replace a file it may not delete");
+                return;
+            }
+            fs::remove_file(&new).unwrap();
+            let stamp = Stamp::read(&path).unwrap();
+            let stale = Stamp::MISSING;
+            for expected in [&stamp, &stale] {
+                assert!(save(&path, "new", FileFormat::default(), Some(expected)).is_err());
+                assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+                assert_eq!(fs::read_dir(&folder).unwrap().count(), 2, "{file_rights}");
+            }
+        }
+    }
+
+    #[test]
+    fn bl058_backup_is_kept_and_named_when_nothing_else_worked() {
+        use windows_sys::Win32::Storage::FileSystem::LockFile;
+        /// Locks the target against every write, and the backup against `keep`.
+        struct Sabotage {
+            path: PathBuf,
+            lock: Option<File>,
+        }
+        impl Read for Sabotage {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let lock = File::open(&self.path)?;
+                assert_ne!(
+                    unsafe { LockFile(lock.as_raw_handle(), 0, 0, u32::MAX, 0) },
+                    0
+                );
+                self.lock = Some(lock);
+                let backup = backup_in(self.path.parent().unwrap()).unwrap();
+                icacls(&backup, &["/deny", "*S-1-1-0:(WA)"]);
+                buf[..3].copy_from_slice(b"new");
+                Ok(3)
+            }
+        }
+        impl Seek for Sabotage {
+            fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+                Ok(3)
+            }
+        }
+        fn backup_in(dir: &Path) -> Option<PathBuf> {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "bak"))
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt");
+        fs::write(&path, "old").unwrap();
+        let mut new = Sabotage {
+            path: path.clone(),
+            lock: None,
+        };
+        let err = write_in_place(&path, &mut new, None).unwrap_err();
+        let backup = backup_in(dir.path()).expect("backup kept");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "old");
+        assert!(err.to_string().contains(&backup.display().to_string()));
+    }
+
+    #[test]
+    fn bl060_paged_search_does_not_split_crlf_at_a_chunk_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt");
+        const MIB: usize = 1024 * 1024;
+        let options = crate::search::SearchOptions {
+            match_case: true,
+            regex: false,
+            whole_word: false,
+        };
+        for encoding in [Encoding::Utf8, Encoding::Utf16Le, Encoding::Utf16Be] {
+            let unit = if encoding == Encoding::Utf8 { 1 } else { 2 };
+            let put = |bytes: &mut Vec<u8>, at: usize, text: &str| {
+                for (i, b) in text.bytes().enumerate() {
+                    let low = if encoding == Encoding::Utf16Be { 1 } else { 0 };
+                    bytes[at + i * unit + low] = b;
+                }
+            };
+            let mut bytes = Vec::new();
+            for _ in 0..(LARGE_FILE_BYTES as usize + MIB) / unit {
+                let word = u16::from(b'a');
+                match encoding {
+                    Encoding::Utf8 => bytes.push(b'a'),
+                    Encoding::Utf16Le => bytes.extend(word.to_le_bytes()),
+                    _ => bytes.extend(word.to_be_bytes()),
+                }
+            }
+            // Mixed from the start, a CRLF across a chunk edge, and a lone CR at the very end.
+            put(&mut bytes, 0, "\r\n\r");
+            let edge = 2 * MIB - unit;
+            put(&mut bytes, edge, "\r\n");
+            put(&mut bytes, 4 * MIB - unit, "\r");
+            let last = bytes.len() - unit;
+            put(&mut bytes, last, "\r");
+            fs::write(&path, &bytes).unwrap();
+            let Opened::Large(mut file) =
+                open_with_encoding(&path, Some(encoding), || false, |_, _| {}).unwrap()
+            else {
+                panic!()
+            };
+            assert!(file.format().mixed_eol());
+            let all = file
+                .find_all_with_progress("\n", options, 10, || false, |_, _| {})
+                .unwrap();
+            let offsets: Vec<_> = all.matches.iter().map(|m| m.offset as usize).collect();
+            let expected = [0, 2 * unit, edge, 4 * MIB - unit, last];
+            assert_eq!(offsets, expected, "{encoding:?}");
+            let found = file
+                .find_with_progress("a\n", 4 * unit as u64, options, || false, |_, _| {})
+                .unwrap();
+            assert_eq!(
+                found,
+                Some(((edge - unit) as u64, 3 * unit)),
+                "{encoding:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bl060_sample_ending_inside_a_crlf_is_not_mixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt");
+        let mut bytes = b"xx".to_vec();
+        bytes.extend(b"abc\r\n".repeat(LARGE_FILE_BYTES as usize / 5 + 1));
+        assert_eq!(&bytes[64 * 1024 - 1..64 * 1024 + 1], b"\r\n");
+        fs::write(&path, bytes).unwrap();
+        let Opened::Large(file) = open(&path).unwrap() else {
+            panic!()
+        };
+        assert_eq!(file.format().eol_label(), "CRLF");
+    }
+
     #[test]
     fn changed_file_is_not_overwritten() {
         let dir = tempfile::tempdir().unwrap();
@@ -2892,6 +3955,291 @@ mod tests {
         assert_eq!(probe_open_failure(&bin_path), None);
     }
 
+    fn search_opts(regex: bool, whole_word: bool) -> crate::search::SearchOptions {
+        crate::search::SearchOptions {
+            match_case: false,
+            regex,
+            whole_word,
+        }
+    }
+
+    fn encode_utf16(text: &str, enc: Encoding) -> Vec<u8> {
+        text.encode_utf16()
+            .flat_map(|w| {
+                if enc == Encoding::Utf16Le {
+                    w.to_le_bytes()
+                } else {
+                    w.to_be_bytes()
+                }
+            })
+            .collect()
+    }
+
+    /// A paged file with a line break or `Needle` split by each 1 MiB chunk edge, and the
+    /// exact raw offsets where `Needle` was written.
+    fn chunk_edge_file(enc: Encoding, dir: &Path) -> (LargeFile, Vec<u64>) {
+        let utf16 = matches!(enc, Encoding::Utf16Le | Encoding::Utf16Be);
+        let enc_bytes = |text: &str| match enc {
+            Encoding::Utf16Le | Encoding::Utf16Be => encode_utf16(text, enc),
+            Encoding::Windows1252 => text
+                .chars()
+                .map(|c| encode_windows1252_char(c).unwrap())
+                .collect(),
+            _ => text.as_bytes().to_vec(),
+        };
+        let line = enc_bytes("caf\u{e9} plain filler\r\n");
+        let hit = enc_bytes("\r\nNeedle\r\n");
+        let skip = if utf16 { 4 } else { 2 };
+        let mut bytes = match enc {
+            Encoding::Utf16Le => vec![0xff, 0xfe],
+            Encoding::Utf16Be => vec![0xfe, 0xff],
+            _ => Vec::new(),
+        };
+        let mut offsets = Vec::new();
+        let mib = 1024 * 1024;
+        let unit = if utf16 { 2 } else { 1 };
+        for chunk in 1..=4usize {
+            // Shift the hit by one code unit per chunk so CR, LF and the word all get split.
+            let at = chunk * mib + bytes.len().min(2) * usize::from(utf16) - unit * chunk;
+            while bytes.len() + line.len() <= at {
+                bytes.extend_from_slice(&line);
+            }
+            while bytes.len() < at {
+                bytes.extend_from_slice(&enc_bytes(" "));
+            }
+            offsets.push((bytes.len() + skip) as u64);
+            bytes.extend_from_slice(&hit);
+            if chunk == 3 && matches!(enc, Encoding::Utf8) {
+                bytes.extend_from_slice(b"\xff\xe2\x82 bad \xf0\x9f\r\n");
+            }
+        }
+        while bytes.len() < 4 * mib + 100_000 {
+            bytes.extend_from_slice(&line);
+        }
+        let path = dir.join("edges.log");
+        fs::write(&path, bytes).unwrap();
+        let file = LargeFile {
+            tail: Vec::new(),
+            len: fs::metadata(&path).unwrap().len(),
+            file: File::open(&path).unwrap(),
+            encoding: enc,
+            bom: if utf16 { 2 } else { 0 },
+            format: FileFormat::new(enc, Eol::CrLf),
+        };
+        (file, offsets)
+    }
+
+    #[test]
+    fn bl053_bl054_paged_search_finds_every_match_in_every_encoding_and_mode() {
+        for enc in [
+            Encoding::Utf16Le,
+            Encoding::Utf16Be,
+            Encoding::Utf8,
+            Encoding::Windows1252,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut file, offsets) = chunk_edge_file(enc, dir.path());
+            for (needle, opts) in [
+                ("needle", search_opts(false, false)),
+                ("needle", search_opts(false, true)),
+                ("^needle$", search_opts(true, false)),
+            ] {
+                let all = file
+                    .find_all_with_progress(needle, opts, 100, || false, |_, _| {})
+                    .unwrap();
+                let found: Vec<_> = all.matches.iter().map(|m| m.offset).collect();
+                assert_eq!(found, offsets, "{enc:?} {needle}");
+                assert_eq!(all.total, offsets.len());
+
+                let mut from = 0;
+                for &offset in &offsets {
+                    let (at, len) = file
+                        .find_with_progress(needle, from, opts, || false, |_, _| {})
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(at, offset, "{enc:?} {needle}");
+                    from = at + len as u64;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bl054_norm_steps_match_a_full_decode_and_stay_linear() {
+        // Every window of awkward bytes must step exactly like decoding the whole buffer.
+        let alphabet: [&[u8]; 9] = [
+            b"a",
+            b"\r",
+            b"\n",
+            b"\xc3\xa9",
+            b"\xe2\x82",
+            b"\xf0\x9f\x98\x80",
+            b"\xf0\x9f",
+            b"\xff",
+            b"\xed\xa0\x80",
+        ];
+        let n = alphabet.len();
+        for code in 0..n.pow(4) {
+            let mut raw = Vec::new();
+            let mut rest = code;
+            for _ in 0..4 {
+                raw.extend_from_slice(alphabet[rest % n]);
+                rest /= n;
+            }
+            for enc in [Encoding::Utf8, Encoding::Latin1, Encoding::Windows1252] {
+                let text = normalize(decode_large_slice(&raw, enc).unwrap().0);
+                let (mut ri, mut chars) = (0, text.chars());
+                while let Some((step, utf8, utf16)) = next_norm_step(&raw, ri, enc) {
+                    let ch = chars.next().unwrap();
+                    assert_eq!((utf8, utf16), (ch.len_utf8(), ch.len_utf16()), "{raw:x?}");
+                    ri += step;
+                }
+                assert_eq!((ri, chars.next()), (raw.len(), None), "{raw:x?}");
+            }
+        }
+
+        // Quadratic stepping needs minutes here; linear stepping needs milliseconds.
+        let raw = b"INFO nothing to see here at all\r\n".repeat(64 * 1024);
+        let mut mapper = NormToRawMapper::new(&raw, Encoding::Utf8, false);
+        let started = std::time::Instant::now();
+        let lines = raw.len() / 33;
+        for line in (0..=lines).step_by(256) {
+            assert_eq!(mapper.advance_to_norm(line * 32), line * 33);
+            assert!(started.elapsed() < Duration::from_secs(10), "not linear");
+        }
+    }
+
+    #[test]
+    fn bl054_regex_search_cancels_between_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many.log");
+        fs::write(&path, b"hit\r\n".repeat(LARGE_FILE_BYTES as usize / 5 + 64)).unwrap();
+        let Opened::Large(mut file) = open(&path).unwrap() else {
+            panic!()
+        };
+        let polls = std::cell::Cell::new(0);
+        let progress = std::cell::Cell::new(0);
+        let err = file
+            .find_all_with_progress(
+                "hit",
+                search_opts(false, true),
+                10,
+                || {
+                    polls.set(polls.get() + 1);
+                    polls.get() > 5
+                },
+                |_, _| progress.set(progress.get() + 1),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(progress.get(), 0, "cancel waited for the end of a chunk");
+    }
+
+    #[test]
+    fn bl059_stray_nul_is_not_utf16_and_paged_files_show_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nul.log");
+        let log = "2026-12-22 INFO service started ok\n";
+
+        // Small text files with NULs are refused rather than opened as gibberish: RichEdit
+        // cannot hold a NUL, so an editable buffer could not be saved back intact.
+        for (body, at) in [
+            (log.repeat(40).into_bytes(), 300),
+            (log.repeat(40).into_bytes(), 301),
+            (log.repeat(4000).into_bytes(), 100_000),
+            ("Привет, мир: журнал\n".repeat(40).into_bytes(), 200),
+            (b"caf\xe9 ferm\xe9 le lundi\n".repeat(40), 21),
+        ] {
+            let mut body = body;
+            let at = at + body[at..].iter().position(|&b| b == b' ').unwrap();
+            body[at] = 0;
+            if body.len() % 2 == 1 {
+                body.push(b'\n');
+            }
+            fs::write(&path, &body).unwrap();
+            assert!(open(&path).is_err());
+            assert_eq!(probe_open_failure(&path), None, "{at}");
+        }
+
+        // Genuine BOM-less UTF-16 is still recognised.
+        for text in [
+            "Hello, world\r\n",
+            "这是一个测试文件，里面有中文。\r\n第二行\r\n",
+            "これはテストです。もののけのことをかんがえていた\r\n",
+            "Привет, мир: журнал\r\nвторая строка\r\n",
+        ] {
+            for enc in [Encoding::Utf16Le, Encoding::Utf16Be] {
+                fs::write(&path, encode_utf16(text, enc)).unwrap();
+                assert!(open(&path).is_err());
+                assert_eq!(
+                    probe_open_failure(&path),
+                    Some(OpenEncodingHint::BomlessUtf16 { suggested: enc }),
+                    "{enc:?} {text}"
+                );
+            }
+        }
+
+        // The whole of a small file is probed, not just the first 64 KiB.
+        let mut late = log.repeat(4000).into_bytes();
+        late[100_000] = 0x93;
+        fs::write(&path, &late).unwrap();
+        assert_eq!(
+            probe_open_failure(&path),
+            Some(OpenEncodingHint::LegacySingleByte)
+        );
+
+        // Paged files are read-only, so NULs show as U+FFFD in the sample and beyond it.
+        let mut big = log
+            .repeat(LARGE_FILE_BYTES as usize / log.len() + 64)
+            .into_bytes();
+        let deep = 3 * 1024 * 1024;
+        big[300] = 0;
+        big[deep] = 0;
+        big[deep + 1..deep + 8].copy_from_slice(b"needle ");
+        fs::write(&path, &big).unwrap();
+        let Opened::Large(mut file) = open(&path).unwrap() else {
+            panic!()
+        };
+        let first = file.page(0).unwrap();
+        assert_eq!(first.text.chars().nth(300), Some('\u{fffd}'));
+        let page = file.page(deep as u64).unwrap();
+        assert!(page.text.starts_with("\u{fffd}needle"));
+        assert!(!page.text.contains('\0'));
+        assert_eq!(
+            file.map_raw_range_to_utf16(&page, deep as u64 + 1, 6)
+                .unwrap(),
+            Some((1, 7))
+        );
+        for opts in [search_opts(false, true), search_opts(false, false)] {
+            let all = file
+                .find_all_with_progress("needle", opts, 10, || false, |_, _| {})
+                .unwrap();
+            assert_eq!(all.total, 1);
+            assert_eq!(all.matches[0].offset, deep as u64 + 1);
+            assert!(all.matches[0].snippet.contains("\u{fffd}needle"));
+        }
+
+        // Large BOM-less UTF-16 still gets its hint, and mostly-NUL data is still refused.
+        fs::write(
+            &path,
+            encode_utf16(
+                &log.repeat(LARGE_FILE_BYTES as usize / 64),
+                Encoding::Utf16Le,
+            ),
+        )
+        .unwrap();
+        assert!(open(&path).is_err());
+        assert_eq!(
+            probe_open_failure(&path),
+            Some(OpenEncodingHint::BomlessUtf16 {
+                suggested: Encoding::Utf16Le
+            })
+        );
+        fs::write(&path, vec![0; LARGE_FILE_BYTES as usize + 2]).unwrap();
+        assert!(open(&path).is_err());
+        assert_eq!(probe_open_failure(&path), None);
+    }
+
     #[test]
     fn bl005_declared_legacy_encodings_consistent_across_8mib_and_precedence() {
         let dir = tempfile::tempdir().unwrap();
@@ -3154,5 +4502,190 @@ mod tests {
         };
         assert_eq!(format.encoding(), Encoding::Utf8Bom);
         assert_eq!(text, "\u{201C}smart\u{201D}");
+    }
+
+    /// Opens `path` while a writer appends `more` between the size check and the read.
+    fn open_while_appending(path: &Path, enc: Option<Encoding>, more: &[u8]) -> io::Result<Opened> {
+        let mut writer = fs::OpenOptions::new()
+            .append(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)?;
+        let mut pending = Some(more);
+        open_with_encoding(
+            path,
+            enc,
+            || false,
+            |_, _| {
+                if let Some(more) = pending.take() {
+                    writer.write_all(more).unwrap();
+                }
+            },
+        )
+    }
+
+    #[test]
+    fn bl067_a_log_that_grows_while_opening_still_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        // The size seen first ends inside the euro sign.
+        fs::write(&path, b"one\n\xe2\x82").unwrap();
+        let before = Stamp::read(&path).unwrap();
+        let opened = open_while_appending(&path, None, b"\xac\ntwo\n").unwrap();
+        let Opened::Text { text, stamp, .. } = opened else {
+            panic!()
+        };
+        assert_eq!(text, "one\n");
+        // The tab knows it is behind, so a save cannot silently drop the new lines.
+        assert_eq!(stamp, before);
+        assert!(save(&path, "one\n", FileFormat::default(), Some(&stamp)).is_err());
+
+        // A paged UTF-16 log caught halfway through a code unit.
+        let mut bytes = vec![0xff, 0xfe];
+        bytes.extend(encode_utf16("log line\r\n", Encoding::Utf16Le).repeat(500_000));
+        bytes.push(b'x');
+        let len = bytes.len() as u64;
+        fs::write(&path, bytes).unwrap();
+        let Opened::Large(mut file) = open_while_appending(&path, None, b"\0").unwrap() else {
+            panic!()
+        };
+        assert_eq!(file.len(), len - 1);
+        assert!(file.page(len - 201).unwrap().text.ends_with("log line\n"));
+    }
+
+    #[test]
+    fn bl067_a_file_rewritten_while_opening_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        fs::write(&path, vec![b'a'; 200_000]).unwrap();
+        let mut pending = true;
+        let result = open_with_encoding(
+            &path,
+            None,
+            || false,
+            |done, _| {
+                if done > 0 && std::mem::take(&mut pending) {
+                    fs::write(&path, vec![b'b'; 300_000]).unwrap();
+                }
+            },
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn bl067_cut_off_characters_are_left_out() {
+        for text in ["a", "é", "€", "😀"] {
+            let text = format!("x{text}");
+            let bytes = text.as_bytes();
+            for len in 2..=bytes.len() {
+                let whole = if len == bytes.len() { len } else { 1 };
+                assert_eq!(whole_chars(&bytes[..len], Encoding::Utf8), whole, "{text}");
+            }
+            for enc in [Encoding::Utf16Le, Encoding::Utf16Be] {
+                let bytes = encode_utf16(&text, enc);
+                for len in 2..=bytes.len() {
+                    let whole = if len == bytes.len() { len } else { 2 };
+                    assert_eq!(whole_chars(&bytes[..len], enc), whole, "{text}");
+                }
+            }
+        }
+        // Bytes that can never become a character stay, to be shown as such.
+        assert_eq!(whole_chars(b"a\xff", Encoding::Utf8), 2);
+        assert_eq!(whole_chars(b"\x80\x80\x80\x80", Encoding::Utf8), 4);
+        assert_eq!(whole_chars(b"", Encoding::Utf8), 0);
+    }
+
+    #[test]
+    fn bl067_following_shows_added_text_and_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        for enc in [Encoding::Utf8, Encoding::Utf16Le, Encoding::Utf16Be] {
+            let bytes = |text: &str| match enc {
+                Encoding::Utf8 => text.as_bytes().to_vec(),
+                _ => encode_utf16(text, enc),
+            };
+            let bom: &[u8] = match enc {
+                Encoding::Utf16Le => &[0xff, 0xfe],
+                Encoding::Utf16Be => &[0xfe, 0xff],
+                _ => &[],
+            };
+            let path = dir.path().join("app.log");
+            let mut all = bom.to_vec();
+            let line = bytes("log line €\r\n");
+            all.extend(line.repeat(LARGE_FILE_BYTES as usize / line.len() + 1));
+            fs::write(&path, &all).unwrap();
+            let append = |more: &[u8]| {
+                let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                file.write_all(more).unwrap();
+            };
+            let Opened::Large(file) = open(&path).unwrap() else {
+                panic!()
+            };
+            let grown = |followed| match followed {
+                Followed::Grown {
+                    file,
+                    page,
+                    restarted,
+                } => (file, page, restarted),
+                _ => panic!("nothing new"),
+            };
+
+            // Jumping to the end shows whole lines and leaves room to grow.
+            let from = file.follow_from(0, PAGE_BYTES, true);
+            let (file, page, restarted) = grown(follow(&path, &from).unwrap());
+            let page = page.unwrap();
+            assert!(!restarted && page.end == file.len());
+            assert!(page.text.starts_with("log line €\n") && page.text.ends_with("€\n"));
+            assert!(page.end - page.start <= PAGE_BYTES / 2);
+            let from = file.follow_from(page.start, page.end, true);
+            assert!(matches!(follow(&path, &from).unwrap(), Followed::Unchanged));
+
+            // A character that arrives byte by byte appears once it is complete.
+            let smile = bytes("😀");
+            for at in 0..smile.len() - 1 {
+                append(&smile[at..at + 1]);
+                assert!(matches!(follow(&path, &from).unwrap(), Followed::Unchanged));
+            }
+            append(&smile[smile.len() - 1..]);
+            let (file, next, _) = grown(follow(&path, &from).unwrap());
+            let next = next.unwrap();
+            assert_eq!(next.start, page.start);
+            assert_eq!(next.text, format!("{}😀", page.text));
+
+            // A view elsewhere only learns the new size.
+            let from = file.follow_from(0, PAGE_BYTES, false);
+            append(&bytes("\n"));
+            let (file, page, _) = grown(follow(&path, &from).unwrap());
+            assert!(page.is_none());
+
+            // The page moves on when it is full.
+            append(&bytes("more\n").repeat(60_000));
+            let from = file.follow_from(next.start, file.len(), true);
+            let (file, page, _) = grown(follow(&path, &from).unwrap());
+            let page = page.unwrap();
+            assert!(page.start > next.start && page.end == file.len());
+
+            // Another file in its place, even a longer one, starts over.
+            for text in ["fresh é\n", &"another log\n".repeat(750_000)] {
+                let paused = file.follow_from(page.start, page.end, false);
+                let from = file.follow_from(page.start, page.end, true);
+                fs::rename(&path, dir.path().join("app.1.log")).unwrap();
+                assert!(follow(&path, &from).is_err());
+                let mut new = bom.to_vec();
+                new.extend(bytes(text));
+                fs::write(&path, new).unwrap();
+                assert!(matches!(
+                    follow(&path, &paused).unwrap(),
+                    Followed::Restarted
+                ));
+                let (file, page, restarted) = grown(follow(&path, &from).unwrap());
+                let page = page.unwrap();
+                assert!(restarted && page.end == file.len());
+                assert!(text.ends_with(&page.text) && !page.text.is_empty());
+            }
+
+            // Emptied in place.
+            fs::write(&path, "").unwrap();
+            let (file, page, restarted) = grown(follow(&path, &from).unwrap());
+            assert!(restarted && file.len() == 0 && page.unwrap().text.is_empty());
+        }
     }
 }

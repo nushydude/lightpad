@@ -1,4 +1,5 @@
 use std::{
+    cell::LazyCell,
     ffi::OsStr,
     mem::{size_of, zeroed},
     os::windows::ffi::OsStrExt,
@@ -23,15 +24,17 @@ use windows_sys::Win32::{
     UI::{
         Controls::*,
         Input::KeyboardAndMouse::{
-            GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK,
-            VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT,
-            VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_TAB,
-            VK_UP,
+            GetDoubleClickTime, GetKeyState, GetKeyboardLayout, MAPVK_VK_TO_VSC, MapVirtualKeyExW,
+            ReleaseCapture, SetCapture, SetFocus, ToUnicodeEx, VK_BACK, VK_CONTROL, VK_DELETE,
+            VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT,
+            VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
         },
         WindowsAndMessaging::*,
     },
 };
 
+use crate::diff::{DiffBand, DiffKind};
+use crate::highlight::HighlightSpan;
 use crate::multi_cursor::{self, Cursors, Op, Outcome, Sel};
 
 const EX_GET_SEL: u32 = WM_USER + 52;
@@ -86,8 +89,32 @@ impl LineIndex {
         }
     }
 
+    /// Makes the index of the text before `change` one of the text after it. `units` is what the
+    /// changed span holds now.
+    fn splice(&mut self, change: Change, units: &[u16]) {
+        let [start, old_end, new_end] =
+            [change.start, change.old_end, change.new_end].map(|at| at as u32);
+        let from = self.starts.partition_point(|&at| at <= start);
+        let to = self.starts.partition_point(|&at| at <= old_end);
+        for at in &mut self.starts[to..] {
+            *at = *at - old_end + new_end;
+        }
+        let breaks = (start + 1..)
+            .zip(units)
+            .filter(|&(_, &unit)| unit == CR || unit == LF)
+            .map(|(next, _)| next);
+        self.starts.splice(from..to, breaks);
+        self.len = self.len - old_end + new_end;
+    }
+
     fn logical_line_count(&self) -> i32 {
         i32::try_from(self.starts.len()).unwrap_or(i32::MAX)
+    }
+
+    fn longest_line(&self) -> u32 {
+        let ends = self.starts[1..].iter().chain([&self.len]);
+        let lengths = self.starts.iter().zip(ends).map(|(start, end)| end - start);
+        lengths.max().unwrap_or(0)
     }
 
     fn logical_caret(&self, pos: usize) -> (isize, isize) {
@@ -243,6 +270,38 @@ pub fn find_selection_occurrences(
     hits
 }
 
+/// Syntax colours of a document. RichEdit slows down with the number of coloured spans it holds,
+/// so only the text on screen and some around it has them; painting asks for more.
+struct Ink {
+    spans: Vec<HighlightSpan>,
+    default_color: u32,
+    coloured: Vec<(i32, i32)>,
+    /// The text changed in an unknown way, so `spans` must be replaced before they are used.
+    stale: bool,
+    queued: bool,
+}
+
+impl Ink {
+    fn follow(&mut self, change: Change) {
+        let from = self
+            .spans
+            .partition_point(|span| span.end_u16 <= change.start);
+        for span in &mut self.spans[from..] {
+            span.start_u16 = change.map(span.start_u16);
+            span.end_u16 = change.map(span.end_u16);
+        }
+        for (start, end) in &mut self.coloured {
+            *start = change.map(*start);
+            // Text typed at the end takes the colour before it.
+            *end = if *end == change.start {
+                change.new_end
+            } else {
+                change.map(*end)
+            };
+        }
+    }
+}
+
 struct EditSubclassState {
     orig_proc: WNDPROC,
     last_dblclk_time: u32,
@@ -260,12 +319,25 @@ struct EditSubclassState {
     line_index: Option<LineIndex>,
     line_index_dirty: bool,
     line_index_builds: u64,
+    /// Selection and length before the typing message being handled, until its edit is noted.
+    typing: Option<(Selection, i32, bool)>,
+    /// The edit made by the typing message being handled, for `mirror`.
+    typed: Option<Change>,
+    /// First half of a character being typed into a mirror, held until the second half arrives.
+    high_surrogate: Option<WPARAM>,
+    is_mirror: bool,
+    unwrapped: bool,
+    /// Whether the control may have held characters that join, which changes it for good.
+    joined: bool,
+    ink: Option<Ink>,
     box_anchor: Option<(usize, usize)>,
     box_active: Option<(usize, usize)>,
     box_dragging: bool,
     visual_aids: VisualAids,
     bracket_pair: Option<(usize, usize)>,
     occurrence_hits: Vec<(usize, usize)>,
+    /// Lines that differ from the other pane while comparing.
+    diff_bands: Vec<DiffBand>,
 }
 
 unsafe extern "system" fn edit_subclass_proc(
@@ -291,12 +363,20 @@ unsafe extern "system" fn edit_subclass_proc(
 
     let orig_proc = unsafe { (*raw_ptr).orig_proc };
     if msg == WM_PAINT {
-        return unsafe { paint_with_cursors(hwnd, orig_proc, w, l) };
+        let result = unsafe { paint_with_cursors(hwnd, orig_proc, w, l) };
+        queue_colours(hwnd);
+        return result;
+    }
+    if msg == WM_TIMER && w == COLOUR_TIMER {
+        unsafe { KillTimer(hwnd, COLOUR_TIMER) };
+        colour_visible(hwnd);
+        return 0;
     }
     if let Some(result) = handle_multi_cursor(hwnd, msg, w) {
         return result;
     }
-    let mutates_text = is_mutating_message(msg, w);
+    let typing = is_typing_message(msg, w);
+    let mutates_text = !typing && is_mutating_message(msg, w);
     if mutates_text {
         invalidate_line_index(hwnd);
     }
@@ -437,32 +517,48 @@ unsafe extern "system" fn edit_subclass_proc(
             if w as u16 == VK_RETURN
                 && !is_read_only(hwnd)
                 && unsafe { GetKeyState(VK_CONTROL as i32) } >= 0
-                && unsafe { GetKeyState(VK_MENU as i32) } >= 0
-                && unsafe { GetKeyState(VK_SHIFT as i32) } >= 0 =>
+                && unsafe { GetKeyState(VK_MENU as i32) } >= 0 =>
         {
+            // RichEdit's own Shift+Enter inserts a 0x0B "soft" break, so it is handled here too.
+            let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
             let sel = selection(hwnd);
-            let units = raw_utf16(hwnd);
-            let s = (sel.start.max(0) as usize).min(units.len());
-            let mut ls = s;
-            while ls > 0 && units[ls - 1] != CR && units[ls - 1] != b'\n' as u16 {
-                ls -= 1;
-            }
-            let indent: Vec<u16> = units[ls..s]
-                .iter()
-                .copied()
-                .take_while(|&u| u == b' ' as u16 || u == b'\t' as u16)
+            let blank = |&unit: &u16| unit == b' ' as u16 || unit == b'\t' as u16;
+            let indent: Vec<u16> = (logical_line_start(hwnd, sel.start)..sel.start)
+                .map_while(|at| unit_at(hwnd, at).filter(blank))
                 .collect();
-            if !indent.is_empty() {
+            if shift || !indent.is_empty() {
                 let mut payload = Vec::with_capacity(indent.len() + 2);
                 payload.push(CR);
                 payload.extend_from_slice(&indent);
                 payload.push(0);
                 message(hwnd, STOP_GROUP_TYPING, 0, 0);
-                message(hwnd, EM_REPLACESEL, 1, payload.as_ptr() as isize);
+                begin_typing(hwnd);
+                unsafe {
+                    CallWindowProcW(orig_proc, hwnd, EM_REPLACESEL, 1, payload.as_ptr() as isize)
+                };
+                end_typing(hwnd);
                 message(hwnd, STOP_GROUP_TYPING, 0, 0);
-                invalidate_line_index(hwnd);
                 unsafe {
                     (*raw_ptr).swallow_char = true;
+                }
+                return 0;
+            }
+        }
+        WM_PASTE => {
+            paste_plain_text(hwnd);
+            return 0;
+        }
+        WM_KEYDOWN => {
+            let key = w as u16;
+            let down = |k: u16| unsafe { GetKeyState(k as i32) } < 0;
+            let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+            let paste = is_rich_paste(key, ctrl, shift, alt);
+            if paste {
+                paste_plain_text(hwnd);
+            }
+            if paste || is_format_shortcut(key, ctrl, shift, alt) {
+                if let Some(state) = subclass_state(hwnd) {
+                    state.swallow_char = (b'A' as u16..=b'Z' as u16).contains(&key);
                 }
                 return 0;
             }
@@ -486,11 +582,106 @@ unsafe extern "system" fn edit_subclass_proc(
         _ => {}
     }
 
+    if msg == WM_CHAR && is_mirror(hwnd) {
+        if (0xD800..0xDC00).contains(&w) {
+            unsafe { (*raw_ptr).high_surrogate = Some(w) };
+            return 0;
+        }
+        let high = unsafe { (*raw_ptr).high_surrogate.take() };
+        if let Some(high) = high.filter(|_| (0xDC00..0xE000).contains(&w)) {
+            // Only the second half reports a change, so the document gets the whole character.
+            let mask = message(hwnd, GET_EVENT_MASK, 0, 0);
+            message(hwnd, SET_EVENT_MASK, 0, 0);
+            unsafe { CallWindowProcW(orig_proc, hwnd, msg, high, l) };
+            message(hwnd, SET_EVENT_MASK, 0, mask);
+        }
+    }
+
+    // Handling a key sends other messages through here, which must leave `typing` alone.
+    if typing {
+        begin_typing(hwnd);
+    }
     let result = unsafe { CallWindowProcW(orig_proc, hwnd, msg, w, l) };
+    if typing {
+        end_typing(hwnd);
+    }
+    if matches!(msg, EM_UNDO | WM_UNDO | REDO) && has_huge_row(hwnd) {
+        // It can leave the whole text selected, for the next key to replace.
+        let start = selection(hwnd).start;
+        select(hwnd, start, start, true);
+    }
     if mutates_text {
         invalidate_line_index(hwnd);
     }
     result
+}
+
+/// Keys that would make RichEdit paste the richest clipboard format.
+fn is_rich_paste(key: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
+    !alt && ((key == VK_INSERT && shift && !ctrl) || (key == b'V' as u16 && ctrl))
+}
+
+/// RichEdit's built-in alignment, spacing and character-style keys. They leave no trace in the
+/// saved text, so every Ctrl+letter it would not use for editing is ignored.
+fn is_format_shortcut(key: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
+    if !ctrl || alt {
+        return false;
+    }
+    match u8::try_from(key).unwrap_or(0) {
+        b'A' => shift,
+        b'C' | b'V' | b'X' | b'Y' | b'Z' => false,
+        b'B'..=b'Z' => true,
+        b'1' | b'2' | b'5' => !shift,
+        _ => key == VK_OEM_PLUS,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stands in for a keyboard layout where Ctrl+Alt with this one key types a character.
+    pub static TEST_ALTGR_KEY: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether Ctrl+Alt+`key`, which is what AltGr+`key` reports, types a character on the
+/// current keyboard layout.
+pub fn ctrl_alt_types_text(key: u16) -> bool {
+    #[cfg(test)]
+    if let Some(typed) = TEST_ALTGR_KEY.get() {
+        return key == typed;
+    }
+    let mut state = [0u8; 256];
+    state[VK_CONTROL as usize] = 0x80;
+    state[VK_MENU as usize] = 0x80;
+    if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 {
+        state[VK_SHIFT as usize] = 0x80;
+    }
+    let mut out = [0u16; 8];
+    let count = unsafe {
+        let layout = GetKeyboardLayout(0);
+        let scan = MapVirtualKeyExW(key as u32, MAPVK_VK_TO_VSC, layout);
+        // Flag 4 leaves a pending dead key alone.
+        ToUnicodeEx(
+            key as u32,
+            scan,
+            state.as_ptr(),
+            out.as_mut_ptr(),
+            out.len() as i32,
+            4,
+            layout,
+        )
+    };
+    is_typed_text(count, out[0])
+}
+
+/// Interprets a `ToUnicodeEx` result: negative is a dead key, control codes are not text.
+fn is_typed_text(count: i32, first: u16) -> bool {
+    count < 0 || (count > 0 && first >= 0x20 && first != 0x7F)
+}
+
+/// AltGr arrives as Ctrl plus the right Alt key. The left Alt key, and right Alt with a key that
+/// types nothing, stay available for Ctrl+Alt shortcuts.
+pub fn is_altgr_text(ctrl: bool, alt: bool, right_alt: bool, types_text: bool) -> bool {
+    ctrl && alt && right_alt && types_text
 }
 
 const TM_RICHTEXT: usize = 2;
@@ -663,6 +854,43 @@ impl TomGuard {
             Some(Self { doc })
         }
     }
+
+    /// Colours through one `ITextRange`, which leaves the selection alone and is much faster than
+    /// selecting each span.
+    fn colour(&self, spans: &[HighlightSpan]) {
+        type Range =
+            unsafe extern "system" fn(*mut *const usize, i32, i32, *mut *mut *const usize) -> i32;
+        type GetFont = unsafe extern "system" fn(*mut *const usize, *mut *mut *const usize) -> i32;
+        type SetRange = unsafe extern "system" fn(*mut *const usize, i32, i32) -> i32;
+        type SetForeColor = unsafe extern "system" fn(*mut *const usize, i32) -> i32;
+        type Release = unsafe extern "system" fn(*mut *const usize) -> u32;
+        unsafe {
+            let new_range: Range = std::mem::transmute(*(*self.doc).add(24));
+            let mut range: *mut *const usize = null_mut();
+            if new_range(self.doc, 0, 0, &mut range) < 0 || range.is_null() {
+                return;
+            }
+            let get_font: GetFont = std::mem::transmute(*(*range).add(18));
+            let mut font: *mut *const usize = null_mut();
+            // The font follows the range when that moves.
+            if get_font(range, &mut font) >= 0 && !font.is_null() {
+                let set_range: SetRange = std::mem::transmute(*(*range).add(28));
+                let set_color: SetForeColor = std::mem::transmute(*(*font).add(25));
+                for span in spans {
+                    // A failed move would colour the previous span; an empty range, the caret.
+                    if span.end_u16 > span.start_u16
+                        && set_range(range, span.start_u16, span.end_u16) >= 0
+                    {
+                        set_color(font, span.color as i32);
+                    }
+                }
+                let release: Release = std::mem::transmute(*(*font).add(2));
+                release(font);
+            }
+            let release: Release = std::mem::transmute(*(*range).add(2));
+            release(range);
+        }
+    }
 }
 
 impl Drop for TomGuard {
@@ -706,7 +934,8 @@ unsafe extern "system" {
 
 pub fn set_control_dark_theme(control: HWND, dark: bool) {
     unsafe {
-        if dark {
+        // The dark control theme has fixed colours; the normal one follows high contrast.
+        if dark && crate::chrome::contrast().is_none() {
             SetWindowTheme(control, windows_sys::w!("DarkMode_Explorer"), null());
         } else {
             SetWindowTheme(control, windows_sys::w!("Explorer"), null());
@@ -724,7 +953,25 @@ pub fn set_background(control: HWND, color: u32, dark: bool) {
     unsafe { InvalidateRect(control, null(), 1) };
 }
 
+/// RichEdit's process-wide font cache is not safe to fill from several threads (it crashes in
+/// `GetCharWidth32W`). The app has one UI thread; tests each have their own, so the first control
+/// a test thread creates makes the others wait until that thread ends.
+#[cfg(test)]
+fn serialize_richedit_tests() {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+    static LOCK: Mutex<()> = Mutex::new(());
+    thread_local! {
+        static HELD: std::cell::RefCell<Option<MutexGuard<'static, ()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    HELD.with_borrow_mut(|held| {
+        held.get_or_insert_with(|| LOCK.lock().unwrap_or_else(PoisonError::into_inner));
+    });
+}
+
 pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
+    #[cfg(test)]
+    serialize_richedit_tests();
     let control = unsafe {
         CreateWindowExW(
             0,
@@ -775,12 +1022,20 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
             line_index: None,
             line_index_dirty: true,
             line_index_builds: 0,
+            typing: None,
+            typed: None,
+            high_surrogate: None,
+            is_mirror: false,
+            unwrapped: false,
+            joined: false,
+            ink: None,
             box_anchor: None,
             box_active: None,
             box_dragging: false,
             visual_aids: VisualAids::default(),
             bracket_pair: None,
             occurrence_hits: Vec::new(),
+            diff_bands: Vec::new(),
         });
         let state_ptr = Box::into_raw(state);
         unsafe { SetPropW(control, SUBCLASS_PROP, state_ptr as HANDLE) };
@@ -805,7 +1060,20 @@ pub fn set_padding(control: HWND, horizontal: i32, top: i32, bottom: i32) {
 
 pub fn set_view(control: HWND, wrap: bool, zoom: usize) {
     message(control, SET_TARGET, 0, isize::from(!wrap));
+    if let Some(state) = subclass_state(control) {
+        state.unwrapped = !wrap;
+    }
     message(control, SET_ZOOM, zoom, 100);
+}
+
+/// A little below the 64K units where RichEdit loses its place in characters that join.
+const HUGE: u32 = 60_000;
+
+/// Whether the control has a row in which undo can leave wrong text.
+fn has_huge_row(control: HWND) -> bool {
+    subclass_state(control).is_some_and(|state| state.unwrapped)
+        && with_line_index(control, LineIndex::longest_line) > HUGE
+        && subclass_state(control).is_some_and(|state| state.joined)
 }
 
 pub fn zoom(control: HWND) -> Option<usize> {
@@ -829,30 +1097,191 @@ pub fn paste_plain_text(control: HWND) {
     message(control, PASTE_SPECIAL, CF_UNICODETEXT, 0);
 }
 
-pub fn apply_highlights(
-    control: HWND,
-    spans: &[crate::highlight::HighlightSpan],
-    default_color: u32,
-) {
-    let was_dirty = dirty(control);
-    let was_readonly =
-        (unsafe { GetWindowLongW(control, GWL_STYLE) } as u32 & ES_READONLY as u32) != 0;
-    let saved_sel = selection(control);
-    let mut saved_scroll = POINT { x: 0, y: 0 };
+/// Colours `spans`, which are in order, and gives everything else the default colour.
+pub fn apply_highlights(control: HWND, spans: &[HighlightSpan], default_color: u32) {
+    // Syntax colours are not chosen to be readable on a contrast theme's background.
+    let spans = if crate::chrome::contrast().is_some() {
+        &[]
+    } else {
+        spans
+    };
+    let ink = (!spans.is_empty()).then(|| Ink {
+        spans: spans.to_vec(),
+        default_color,
+        coloured: Vec::new(),
+        stale: false,
+        queued: false,
+    });
+    let plain = ink.is_none();
+    if let Some(state) = subclass_state(control) {
+        state.ink = ink;
+    }
+    if plain {
+        set_colours(control, default_color, &[]);
+    } else {
+        colour_visible(control);
+    }
+}
+
+const COLOUR_TIMER: usize = 0x4C50;
+/// Rows with more text than this are only coloured where they are on screen.
+const LONG_ROW: i32 = 256;
+/// RichEdit takes tens of milliseconds to colour more than this.
+const MAX_COLOURED: usize = 4_000;
+
+/// The text on screen, with up to a screen around it if `wide` and a few rows if not.
+fn text_in_view(control: HWND, wide: bool) -> Vec<(i32, i32)> {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(control, &mut client) };
+    let char_at = |x: i32, y: i32| {
+        let point = POINT { x, y };
+        message(control, EM_CHARFROMPOS, 0, &point as *const POINT as isize) as i32
+    };
+    let len = length(control);
+    let row_start = |row: i32| {
+        let start = message(control, EM_LINEINDEX, row as usize, 0) as i32;
+        if start < 0 { len } else { start }
+    };
+    let first = message(control, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32;
+    let bottom = char_at(0, client.bottom).max(0);
+    let last = message(control, EX_LINE_FROM_CHAR, 0, bottom as isize) as i32;
+    let last = last.max(first);
+    let rows = if wide {
+        (last - first).clamp(16, 64)
+    } else {
+        4
+    };
+    let (top, end) = ((first - rows).max(0), last + rows + 1);
+    let all = (row_start(top), row_start(end));
+    if all.1 - all.0 <= (end - top) * LONG_ROW {
+        return vec![all];
+    }
+
+    let columns = if wide { 128 } else { 64 };
+    let mut scroll = POINT { x: 0, y: 0 };
     message(
         control,
         GET_SCROLL_POS,
         0,
-        &mut saved_scroll as *mut POINT as isize,
+        &mut scroll as *mut POINT as isize,
     );
+    let mut ranges: Vec<(i32, i32)> = Vec::new();
+    let mut start = all.0;
+    for row in top..end {
+        let next = row_start(row + 1);
+        let (mut from, mut to) = (start, next);
+        if next - start > LONG_ROW {
+            if !(first..=last).contains(&row) {
+                to = from;
+            } else if scroll.x == 0 {
+                // No character is narrower than this at the smallest zoom.
+                to = (start + client.right / 4 + columns).min(next);
+            } else {
+                let y = char_pos(control, start as usize).y + 1;
+                from = (char_at(0, y) - columns).clamp(start, next);
+                to = (char_at(client.right, y) + 1 + columns).clamp(from, next);
+            }
+        }
+        match ranges.last_mut() {
+            Some(range) if range.1 == from => range.1 = to,
+            _ if to > from => ranges.push((from, to)),
+            _ => {}
+        }
+        start = next;
+    }
+    ranges
+}
 
-    message(control, WM_SETREDRAW, 0, 0);
+fn covers(outer: &[(i32, i32)], inner: &[(i32, i32)]) -> bool {
+    inner
+        .iter()
+        .all(|&(from, to)| outer.iter().any(|&(a, b)| a <= from && to <= b))
+}
+
+/// Asks for colours if some text on screen, or almost on screen, has none yet. They are not set
+/// right away because RichEdit can paint in the middle of its own work.
+fn queue_colours(control: HWND) {
+    let waiting = |ink: &Ink| !ink.stale && !ink.queued;
+    if !subclass_state(control).is_some_and(|state| state.ink.as_ref().is_some_and(waiting)) {
+        return;
+    }
+    let view = text_in_view(control, false);
+    let Some(ink) = subclass_state(control).and_then(|state| state.ink.as_mut()) else {
+        return;
+    };
+    if !covers(&ink.coloured, &view) {
+        ink.queued = true;
+        unsafe { SetTimer(control, COLOUR_TIMER, USER_TIMER_MINIMUM, None) };
+    }
+}
+
+/// The parts of `spans` that lie in `ranges`.
+fn spans_in(spans: &[HighlightSpan], ranges: &[(i32, i32)]) -> Vec<HighlightSpan> {
+    let mut parts = Vec::new();
+    for &(from, to) in ranges {
+        let first = spans.partition_point(|span| span.end_u16 <= from);
+        let shown = spans[first..].iter().take_while(|span| span.start_u16 < to);
+        parts.extend(shown.map(|span| HighlightSpan {
+            start_u16: span.start_u16.max(from),
+            end_u16: span.end_u16.min(to),
+            color: span.color,
+        }));
+    }
+    parts
+}
+
+/// Moves the syntax colours to the text on screen.
+fn colour_visible(control: HWND) {
+    let view = text_in_view(control, false);
+    let mut ranges = text_in_view(control, true);
+    let Some(ink) = subclass_state(control).and_then(|state| state.ink.as_mut()) else {
+        return;
+    };
+    ink.queued = false;
+    if ink.stale {
+        return;
+    }
+    let mut parts = spans_in(&ink.spans, &ranges);
+    if parts.len() > MAX_COLOURED || !covers(&ranges, &view) {
+        parts = spans_in(&ink.spans, &view);
+        ranges = view;
+    }
+    let default_color = ink.default_color;
+    ink.coloured = ranges;
+    set_colours(control, default_color, &parts);
+}
+
+/// Stops painting until `resume_redraw`. Does nothing to a hidden control: turning its painting
+/// back on would show it, on top of the tab that is active.
+fn pause_redraw(control: HWND) -> bool {
+    let shown = unsafe { GetWindowLongW(control, GWL_STYLE) } as u32 & WS_VISIBLE != 0;
+    if shown {
+        message(control, WM_SETREDRAW, 0, 0);
+    }
+    shown
+}
+
+fn resume_redraw(control: HWND, shown: bool) {
+    if shown {
+        message(control, WM_SETREDRAW, 1, 0);
+    }
+}
+
+/// Gives the whole text `default_color` and then `spans` their own. This is no edit: selection,
+/// scroll position, undo history and the modified flag stay as they are.
+fn set_colours(control: HWND, default_color: u32, spans: &[HighlightSpan]) {
+    let was_dirty = dirty(control);
+    let was_readonly = is_read_only(control);
+    let mask = message(control, GET_EVENT_MASK, 0, 0);
+    let mut scroll = POINT { x: 0, y: 0 };
+    let at = &mut scroll as *mut POINT as isize;
+    message(control, GET_SCROLL_POS, 0, at);
+    let shown = pause_redraw(control);
     message(control, SET_EVENT_MASK, 0, 0);
     if was_readonly {
         message(control, EM_SETREADONLY, 0, 0);
     }
-    let _tom = TomGuard::acquire(control);
-
+    let tom = TomGuard::acquire(control);
     let base_cf = CharFormatW::color(default_color);
     message(
         control,
@@ -860,69 +1289,32 @@ pub fn apply_highlights(
         SCF_ALL,
         &base_cf as *const CharFormatW as isize,
     );
-
-    let max_len = length(control);
-    let mut cf = CharFormatW::color(default_color);
-    for span in spans {
-        if span.start_u16 >= max_len {
-            break;
-        }
-        let end = span.end_u16.min(max_len);
-        if end <= span.start_u16 {
-            continue;
-        }
-        let range = Selection {
-            start: span.start_u16,
-            end,
-        };
-        message(control, EX_SET_SEL, 0, &range as *const Selection as isize);
-        cf.cr_text_color = span.color;
-        message(
-            control,
-            SET_CHAR_FORMAT,
-            SCF_SELECTION,
-            &cf as *const CharFormatW as isize,
-        );
+    if let Some(tom) = &tom {
+        tom.colour(spans);
     }
-
-    message(
-        control,
-        EX_SET_SEL,
-        0,
-        &saved_sel as *const Selection as isize,
-    );
-    message(
-        control,
-        SET_SCROLL_POS,
-        0,
-        &saved_scroll as *const POINT as isize,
-    );
-    drop(_tom);
+    drop(tom);
+    // Ending the freeze scrolled to the caret.
+    message(control, SET_SCROLL_POS, 0, at);
     if was_readonly {
         message(control, EM_SETREADONLY, 1, 0);
     }
     message(control, EM_SETMODIFY, usize::from(was_dirty), 0);
-    message(control, SET_EVENT_MASK, 0, BASE_EVENT_MASK);
-    message(control, WM_SETREDRAW, 1, 0);
+    message(control, SET_EVENT_MASK, 0, mask);
+    resume_redraw(control, shown);
     unsafe { InvalidateRect(control, null(), 0) };
 }
 
 pub fn load(control: HWND, text: &str, read_only: bool) {
-    invalidate_line_index(control);
+    clear_cursors(control);
+    if let Some(state) = subclass_state(control) {
+        state.ink = None;
+    }
     message(control, EM_SETREADONLY, 0, 0);
-    let options = TextOptions {
-        flags: 0,
-        codepage: UTF16_CODEPAGE,
-    };
-    let buffer = wide(text);
-    message(
-        control,
-        SET_TEXT,
-        &options as *const _ as usize,
-        buffer.as_ptr() as isize,
-    );
+    let units: Vec<u16> = text.encode_utf16().collect();
+    stream_plain(control, &units, 0);
     invalidate_line_index(control);
-    let base_cf = CharFormatW::color(crate::highlight::COLOR_DEFAULT);
+    let dark = subclass_state(control).is_some_and(|state| state.dark);
+    let base_cf = CharFormatW::color(crate::highlight::default_color(dark));
     message(
         control,
         SET_CHAR_FORMAT,
@@ -934,6 +1326,63 @@ pub fn load(control: HWND, text: &str, read_only: bool) {
     message(control, EM_SETREADONLY, usize::from(read_only), 0);
 }
 
+/// Adds `text` to the end of a read-only control. The view stays where it is, and so does the
+/// selection, except that a caret at the end stays at the end.
+pub fn append(control: HWND, text: &str) {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let end = length(control);
+    let mut view = view_state(control);
+    let mask = message(control, GET_EVENT_MASK, 0, 0);
+    let shown = pause_redraw(control);
+    message(control, SET_EVENT_MASK, 0, 0);
+    message(control, EM_SETREADONLY, 0, 0);
+    select(control, end, end, false);
+    stream_plain(control, &units, SFF_SELECTION);
+    invalidate_line_index(control);
+    if view.selection.start == end {
+        let end = length(control);
+        view.selection = Selection { start: end, end };
+    }
+    restore_view(control, &view, None);
+    message(control, EM_EMPTYUNDOBUFFER, 0, 0);
+    message(control, EM_SETMODIFY, 0, 0);
+    message(control, EM_SETREADONLY, 1, 0);
+    message(control, SET_EVENT_MASK, 0, mask);
+    resume_redraw(control, shown);
+    unsafe { InvalidateRect(control, null(), 0) };
+}
+
+/// The width and height of a control and the first character in view.
+pub type ViewPlace = (i32, i32, i32);
+
+pub fn view_place(control: HWND) -> ViewPlace {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(control, &mut client) };
+    (client.right, client.bottom, view_state(control).top)
+}
+
+/// Whether the end of the text is in view and nothing is selected.
+pub fn rests_at_end(control: HWND) -> bool {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(control, &mut client) };
+    let end = length(control).max(0) as usize;
+    let middle = char_pos(control, end).y + overlay_line_height(control) / 2;
+    middle <= client.bottom && !has_selection(control)
+}
+
+/// Moves the caret and the view to the end of the text.
+pub fn collapse_to_end(control: HWND) {
+    let end = length(control);
+    select(control, end, end, false);
+    scroll_to_end(control);
+}
+
+pub fn scroll_to_end(control: HWND) {
+    // RichEdit scrolls only as far as it has laid out, and asking for a position lays out the text.
+    char_pos(control, length(control).max(0) as usize);
+    message(control, WM_VSCROLL, SB_BOTTOM as usize, 0);
+}
+
 pub fn length(control: HWND) -> i32 {
     let options = TextOptions {
         flags: GTL_PRECISE | GTL_NUMCHARS,
@@ -942,7 +1391,15 @@ pub fn length(control: HWND) -> i32 {
     message(control, GET_TEXT_LENGTH, &options as *const _ as usize, 0).max(0) as i32
 }
 
-fn raw_utf16(control: HWND) -> Vec<u16> {
+#[cfg(test)]
+thread_local! {
+    /// Counts reads of a whole document.
+    pub static FULL_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub fn raw_utf16(control: HWND) -> Vec<u16> {
+    #[cfg(test)]
+    FULL_READS.set(FULL_READS.get() + 1);
     let mut buffer = vec![0u16; length(control) as usize + 1];
     let options = GetText {
         byte_length: (buffer.len() * 2) as u32,
@@ -1045,14 +1502,550 @@ pub fn select(control: HWND, start: i32, end: i32, scroll: bool) {
     }
 }
 
+/// Leaves only a caret at the start of the selection and scrolls to it.
+pub fn collapse_selection(control: HWND) {
+    let caret = selection(control).start;
+    select(control, caret, caret, true);
+}
+
+/// Feeds `units` to RichEdit as text only; `EM_SETTEXTEX` and `EM_REPLACESEL` would render a
+/// string that starts with `{\rtf1` instead of keeping its source.
+fn stream_plain(control: HWND, units: &[u16], flags: usize) {
+    let mut cursor = StreamCursor {
+        bytes: unsafe { std::slice::from_raw_parts(units.as_ptr().cast(), size_of_val(units)) },
+        pos: 0,
+    };
+    let mut stream = EditStream {
+        cookie: &mut cursor as *mut StreamCursor<'_> as usize,
+        error: 0,
+        callback: stream_in_callback,
+    };
+    message(
+        control,
+        STREAM_IN,
+        SF_TEXT | SF_UNICODE | flags,
+        &mut stream as *mut EditStream as isize,
+    );
+}
+
+/// Replaces the selection as one undoable edit.
+fn replace_selection(control: HWND, mut units: Vec<u16>) {
+    const RTF: [u16; 5] = [
+        b'{' as u16,
+        b'\\' as u16,
+        b'r' as u16,
+        b't' as u16,
+        b'f' as u16,
+    ];
+    if units.starts_with(&RTF) {
+        stream_plain(control, &units, SFF_SELECTION);
+    } else {
+        units.push(0);
+        message(control, EM_REPLACESEL, 1, units.as_ptr() as isize);
+    }
+}
+
 pub fn replace(control: HWND, text: &str) {
     clear_cursors(control);
     invalidate_line_index(control);
-    let buffer = wide(text);
     message(control, STOP_GROUP_TYPING, 0, 0);
-    message(control, EM_REPLACESEL, 1, buffer.as_ptr() as isize);
+    replace_selection(control, text.encode_utf16().collect());
     message(control, STOP_GROUP_TYPING, 0, 0);
     invalidate_line_index(control);
+}
+
+/// One replaced span in UTF-16 units: `start..old_end` became `start..new_end`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub start: i32,
+    pub old_end: i32,
+    pub new_end: i32,
+}
+
+impl Change {
+    /// Where a position in the old text is in the new one.
+    pub fn map(self, pos: i32) -> i32 {
+        if pos <= self.start {
+            pos
+        } else if pos >= self.old_end {
+            pos + self.new_end - self.old_end
+        } else {
+            pos.min(self.new_end)
+        }
+    }
+}
+
+/// The smallest span that turns `old` into `new` without cutting a surrogate pair.
+fn changed_span(old: &[u16], new: &[u16]) -> Option<Change> {
+    if old == new {
+        return None;
+    }
+    let inside_pair = |units: &[u16], at: usize| {
+        at > 0
+            && units
+                .get(at)
+                .is_some_and(|unit| (0xDC00..0xE000).contains(unit))
+            && (0xD800..0xDC00).contains(&units[at - 1])
+    };
+    let mut start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    if inside_pair(old, start) || inside_pair(new, start) {
+        start -= 1;
+    }
+    let mut tail = old[start..]
+        .iter()
+        .rev()
+        .zip(new[start..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if inside_pair(old, old.len() - tail) || inside_pair(new, new.len() - tail) {
+        tail -= 1;
+    }
+    Some(Change {
+        start: start as i32,
+        old_end: (old.len() - tail) as i32,
+        new_end: (new.len() - tail) as i32,
+    })
+}
+
+/// Whether RichEdit never joins `unit` with what is next to it. It moves the ends of a range out
+/// of emoji sequences, combining marks and the like, so only common units are listed.
+fn stands_alone(unit: u16) -> bool {
+    matches!(unit,
+        0..=0x2FF
+        | 0x370..=0x482
+        | 0x48A..=0x58F
+        | 0x5D0..=0x5EA
+        | 0x621..=0x64A
+        | 0x1E00..=0x1FFF
+        | 0x2010..=0x2027
+        | 0x2500..=0x257F
+        | 0x3000..=0x3029
+        | 0x3041..=0x3096
+        | 0x30A1..=0x30FA
+        | 0x4E00..=0x9FFF
+        | 0xAC00..=0xD7A3
+        | 0xFF01..=0xFF5E)
+}
+
+/// Grows `change` until RichEdit can replace exactly that span.
+fn widen(change: Change, old: &[u16], new: &[u16]) -> Change {
+    let safe = |units: &[u16], at: usize| {
+        at == 0 || at == units.len() || (stands_alone(units[at - 1]) && stands_alone(units[at]))
+    };
+    let mut start = change.start as usize;
+    while !safe(old, start) || !safe(new, start) {
+        start -= 1;
+    }
+    let mut tail = old.len() - change.old_end as usize;
+    while !safe(old, old.len() - tail) || !safe(new, new.len() - tail) {
+        tail -= 1;
+    }
+    Change {
+        start: start as i32,
+        old_end: (old.len() - tail) as i32,
+        new_end: (new.len() - tail) as i32,
+    }
+}
+
+/// One UTF-16 unit of the text. Asking for a range instead can return its neighbours, because
+/// RichEdit moves the ends of ranges.
+pub fn unit_at(control: HWND, at: i32) -> Option<u16> {
+    let line = message(control, EX_LINE_FROM_CHAR, 0, at as isize).max(0) as usize;
+    let offset = usize::try_from(at - message(control, EM_LINEINDEX, line, 0) as i32).ok()?;
+    let mut buffer = vec![0u16; offset + 2];
+    // The message takes the size of the buffer in its first unit.
+    buffer[0] = u16::try_from(buffer.len()).ok()?;
+    let copied = message(control, EM_GETLINE, line, buffer.as_mut_ptr() as isize);
+    (copied as usize > offset).then(|| buffer[offset])
+}
+
+/// The longest edit read unit by unit. Enter copies the indentation, so a key can insert a lot.
+const MAX_TYPED: i32 = 256;
+
+/// Where the logical line that holds `at` starts.
+fn logical_line_start(control: HWND, at: i32) -> i32 {
+    let row = message(control, EX_LINE_FROM_CHAR, 0, at as isize).max(0) as usize;
+    let start = message(control, EM_LINEINDEX, row, 0).max(0) as i32;
+    if start == 0 || matches!(unit_at(control, start - 1), Some(CR | LF)) {
+        return start;
+    }
+    // The line wraps, so it can have any number of rows above this one.
+    let (_, column) = with_line_index(control, |index| index.logical_caret(at as usize));
+    at - (column as i32 - 1)
+}
+
+/// The text of a short range, if all of it stands alone.
+fn simple_units(control: HWND, start: i32, end: i32) -> Option<Vec<u16>> {
+    if end - start > MAX_TYPED {
+        return None;
+    }
+    (start..end)
+        .map(|at| unit_at(control, at).filter(|&unit| stands_alone(unit)))
+        .collect()
+}
+
+/// `widen`'s test for one place in a control, without reading the whole text.
+fn safe_boundary(control: HWND, at: i32) -> bool {
+    at == 0 || at == length(control) || simple_units(control, at - 1, at + 1).is_some()
+}
+
+/// The nearest place to `at` where text can be inserted without joining what follows it.
+fn insertable(text: &[u16], at: usize) -> usize {
+    let free = |&at: &usize| text.get(at).is_none_or(|&unit| stands_alone(unit));
+    let at = at.min(text.len());
+    (0..=at)
+        .rev()
+        .find(free)
+        .or_else(|| (at..=text.len()).find(free))
+        .unwrap_or(text.len())
+}
+
+fn begin_typing(control: HWND) {
+    let (sel, len) = (selection(control), length(control));
+    let simple = [sel.start, sel.end.min(len)]
+        .iter()
+        .all(|&at| simple_units(control, (at - 1).max(0), (at + 1).min(len)).is_some());
+    let before = (sel, len, simple);
+    if let Some(state) = subclass_state(control) {
+        state.typing = Some(before);
+    }
+}
+
+fn end_typing(control: HWND) {
+    // Nobody may have been told about the change.
+    if subclass_state(control).is_some_and(|state| state.typing.is_some()) {
+        text_edited(control);
+    }
+    if let Some(state) = subclass_state(control) {
+        state.typed = None;
+    }
+}
+
+/// Brings what is kept about the text up to date after an edit that was not made by this module.
+pub fn text_edited(control: HWND) {
+    let change = typed_change(control);
+    match change {
+        Some(change) => note_change(control, change, None),
+        None => {
+            invalidate_line_index(control);
+            expire_colours(control);
+        }
+    }
+    if let Some(state) = subclass_state(control) {
+        // What was typed or pasted may be gone before the index is built again.
+        state.joined |= change.is_none();
+        state.typed = change;
+    }
+}
+
+/// Carries what is kept about the text over an edit that is known exactly. `units` is what the
+/// changed span holds now, which is read from the control if it is not given.
+fn note_change(control: HWND, change: Change, units: Option<&[u16]>) {
+    let len = length(control);
+    let current = |state: &EditSubclassState| {
+        !state.line_index_dirty
+            && state
+                .line_index
+                .as_ref()
+                .is_some_and(|index| index.len as i32 - change.old_end + change.new_end == len)
+    };
+    let Some(state) = subclass_state(control) else {
+        return;
+    };
+    if let Some(ink) = &mut state.ink {
+        ink.follow(change);
+    }
+    if !current(state) {
+        state.line_index_dirty = true;
+        return;
+    }
+    let read = || {
+        (change.start..change.new_end)
+            .map(|at| unit_at(control, at))
+            .collect::<Option<Vec<u16>>>()
+    };
+    let units = match units {
+        Some(units) => Some(units.to_vec()),
+        None if change.new_end - change.start <= MAX_TYPED => read(),
+        None => None,
+    };
+    let Some(state) = subclass_state(control) else {
+        return;
+    };
+    match (units, &mut state.line_index) {
+        (Some(units), Some(index)) => {
+            state.joined |= !units.iter().copied().all(stands_alone);
+            index.splice(change, &units);
+        }
+        _ => state.line_index_dirty = true,
+    }
+}
+
+/// The edit made by the typing message being handled, known without reading the document.
+fn typed_change(control: HWND) -> Option<Change> {
+    let (before, old_len, simple) = subclass_state(control)?.typing.take()?;
+    let after = selection(control);
+    let new_len = length(control);
+    let start = before.start.min(after.start);
+    // A selection can include the final paragraph mark, which the length does not count.
+    let tail = (old_len - before.end).min(new_len - after.end).max(0);
+    let change = Change {
+        start,
+        old_end: old_len - tail,
+        new_end: new_len - tail,
+    };
+    // Next to characters that join, RichEdit can also change text outside the selection.
+    let around = (start - 1).max(0)..(change.new_end + 1).min(new_len);
+    (simple
+        && change.old_end >= start
+        && change.new_end >= start
+        && simple_units(control, around.start, around.end).is_some())
+    .then_some(change)
+}
+
+/// Replaces a range as plain text (even if it starts with `{\rtf`) and moves the selection.
+/// Returns false, without an edit, if RichEdit moved the ends of the range.
+fn set_range(control: HWND, start: i32, end: i32, units: &[u16]) -> bool {
+    select(control, start, end, false);
+    let sel = selection(control);
+    if (sel.start, sel.end) != (start, end) {
+        return false;
+    }
+    if units.is_empty() {
+        replace_selection(control, Vec::new());
+    } else {
+        // Much faster than `EM_REPLACESEL` or TOM on text that needs font fallback.
+        stream_plain(control, units, SFF_SELECTION);
+    }
+    true
+}
+
+/// Selection and first visible character, so an edit can leave a view where it was.
+pub struct ViewState {
+    selection: Selection,
+    top: i32,
+}
+
+pub fn view_state(control: HWND) -> ViewState {
+    let line = message(control, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize;
+    ViewState {
+        selection: selection(control),
+        top: message(control, EM_LINEINDEX, line, 0).max(0) as i32,
+    }
+}
+
+pub fn restore_view(control: HWND, view: &ViewState, change: Option<Change>) {
+    let map = |pos| change.map_or(pos, |change| change.map(pos));
+    select(
+        control,
+        map(view.selection.start),
+        map(view.selection.end),
+        false,
+    );
+    let line = message(control, EX_LINE_FROM_CHAR, 0, map(view.top) as isize);
+    let current = message(control, EM_GETFIRSTVISIBLELINE, 0, 0);
+    if line != current {
+        message(control, EM_LINESCROLL, 0, line - current);
+    }
+}
+
+/// The first accent or emoji that a control joins to its neighbour loses text from the undo record
+/// of that edit, and RichEdit forgets the steps before it. This joins one where nothing is
+/// recorded, so that the edit itself can be undone; the steps before it are lost either way. It is
+/// not done for every control, as RichEdit can't select in lines of over 64K units afterwards.
+fn join_unrecorded(control: HWND, at: i32) {
+    type Undo = unsafe extern "system" fn(*mut *const usize, i32, *mut i32) -> i32;
+    type Release = unsafe extern "system" fn(*mut *const usize) -> u32;
+    let Some(doc) = text_document(control) else {
+        return;
+    };
+    unsafe {
+        let undo: Undo = std::mem::transmute(*(*doc).add(22));
+        if undo(doc, TOM_SUSPEND, null_mut()) >= 0 {
+            if set_range(control, at, at, &[b'x' as u16, 0x301]) {
+                set_range(control, at, at + 2, &[]);
+            }
+            undo(doc, TOM_RESUME, null_mut());
+        }
+        let release: Release = std::mem::transmute(*(*doc).add(2));
+        release(doc);
+    }
+}
+
+/// Replaces `span` with `units` as one undo step, keeping the selection and the view on the same
+/// text, which moved as `change` says. Undo and redo put the caret at `undo_caret`, which must
+/// be `insertable`; `None` is for a control that keeps no history.
+/// `whole` gets whether RichEdit replaced exactly that span. If the text came out wrong it returns
+/// what it should be, which then replaces everything. Returns whether the text is right.
+fn apply_change(
+    control: HWND,
+    change: Change,
+    span: Change,
+    units: &[u16],
+    undo_caret: Option<i32>,
+    whole: impl FnOnce(bool) -> Option<Vec<u16>>,
+) -> bool {
+    clear_cursors(control);
+    if !units.iter().copied().all(stands_alone) {
+        if let Some(state) = subclass_state(control) {
+            state.joined = true;
+        }
+    }
+    let huge_row = undo_caret.is_some() && has_huge_row(control);
+    let index_dirty = subclass_state(control).is_none_or(|state| state.line_index_dirty);
+    let mut rewritten = false;
+    let view = view_state(control);
+    let mask = message(control, GET_EVENT_MASK, 0, 0);
+    let shown = pause_redraw(control);
+    message(control, SET_EVENT_MASK, 0, 0);
+    message(control, STOP_GROUP_TYPING, 0, 0);
+    if let Some(caret) = undo_caret.filter(|_| !units.iter().copied().all(stands_alone)) {
+        join_unrecorded(control, caret);
+    }
+    let right = {
+        let _group = EditCollection::begin(control);
+        let mut exact = true;
+        if let Some(caret) = undo_caret.filter(|_| !huge_row) {
+            // Undo restores the caret of a selection edit but not of a range edit, so the step
+            // starts with a selection edit that cancels itself out. In a huge row, undo could
+            // leave part of it behind.
+            if set_range(control, caret, caret, &[b'x' as u16]) {
+                exact = set_range(control, caret, caret + 1, &[]);
+            }
+        }
+        exact = set_range(control, span.start, span.old_end, units) && exact;
+        whole(exact).is_none_or(|text| {
+            rewritten = true;
+            select(control, 0, -1, false);
+            stream_plain(control, &text, SFF_SELECTION);
+            raw_utf16(control) == text
+        })
+    };
+    message(control, STOP_GROUP_TYPING, 0, 0);
+    restore_view(control, &view, Some(change));
+    message(control, SET_EVENT_MASK, 0, mask);
+    resume_redraw(control, shown);
+    if rewritten {
+        expire_colours(control);
+    } else {
+        // The messages above marked the index as out of date.
+        if let Some(state) = subclass_state(control) {
+            state.line_index_dirty = index_dirty;
+        }
+        note_change(control, span, Some(units));
+    }
+    unsafe { InvalidateRect(control, null(), 0) };
+    right
+}
+
+/// Turns `old`, the whole text of `control`, into `new` and checks the result.
+fn apply_diff(
+    control: HWND,
+    change: Change,
+    old: Vec<u16>,
+    new: &[u16],
+    undo_caret: Option<i32>,
+) -> bool {
+    let mut span = widen(change, &old, new);
+    let row = |at: usize| {
+        let breaks = |&unit: &u16| unit == CR || unit == LF;
+        let end = old[at..].iter().position(breaks);
+        let start = old[..at].iter().rev().position(breaks);
+        start.unwrap_or(at) + end.unwrap_or(old.len() - at)
+    };
+    if span.start == span.old_end
+        && span.new_end - span.start < HUGE as i32
+        && row(span.start as usize) > HUGE as usize
+        && undo_caret.is_some()
+        && has_huge_row(control)
+    {
+        // Undo leaves an insertion before characters that join in such a row, but not a rewrite.
+        span = Change {
+            start: 0,
+            old_end: old.len() as i32,
+            new_end: new.len() as i32,
+        };
+    }
+    let undo_caret = undo_caret.map(|at| insertable(&old, at.max(0) as usize) as i32);
+    let units = &new[span.start as usize..span.new_end as usize];
+    drop(old);
+    apply_change(control, change, span, units, undo_caret, |_| {
+        (raw_utf16(control) != new).then(|| new.to_vec())
+    })
+}
+
+/// Turns the whole text into `new` by replacing only the span that differs, as one undo step.
+/// The caret and view stay on the same text, and undo puts the caret back where it was.
+/// Returns false when there is nothing to change.
+pub fn replace_text(control: HWND, new: &str) -> bool {
+    let new = normalize_breaks(&new.encode_utf16().collect::<Vec<_>>());
+    let old = raw_utf16(control);
+    let Some(change) = changed_span(&old, &new) else {
+        return false;
+    };
+    let caret = selection(control).start.min(old.len() as i32);
+    let undo_caret = (!is_mirror(control)).then_some(caret);
+    apply_diff(control, change, old, &new, undo_caret);
+    true
+}
+
+/// What `mirror` did.
+pub enum Mirrored {
+    Same,
+    Changed(Change),
+    /// The target was edited but does not hold the text of the source.
+    Differs,
+}
+
+/// Repeats in `target` what changed in `source`. `one_edit` promises that both held the same text
+/// until the current edit, so typing does not have to compare the documents.
+pub fn mirror(source: HWND, target: HWND, one_edit: bool) -> Mirrored {
+    let undo_caret = |change: Change| (!is_mirror(target)).then_some(change.old_end);
+    let done = |change, right| {
+        if right {
+            Mirrored::Changed(change)
+        } else {
+            Mirrored::Differs
+        }
+    };
+    let typed = subclass_state(source).and_then(|state| state.typed.take());
+    if let Some(change) = typed.filter(|_| one_edit) {
+        let moved = change.old_end > change.start || change.new_end > change.start;
+        if moved
+            && length(target) - change.old_end == length(source) - change.new_end
+            && safe_boundary(source, change.start)
+            && safe_boundary(source, change.new_end)
+            && safe_boundary(target, change.start)
+            && safe_boundary(target, change.old_end)
+        {
+            if let Some(units) = simple_units(source, change.start, change.new_end) {
+                let whole = |exact: bool| {
+                    (!exact || length(target) != length(source)).then(|| raw_utf16(source))
+                };
+                let undo_caret = undo_caret(change);
+                let right = apply_change(target, change, change, &units, undo_caret, whole);
+                return done(change, right);
+            }
+        }
+    }
+    let (old, new) = (raw_utf16(target), raw_utf16(source));
+    let Some(change) = changed_span(&old, &new) else {
+        return Mirrored::Same;
+    };
+    let undo_caret = undo_caret(change);
+    done(change, apply_diff(target, change, old, &new, undo_caret))
+}
+
+/// Marks a control that shows another control's text: it keeps no undo history of its own.
+pub fn make_mirror(control: HWND) {
+    message(control, SET_UNDO_LIMIT, 0, 0);
+    if let Some(state) = subclass_state(control) {
+        state.is_mirror = true;
+    }
+}
+
+fn is_mirror(control: HWND) -> bool {
+    subclass_state(control).is_some_and(|state| state.is_mirror)
 }
 
 // Multi-cursor (VS Code style Ctrl+D) glue. RichEdit keeps the primary selection; the extra
@@ -1074,6 +2067,13 @@ pub fn invalidate_line_index(control: HWND) {
     }
 }
 
+/// Stops the use of the syntax colours until new ones arrive.
+fn expire_colours(control: HWND) {
+    if let Some(ink) = subclass_state(control).and_then(|state| state.ink.as_mut()) {
+        ink.stale = true;
+    }
+}
+
 fn ensure_line_index(control: HWND) {
     let needs_rebuild = subclass_state(control)
         .is_some_and(|state| state.line_index_dirty || state.line_index.is_none());
@@ -1081,6 +2081,7 @@ fn ensure_line_index(control: HWND) {
         let units = raw_utf16(control);
         let index = LineIndex::from_utf16(&units);
         if let Some(state) = subclass_state(control) {
+            state.joined |= !units.iter().copied().all(stands_alone);
             state.line_index = Some(index);
             state.line_index_dirty = false;
             state.line_index_builds += 1;
@@ -1134,6 +2135,16 @@ fn is_mutating_message(msg: u32, w: WPARAM) -> bool {
     ) || (msg == WM_CHAR && (w >= 0x20 || matches!(w as u16, 0x08 | 0x09 | 0x0D)))
         || (msg == WM_KEYDOWN && is_mutating_keydown(w))
         || (msg == WM_SYSKEYDOWN && w as u16 == VK_BACK)
+}
+
+/// Keys whose edit lies between the selection before and after them, unless characters that join
+/// are next to it.
+fn is_typing_message(msg: u32, w: WPARAM) -> bool {
+    match msg {
+        WM_CHAR => (w >= 0x20 && stands_alone(w as u16)) || matches!(w, 0x08 | 0x09 | 0x0D),
+        WM_KEYDOWN => matches!(w as u16, VK_BACK | VK_DELETE | VK_RETURN | VK_TAB),
+        _ => false,
+    }
 }
 
 fn cursors_match_control(control: HWND, cursors: &Cursors, expected_len: i32) -> bool {
@@ -1319,6 +2330,114 @@ pub fn set_visual_aids(control: HWND, aids: VisualAids) {
     }
 }
 
+/// Colours the lines that differ from the other pane, in ascending order.
+pub fn set_diff_bands(control: HWND, bands: Vec<DiffBand>) {
+    if let Some(state) = subclass_state(control) {
+        if state.diff_bands != bands {
+            state.diff_bands = bands;
+            unsafe { InvalidateRect(control, null(), 0) };
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn diff_bands(control: HWND) -> Vec<DiffBand> {
+    subclass_state(control).map_or_else(Vec::new, |state| state.diff_bands.clone())
+}
+
+/// The visible rows that differ: their kind, top and bottom.
+fn visible_diff_rows(control: HWND, height: i32) -> Vec<(DiffKind, i32, i32)> {
+    if subclass_state(control).is_none_or(|state| state.diff_bands.is_empty()) {
+        return Vec::new();
+    }
+    let first = message(control, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize;
+    let mut rows: Vec<(usize, i32)> = Vec::new();
+    let mut end = None;
+    for row in first.. {
+        let start = message(control, EM_LINEINDEX, row, 0);
+        if start < 0 {
+            break;
+        }
+        let y = char_pos(control, start as usize).y;
+        if y >= height {
+            end = Some(y);
+            break;
+        }
+        rows.push((start as usize, y));
+    }
+    let end = end.unwrap_or_else(|| {
+        rows.last()
+            .map_or(0, |&(_, y)| y + overlay_line_height(control))
+    });
+    // A wrapped line has several rows, which all get its colour.
+    let lines: Vec<usize> = with_line_index(control, |index| {
+        let line = |&(start, _): &(usize, i32)| index.logical_caret(start).0 as usize;
+        rows.iter().map(line).collect()
+    });
+    let bottoms = rows.iter().skip(1).map(|&(_, y)| y).chain([end]);
+    let Some(state) = subclass_state(control) else {
+        return Vec::new();
+    };
+    let bands = &state.diff_bands;
+    lines
+        .into_iter()
+        .zip(&rows)
+        .zip(bottoms)
+        .filter_map(|((line, &(_, top)), bottom)| {
+            let band = bands.get(bands.partition_point(|band| band.end <= line))?;
+            (band.start <= line).then_some((band.kind, top, bottom))
+        })
+        .collect()
+}
+
+/// The text of `start..end`, grown to ends that RichEdit does not move, and where it starts.
+fn units_around(control: HWND, start: i32, end: i32) -> (i32, Vec<u16>) {
+    let len = length(control);
+    let (mut start, mut end) = (start.clamp(0, len), end.clamp(0, len));
+    while !safe_boundary(control, start) {
+        start -= 1;
+    }
+    while !safe_boundary(control, end) {
+        end += 1;
+    }
+    let mut buffer = vec![0u16; (end - start).max(0) as usize + 1];
+    let mut range = TextRange {
+        range: Selection { start, end },
+        text: buffer.as_mut_ptr(),
+    };
+    let copied = message(control, GET_TEXT_RANGE, 0, &mut range as *mut _ as isize);
+    buffer.truncate(copied.max(0) as usize);
+    (start, buffer)
+}
+
+/// `find_matching_bracket` for a control, reading only the text it can look at.
+fn bracket_pair_at(control: HWND, caret: i32) -> Option<(usize, usize)> {
+    let reach = MAX_BRACKET_SCAN as i32 + 2;
+    let (start, units) = units_around(control, caret - reach, caret + reach);
+    let (a, b) = find_matching_bracket(&units, usize::try_from(caret - start).ok()?)?;
+    Some((a + start as usize, b + start as usize))
+}
+
+/// `find_selection_occurrences` for a control, reading only the text it can look at.
+fn occurrences_of(control: HWND, sel: Selection) -> Vec<(usize, usize)> {
+    let scan = MAX_OCCURRENCE_SCAN as i32;
+    if sel.end - sel.start > 256 {
+        return Vec::new();
+    }
+    let (_, mut units) = units_around(control, 0, scan);
+    let mut start = sel.start.max(0) as usize;
+    let len = (sel.end - sel.start) as usize;
+    if start + len > units.len() {
+        // The selection is not in the part that is searched, so its text goes after that part.
+        let (from, own) = units_around(control, sel.start, sel.end);
+        let own = own.get((sel.start - from) as usize..).unwrap_or_default();
+        units.truncate(start.min(units.len()));
+        start = units.len();
+        units.extend(own.iter().take(len));
+    }
+    find_selection_occurrences(&units, start, start + len, MAX_OCCURRENCE_HITS)
+}
+
 /// Recomputes bracket-match and selection-occurrence overlays for `control`.
 pub fn refresh_selection_overlays(control: HWND, allow_brackets: bool) {
     let Some(state) = subclass_state(control) else {
@@ -1327,26 +2446,13 @@ pub fn refresh_selection_overlays(control: HWND, allow_brackets: bool) {
     let aids = state.visual_aids;
     let is_multi = state.cursors.as_ref().is_some_and(Cursors::is_multi);
     let sel = selection(control);
-    let units = if (aids.highlight_brackets && allow_brackets)
-        || (aids.highlight_occurrences && !is_multi && sel.end > sel.start)
-    {
-        raw_utf16(control)
-    } else {
-        Vec::new()
-    };
-
     let new_bracket = if aids.highlight_brackets && allow_brackets && sel.start == sel.end {
-        find_matching_bracket(&units, sel.start.max(0) as usize)
+        bracket_pair_at(control, sel.start)
     } else {
         None
     };
     let new_occurrences = if aids.highlight_occurrences && !is_multi && sel.end > sel.start {
-        find_selection_occurrences(
-            &units,
-            sel.start.max(0) as usize,
-            sel.end.max(0) as usize,
-            MAX_OCCURRENCE_HITS,
-        )
+        occurrences_of(control, sel)
     } else {
         Vec::new()
     };
@@ -1409,7 +2515,7 @@ pub fn cursor_count(control: HWND) -> usize {
     multi_cursor_snapshot(control).map_or(1, |(cursors, _)| cursors.sels.len())
 }
 
-fn is_read_only(control: HWND) -> bool {
+pub fn is_read_only(control: HWND) -> bool {
     (unsafe { GetWindowLongW(control, GWL_STYLE) } as u32 & ES_READONLY as u32) != 0
 }
 
@@ -1436,7 +2542,7 @@ fn apply_cursor_ops(control: HWND, cursors: Cursors, ops: Vec<Op>) {
     }
     invalidate_line_index(control);
     let mask = message(control, GET_EVENT_MASK, 0, 0);
-    message(control, WM_SETREDRAW, 0, 0);
+    let shown = pause_redraw(control);
     message(control, SET_EVENT_MASK, 0, 0);
     {
         let _group = EditCollection::begin(control);
@@ -1446,13 +2552,11 @@ fn apply_cursor_ops(control: HWND, cursors: Cursors, ops: Vec<Op>) {
                 end: op.end as i32,
             };
             message(control, EX_SET_SEL, 0, &range as *const Selection as isize);
-            let mut buffer = op.text.clone();
-            buffer.push(0);
-            message(control, EM_REPLACESEL, 1, buffer.as_ptr() as isize);
+            replace_selection(control, op.text.clone());
         }
     }
     message(control, SET_EVENT_MASK, 0, mask);
-    message(control, WM_SETREDRAW, 1, 0);
+    resume_redraw(control, shown);
     invalidate_line_index(control);
     show_primary(control, &cursors, true);
     store_cursors(control, cursors);
@@ -1751,7 +2855,7 @@ fn handle_multi_cursor(hwnd: HWND, msg: u32, w: WPARAM) -> Option<LRESULT> {
         unsafe { InvalidateRect(hwnd, null(), 0) };
         return None;
     };
-    let units = raw_utf16(hwnd);
+    let units = LazyCell::new(|| raw_utf16(hwnd));
     let down = |key: u16| unsafe { GetKeyState(key as i32) } < 0;
     let mut swallow_next = false;
     let (ctrl, shift, alt) = if msg == WM_KEYDOWN {
@@ -1825,6 +2929,8 @@ fn handle_multi_cursor(hwnd: HWND, msg: u32, w: WPARAM) -> Option<LRESULT> {
                             cursors.insert(&[b'\t' as u16])
                         })
                     }
+                    // AltGr: the character follows as WM_CHAR and goes to every cursor.
+                    _ if ctrl && alt && ctrl_alt_types_text(key) => None,
                     _ if ctrl || alt || matches!(key, VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT) => {
                         // Vertical moves, Ctrl+A, Ctrl+Home, ... fall back to a single cursor.
                         cursors.collapse();
@@ -1895,12 +3001,13 @@ fn overlay_line_height(control: HWND) -> i32 {
 /// Paints RichEdit, then draws the extra selections and carets clipped to the repainted area.
 unsafe fn paint_with_cursors(hwnd: HWND, orig: WNDPROC, w: WPARAM, l: LPARAM) -> LRESULT {
     let multi = multi_cursor_snapshot(hwnd);
-    let (aids, dark, bracket_pair, occurrences) = match subclass_state(hwnd) {
+    let (aids, dark, bracket_pair, occurrences, comparing) = match subclass_state(hwnd) {
         Some(state) => (
             state.visual_aids,
             state.dark,
             state.bracket_pair,
             state.occurrence_hits.clone(),
+            !state.diff_bands.is_empty(),
         ),
         None => {
             return unsafe { CallWindowProcW(orig, hwnd, WM_PAINT, w, l) };
@@ -1910,7 +3017,8 @@ unsafe fn paint_with_cursors(hwnd: HWND, orig: WNDPROC, w: WPARAM, l: LPARAM) ->
         || aids.highlight_current_line
         || aids.show_whitespace
         || bracket_pair.is_some()
-        || !occurrences.is_empty();
+        || !occurrences.is_empty()
+        || comparing;
     if !needs_overlay {
         return unsafe { CallWindowProcW(orig, hwnd, WM_PAINT, w, l) };
     }
@@ -1962,6 +3070,24 @@ unsafe fn draw_visual_overlays(
         let pixel = CreateCompatibleBitmap(dc, 1, 1);
         if !mem.is_null() && !pixel.is_null() {
             let old = SelectObject(mem, pixel as _);
+
+            // Lines that differ from the other pane (BL-066).
+            for (kind, top, bottom) in visible_diff_rows(control, client.bottom) {
+                let color = match kind {
+                    DiffKind::Removed => 0x0030_40E0,
+                    DiffKind::Added => 0x0050_A030,
+                    DiffKind::Changed => 0x0020_A0E0,
+                };
+                SetPixel(mem, 0, 0, color);
+                let blend = BLENDFUNCTION {
+                    BlendOp: 0,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: if dark { 70 } else { 50 },
+                    AlphaFormat: 0,
+                };
+                let (width, height) = (client.right.max(1), (bottom - top).max(1));
+                AlphaBlend(dc, 0, top, width, height, mem, 0, 0, 1, 1, blend);
+            }
 
             // 1. Current line highlight (BL-030): subtle full-width band keeping text/selection legible.
             if aids.highlight_current_line && !has_multi {
@@ -2058,7 +3184,8 @@ unsafe fn draw_visual_overlays(
             let vis_count = (client.bottom / line_h.max(1)) as usize + 2;
             let total_lines = message(control, EM_GETLINECOUNT, 0, 0).max(0) as usize;
             let end_line = (first_vis + vis_count).min(total_lines);
-            let marker_color = if dark { 0x0066_6666 } else { 0x00B0_B0B0 };
+            let faint = if dark { 0x0066_6666 } else { 0x00B0_B0B0 };
+            let marker_color = crate::chrome::contrast().map_or(faint, |palette| palette.ink);
             let brush = CreateSolidBrush(marker_color);
             let pen = CreatePen(PS_SOLID, 1, marker_color);
             let old_pen = SelectObject(dc, pen as _);
@@ -2210,7 +3337,10 @@ unsafe fn draw_cursors(control: HWND, dc: HDC, cursors: &Cursors, dark: bool) {
 #[cfg(test)]
 const GET_CHAR_FORMAT: u32 = WM_USER + 58;
 const STREAM_IN: u32 = WM_USER + 73;
+const SF_TEXT: usize = 0x0001;
 const SF_RTF: usize = 0x0002;
+const SF_UNICODE: usize = 0x0010;
+const SFF_SELECTION: usize = 0x8000;
 #[cfg(test)]
 const CFM_BOLD: u32 = 0x0001;
 const CFM_LINK: u32 = 0x0020;
@@ -2224,7 +3354,7 @@ struct EditStream {
     callback: unsafe extern "system" fn(usize, *mut u8, i32, *mut i32) -> u32,
 }
 
-struct RtfCursor<'a> {
+struct StreamCursor<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
@@ -2241,9 +3371,10 @@ unsafe extern "system" fn stream_in_callback(
         }
         return 0;
     }
-    let cursor = unsafe { &mut *(cookie as *mut RtfCursor<'_>) };
+    let cursor = unsafe { &mut *(cookie as *mut StreamCursor<'_>) };
     let remaining = cursor.bytes.len().saturating_sub(cursor.pos);
-    let count = remaining.min(cb as usize);
+    // An even count keeps UTF-16 units whole.
+    let count = remaining.min(cb as usize & !1);
     if count > 0 {
         unsafe {
             std::ptr::copy_nonoverlapping(cursor.bytes.as_ptr().add(cursor.pos), buff, count);
@@ -2265,6 +3396,8 @@ pub struct EnLink {
 }
 
 pub fn create_preview(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
+    #[cfg(test)]
+    serialize_richedit_tests();
     let control = unsafe {
         CreateWindowExW(
             0,
@@ -2307,16 +3440,16 @@ pub fn render_preview(control: HWND, rendered: &crate::markdown_preview::Rendere
         &mut scroll as *mut POINT as isize,
     );
     let current_zoom = zoom(control);
-    message(control, WM_SETREDRAW, 0, 0);
+    let shown = pause_redraw(control);
     message(control, SET_EVENT_MASK, 0, 0);
     message(control, EM_SETREADONLY, 0, 0);
 
-    let mut cursor = RtfCursor {
+    let mut cursor = StreamCursor {
         bytes: rendered.rtf.as_bytes(),
         pos: 0,
     };
     let mut stream = EditStream {
-        cookie: &mut cursor as *mut RtfCursor<'_> as usize,
+        cookie: &mut cursor as *mut StreamCursor<'_> as usize,
         error: 0,
         callback: stream_in_callback,
     };
@@ -2355,7 +3488,7 @@ pub fn render_preview(control: HWND, rendered: &crate::markdown_preview::Rendere
     message(control, SET_SCROLL_POS, 0, &scroll as *const POINT as isize);
     message(control, EM_SETREADONLY, 1, 0);
     message(control, SET_EVENT_MASK, 0, ENM_LINK);
-    message(control, WM_SETREDRAW, 1, 0);
+    resume_redraw(control, shown);
     unsafe { InvalidateRect(control, null(), 1) };
 }
 
@@ -2444,8 +3577,10 @@ pub fn dirty(control: HWND) -> bool {
     message(control, EM_GETMODIFY, 0, 0) != 0
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn logical_line_count(control: HWND) -> i32 {
+pub fn line_count(control: HWND, wrap: bool) -> i32 {
+    if !wrap {
+        return message(control, EM_GETLINECOUNT, 0, 0) as i32;
+    }
     with_line_index(control, LineIndex::logical_line_count)
 }
 
@@ -2593,6 +3728,130 @@ pub fn visible_lines(control: HWND, wrap: bool, max_height: i32) -> (Vec<GutterL
     (out, total_logical)
 }
 
+/// Paints the control and lets it colour what that showed, as the message loop would.
+#[cfg(test)]
+pub fn settle_colours(control: HWND) {
+    let queued = || {
+        subclass_state(control)
+            .and_then(|state| state.ink.as_ref())
+            .is_some_and(|ink| ink.queued)
+    };
+    for turn in 0.. {
+        assert!(turn < 3, "colouring asks for more colouring");
+        // Sent, as a window that others cover gets no such message.
+        message(control, WM_PAINT, 0, 0);
+        if !queued() {
+            break;
+        }
+        message(control, WM_TIMER, COLOUR_TIMER, 0);
+    }
+}
+
+/// The colours of single characters, read without moving the selection.
+#[cfg(test)]
+fn colours_at(control: HWND, places: &[i32]) -> Vec<u32> {
+    type Range =
+        unsafe extern "system" fn(*mut *const usize, i32, i32, *mut *mut *const usize) -> i32;
+    type GetFont = unsafe extern "system" fn(*mut *const usize, *mut *mut *const usize) -> i32;
+    type GetForeColor = unsafe extern "system" fn(*mut *const usize, *mut i32) -> i32;
+    type Release = unsafe extern "system" fn(*mut *const usize) -> u32;
+    let doc = text_document(control).unwrap();
+    let mut colours = Vec::new();
+    unsafe {
+        let release = |object: *mut *const usize| {
+            let release: Release = std::mem::transmute(*(*object).add(2));
+            release(object);
+        };
+        let new_range: Range = std::mem::transmute(*(*doc).add(24));
+        for &at in places {
+            let (mut range, mut font) = (null_mut(), null_mut());
+            let mut colour = 0;
+            assert!(new_range(doc, at, at + 1, &mut range) >= 0);
+            let get_font: GetFont = std::mem::transmute(*(*range).add(18));
+            assert!(get_font(range, &mut font) >= 0);
+            let get_colour: GetForeColor = std::mem::transmute(*(*font).add(24));
+            get_colour(font, &mut colour);
+            colours.push(colour as u32);
+            release(font);
+            release(range);
+        }
+        release(doc);
+    }
+    colours
+}
+
+/// Looks at some 200 characters on screen. Returns how many have a syntax colour, and place and
+/// colour of those that do not have the colour `spans` gives them.
+#[cfg(test)]
+pub fn check_colours(
+    control: HWND,
+    spans: &[HighlightSpan],
+    default_color: u32,
+) -> (usize, Vec<(i32, u32)>) {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(control, &mut client) };
+    let near = text_in_view(control, false);
+    let step = near.iter().map(|(from, to)| to - from).sum::<i32>() / 200 + 1;
+    let mut places: Vec<i32> = near
+        .iter()
+        .flat_map(|&(from, to)| (from..to).step_by(step as usize))
+        .collect();
+    // A range can't start inside an emoji.
+    places.retain(|&at| !matches!(unit_at(control, at), Some(0xDC00..0xE000)));
+    places.retain(|&at| {
+        let at = char_pos(control, at as usize);
+        (0..client.bottom).contains(&at.y) && (0..client.right).contains(&at.x)
+    });
+    let expected = |at: i32| {
+        let after = spans.partition_point(|span| span.end_u16 <= at);
+        let span = spans.get(after).filter(|span| span.start_u16 <= at);
+        span.map_or(default_color, |span| span.color)
+    };
+    let colours = colours_at(control, &places);
+    let wrong = places.iter().copied().zip(colours);
+    (
+        places
+            .iter()
+            .filter(|&&at| expected(at) != default_color)
+            .count(),
+        wrong
+            .filter(|&(at, colour)| colour != expected(at))
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+pub fn line_index_builds(control: HWND) -> u64 {
+    subclass_state(control).map_or(0, |state| state.line_index_builds)
+}
+
+/// Whether the kept index, if it is in use, is what a new one would be.
+#[cfg(test)]
+pub fn line_index_is_right(control: HWND) -> bool {
+    let kept = subclass_state(control)
+        .filter(|state| !state.line_index_dirty)
+        .and_then(|state| state.line_index.clone());
+    let Some(kept) = kept else { return true };
+    let new = LineIndex::from_utf16(&raw_utf16(control));
+    (kept.starts, kept.len) == (new.starts, new.len)
+}
+
+/// The single text colour of `start..end`, or `None` when the range mixes colours.
+#[cfg(test)]
+pub fn ink(control: HWND, start: i32, end: i32) -> Option<u32> {
+    let saved = selection(control);
+    select(control, start, end, false);
+    let mut cf = CharFormatW::color(0);
+    message(
+        control,
+        GET_CHAR_FORMAT,
+        SCF_SELECTION,
+        &mut cf as *mut _ as isize,
+    );
+    select(control, saved.start, saved.end, false);
+    (cf.dw_mask & CFM_COLOR != 0).then_some(cf.cr_text_color)
+}
+
 #[cfg(test)]
 fn logical_caret_utf16(units: &[u16], pos: usize) -> (isize, isize) {
     let clamped = pos.min(units.len());
@@ -2630,6 +3889,7 @@ fn logical_line_offset_utf16(units: &[u16], line_1based: usize) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetKeyboardState, VK_RMENU};
 
     #[test]
     fn char_format_struct_matches_win32_layout() {
@@ -2641,7 +3901,13 @@ mod tests {
     }
 
     fn test_host() -> HWND {
+        #[link(name = "ole32")]
+        unsafe extern "system" {
+            fn OleInitialize(reserved: *const std::ffi::c_void) -> i32;
+        }
         unsafe {
+            // Without it RichEdit crashes when a control with CJK text is destroyed.
+            OleInitialize(null());
             windows_sys::Win32::System::LibraryLoader::LoadLibraryW(windows_sys::w!(
                 "Msftedit.dll"
             ));
@@ -2773,6 +4039,200 @@ mod tests {
         unsafe { DestroyWindow(host) };
     }
 
+    fn shown_host() -> HWND {
+        let host = test_host();
+        unsafe {
+            MoveWindow(host, 0, 0, 700, 500, 0);
+            ShowWindow(host, SW_SHOWNOACTIVATE);
+        }
+        host
+    }
+
+    fn shown_edit(host: HWND, wrap: bool, body: &str) -> HWND {
+        let edit = create(host, null_mut(), null_mut());
+        unsafe {
+            MoveWindow(edit, 0, 0, 700, 500, 0);
+            ShowWindow(edit, SW_SHOWNOACTIVATE);
+        }
+        set_view(edit, wrap, 100);
+        load(edit, body, false);
+        edit
+    }
+
+    fn scroll_pos(control: HWND) -> (i32, i32) {
+        let mut at = POINT { x: 0, y: 0 };
+        message(control, GET_SCROLL_POS, 0, &mut at as *mut POINT as isize);
+        (at.x, at.y)
+    }
+
+    #[test]
+    fn bl049_whatever_is_shown_has_its_colours() {
+        use crate::document::Language;
+        let host = shown_host();
+        let code =
+            "fn item(x: u32) -> Option<u32> { let y = \"é😀\"; None } // note\n".repeat(3_000);
+        let long = format!("[{}]\n", "12, true, \"é\", ".repeat(300)).repeat(12);
+        let comment = format!("fn a() {{}}\n/*{}*/\nfn b() {{}}\n", "text\n".repeat(4_000));
+        for (body, language) in [
+            (&code, Language::Rust),
+            (&long, Language::Json),
+            (&comment, Language::Rust),
+        ] {
+            let spans = crate::highlight::tokenize(language, body, false);
+            for wrap in [false, true] {
+                let edit = shown_edit(host, wrap, body);
+                apply_highlights(edit, &spans, crate::highlight::COLOR_DEFAULT);
+                let len = length(edit);
+                let check = |place: &str| {
+                    settle_colours(edit);
+                    let (shown, wrong) =
+                        check_colours(edit, &spans, crate::highlight::COLOR_DEFAULT);
+                    assert!(shown > 0, "nothing to check: {language:?} {wrap} {place}");
+                    assert_eq!(wrong, [], "{language:?} wrap={wrap} {place}");
+                };
+                check("loaded");
+                // Commands that find nothing to do bring no new spans.
+                message(edit, EM_UNDO, 0, 0);
+                message(edit, WM_CUT, 0, 0);
+                select(edit, len, len, true);
+                check("end");
+                select(edit, len / 2, len / 2 + 5, true);
+                check("middle");
+                for _ in 0..8 {
+                    message(edit, WM_VSCROLL, SB_PAGEUP as usize, 0);
+                    check("page up");
+                }
+                for _ in 0..60 {
+                    message(edit, EM_LINESCROLL, 0, 3);
+                }
+                check("scrolled");
+                message(edit, EM_LINESCROLL, 0, -100_000);
+                select(edit, len / 24, len / 24, true);
+                check("sideways");
+                message(edit, SET_ZOOM, 50, 100);
+                check("zoomed out");
+                unsafe { MoveWindow(edit, 0, 0, 1_400, 1_000, 1) };
+                check("resized");
+                set_view(edit, !wrap, 100);
+                check("wrap changed");
+                unsafe { DestroyWindow(edit) };
+            }
+        }
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn bl049_colouring_is_not_an_edit() {
+        let host = shown_host();
+        let body = "let a = \"b\"; // note\n".repeat(2_000);
+        for wrap in [false, true] {
+            let edit = shown_edit(host, wrap, &body);
+            let at = length(edit) / 2;
+            select(edit, at, at, true);
+            message(edit, WM_CHAR, 'x' as usize, 0);
+            message(edit, STOP_GROUP_TYPING, 0, 0);
+            message(edit, WM_CHAR, 'y' as usize, 0);
+            message(edit, EM_UNDO, 0, 0);
+            message(edit, SET_SCROLL_POS, 0, {
+                let (x, y) = scroll_pos(edit);
+                &POINT { x, y: y + 7 } as *const POINT as isize
+            });
+            let spans =
+                crate::highlight::tokenize(crate::document::Language::Rust, &text(edit), false);
+            for modified in [true, false] {
+                message(edit, EM_SETMODIFY, usize::from(modified), 0);
+                // Backward: the caret is at the start.
+                message(edit, EM_SETSEL, at as usize + 9, at as isize + 3);
+                let state = || {
+                    (
+                        scroll_pos(edit),
+                        (selection(edit).start, selection(edit).end),
+                        dirty(edit),
+                        (can_undo(edit), can_redo(edit)),
+                        message(edit, GET_EVENT_MASK, 0, 0),
+                    )
+                };
+                let before = state();
+                apply_highlights(edit, &spans, crate::highlight::COLOR_DEFAULT);
+                assert_eq!(state(), before);
+                assert_eq!(before.2, modified);
+                assert!(before.3.0 && before.3.1);
+            }
+            message(edit, REDO, 0, 0);
+            message(edit, EM_UNDO, 0, 0);
+            message(edit, EM_UNDO, 0, 0);
+            assert_eq!(text(edit), body);
+            unsafe { DestroyWindow(edit) };
+        }
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn bl049_colouring_keeps_the_caret_end_of_a_selection() {
+        let host = shown_host();
+        let body = "let a = \"b\";\n".repeat(20);
+        let spans = crate::highlight::tokenize(crate::document::Language::Rust, &body, false);
+        let edit = shown_edit(host, false, &body);
+        for (anchor, active, moved) in [(9, 3, (4, 9)), (3, 9, (3, 10))] {
+            // Real keyboard or focus activity can take the made-up Shift away; then try again.
+            let mut held = false;
+            for _ in 0..100 {
+                message(edit, EM_SETSEL, anchor, active);
+                apply_highlights(edit, &spans, crate::highlight::COLOR_DEFAULT);
+                // Shift+Right moves the end that has the caret.
+                let mut keys = [0u8; 256];
+                keys[VK_SHIFT as usize] = 0x80;
+                unsafe { SetKeyboardState(keys.as_ptr()) };
+                message(edit, WM_KEYDOWN, VK_RIGHT as usize, 0);
+                held = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+                unsafe { SetKeyboardState([0u8; 256].as_ptr()) };
+                if held {
+                    break;
+                }
+            }
+            assert!(held);
+            let sel = selection(edit);
+            assert_eq!((sel.start, sel.end), moved);
+        }
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn bl049_colouring_leaves_the_view_when_the_caret_is_off_screen() {
+        let host = shown_host();
+        let body = "let a = \"b\"; // note\n".repeat(2_000);
+        let spans = crate::highlight::tokenize(crate::document::Language::Rust, &body, false);
+        for hidden in [false, true] {
+            for wrap in [false, true] {
+                let edit = shown_edit(host, wrap, &body);
+                if hidden {
+                    unsafe { ShowWindow(edit, SW_HIDE) };
+                }
+                for caret in [length(edit), 0] {
+                    select(edit, caret, caret, true);
+                    let line = message(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+                    message(edit, EM_LINESCROLL, 0, 1_000 - line);
+                    let view = || {
+                        (
+                            message(edit, EM_GETFIRSTVISIBLELINE, 0, 0),
+                            scroll_pos(edit),
+                        )
+                    };
+                    let before = view();
+                    assert_eq!(before.0, 1_000);
+                    for spans in [&spans[..], &[]] {
+                        apply_highlights(edit, spans, crate::highlight::COLOR_DEFAULT);
+                        assert_eq!(view(), before, "hidden={hidden} wrap={wrap} caret={caret}");
+                        let shown = unsafe { GetWindowLongW(edit, GWL_STYLE) } as u32 & WS_VISIBLE;
+                        assert_eq!(shown == 0, hidden, "colouring shows a hidden tab");
+                    }
+                }
+                unsafe { DestroyWindow(edit) };
+            }
+        }
+        unsafe { DestroyWindow(host) };
+    }
+
     #[test]
     fn tom_suspend_preserves_undo_for_highlights() {
         unsafe {
@@ -2811,6 +4271,211 @@ mod tests {
         let after_undo_1 = text(edit);
         unsafe { DestroyWindow(host) };
         assert_eq!(after_undo_1, "{\"a\": 42}");
+    }
+
+    #[test]
+    fn loaded_typed_and_pasted_text_uses_the_theme_ink() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        for dark in [true, false] {
+            let expected = Some(crate::highlight::default_color(dark));
+            set_background(edit, 0, dark);
+            for body in ["hello\nworld", ""] {
+                load(edit, body, false);
+                assert!(!dirty(edit) && !can_undo(edit));
+                let len = length(edit);
+                assert_eq!(ink(edit, 0, len), expected, "loaded, dark={dark}");
+                select(edit, len, len, false);
+                message(edit, WM_CHAR, 'x' as usize, 0);
+                replace(edit, "yz\nw");
+                assert_eq!(ink(edit, 0, length(edit)), expected, "typed, dark={dark}");
+                select(edit, 0, -1, false);
+                replace(edit, "again");
+                assert_eq!(ink(edit, 0, 5), expected, "replaced, dark={dark}");
+            }
+            load(edit, "page", true);
+            assert_eq!(ink(edit, 0, 4), expected, "read-only, dark={dark}");
+        }
+        unsafe { DestroyWindow(host) };
+    }
+
+    fn press(edit: HWND, modifiers: &[u16], key: u16) {
+        let mut state = [0u8; 256];
+        for &modifier in modifiers {
+            state[modifier as usize] = 0x80;
+        }
+        unsafe { SetKeyboardState(state.as_ptr()) };
+        message(edit, WM_KEYDOWN, key as usize, 1);
+        // What TranslateMessage would post for Enter and Ctrl+letter.
+        let ctrl = modifiers.contains(&VK_CONTROL);
+        if key == VK_RETURN {
+            message(edit, WM_CHAR, 0x0D, 1);
+        } else if ctrl
+            && !modifiers.contains(&VK_MENU)
+            && (b'A' as u16..=b'Z' as u16).contains(&key)
+        {
+            message(edit, WM_CHAR, (key & 0x1F) as usize, 1);
+        }
+        unsafe { SetKeyboardState([0u8; 256].as_ptr()) };
+    }
+
+    #[test]
+    fn rtf_source_stays_plain_text() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        let rtf = "{\\rtf1\\ansi hello \\b bold\\b0 é😀}\n";
+        load(edit, rtf, false);
+        assert_eq!(text(edit), rtf);
+        assert!(!dirty(edit) && !can_undo(edit));
+        assert_eq!(selection(edit), Selection { start: 0, end: 0 });
+
+        // Whole-document transforms and pastes go through `replace`.
+        select(edit, 0, -1, false);
+        replace(edit, rtf);
+        assert_eq!(text(edit), rtf);
+        assert!(dirty(edit));
+        load(edit, "abc", false);
+        select(edit, 1, 2, false);
+        replace(edit, rtf);
+        assert_eq!(text(edit), format!("a{rtf}c"));
+        let caret = 1 + rtf.encode_utf16().count() as i32;
+        assert_eq!(
+            selection(edit),
+            Selection {
+                start: caret,
+                end: caret
+            }
+        );
+        message(edit, EM_UNDO, 0, 0);
+        assert_eq!(text(edit), "abc");
+
+        load(edit, "x x", false);
+        select(edit, 0, 1, false);
+        select_all_occurrences(edit);
+        let mut cursors = take_cursors(edit).unwrap();
+        let clip = normalize_breaks(&rtf.encode_utf16().collect::<Vec<_>>());
+        let ops = cursors.insert(&clip);
+        apply_cursor_ops(edit, cursors, ops);
+        assert_eq!(text(edit), format!("{rtf} {rtf}"));
+        message(edit, EM_UNDO, 0, 0);
+        assert_eq!(text(edit), "x x");
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn load_keeps_pairs_and_line_breaks_across_stream_chunks() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        for lead in ["", "a", "ab", "abc"] {
+            let body = format!("{lead}{}", "😀\r\nx漢\n".repeat(4_000));
+            load(edit, &body, false);
+            assert!(text(edit) == body.replace("\r\n", "\n"), "lead {lead:?}");
+        }
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn altgr_is_text_only_when_the_right_alt_key_types_something() {
+        assert!(is_altgr_text(true, true, true, true));
+        assert!(!is_altgr_text(true, true, false, true), "left Ctrl+Alt");
+        assert!(!is_altgr_text(true, true, true, false), "no character");
+        assert!(!is_altgr_text(true, false, false, true), "Ctrl only");
+        assert!(!is_altgr_text(false, true, true, true), "Alt only");
+
+        assert!(is_typed_text(1, b'[' as u16));
+        assert!(is_typed_text(-1, 0), "dead key");
+        assert!(!is_typed_text(0, 0), "no mapping");
+        assert!(!is_typed_text(1, 0x06), "control code");
+        // Arrow keys type nothing on any layout, so Ctrl+Alt+Up/Down keep working.
+        assert!(!ctrl_alt_types_text(VK_UP) && !ctrl_alt_types_text(VK_DOWN));
+    }
+
+    #[test]
+    fn altgr_characters_reach_every_cursor() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        TEST_ALTGR_KEY.set(Some(b'F' as u16));
+        load(edit, "x x x", false);
+        select(edit, 0, 1, false);
+        select_all_occurrences(edit);
+        let altgr = [VK_CONTROL, VK_MENU, VK_RMENU];
+        press(edit, &altgr, VK_CONTROL);
+        press(edit, &altgr, VK_MENU);
+        press(edit, &altgr, b'F' as u16);
+        assert_eq!(cursor_count(edit), 3);
+        message(edit, WM_CHAR, '[' as usize, 1);
+        assert_eq!(text(edit), "[ [ [");
+        // A combination that types nothing still drops to one cursor.
+        press(edit, &altgr, b'G' as u16);
+        assert_eq!(cursor_count(edit), 1);
+        TEST_ALTGR_KEY.set(None);
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn paste_and_format_keys_are_classified() {
+        let v = b'V' as u16;
+        assert!(is_rich_paste(VK_INSERT, false, true, false));
+        assert!(is_rich_paste(v, true, false, false) && is_rich_paste(v, true, true, false));
+        assert!(!is_rich_paste(VK_INSERT, true, false, false), "copy");
+        assert!(!is_rich_paste(v, true, false, true), "Ctrl+Alt");
+        assert!(!is_rich_paste(v, false, true, false), "typing");
+        for key in "ACVXYZ".bytes() {
+            assert!(!is_format_shortcut(key as u16, true, false, false));
+        }
+        assert!(
+            is_format_shortcut(b'A' as u16, true, true, false),
+            "all caps"
+        );
+        assert!(is_format_shortcut(b'E' as u16, true, false, false));
+        assert!(!is_format_shortcut(b'E' as u16, true, false, true), "AltGr");
+        assert!(!is_format_shortcut(b'E' as u16, false, false, false));
+        assert!(!is_format_shortcut(VK_LEFT, true, false, false));
+    }
+
+    #[test]
+    fn shift_enter_inserts_an_ordinary_line_break() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        load(edit, "ab\n  cd", false);
+        select(edit, 1, 1, false);
+        press(edit, &[VK_SHIFT], VK_RETURN);
+        assert_eq!(text(edit), "a\nb\n  cd");
+        message(edit, EM_UNDO, 0, 0);
+        assert_eq!(text(edit), "ab\n  cd");
+        select(edit, 6, 6, false);
+        press(edit, &[VK_SHIFT], VK_RETURN);
+        assert_eq!(text(edit), "ab\n  c\n  d");
+        load(edit, "ab", true);
+        press(edit, &[VK_SHIFT], VK_RETURN);
+        assert_eq!(text(edit), "ab");
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn formatting_shortcuts_change_nothing() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        for shift in [false, true] {
+            for key in "BDEFGHIJKLMNOPQRSTUVW125\u{BB}".chars() {
+                if key == 'V' || (shift && key.is_ascii_digit()) {
+                    continue;
+                }
+                load(edit, "one two\nthree", false);
+                select(edit, 1, 5, false);
+                let mods: &[u16] = if shift {
+                    &[VK_CONTROL, VK_SHIFT]
+                } else {
+                    &[VK_CONTROL]
+                };
+                press(edit, mods, key as u16);
+                assert_eq!(text(edit), "one two\nthree", "{key:?} shift={shift}");
+                assert!(!can_undo(edit), "{key:?} shift={shift}");
+                message(edit, WM_CHAR, 'z' as usize, 1);
+                assert_eq!(text(edit), "ozwo\nthree", "{key:?} shift={shift}");
+            }
+        }
+        unsafe { DestroyWindow(host) };
     }
 
     #[test]
@@ -2855,10 +4520,6 @@ mod tests {
         assert_eq!(text_prefix(edit, 5), "hello");
         assert_eq!(text_prefix(edit, 64), "hello 😀\nworld");
         unsafe { DestroyWindow(host) };
-    }
-
-    fn line_index_build_count(control: HWND) -> u64 {
-        subclass_state(control).map_or(0, |state| state.line_index_builds)
     }
 
     #[test]
@@ -2930,6 +4591,151 @@ mod tests {
     }
 
     #[test]
+    fn bl050_a_spliced_line_index_is_the_one_a_rebuild_gives() {
+        let mut seed = 11u32;
+        let mut random = |limit: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as usize % limit
+        };
+        let mut text: Vec<u16> = "a\rb\n\r\rcd".encode_utf16().collect();
+        let mut index = LineIndex::from_utf16(&text);
+        for _ in 0..2_000 {
+            let start = random(text.len() + 1);
+            let end = (start + random(4)).min(text.len());
+            let units: Vec<u16> = (0..random(4))
+                .map(|_| [CR, LF, 97, 98][random(4)])
+                .collect();
+            text.splice(start..end, units.iter().copied());
+            let change = Change {
+                start: start as i32,
+                old_end: end as i32,
+                new_end: (start + units.len()) as i32,
+            };
+            index.splice(change, &units);
+            let new = LineIndex::from_utf16(&text);
+            assert_eq!((&index.starts, index.len), (&new.starts, new.len));
+        }
+    }
+
+    #[test]
+    fn bl052_undo_is_exact_in_a_very_long_line_next_to_joined_characters() {
+        let host = test_host();
+        let mut wrong = Vec::new();
+        let row = "a,".repeat(35_000);
+        for (old, new) in [
+            // The edit is far from the caret, spans the whole line, adds the first emoji, or
+            // repeats a long line that has one.
+            (
+                format!("a❤\u{fe0f} b\n{row}2]"),
+                format!("a❤\u{fe0f} b\n{row}3]"),
+            ),
+            (
+                format!("[a❤\u{fe0f} b,{row}2]"),
+                format!("// [a❤\u{fe0f} b,{row}3]"),
+            ),
+            (
+                format!("[a❤\u{fe0f} b,{row}2]"),
+                format!("// [a❤\u{fe0f} b,{row}2]"),
+            ),
+            (
+                format!("[a❤\u{fe0f} b,{row}2]\n"),
+                format!("[a❤\u{fe0f} b,{row}2]\n// "),
+            ),
+            (format!("{row}2]"), format!("{row}❤\u{fe0f}")),
+            (
+                format!("a❤\u{fe0f} b,{row}\n"),
+                format!("a❤\u{fe0f} b,{row}\na❤\u{fe0f} b,{row}\n"),
+            ),
+        ] {
+            for at in [100, 59_000, 90_000] {
+                // Known limit (BL-109): with the caret at the end, a huge insertion has no undo step.
+                if at == 90_000 && new.len() > old.len() + HUGE as usize {
+                    continue;
+                }
+                let edit = create(host, null_mut(), null_mut());
+                set_view(edit, false, 100);
+                unsafe { MoveWindow(edit, 0, 0, 400, 300, 0) };
+                load(edit, &old, false);
+                select(edit, at, at, false);
+                replace_text(edit, &new);
+                let edited = text(edit) == new;
+                message(edit, EM_UNDO, 0, 0);
+                let undone = text(edit) == old;
+                let sel = selection(edit);
+                let caret = sel.start == sel.end;
+                if !(edited && undone && caret) {
+                    wrong.push((new.len(), at, edited, undone, caret));
+                }
+                unsafe { DestroyWindow(edit) };
+            }
+        }
+        unsafe { DestroyWindow(host) };
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn bl050_joining_characters_typed_over_a_selection_keep_the_line_index_right() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        let mut bad = Vec::new();
+        for body in ["ab\ncd\nef", "a❤\nb\n\nc", "ab\n🏽", "ab👍🏽cd"] {
+            for unit in [0xFE0F, 0x200D, 0x301, 0x61, 0x0D] {
+                for start in 0..=body.encode_utf16().count() as i32 {
+                    for end in start..=body.encode_utf16().count() as i32 {
+                        load(edit, body, false);
+                        select(edit, start, end, true);
+                        caret(edit, true);
+                        message(edit, WM_CHAR, unit, 0);
+                        if !line_index_is_right(edit) {
+                            bad.push((body, unit, start, end));
+                        }
+                    }
+                }
+            }
+        }
+        unsafe {
+            DestroyWindow(edit);
+            DestroyWindow(host);
+        }
+        assert_eq!(bad, []);
+    }
+
+    #[test]
+    fn bl050_overlays_match_a_search_of_the_whole_text() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        // Emoji sequences at every offset, so the parts that are read start and end inside them.
+        let filler = "👩\u{200d}👩\u{200d}👧 ab 😀\n".repeat(4_000);
+        let body = format!("(word {filler}word) word{filler}[word]{filler}{filler}{filler}word");
+        load(edit, &body, false);
+        let units = raw_utf16(edit);
+        let find = |word: &str| {
+            let word: Vec<u16> = word.encode_utf16().collect();
+            let hits = units.windows(word.len()).enumerate();
+            hits.filter(|(_, found)| *found == word)
+                .map(|(at, _)| at)
+                .collect::<Vec<_>>()
+        };
+        assert!(*find("word").last().unwrap() > MAX_OCCURRENCE_SCAN);
+        for at in find("(").into_iter().chain(find(")")).chain(find("[")) {
+            for caret in [at, at + 1, at + 2] {
+                let whole = find_matching_bracket(&units, caret);
+                assert_eq!(bracket_pair_at(edit, caret as i32), whole, "caret {caret}");
+            }
+        }
+        for start in find("word") {
+            let sel = Selection {
+                start: start as i32,
+                end: start as i32 + 4,
+            };
+            let whole = find_selection_occurrences(&units, start, start + 4, MAX_OCCURRENCE_HITS);
+            assert!(!whole.is_empty());
+            assert_eq!(occurrences_of(edit, sel), whole, "word at {start}");
+        }
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
     fn wrapped_line_index_reuses_cache_and_invalidates_only_on_mutations() {
         let host = test_host();
         let edit = create(host, null_mut(), null_mut());
@@ -2940,11 +4746,11 @@ mod tests {
         let long_line = "alpha beta gamma delta epsilon zeta eta theta iota kappa ".repeat(6);
         let doc = format!("{long_line}😀\nsecond line\nthird line");
         load(edit, &doc, false);
-        assert_eq!(line_index_build_count(edit), 0);
+        assert_eq!(line_index_builds(edit), 0);
 
         // First wrapped lookup builds the index once.
-        assert_eq!(logical_line_count(edit), 3);
-        assert_eq!(line_index_build_count(edit), 1);
+        assert_eq!(line_count(edit, true), 3);
+        assert_eq!(line_index_builds(edit), 1);
 
         // Repeated caret, line_offset, visible_lines, selection, zoom, width, scroll, and paint
         // must reuse the cached index without rebuilding.
@@ -2957,7 +4763,7 @@ mod tests {
         let (gutter, total) = visible_lines(edit, true, 240);
         assert_eq!(total, 3);
         assert!(gutter.iter().all(|g| g.line >= 1 && g.line <= 3));
-        assert_eq!(line_index_build_count(edit), 1);
+        assert_eq!(line_index_builds(edit), 1);
 
         // Width, zoom, scroll, non-mutating keydown, and paint must NOT invalidate.
         set_view(edit, true, 150);
@@ -2969,7 +4775,7 @@ mod tests {
         let _ = visible_lines(edit, true, 200);
         let _ = line_offset(edit, true, 3);
         assert_eq!(
-            line_index_build_count(edit),
+            line_index_builds(edit),
             1,
             "width/zoom/scroll/paint/nav must not invalidate LineIndex"
         );
@@ -2977,52 +4783,48 @@ mod tests {
         // Content mutations MUST invalidate.
         select(edit, 0, 0, false);
         replace(edit, "new\n");
-        assert_eq!(logical_line_count(edit), 4);
-        assert_eq!(line_index_build_count(edit), 2);
+        assert_eq!(line_count(edit, true), 4);
+        assert_eq!(line_index_builds(edit), 2);
         assert_eq!(caret(edit, true), (2, 1));
-        assert_eq!(line_index_build_count(edit), 2);
+        assert_eq!(line_index_builds(edit), 2);
 
-        // WM_CHAR text mutation invalidates.
+        // Typing carries the index along.
         message(edit, WM_CHAR, 'x' as usize, 0);
         assert_eq!(caret(edit, true), (2, 2));
-        assert_eq!(line_index_build_count(edit), 3);
-
-        // WM_KEYDOWN(VK_RETURN) newline mutation invalidates.
         message(edit, WM_KEYDOWN, VK_RETURN as usize, 0);
-        assert_eq!(logical_line_count(edit), 5);
-        assert_eq!(line_index_build_count(edit), 4);
+        assert_eq!(line_count(edit, true), 5);
+        assert_eq!(line_index_builds(edit), 2);
 
         // EM_UNDO invalidates.
         message(edit, EM_UNDO, 0, 0);
-        assert_eq!(logical_line_count(edit), 4);
-        assert_eq!(line_index_build_count(edit), 5);
+        assert_eq!(line_count(edit, true), 4);
+        assert_eq!(line_index_builds(edit), 3);
 
         // REDO invalidates.
         message(edit, REDO, 0, 0);
-        assert_eq!(logical_line_count(edit), 5);
-        assert_eq!(line_index_build_count(edit), 6);
+        assert_eq!(line_count(edit, true), 5);
+        assert_eq!(line_index_builds(edit), 4);
 
-        // WM_KEYDOWN(VK_BACK) invalidates.
         message(edit, WM_KEYDOWN, VK_BACK as usize, 0);
         message(edit, WM_CHAR, 0x08, 0);
-        assert_eq!(logical_line_count(edit), 4);
-        assert_eq!(line_index_build_count(edit), 7);
+        assert_eq!(line_count(edit, true), 4);
+        assert_eq!(line_index_builds(edit), 4);
 
         // Explicit invalidation works.
         invalidate_line_index(edit);
-        assert_eq!(logical_line_count(edit), 4);
-        assert_eq!(line_index_build_count(edit), 8);
+        assert_eq!(line_count(edit, true), 4);
+        assert_eq!(line_index_builds(edit), 5);
 
         // Multi-cursor ops invalidate.
         load(edit, "foo x\nfoo y", false);
-        let _ = logical_line_count(edit);
-        let before_multi = line_index_build_count(edit);
+        let _ = line_count(edit, true);
+        let before_multi = line_index_builds(edit);
         select(edit, 0, 0, false);
         add_next_occurrence(edit);
         add_next_occurrence(edit);
         message(edit, WM_KEYDOWN, VK_RETURN as usize, 0);
-        assert_eq!(logical_line_count(edit), 4);
-        assert_eq!(line_index_build_count(edit), before_multi + 1);
+        assert_eq!(line_count(edit, true), 4);
+        assert_eq!(line_index_builds(edit), before_multi + 1);
 
         unsafe { DestroyWindow(host) };
     }
@@ -3349,6 +5151,300 @@ mod tests {
             },
         );
         assert_eq!(text(edit), "{ a: [1, 2] }");
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn changed_span_is_minimal_and_keeps_pairs_whole() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let span = |old: &str, new: &str| {
+            changed_span(&units(old), &units(new)).map(|c| (c.start, c.old_end, c.new_end))
+        };
+        assert_eq!(span("same", "same"), None);
+        assert_eq!(span("", "ab"), Some((0, 0, 2)));
+        assert_eq!(span("ab", ""), Some((0, 2, 0)));
+        assert_eq!(span("one two", "one 2 two"), Some((4, 4, 6)));
+        assert_eq!(span("aaa", "aaaa"), Some((3, 3, 4)));
+        assert_eq!(span("a\rb\rc", "a\rc"), Some((2, 4, 2)));
+        // The two emoji share their first unit, the last two their second one.
+        assert_eq!(span("x😀y", "x😁y"), Some((1, 3, 3)));
+        assert_eq!(span("x\u{1F600}y", "x\u{1FA00}y"), Some((1, 3, 3)));
+        assert_eq!(span("😀", "😀😀"), Some((2, 2, 4)));
+    }
+
+    #[test]
+    fn replace_text_keeps_rtf_source_breaks_and_nul_free_text_exact() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        let texts = [
+            "one\ntwo\n",
+            "one\n{\\rtf1\\ansi {\\b x}}\ntwo\n",
+            "{\\rtf1 all}",
+            "",
+            "\n\n😀\n",
+            "\n😁\n\n",
+            "crlf\r\nmixed\n",
+        ];
+        load(edit, texts[0], false);
+        for text_now in &texts[1..] {
+            let before = text(edit);
+            select(edit, 1, 1, false);
+            assert!(replace_text(edit, text_now));
+            assert_eq!(text(edit), text_now.replace("\r\n", "\n"));
+            message(edit, EM_UNDO, 0, 0);
+            assert_eq!(text(edit), before);
+            message(edit, REDO, 0, 0);
+            assert!(!replace_text(edit, text_now));
+        }
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn the_first_joined_character_in_an_editor_can_be_undone() {
+        let host = test_host();
+        let mut bad = Vec::new();
+        for (old, new) in [
+            ("cafe one\ncafe two\n", "cafe\u{301} one\ncafe\u{301} two\n"),
+            ("I ❤ you", "I ❤\u{fe0f} you"),
+            ("a\nb", "ae\u{301}\nb"),
+            ("ab cd", "ab ไทย cd"),
+            ("ab cd", "ab שלום cd"),
+            ("ab cd", "ab कि cd"),
+        ] {
+            // Only a control that never held such text shows the fault.
+            let edit = create(host, null_mut(), null_mut());
+            load(edit, old, false);
+            // The second round must keep the history that the first one made.
+            replace_text(edit, new);
+            replace_text(edit, old);
+            replace_text(edit, new);
+            let mut seen = vec![text(edit)];
+            for step in [EM_UNDO, EM_UNDO, EM_UNDO, REDO, REDO, REDO] {
+                message(edit, step, 0, 0);
+                seen.push(text(edit));
+            }
+            if seen != [new, old, new, old, new, old, new] {
+                bad.push((new, seen));
+            }
+            unsafe { DestroyWindow(edit) };
+        }
+        unsafe { DestroyWindow(host) };
+        assert_eq!(bad, []);
+    }
+
+    #[test]
+    fn replace_text_is_exact_around_joined_characters() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        let mut bad = Vec::new();
+        let mut check = |old: &str, new: &str, caret: i32| {
+            load(edit, old, false);
+            select(edit, caret, caret, false);
+            replace_text(edit, new);
+            let replaced = raw_utf16(edit);
+            let single = |at| unit_at(edit, at as i32);
+            if (0..replaced.len()).any(|at| single(at) != Some(replaced[at])) {
+                bad.push((old.to_owned(), new.to_owned(), -1));
+            }
+            message(edit, EM_UNDO, 0, 0);
+            let undone = raw_utf16(edit);
+            message(edit, REDO, 0, 0);
+            let units = |text: &str| normalize_breaks(&text.encode_utf16().collect::<Vec<_>>());
+            if replaced != units(new) || undone != units(old) || raw_utf16(edit) != replaced {
+                bad.push((old.to_owned(), new.to_owned(), caret));
+            }
+        };
+        for (old, new) in [
+            ("dev 👩\u{200d}💻 end", "dev 👩\u{200d}🔬 end"),
+            ("x❤\u{fe0f}y", "x❤y"),
+            ("x👍🏽y", "x👍y"),
+            ("x👩\u{200d}💻y", "x👩y"),
+            ("1\u{fe0f}\u{20e3} a", "2\u{fe0f}\u{20e3} a"),
+            ("🇧", "🏽1"),
+            ("\n\u{fe0f}a", "\n\n\u{fe0f}a"),
+        ] {
+            check(old, new, 0);
+            check(old, new, 1);
+        }
+        // Neighbours that RichEdit may treat as one character, in every kind of order.
+        let parts = [
+            "a",
+            "1",
+            " ",
+            "\n",
+            "\t",
+            "👩",
+            "\u{200d}",
+            "💻",
+            "❤",
+            "\u{fe0f}",
+            "🏽",
+            "\u{20e3}",
+            "🇬",
+            "🇧",
+            "\u{301}",
+            "\u{1112}",
+            "\u{1161}",
+            "\u{11ab}",
+            "한",
+            "क",
+            "\u{94d}",
+            "ष",
+            "\u{E0067}",
+            "\u{E007F}",
+            "א",
+            "\u{5b8}",
+            "世",
+            "й",
+            "か",
+            "\u{3099}",
+            "\u{600}",
+        ];
+        let mut seed = 7u32;
+        let mut random = |limit: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as usize % limit
+        };
+        for _ in 0..1500 {
+            let mut list: Vec<&str> = (0..random(9)).map(|_| parts[random(parts.len())]).collect();
+            let old = list.concat();
+            let at = random(list.len() + 1);
+            let end = at + random(list.len() - at + 1).min(2);
+            let new = (0..random(3)).map(|_| parts[random(parts.len())]);
+            list.splice(at..end, new.collect::<Vec<_>>());
+            check(
+                &old,
+                &list.concat(),
+                random(old.encode_utf16().count() + 1) as i32,
+            );
+        }
+        unsafe { DestroyWindow(host) };
+        assert!(
+            bad.is_empty(),
+            "{} wrong, first {:?}",
+            bad.len(),
+            &bad[..bad.len().min(5)]
+        );
+    }
+
+    #[test]
+    fn bl066_diff_rows_follow_wrapping_and_scrolling() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        unsafe { MoveWindow(edit, 0, 0, 300, 100, 0) };
+        set_view(edit, true, 100);
+        let long = "word ".repeat(60);
+        load(edit, &format!("one\n{long}\nthree\nfour"), false);
+        let band = |kind, start, end| DiffBand { kind, start, end };
+        set_diff_bands(
+            edit,
+            vec![band(DiffKind::Changed, 2, 3), band(DiffKind::Removed, 4, 5)],
+        );
+        let line_top = |line| {
+            let start = line_offset(edit, true, line).unwrap();
+            char_pos(edit, start as usize).y
+        };
+        let rows = visible_diff_rows(edit, 10_000);
+        let changed: Vec<_> = rows.iter().filter(|r| r.0 == DiffKind::Changed).collect();
+        assert!(changed.len() > 2, "{rows:?}");
+        assert_eq!(changed[0].1, line_top(2));
+        assert!(changed.windows(2).all(|pair| pair[0].2 == pair[1].1));
+        assert_eq!(changed.last().unwrap().2, line_top(3));
+        let removed = rows.last().unwrap();
+        assert_eq!((removed.0, removed.1), (DiffKind::Removed, line_top(4)));
+        assert!(removed.2 > removed.1);
+
+        // Scrolled into the middle of the wrapped line.
+        message(edit, EM_LINESCROLL, 0, 2);
+        let scrolled = visible_diff_rows(edit, 10_000);
+        assert_eq!(scrolled.len(), rows.len() - 1);
+        assert_eq!(scrolled[0].0, DiffKind::Changed);
+
+        // Colours leave the text, its undo history and the unsaved state alone.
+        assert!(!dirty(edit) && !can_undo(edit));
+        assert_eq!(
+            ink(edit, 0, 5),
+            Some(crate::highlight::default_color(false))
+        );
+        set_diff_bands(edit, Vec::new());
+        assert!(visible_diff_rows(edit, 10_000).is_empty());
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn bl066_diff_rows_are_painted_in_both_themes() {
+        use windows_sys::Win32::Graphics::Gdi::GetPixel;
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        unsafe {
+            SetWindowPos(
+                host,
+                null_mut(),
+                0,
+                0,
+                340,
+                240,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            MoveWindow(edit, 0, 0, 300, 200, 0);
+        }
+        load(edit, "one\ntwo\nthree", false);
+        set_visual_aids(
+            edit,
+            VisualAids {
+                highlight_current_line: false,
+                ..VisualAids::default()
+            },
+        );
+        let top = |line: i32| char_pos(edit, line_offset(edit, true, line).unwrap() as usize).y;
+        for dark in [false, true] {
+            let paper = crate::chrome::Palette::for_theme(dark).paper;
+            set_background(edit, paper, dark);
+            let mut client = RECT::default();
+            let sample = |kind: Option<DiffKind>| unsafe {
+                let dc = GetDC(edit);
+                let mem = CreateCompatibleDC(dc);
+                let bitmap = CreateCompatibleBitmap(dc, 300, 200);
+                let old = SelectObject(mem, bitmap as _);
+                let brush = CreateSolidBrush(paper);
+                FillRect(
+                    mem,
+                    &RECT {
+                        left: 0,
+                        top: 0,
+                        right: 300,
+                        bottom: 200,
+                    },
+                    brush,
+                );
+                let bands = kind.map(|kind| DiffBand {
+                    kind,
+                    start: 2,
+                    end: 3,
+                });
+                set_diff_bands(edit, bands.into_iter().collect());
+                let aids = subclass_state(edit).unwrap().visual_aids;
+                draw_visual_overlays(edit, mem, aids, dark, None, &[], false);
+                let colors = [1, 2, 3].map(|line| GetPixel(mem, 250, top(line) + 3));
+                SelectObject(mem, old);
+                DeleteObject(bitmap as _);
+                DeleteObject(brush as _);
+                DeleteDC(mem);
+                ReleaseDC(edit, dc);
+                colors
+            };
+            unsafe { GetClientRect(edit, &mut client) };
+            assert!(client.bottom > top(3));
+            let plain = sample(None);
+            assert_eq!(plain, [paper; 3]);
+            let mut seen = vec![paper];
+            for kind in [DiffKind::Changed, DiffKind::Removed, DiffKind::Added] {
+                let colors = sample(Some(kind));
+                assert_eq!([colors[0], colors[2]], [paper; 2]);
+                assert!(!seen.contains(&colors[1]), "{kind:?} dark: {dark}");
+                seen.push(colors[1]);
+            }
+        }
         unsafe { DestroyWindow(host) };
     }
 }

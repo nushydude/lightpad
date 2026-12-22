@@ -305,27 +305,25 @@ fn extract_json_outline(text: &str) -> (Vec<OutlineEntry>, bool) {
                 i += 1;
                 let mut key = String::new();
                 while i < bytes.len() {
-                    let c = bytes[i];
+                    let mut c = bytes[i];
                     if c == b'\\' && i + 1 < bytes.len() {
-                        key.push(bytes[i + 1] as char);
-                        i += 2;
-                        continue;
-                    }
-                    if c == b'"' {
+                        i += 1;
+                        c = bytes[i];
+                    } else if c == b'"' {
                         i += 1;
                         break;
                     }
                     if c == b'\n' {
                         line += 1;
                     }
+                    // Always step by whole characters so slicing stays on a boundary.
+                    let Some(ch) = text[i..].chars().next() else {
+                        break;
+                    };
                     if key.len() < 80 {
-                        if let Some(ch) = text[i..].chars().next() {
-                            key.push(ch);
-                            i += ch.len_utf8();
-                            continue;
-                        }
+                        key.push(ch);
                     }
-                    i += 1;
+                    i += ch.len_utf8();
                 }
                 // Check if this string is an object property key (followed by ':').
                 let mut probe = i;
@@ -421,5 +419,20 @@ mod tests {
         assert_eq!(j_entries[1].label, "nested");
         assert_eq!(j_entries[2].label, "  port");
         assert_eq!(j_entries[2].line_1based, 4);
+    }
+
+    #[test]
+    fn json_outline_accepts_backslash_before_multibyte_characters() {
+        let (entries, _) = extract_outline(Language::Json, "{\"a\\é\": 1, \"b\\\"c\": 2}");
+        let labels: Vec<_> = entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["aé", "b\"c"]);
+
+        // Past the label limit the scanner still only stops on character boundaries.
+        let long = "\\漢x".repeat(200);
+        let (entries, _) = extract_outline(Language::Json, &format!("{{\"{long}\": 1, \"z\": 2}}"));
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].label.len() < 100);
+        assert_eq!(entries[1].label, "z");
+        extract_outline(Language::Json, "{\"a\\");
     }
 }

@@ -6,7 +6,11 @@
 //! construct advances an exact UTF-16 character position (`cp`) matching RichEdit's internal buffer
 //! so `EN_LINK` ranges, scroll anchors, and `#heading` targets stay exact.
 
+use std::collections::HashMap;
+
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+
+use crate::format::catch_panic;
 
 /// Larger documents show a notice instead of re-rendering on every keystroke.
 pub const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
@@ -168,8 +172,29 @@ impl PreviewPalette {
         paper: Rgb(26, 29, 27),
     };
 
-    const fn for_theme(dark: bool) -> Self {
-        if dark { Self::DARK } else { Self::LIGHT }
+    fn for_theme(dark: bool) -> Self {
+        let Some(p) = crate::chrome::contrast() else {
+            return if dark { Self::DARK } else { Self::LIGHT };
+        };
+        let rgb = |color: u32| {
+            let [r, g, b, _] = color.to_le_bytes();
+            Rgb(r, g, b)
+        };
+        Self {
+            ink: rgb(p.ink),
+            muted: rgb(p.muted),
+            link: rgb(p.green),
+            border: rgb(p.line),
+            header_border: rgb(p.line),
+            table_header_bg: rgb(p.paper),
+            table_stripe_bg: rgb(p.paper),
+            code_bg: rgb(p.paper),
+            inline_code_bg: rgb(p.paper),
+            code_ink: rgb(p.ink),
+            quote_bg: rgb(p.paper),
+            accent: rgb(p.green),
+            paper: rgb(p.paper),
+        }
     }
 
     fn write_colortbl(&self, out: &mut String) {
@@ -196,6 +221,11 @@ impl PreviewPalette {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SCANNED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct Utf16Index<'a> {
     source: &'a str,
     byte: usize,
@@ -212,6 +242,8 @@ impl Utf16Index<'_> {
             self.byte = 0;
             self.unit = 0;
         }
+        #[cfg(test)]
+        SCANNED_BYTES.with(|n| n.set(n.get() + byte - self.byte));
         self.unit += self.source[self.byte..byte].encode_utf16().count() as u32;
         self.byte = byte;
         self.unit
@@ -292,7 +324,7 @@ struct Writer {
     links: Vec<Link>,
     anchors: Vec<Anchor>,
     headings: Vec<HeadingTarget>,
-    slug_counts: Vec<(String, usize)>,
+    slug_counts: HashMap<String, usize>,
     /// True once at least one paragraph/row has been written to the RTF stream.
     has_content: bool,
     /// Pending paragraph break (`\par`) deferred until another block starts.
@@ -335,7 +367,7 @@ impl Writer {
             links: Vec::new(),
             anchors: Vec::new(),
             headings: Vec::new(),
-            slug_counts: Vec::new(),
+            slug_counts: HashMap::new(),
             has_content: false,
             open_para: false,
             pending_gap: 0,
@@ -636,13 +668,13 @@ impl Writer {
         if base_slug.is_empty() {
             return;
         }
-        let slug = match self.slug_counts.iter_mut().find(|(k, _)| *k == base_slug) {
-            Some((_, count)) => {
+        let slug = match self.slug_counts.get_mut(&base_slug) {
+            Some(count) => {
                 *count += 1;
                 format!("{base_slug}-{}", *count)
             }
             None => {
-                self.slug_counts.push((base_slug.clone(), 0));
+                self.slug_counts.insert(base_slug.clone(), 0);
                 base_slug
             }
         };
@@ -1308,15 +1340,15 @@ impl Table {
 }
 
 fn trim_cell_atoms(cell: &mut Vec<CellAtom>) {
-    while let Some(CellAtom::Text { text, .. }) = cell.first_mut() {
+    let blank = cell
+        .iter()
+        .take_while(|atom| matches!(atom, CellAtom::Text { text, .. } if text.trim().is_empty()))
+        .count();
+    cell.drain(..blank);
+    if let Some(CellAtom::Text { text, .. }) = cell.first_mut() {
         let trimmed = text.trim_start();
-        if trimmed.is_empty() {
-            cell.remove(0);
-        } else {
-            if trimmed.len() != text.len() {
-                *text = trimmed.to_owned();
-            }
-            break;
+        if trimmed.len() != text.len() {
+            *text = trimmed.to_owned();
         }
     }
     while let Some(CellAtom::Text { text, .. }) = cell.last_mut() {
@@ -1419,6 +1451,11 @@ pub fn render(source: &str, opts: RenderOptions) -> Rendered {
             opts,
         );
     }
+    catch_panic(source, |source| render_events(source, opts))
+        .unwrap_or_else(|| Rendered::notice("This document can't be previewed.", opts))
+}
+
+fn render_events(source: &str, opts: RenderOptions) -> Rendered {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -1430,7 +1467,11 @@ pub fn render(source: &str, opts: RenderOptions) -> Rendered {
     };
     let mut writer = Writer::new(opts);
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
-        let at = index.at(range.start);
+        // These can point back before the previous event; resolving them would rescan the document.
+        let at = match event {
+            Event::End(_) | Event::TaskListMarker(_) => 0,
+            _ => index.at(range.start),
+        };
         match event {
             Event::Start(tag) => writer.start_tag(tag, at),
             Event::End(tag) => writer.end_tag(tag),
@@ -1475,6 +1516,65 @@ pub fn render(source: &str, opts: RenderOptions) -> Rendered {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mixed blocks whose End events point far behind the current position.
+    fn varied_source(blocks: usize) -> String {
+        let mut source = String::new();
+        for n in 0..blocks {
+            source.push_str(&format!(
+                "## Část {n} 🔄\n\nZażółć **gęślą** [odkaz][r] and `kód` 日本.\n\n\
+                 1. první\n   - vnořený 🚀 *x*\n     - třetí\n2. druhý\n\n\
+                 > citát\n>\n> > hlouběji [a](https://é.example/{n})\n\n\
+                 | Ž | 🖼 |\n|---|:-:|\n| ř | [q][r] |\n\n\
+                 - [ ] úkol\n\n- [x] hotovo\n\n\
+                 ```rs\nlet ž = \"😀\";\nend\n```\n\n---\n\n"
+            ));
+        }
+        source.push_str("[r]: https://example.com/ř\n");
+        source
+    }
+
+    #[test]
+    fn source_offsets_are_scanned_once() {
+        let source = varied_source(200);
+        SCANNED_BYTES.with(|n| n.set(0));
+        render(&source, RenderOptions::default());
+        let scanned = SCANNED_BYTES.with(|n| n.get());
+        assert!(
+            scanned <= source.len() * 2,
+            "scanned {scanned} bytes of a {}-byte document",
+            source.len()
+        );
+    }
+
+    #[test]
+    fn anchors_stay_exact_after_nested_non_ascii_blocks() {
+        let source = varied_source(3);
+        let out = render(&source, RenderOptions::default());
+        for marker in [
+            "## Část",
+            "Zażółć",
+            "1. první",
+            "- vnořený",
+            "- třetí",
+            "2. druhý",
+            "| Ž",
+            "```rs",
+            "end\n",
+            "---\n\n",
+        ] {
+            let mut count = 0;
+            for (byte, _) in source.match_indices(marker) {
+                let unit = source[..byte].encode_utf16().count() as u32;
+                assert!(
+                    out.anchors.iter().any(|a| a.source == unit),
+                    "no anchor at {marker:?} (UTF-16 offset {unit})"
+                );
+                count += 1;
+            }
+            assert_eq!(count, 3, "{marker:?}");
+        }
+    }
 
     #[test]
     fn emits_valid_rtf_header_and_theme_colors() {
