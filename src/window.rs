@@ -82,6 +82,7 @@ const VALIDATE_DEBOUNCE_MS: u32 = 250;
 const PROGRESS_REFRESH_MS: u32 = 120;
 const AUTOSAVE_DEBOUNCE_MS: u32 = 5_000;
 const AUTOSAVE_MAX_WAIT: Duration = Duration::from_secs(15);
+const AUTOSAVE_MAX_BACKOFF: Duration = Duration::from_secs(240);
 const SEARCH_DEBOUNCE_MS: u32 = 80;
 const PREVIEW_DEBOUNCE_MS: u32 = 80;
 const TOAST_DURATION_MS: u32 = 1_800;
@@ -93,6 +94,13 @@ const TOAST_CLASS_NAME: *const u16 = w!("Lightpad.Toast");
 const IPC_ACTIVATE_MAGIC: usize = 0x4C50_4143; // "LPAC"
 
 struct SingleInstanceGuard(HANDLE);
+
+impl SingleInstanceGuard {
+    /// False when another Lightpad holds the mutex, and with it the session folder.
+    fn owns_session(&self) -> bool {
+        !self.0.is_null()
+    }
+}
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
@@ -217,6 +225,8 @@ fn try_send_handoff(paths: &[PathBuf]) -> bool {
     false
 }
 
+/// `None` once another instance took over the launch. The guard is empty if this process has to
+/// run beside one that did not answer.
 fn acquire_or_handoff(launch: &LaunchArgs) -> Option<SingleInstanceGuard> {
     let mutex = unsafe { CreateMutexW(null(), 1, SINGLE_INSTANCE_MUTEX) };
     if mutex.is_null() {
@@ -227,7 +237,7 @@ fn acquire_or_handoff(launch: &LaunchArgs) -> Option<SingleInstanceGuard> {
         return Some(SingleInstanceGuard(mutex));
     }
     if launch.relaunch {
-        let waited = unsafe { WaitForSingleObject(mutex, 5_000) };
+        let waited = unsafe { WaitForSingleObject(mutex, 15_000) };
         if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
             return Some(SingleInstanceGuard(mutex));
         }
@@ -2928,6 +2938,10 @@ struct App {
     session_dir: Option<PathBuf>,
     preserved_draft_ids: HashSet<String>,
     recovery_alert: Option<String>,
+    /// Why edits are not being backed up, until dismissed or resolved.
+    autosave_alert: Option<String>,
+    /// Consecutive failed snapshots, and when typing may trigger the next one.
+    autosave_retry: Option<(u32, Instant)>,
     dirty_since: Option<Instant>,
     checkpoint_max_interval: Duration,
     close_attempt: Option<CloseAttempt>,
@@ -5594,6 +5608,8 @@ impl App {
             session_dir,
             preserved_draft_ids: HashSet::new(),
             recovery_alert: None,
+            autosave_alert: None,
+            autosave_retry: None,
             dirty_since: None,
             checkpoint_max_interval: AUTOSAVE_MAX_WAIT,
             close_attempt: None,
@@ -5696,7 +5712,15 @@ impl App {
         })
     }
 
+    /// Whether this instance saves and restores the session: it may not when another one owns it.
+    fn keeps_session(&self) -> bool {
+        self.settings.restore_session && self.session_dir.is_some()
+    }
+
     fn recovery_banner(&self) -> Option<(String, bool)> {
+        if let Some(text) = &self.autosave_alert {
+            return Some((text.clone(), false));
+        }
         let can_open = !self.preserved_draft_ids.is_empty();
         self.recovery_alert.clone().map(|text| (text, can_open))
     }
@@ -5739,10 +5763,15 @@ impl App {
     }
 
     fn dismiss_recovery_banner(&mut self, index: usize) {
-        self.recovery_alert = None;
+        let autosave = self.autosave_alert.take().is_some();
+        if !autosave {
+            self.recovery_alert = None;
+        }
         self.sync_recovery_banner();
         if let Some(win) = self.windows.get_mut(index) {
-            win.notice = if self.preserved_draft_ids.is_empty() {
+            win.notice = if autosave {
+                "Edits are still not backed up — save your work".into()
+            } else if self.preserved_draft_ids.is_empty() {
                 "Recovery banner dismissed".into()
             } else {
                 "Recovery banner hidden — old drafts remain preserved".into()
@@ -5777,6 +5806,7 @@ impl App {
         // IDs start with a timestamp: the newest draft of a file gets its path.
         ids.sort_unstable_by(|a, b| b.cmp(a));
         let mut opened = 0usize;
+        let mut detached = Vec::new();
         for id in ids {
             let text = match session::read_draft(&dir, &id) {
                 Ok(text) => text,
@@ -5804,12 +5834,15 @@ impl App {
                 pinned: false,
             });
             saved.draft_id = Some(id.clone());
+            let mut file = None;
             if let Some(path) = &saved.path {
                 if self.find_open_path(Path::new(path)).is_some() {
+                    file = Some(file_label(Path::new(path)));
                     saved.path = None;
                 }
             }
             if self.restore_draft_tab(index, saved, &text) {
+                detached.extend(file);
                 self.preserved_draft_ids.remove(&id);
                 opened += 1;
             }
@@ -5822,7 +5855,12 @@ impl App {
         self.recovery_alert =
             (left > 0).then(|| format!("Couldn't open {}; kept on disk", count_drafts(left)));
         self.sync_recovery_banner();
-        self.windows[index].notice = format!("Opened {}", count_drafts(opened));
+        let mut notice = format!("Opened {}", count_drafts(opened));
+        if !detached.is_empty() {
+            notice.push_str(" · opened as Untitled because the file has a tab: ");
+            notice.push_str(&detached.join(", "));
+        }
+        self.windows[index].notice = notice;
         self.windows[index].update_title();
         self.windows[index].layout();
         self.run_validation_for_active(index);
@@ -5830,7 +5868,7 @@ impl App {
     }
 
     fn schedule_autosave(&mut self, index: usize) {
-        if !self.settings.restore_session || self.session_dir.is_none() {
+        if !self.keeps_session() {
             return;
         }
         if self.has_pending_draft_writes() {
@@ -5838,7 +5876,7 @@ impl App {
             let since = *self.dirty_since.get_or_insert(now);
             let elapsed = now.saturating_duration_since(since);
             if elapsed >= self.checkpoint_max_interval {
-                let _ = self.snapshot_session(false);
+                self.autosave(index);
                 return;
             }
             let remaining_ms = self
@@ -5851,6 +5889,52 @@ impl App {
             }
         } else if let Some(win) = self.windows.get(index) {
             unsafe { SetTimer(win.hwnd, AUTOSAVE_TIMER, AUTOSAVE_DEBOUNCE_MS, None) };
+        }
+    }
+
+    fn autosave(&mut self, index: usize) {
+        if let Some((_, retry_at)) = self.autosave_retry {
+            let wait = retry_at.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                self.arm_autosave(index, wait);
+                return;
+            }
+        }
+        let _ = self.snapshot_session(false);
+    }
+
+    fn arm_autosave(&self, index: usize, wait: Duration) {
+        if let Some(win) = self.windows.get(index) {
+            unsafe {
+                SetTimer(
+                    win.hwnd,
+                    AUTOSAVE_TIMER,
+                    wait.as_millis().max(50) as u32,
+                    None,
+                )
+            };
+        }
+    }
+
+    /// Warns about the first failure of a run, and spaces out the attempts that follow.
+    fn note_snapshot(&mut self, outcome: &SnapshotOutcome) {
+        if *outcome == SnapshotOutcome::Ok {
+            self.dirty_since = None;
+            if self.autosave_retry.take().is_some() && self.autosave_alert.take().is_some() {
+                self.sync_recovery_banner();
+            }
+            return;
+        }
+        let failures = self.autosave_retry.map_or(0, |(count, _)| count) + 1;
+        let wait = (AUTOSAVE_MAX_WAIT * (1 << (failures - 1).min(4))).min(AUTOSAVE_MAX_BACKOFF);
+        self.autosave_retry = Some((failures, Instant::now() + wait));
+        self.arm_autosave(0, wait);
+        if failures == 1 {
+            self.autosave_alert = Some(format!(
+                "Unsaved edits are not backed up. {}",
+                format_snapshot_error(outcome)
+            ));
+            self.sync_recovery_banner();
         }
     }
 
@@ -6064,7 +6148,9 @@ impl App {
             for (_, fresh_id, _) in staged_drafts {
                 session::delete_draft(&base_dir, &fresh_id);
             }
-            return SnapshotOutcome::DraftWriteFailed(draft_errors);
+            let outcome = SnapshotOutcome::DraftWriteFailed(draft_errors);
+            self.note_snapshot(&outcome);
+            return outcome;
         }
 
         let session = Session {
@@ -6077,7 +6163,9 @@ impl App {
             for (_, fresh_id, _) in staged_drafts {
                 session::delete_draft(&base_dir, &fresh_id);
             }
-            return SnapshotOutcome::ManifestWriteFailed(err.to_string());
+            let outcome = SnapshotOutcome::ManifestWriteFailed(err.to_string());
+            self.note_snapshot(&outcome);
+            return outcome;
         }
 
         for (tab_id, fresh_id, seq_at_write) in staged_drafts {
@@ -6097,7 +6185,7 @@ impl App {
                 }
             }
         }
-        self.dirty_since = None;
+        self.note_snapshot(&SnapshotOutcome::Ok);
         SnapshotOutcome::Ok
     }
 
@@ -6148,6 +6236,20 @@ impl App {
     }
 
     fn restore_session(&mut self, cli_paths: Vec<PathBuf>) -> Option<usize> {
+        if self
+            .instance_guard
+            .as_ref()
+            .is_some_and(|guard| !guard.owns_session())
+        {
+            // Writing here would prune the drafts of the instance that owns the folder.
+            self.session_dir = None;
+            if self.settings.restore_session {
+                self.autosave_alert = Some(
+                    "Another Lightpad is running and keeps the session. Edits here are not backed up; save your work."
+                        .into(),
+                );
+            }
+        }
         let base_dir = self.session_dir.clone();
         // Every draft on disk that no tab reopens below stays preserved, whatever the reason.
         if let Some(dir) = base_dir.as_deref() {
@@ -6204,6 +6306,7 @@ impl App {
 
                 for (saved_i, saved_tab) in saved_win.tabs.into_iter().enumerate() {
                     let was_active = saved_i == saved_win.active;
+                    let pinned = saved_tab.pinned;
                     let added = match saved_tab.path.as_deref() {
                         None => {
                             if let Some(ref draft_id) = saved_tab.draft_id {
@@ -6354,6 +6457,9 @@ impl App {
                             }
                         }
                     };
+                    if let (true, Some(tab)) = (added, self.windows[win_idx].selected_mut()) {
+                        tab.pinned = pinned;
+                    }
                     if added && was_active && !self.windows[win_idx].tabs.is_empty() {
                         active_target = self.windows[win_idx].tabs.len() - 1;
                     }
@@ -6379,10 +6485,12 @@ impl App {
             }
         }
         if let Some(dir) = base_dir.as_deref() {
-            // The next snapshot drops these tabs, so keep their details with the drafts.
-            if saved_draft_ids
-                .iter()
-                .any(|id| self.preserved_draft_ids.contains(id))
+            // The next snapshot drops these tabs, so keep their details with the drafts. With
+            // restore off the manifest was not read, but may still describe them.
+            if (!self.settings.restore_session && !self.preserved_draft_ids.is_empty())
+                || saved_draft_ids
+                    .iter()
+                    .any(|id| self.preserved_draft_ids.contains(id))
             {
                 let _ = session::backup_manifest(dir);
             }
@@ -8601,7 +8709,7 @@ impl App {
     }
 
     fn begin_update_restart(&mut self, window_id: u64, exe: PathBuf) {
-        if self.settings.restore_session {
+        if self.keeps_session() {
             let has_unsaved = self
                 .windows
                 .iter()
@@ -8736,11 +8844,12 @@ impl App {
                     unsafe { DestroyWindow(self.notify_hwnd) };
                     self.notify_hwnd = null_mut();
                 }
-                self.instance_guard = None;
                 self.save_settings();
                 while !self.windows.is_empty() {
                     self.destroy_window(0);
                 }
+                // Last: the new instance reads the session folder as soon as it gets the mutex.
+                self.instance_guard = None;
             }
             Err(error) => {
                 self.shutting_down_for_update = false;
@@ -8763,7 +8872,7 @@ impl App {
             return;
         };
         let window_id = win.id;
-        if self.settings.restore_session && self.windows.len() == 1 {
+        if self.keeps_session() && self.windows.len() == 1 {
             let has_unsaved = win.tabs.iter().any(Tab::needs_recovery);
             let outcome = self.snapshot_session(true);
             if has_unsaved && outcome != SnapshotOutcome::Ok {
@@ -8801,7 +8910,7 @@ impl App {
 
     fn end_session_blocker(&mut self, hwnd: HWND) -> Option<&'static str> {
         let mut tabs = self.windows.iter().flat_map(|win| &win.tabs);
-        if !self.settings.restore_session {
+        if !self.keeps_session() {
             return tabs
                 .any(Tab::dirty)
                 .then_some("Lightpad has unsaved changes. Save or close them first.");
@@ -8857,10 +8966,7 @@ impl App {
                 PostQuitMessage(0);
             }
         }
-        if !self.windows.is_empty()
-            && self.settings.restore_session
-            && !self.shutting_down_for_update
-        {
+        if !self.windows.is_empty() && self.keeps_session() && !self.shutting_down_for_update {
             let _ = self.snapshot_session(true);
         }
     }
@@ -12335,7 +12441,7 @@ impl App {
                 }
             }
             Exit => {
-                if self.settings.restore_session {
+                if self.keeps_session() {
                     self.exit_app();
                 } else {
                     self.queue_close_window(index);
@@ -12346,7 +12452,11 @@ impl App {
                 self.save_settings();
                 if self.settings.restore_session {
                     let _ = self.snapshot_session(true);
-                    self.windows[index].notice = "Session & draft restore enabled".into();
+                    self.windows[index].notice = if self.keeps_session() {
+                        "Session & draft restore enabled".into()
+                    } else {
+                        "Session & draft restore enabled for the next start".into()
+                    };
                 } else {
                     if let Some(dir) = &self.session_dir {
                         session::clear_session(dir, &self.preserved_draft_ids);
@@ -12357,6 +12467,9 @@ impl App {
                             tab.disk_conflict = false;
                         }
                     }
+                    self.autosave_alert = None;
+                    self.autosave_retry = None;
+                    self.sync_recovery_banner();
                     self.windows[index].notice = "Session & draft restore disabled".into();
                 }
                 refresh(self.windows[index].hwnd);
@@ -13848,7 +13961,7 @@ impl App {
             }
             WM_TIMER if w == AUTOSAVE_TIMER => {
                 unsafe { KillTimer(hwnd, AUTOSAVE_TIMER) };
-                self.snapshot_session(false);
+                self.autosave(index);
             }
             WM_TIMER if w == SEARCH_TIMER => {
                 unsafe { KillTimer(hwnd, SEARCH_TIMER) };
@@ -15664,6 +15777,195 @@ mod tests {
         // Closing the window has asked about them, so they are not offered again.
         cleanup_app(app);
         assert!(!owned.exists() && !draft.exists());
+    }
+
+    #[test]
+    fn bl061_failed_autosave_warns_once_and_backs_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        fs::create_dir_all(&session_dir).unwrap();
+        let blocker = session_dir.join("drafts");
+        fs::write(&blocker, "blocker").unwrap();
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        let win = app.new_window(true, None).unwrap();
+        let edit = app.windows[win].tabs[0].edit;
+        let type_late = |app: &mut App| {
+            editor::replace(edit, "x");
+            app.dirty_since = Some(Instant::now() - Duration::from_secs(20));
+            app.on_editor_changed(win, edit);
+        };
+        let banner = |app: &App| {
+            matches!(
+                app.windows[win].banner_data().1,
+                BannerKind::RecoveryFailed { can_open: false }
+            )
+        };
+
+        type_late(&mut app);
+        assert!(banner(&app));
+        // The next key must not try again straight away.
+        fs::remove_file(&blocker).unwrap();
+        type_late(&mut app);
+        assert!(session::load_session(&session_dir).is_none());
+        // A dismissed warning stays away while the same trouble goes on.
+        app.dismiss_recovery_banner(win);
+        assert!(!banner(&app));
+        fs::write(&blocker, "blocker").unwrap();
+        assert_ne!(app.snapshot_session(false), SnapshotOutcome::Ok);
+        assert!(!banner(&app));
+        // Success ends the back-off, and the next failure warns again.
+        fs::remove_file(&blocker).unwrap();
+        assert_eq!(app.snapshot_session(false), SnapshotOutcome::Ok);
+        type_late(&mut app);
+        let id = app.windows[win].tabs[0].draft_id.clone().unwrap();
+        assert_eq!(session::read_draft(&session_dir, &id).unwrap(), "xxx");
+        fs::remove_dir_all(&blocker).unwrap();
+        fs::write(&blocker, "blocker").unwrap();
+        type_late(&mut app);
+        assert!(banner(&app));
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl061_instance_without_the_mutex_leaves_the_session_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let (mut owner, win) = preserved_draft_launch(&session_dir);
+        let id = owner.windows[win].tabs[0].draft_id.clone().unwrap();
+        let manifest = fs::read(session_dir.join("session.json")).unwrap();
+
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        app.instance_guard = Some(SingleInstanceGuard(null_mut()));
+        let win = app.restore_session(Vec::new()).unwrap();
+        // Nothing restored; the banner says edits here are not backed up.
+        let edit = app.windows[win].tabs[0].edit;
+        assert_eq!(editor::text(edit), "");
+        assert!(matches!(
+            app.windows[win].banner_data().1,
+            BannerKind::RecoveryFailed { can_open: false }
+        ));
+        editor::replace(edit, "second instance");
+        app.dirty_since = Some(Instant::now() - Duration::from_secs(20));
+        app.on_editor_changed(win, edit);
+        app.new_tab(win, None);
+        app.action(win, Action::ToggleRestoreSession);
+        app.action(win, Action::ToggleRestoreSession);
+        // Closing asks about the edits, as with session restore off.
+        app.test_hooks.save_prompts.push_back(IDCANCEL);
+        app.action(win, Action::Exit);
+        app.drain_deferred_for_test();
+        assert_eq!(app.windows.len(), 1);
+        assert!(app.test_hooks.save_prompts.is_empty());
+        app.test_hooks.save_prompts.push_back(IDNO);
+        app.action(win, Action::Exit);
+        app.drain_deferred_for_test();
+        assert!(app.windows.is_empty());
+        cleanup_app(app);
+
+        assert_eq!(
+            fs::read(session_dir.join("session.json")).unwrap(),
+            manifest
+        );
+        assert_eq!(session::read_draft(&session_dir, &id).unwrap(), "note");
+        assert_eq!(owner.snapshot_session(false), SnapshotOutcome::Ok);
+        cleanup_app(owner);
+    }
+
+    #[test]
+    fn bl061_opened_drafts_name_their_file_with_restore_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let file = dir.path().join("notes.md");
+        fs::write(&file, "on disk").unwrap();
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        let win = app.new_window(false, None).unwrap();
+        assert!(app.new_tab(win, Some((file.clone(), load(&file).unwrap()))));
+        let edit = app.windows[win].tabs[0].edit;
+        editor::replace(edit, "mine ");
+        app.on_editor_changed(win, edit);
+        assert_eq!(app.snapshot_session(false), SnapshotOutcome::Ok);
+        cleanup_app(app);
+
+        for already_open in [true, false] {
+            let mut app = App::new().unwrap();
+            app.session_dir = Some(session_dir.clone());
+            app.settings.restore_session = false;
+            let win = app.restore_session(Vec::new()).unwrap();
+            if already_open {
+                assert!(app.new_tab(win, Some((file.clone(), load(&file).unwrap()))));
+            }
+            app.open_preserved_drafts(win);
+            let tab = app.windows[win].selected().unwrap();
+            assert_eq!(editor::text(tab.edit), "mine on disk");
+            assert_eq!(tab.path.is_none(), already_open);
+            assert_eq!(tab.language, Language::Markdown);
+            assert_eq!(
+                app.windows[win].notice.contains("notes.md"),
+                already_open,
+                "{}",
+                app.windows[win].notice
+            );
+            // Leave the draft on disk for the next round.
+            app.windows[win].tabs.last_mut().unwrap().draft_id = None;
+            cleanup_app(app);
+        }
+    }
+
+    #[test]
+    fn bl061_update_restart_deletes_drafts_before_letting_the_new_instance_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        session::write_draft(&session_dir, "d-1", "old").unwrap();
+        let name = format!("Local\\Lightpad.Test.BL061.{}", std::process::id());
+        let name = wide(&name);
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        app.settings.restore_session = false;
+        app.restore_session(Vec::new()).unwrap();
+        // The first window takes a while to close, so a guard released early shows.
+        for _ in 0..8 {
+            app.new_tab(0, None);
+        }
+        let win = app.new_window(true, None).unwrap();
+        app.open_preserved_drafts(win);
+        assert!(app.windows[win].selected().unwrap().draft_id.is_some());
+        let mutex = unsafe { CreateMutexW(null(), 1, name.as_ptr()) };
+        app.instance_guard = Some(SingleInstanceGuard(mutex));
+        let (ready, started) = mpsc::channel();
+        let folder = session_dir.clone();
+        let successor = thread::spawn(move || unsafe {
+            let mutex = CreateMutexW(null(), 0, name.as_ptr());
+            ready.send(()).unwrap();
+            WaitForSingleObject(mutex, 10_000);
+            let left = session::list_draft_ids(&folder);
+            ReleaseMutex(mutex);
+            CloseHandle(mutex);
+            left
+        });
+        started.recv().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        app.test_hooks.relaunch_results.push_back(Ok(()));
+        app.execute_update_relaunch(Path::new("unused.exe"));
+        assert!(successor.join().unwrap().is_empty());
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl072_pinned_tabs_stay_pinned_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let (mut app, win) = preserved_draft_launch(&session_dir);
+        app.windows[win].tabs[0].pinned = true;
+        assert_eq!(app.snapshot_session(false), SnapshotOutcome::Ok);
+        cleanup_app(app);
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir);
+        let win = app.restore_session(Vec::new()).unwrap();
+        assert!(app.windows[win].tabs[0].pinned);
+        cleanup_app(app);
     }
 
     #[test]

@@ -75,7 +75,17 @@ pub struct Session {
     pub windows: Vec<SavedWindow>,
 }
 
+/// Replaces `path` in one step. For settings; recovery data goes through `durable_write`.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_file(path, bytes, false)
+}
+
+/// Like `atomic_write`, and the bytes are on the disk before the new name is.
+fn durable_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_file(path, bytes, true)
+}
+
+fn replace_file(path: &Path, bytes: &[u8], flush: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -83,7 +93,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let write_res = (|| -> io::Result<()> {
         let mut file = File::create(&tmp)?;
         file.write_all(bytes)?;
-        file.flush()?;
+        if flush {
+            file.sync_all()?;
+        }
         Ok(())
     })();
     if let Err(err) = write_res {
@@ -141,7 +153,7 @@ pub fn write_draft(base_dir: &Path, draft_id: &str, text: &str) -> io::Result<()
             "Invalid draft identifier",
         ));
     };
-    atomic_write(&path, text.as_bytes())
+    durable_write(&path, text.as_bytes())
 }
 
 pub fn read_draft(base_dir: &Path, draft_id: &str) -> io::Result<String> {
@@ -190,7 +202,7 @@ pub fn save_session_preserving(
 ) -> io::Result<()> {
     let path = base_dir.join("session.json");
     let body = serde_json::to_vec_pretty(session).map_err(io::Error::other)?;
-    atomic_write(&path, &body)?;
+    durable_write(&path, &body)?;
 
     let mut keep = preserve_drafts.clone();
     keep.extend(
@@ -302,7 +314,7 @@ pub fn backup_manifest(base_dir: &Path) -> io::Result<Option<PathBuf>> {
     } else {
         primary
     };
-    atomic_write(&dest, &bytes)?;
+    durable_write(&dest, &bytes)?;
     Ok(Some(dest))
 }
 
