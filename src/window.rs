@@ -10,7 +10,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -63,7 +63,10 @@ use crate::{
     multi_cursor::Outcome,
     picker::{self, OpenTabEntry, PickerItem},
     search::{self, CompiledQuery, SearchOptions, TextMatch},
-    session::{self, SavedStamp, SavedTab, SavedWindow, Session, SessionLoad},
+    session::{
+        self, Checkpoint, NewDraft, SavedStamp, SavedTab, SavedWindow, Session, SessionLoad,
+        SnapshotOutcome,
+    },
     settings::{Settings, ThemeMode},
     shell_assoc::{self, RegistrationState},
     update::{self, UpdateChannel, UpdateInfo},
@@ -82,6 +85,7 @@ const VALIDATE_DEBOUNCE_MS: u32 = 250;
 const PROGRESS_REFRESH_MS: u32 = 120;
 const AUTOSAVE_DEBOUNCE_MS: u32 = 5_000;
 const AUTOSAVE_MAX_WAIT: Duration = Duration::from_secs(15);
+const AUTOSAVE_MAX_BACKOFF: Duration = Duration::from_secs(240);
 const SEARCH_DEBOUNCE_MS: u32 = 80;
 const PREVIEW_DEBOUNCE_MS: u32 = 80;
 const TOAST_DURATION_MS: u32 = 1_800;
@@ -93,6 +97,13 @@ const TOAST_CLASS_NAME: *const u16 = w!("Lightpad.Toast");
 const IPC_ACTIVATE_MAGIC: usize = 0x4C50_4143; // "LPAC"
 
 struct SingleInstanceGuard(HANDLE);
+
+impl SingleInstanceGuard {
+    /// False when another Lightpad holds the mutex, and with it the session folder.
+    fn owns_session(&self) -> bool {
+        !self.0.is_null()
+    }
+}
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
@@ -217,6 +228,8 @@ fn try_send_handoff(paths: &[PathBuf]) -> bool {
     false
 }
 
+/// `None` once another instance took over the launch. The guard is empty if this process has to
+/// run beside one that did not answer.
 fn acquire_or_handoff(launch: &LaunchArgs) -> Option<SingleInstanceGuard> {
     let mutex = unsafe { CreateMutexW(null(), 1, SINGLE_INSTANCE_MUTEX) };
     if mutex.is_null() {
@@ -227,7 +240,7 @@ fn acquire_or_handoff(launch: &LaunchArgs) -> Option<SingleInstanceGuard> {
         return Some(SingleInstanceGuard(mutex));
     }
     if launch.relaunch {
-        let waited = unsafe { WaitForSingleObject(mutex, 5_000) };
+        let waited = unsafe { WaitForSingleObject(mutex, 15_000) };
         if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
             return Some(SingleInstanceGuard(mutex));
         }
@@ -667,6 +680,8 @@ struct Tab {
     id: u64,
     edit: HWND,
     path: Option<PathBuf>,
+    /// `path` as resolved when it was last read or written, to compare without the disk.
+    canonical: Option<PathBuf>,
     label: String,
     format: FileFormat,
     disk_encoding: Option<Encoding>,
@@ -690,6 +705,29 @@ struct Tab {
 }
 
 impl Tab {
+    /// Whether the tab shows the file at `path`, which resolves to `canonical` if known.
+    fn is_file(&self, path: &Path, canonical: Option<&Path>) -> bool {
+        let Some(own) = &self.path else {
+            return false;
+        };
+        own == path
+            || match (&self.canonical, canonical) {
+                (Some(own), Some(other)) => own == other,
+                _ => own
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&path.to_string_lossy()),
+            }
+    }
+
+    /// The canonical form of a path this tab is about to be saved to.
+    fn resolve_target(&self, path: &Path) -> Option<PathBuf> {
+        if self.path.as_deref() == Some(path) {
+            self.canonical.clone()
+        } else {
+            std::fs::canonicalize(path).ok()
+        }
+    }
+
     /// Raises the banner if the file no longer matches the tab, recording the state it warns about.
     fn check_disk(&mut self) -> bool {
         if self.disk_conflict || self.external_changed {
@@ -792,11 +830,21 @@ enum Loaded {
         text: String,
         format: FileFormat,
         stamp: Stamp,
+        canonical: Option<PathBuf>,
     },
     View {
         file: LargeFile,
         page: Page,
+        canonical: Option<PathBuf>,
     },
+}
+
+impl Loaded {
+    fn canonical(&self) -> Option<&Path> {
+        match self {
+            Self::Text { canonical, .. } | Self::View { canonical, .. } => canonical.as_deref(),
+        }
+    }
 }
 
 enum Job {
@@ -2539,12 +2587,24 @@ struct WindowChromeSnapshot {
     banner_kind: BannerKind,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum SnapshotOutcome {
-    Ok,
-    StorageUnavailable,
-    DraftWriteFailed(Vec<String>),
-    ManifestWriteFailed(String),
+/// What a finished snapshot changes on the tabs it covered.
+#[derive(Default)]
+struct DraftMarks {
+    /// Tab, new draft and the `draft_seq` whose text it holds.
+    written: Vec<(u64, String, u64)>,
+    cleared: Vec<u64>,
+}
+
+/// A snapshot being written on a thread. There is at most one, so writes stay in order.
+struct Autosaving {
+    done: Receiver<SnapshotOutcome>,
+    marks: DraftMarks,
+    /// Another one came due meanwhile.
+    again: bool,
+}
+
+fn lost_snapshot() -> SnapshotOutcome {
+    SnapshotOutcome::ManifestWriteFailed("the background write stopped".into())
 }
 
 enum PickerPayload {
@@ -2928,6 +2988,11 @@ struct App {
     session_dir: Option<PathBuf>,
     preserved_draft_ids: HashSet<String>,
     recovery_alert: Option<String>,
+    /// Why edits are not being backed up, until dismissed or resolved.
+    autosave_alert: Option<String>,
+    /// Consecutive failed snapshots, and when typing may trigger the next one.
+    autosave_retry: Option<(u32, Instant)>,
+    autosaving: Option<Autosaving>,
     dirty_since: Option<Instant>,
     checkpoint_max_interval: Duration,
     close_attempt: Option<CloseAttempt>,
@@ -5227,6 +5292,7 @@ fn load_with_encoding_progress(
     on_progress: impl FnMut(u64, u64),
 ) -> io::Result<Loaded> {
     finish_opened(
+        path,
         document::open_with_encoding(path, forced_encoding, &cancelled, on_progress)?,
         cancelled,
     )
@@ -5239,12 +5305,14 @@ fn load_with_preferred_encoding_progress(
     on_progress: impl FnMut(u64, u64),
 ) -> io::Result<Loaded> {
     finish_opened(
+        path,
         document::open_with_preferred_encoding(path, preferred_encoding, &cancelled, on_progress)?,
         cancelled,
     )
 }
 
-fn finish_opened(opened: Opened, cancelled: impl Fn() -> bool) -> io::Result<Loaded> {
+fn finish_opened(path: &Path, opened: Opened, cancelled: impl Fn() -> bool) -> io::Result<Loaded> {
+    let canonical = std::fs::canonicalize(path).ok();
     match opened {
         Opened::Text {
             text,
@@ -5254,13 +5322,18 @@ fn finish_opened(opened: Opened, cancelled: impl Fn() -> bool) -> io::Result<Loa
             text,
             format,
             stamp,
+            canonical,
         }),
         Opened::Large(mut file) => {
             if cancelled() {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Open cancelled"));
             }
             let page = file.page(0)?;
-            Ok(Loaded::View { file, page })
+            Ok(Loaded::View {
+                file,
+                page,
+                canonical,
+            })
         }
     }
 }
@@ -5594,6 +5667,9 @@ impl App {
             session_dir,
             preserved_draft_ids: HashSet::new(),
             recovery_alert: None,
+            autosave_alert: None,
+            autosave_retry: None,
+            autosaving: None,
             dirty_since: None,
             checkpoint_max_interval: AUTOSAVE_MAX_WAIT,
             close_attempt: None,
@@ -5696,7 +5772,15 @@ impl App {
         })
     }
 
+    /// Whether this instance saves and restores the session: it may not when another one owns it.
+    fn keeps_session(&self) -> bool {
+        self.settings.restore_session && self.session_dir.is_some()
+    }
+
     fn recovery_banner(&self) -> Option<(String, bool)> {
+        if let Some(text) = &self.autosave_alert {
+            return Some((text.clone(), false));
+        }
         let can_open = !self.preserved_draft_ids.is_empty();
         self.recovery_alert.clone().map(|text| (text, can_open))
     }
@@ -5739,10 +5823,15 @@ impl App {
     }
 
     fn dismiss_recovery_banner(&mut self, index: usize) {
-        self.recovery_alert = None;
+        let autosave = self.autosave_alert.take().is_some();
+        if !autosave {
+            self.recovery_alert = None;
+        }
         self.sync_recovery_banner();
         if let Some(win) = self.windows.get_mut(index) {
-            win.notice = if self.preserved_draft_ids.is_empty() {
+            win.notice = if autosave {
+                "Edits are still not backed up — save your work".into()
+            } else if self.preserved_draft_ids.is_empty() {
                 "Recovery banner dismissed".into()
             } else {
                 "Recovery banner hidden — old drafts remain preserved".into()
@@ -5757,7 +5846,7 @@ impl App {
         self.sync_recovery_banner();
         if let Some(dir) = self.session_dir.clone() {
             session::delete_backups(&dir);
-            let _ = self.snapshot_session(false);
+            let _ = self.snapshot_session();
             for id in &discarded {
                 session::delete_draft(&dir, id);
             }
@@ -5777,6 +5866,7 @@ impl App {
         // IDs start with a timestamp: the newest draft of a file gets its path.
         ids.sort_unstable_by(|a, b| b.cmp(a));
         let mut opened = 0usize;
+        let mut detached = Vec::new();
         for id in ids {
             let text = match session::read_draft(&dir, &id) {
                 Ok(text) => text,
@@ -5804,17 +5894,24 @@ impl App {
                 pinned: false,
             });
             saved.draft_id = Some(id.clone());
+            let mut file = None;
             if let Some(path) = &saved.path {
-                if self.find_open_path(Path::new(path)).is_some() {
+                let real = std::fs::canonicalize(path).ok();
+                if self
+                    .find_open_path(Path::new(path), real.as_deref())
+                    .is_some()
+                {
+                    file = Some(file_label(Path::new(path)));
                     saved.path = None;
                 }
             }
             if self.restore_draft_tab(index, saved, &text) {
+                detached.extend(file);
                 self.preserved_draft_ids.remove(&id);
                 opened += 1;
             }
         }
-        let outcome = self.snapshot_session(false);
+        let outcome = self.snapshot_session();
         let left = self.preserved_draft_ids.len();
         if left == 0 && self.settings.restore_session && outcome == SnapshotOutcome::Ok {
             session::delete_backups(&dir);
@@ -5822,7 +5919,12 @@ impl App {
         self.recovery_alert =
             (left > 0).then(|| format!("Couldn't open {}; kept on disk", count_drafts(left)));
         self.sync_recovery_banner();
-        self.windows[index].notice = format!("Opened {}", count_drafts(opened));
+        let mut notice = format!("Opened {}", count_drafts(opened));
+        if !detached.is_empty() {
+            notice.push_str(" · opened as Untitled because the file has a tab: ");
+            notice.push_str(&detached.join(", "));
+        }
+        self.windows[index].notice = notice;
         self.windows[index].update_title();
         self.windows[index].layout();
         self.run_validation_for_active(index);
@@ -5830,7 +5932,7 @@ impl App {
     }
 
     fn schedule_autosave(&mut self, index: usize) {
-        if !self.settings.restore_session || self.session_dir.is_none() {
+        if !self.keeps_session() {
             return;
         }
         if self.has_pending_draft_writes() {
@@ -5838,7 +5940,7 @@ impl App {
             let since = *self.dirty_since.get_or_insert(now);
             let elapsed = now.saturating_duration_since(since);
             if elapsed >= self.checkpoint_max_interval {
-                let _ = self.snapshot_session(false);
+                self.autosave(index);
                 return;
             }
             let remaining_ms = self
@@ -5851,6 +5953,79 @@ impl App {
             }
         } else if let Some(win) = self.windows.get(index) {
             unsafe { SetTimer(win.hwnd, AUTOSAVE_TIMER, AUTOSAVE_DEBOUNCE_MS, None) };
+        }
+    }
+
+    /// Saves the session in the background, unless a recent failure is still being waited out.
+    fn autosave(&mut self, index: usize) {
+        if !self.keeps_session() {
+            return;
+        }
+        if let Some((_, retry_at)) = self.autosave_retry {
+            let wait = retry_at.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                self.arm_autosave(index, wait);
+                return;
+            }
+        }
+        if let Some(running) = &mut self.autosaving {
+            running.again = true;
+            return;
+        }
+        let Some(base_dir) = self.session_dir.clone() else {
+            return;
+        };
+        let (checkpoint, marks) = self.take_checkpoint(base_dir);
+        self.dirty_since = None;
+        let (send, done) = mpsc::channel();
+        let notify = self.notify_hwnd as usize;
+        let ui = self.main_thread;
+        self.autosaving = Some(Autosaving {
+            done,
+            marks,
+            again: false,
+        });
+        let write = move || {
+            if send.send(checkpoint.write()).is_ok() {
+                wake_ui(notify as HWND, ui);
+            }
+        };
+        if thread::Builder::new().spawn(write).is_err() {
+            self.poll_autosave();
+        }
+    }
+
+    fn arm_autosave(&self, index: usize, wait: Duration) {
+        if let Some(win) = self.windows.get(index) {
+            unsafe {
+                SetTimer(
+                    win.hwnd,
+                    AUTOSAVE_TIMER,
+                    wait.as_millis().max(50) as u32,
+                    None,
+                )
+            };
+        }
+    }
+
+    /// Warns about the first failure of a run, and spaces out the attempts that follow.
+    fn note_snapshot(&mut self, outcome: &SnapshotOutcome) {
+        if *outcome == SnapshotOutcome::Ok {
+            if self.autosave_retry.take().is_some() && self.autosave_alert.take().is_some() {
+                self.sync_recovery_banner();
+            }
+            return;
+        }
+        let failures = self.autosave_retry.map_or(0, |(count, _)| count) + 1;
+        let wait = (AUTOSAVE_MAX_WAIT * (1 << (failures - 1).min(4))).min(AUTOSAVE_MAX_BACKOFF);
+        self.autosave_retry = Some((failures, Instant::now() + wait));
+        self.arm_autosave(0, wait);
+        if failures == 1 {
+            self.autosave_alert = Some(format!(
+                "Unsaved edits are not backed up. {}",
+                format_snapshot_error(outcome)
+            ));
+            self.sync_recovery_banner();
         }
     }
 
@@ -5942,17 +6117,27 @@ impl App {
         self.schedule_autosave(index);
     }
 
-    fn snapshot_session(&mut self, force_write_drafts: bool) -> SnapshotOutcome {
+    /// Saves the session before returning. For closing and other steps that rely on it.
+    fn snapshot_session(&mut self) -> SnapshotOutcome {
+        self.settle_autosave();
         if !self.settings.restore_session {
             return SnapshotOutcome::Ok;
         }
         let Some(base_dir) = self.session_dir.clone() else {
             return SnapshotOutcome::StorageUnavailable;
         };
+        let (checkpoint, marks) = self.take_checkpoint(base_dir);
+        self.dirty_since = None;
+        let outcome = checkpoint.write();
+        self.finish_checkpoint(marks, &outcome);
+        outcome
+    }
+
+    /// Collects what a snapshot writes. Reads the text of changed tabs, but writes nothing.
+    fn take_checkpoint(&self, base_dir: PathBuf) -> (Checkpoint, DraftMarks) {
         let mut windows_out = Vec::with_capacity(self.windows.len());
-        let mut staged_drafts: Vec<(u64, String, u64)> = Vec::new();
-        let mut clear_draft_tabs: Vec<u64> = Vec::new();
-        let mut draft_errors: Vec<String> = Vec::new();
+        let mut drafts = Vec::new();
+        let mut marks = DraftMarks::default();
 
         for win in &self.windows {
             let multi = win.tabs.len() > 1;
@@ -5966,7 +6151,7 @@ impl App {
                     && editor::length(tab.edit) == 0;
                 if multi && is_empty_untitled && !is_active {
                     if tab.draft_id.is_some() {
-                        clear_draft_tabs.push(tab.id);
+                        marks.cleared.push(tab.id);
                     }
                     continue;
                 }
@@ -5977,7 +6162,7 @@ impl App {
                 match &tab.mode {
                     Mode::View { start, pretty, .. } => {
                         if tab.draft_id.is_some() {
-                            clear_draft_tabs.push(tab.id);
+                            marks.cleared.push(tab.id);
                         }
                         if path_str.is_some() {
                             tabs_out.push(SavedTab {
@@ -6003,33 +6188,23 @@ impl App {
                         let sel = editor::selection(tab.edit);
                         let saved_stamp = stamp.as_ref().map(SavedStamp::from);
                         let next_draft_id = if needs_draft {
-                            let needs_write = tab.draft_id.is_none()
-                                || force_write_drafts
-                                || tab.saved_draft_seq != tab.draft_seq;
-                            if needs_write {
-                                let fresh_id = session::new_draft_id(tab.id);
-                                let seq_at_write = tab.draft_seq;
-                                let body = editor::text(tab.edit);
-                                match session::write_draft(&base_dir, &fresh_id, &body) {
-                                    Ok(()) => {
-                                        staged_drafts.push((
-                                            tab.id,
-                                            fresh_id.clone(),
-                                            seq_at_write,
-                                        ));
-                                        Some(fresh_id)
-                                    }
-                                    Err(err) => {
-                                        draft_errors.push(format!("{}: {err}", tab.label));
-                                        tab.draft_id.clone()
-                                    }
-                                }
-                            } else {
-                                tab.draft_id.clone()
-                            }
+                            let kept = tab.draft_id.clone().filter(|id| {
+                                tab.saved_draft_seq == tab.draft_seq
+                                    && session::draft_exists(&base_dir, id)
+                            });
+                            kept.or_else(|| {
+                                let id = session::new_draft_id(tab.id);
+                                drafts.push(NewDraft {
+                                    id: id.clone(),
+                                    label: tab.label.clone(),
+                                    text: editor::text(tab.edit),
+                                });
+                                marks.written.push((tab.id, id.clone(), tab.draft_seq));
+                                Some(id)
+                            })
                         } else {
                             if tab.draft_id.is_some() {
-                                clear_draft_tabs.push(tab.id);
+                                marks.cleared.push(tab.id);
                             }
                             None
                         };
@@ -6060,45 +6235,73 @@ impl App {
             }
         }
 
-        if !draft_errors.is_empty() {
-            for (_, fresh_id, _) in staged_drafts {
-                session::delete_draft(&base_dir, &fresh_id);
-            }
-            return SnapshotOutcome::DraftWriteFailed(draft_errors);
-        }
-
-        let session = Session {
-            version: session::SESSION_VERSION,
-            windows: windows_out,
+        let checkpoint = Checkpoint {
+            base_dir,
+            session: Session {
+                version: session::SESSION_VERSION,
+                windows: windows_out,
+            },
+            drafts,
+            preserve: self.preserved_draft_ids.clone(),
         };
-        let save_result =
-            session::save_session_preserving(&base_dir, &session, &self.preserved_draft_ids);
-        if let Err(err) = save_result {
-            for (_, fresh_id, _) in staged_drafts {
-                session::delete_draft(&base_dir, &fresh_id);
-            }
-            return SnapshotOutcome::ManifestWriteFailed(err.to_string());
-        }
+        (checkpoint, marks)
+    }
 
-        for (tab_id, fresh_id, seq_at_write) in staged_drafts {
-            for win in &mut self.windows {
-                if let Some(tab) = win.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    tab.draft_id = Some(fresh_id);
-                    tab.saved_draft_seq = seq_at_write;
-                    break;
+    /// Records what a snapshot wrote, or warns that it could not.
+    fn finish_checkpoint(&mut self, marks: DraftMarks, outcome: &SnapshotOutcome) {
+        if *outcome == SnapshotOutcome::Ok {
+            let mut tabs: HashMap<u64, &mut Tab> = self
+                .windows
+                .iter_mut()
+                .flat_map(|win| &mut win.tabs)
+                .map(|tab| (tab.id, tab))
+                .collect();
+            for (tab_id, id, seq) in marks.written {
+                if let Some(tab) = tabs.get_mut(&tab_id) {
+                    tab.draft_id = Some(id);
+                    tab.saved_draft_seq = seq;
                 }
             }
-        }
-        for tab_id in clear_draft_tabs {
-            for win in &mut self.windows {
-                if let Some(tab) = win.tabs.iter_mut().find(|t| t.id == tab_id) {
+            for tab_id in marks.cleared {
+                if let Some(tab) = tabs.get_mut(&tab_id) {
                     tab.draft_id = None;
-                    break;
                 }
             }
         }
-        self.dirty_since = None;
-        SnapshotOutcome::Ok
+        self.note_snapshot(outcome);
+    }
+
+    /// Takes the result of a background snapshot if it is there.
+    fn poll_autosave(&mut self) {
+        let Some(running) = &self.autosaving else {
+            return;
+        };
+        let outcome = match running.done.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => lost_snapshot(),
+        };
+        self.finish_autosave(outcome);
+    }
+
+    /// Waits for a background snapshot. Needed before anything else changes the session folder or
+    /// drops a draft, or that snapshot could bring the draft back.
+    fn settle_autosave(&mut self) {
+        if let Some(running) = &self.autosaving {
+            let outcome = running.done.recv().unwrap_or_else(|_| lost_snapshot());
+            self.finish_autosave(outcome);
+        }
+    }
+
+    fn finish_autosave(&mut self, outcome: SnapshotOutcome) {
+        let Some(running) = self.autosaving.take() else {
+            return;
+        };
+        self.finish_checkpoint(running.marks, &outcome);
+        if running.again {
+            // By timer, as whoever waited for this snapshot needs none to be in flight now.
+            self.arm_autosave(0, Duration::ZERO);
+        }
     }
 
     fn restore_draft_tab(&mut self, index: usize, saved: SavedTab, text: &str) -> bool {
@@ -6126,7 +6329,11 @@ impl App {
                 Some(saved) => saved != &disk,
                 None => Stamp::read_path(&path).is_err(),
             };
-            tab.warned_stamp = tab.disk_conflict.then_some(disk);
+            tab.warned_stamp = tab.disk_conflict.then(|| disk.clone());
+            // An unreachable file is compared by name; resolving it could stall a second time.
+            tab.canonical = (disk.to_parts().1.is_some())
+                .then(|| std::fs::canonicalize(&path).ok())
+                .flatten();
             tab.path = Some(path);
             tab.disk_encoding = saved.disk_encoding.or(Some(saved.format.encoding()));
             tab.mode = Mode::Edit { stamp };
@@ -6148,6 +6355,20 @@ impl App {
     }
 
     fn restore_session(&mut self, cli_paths: Vec<PathBuf>) -> Option<usize> {
+        if self
+            .instance_guard
+            .as_ref()
+            .is_some_and(|guard| !guard.owns_session())
+        {
+            // Writing here would prune the drafts of the instance that owns the folder.
+            self.session_dir = None;
+            if self.settings.restore_session {
+                self.autosave_alert = Some(
+                    "Another Lightpad is running and keeps the session. Edits here are not backed up; save your work."
+                        .into(),
+                );
+            }
+        }
         let base_dir = self.session_dir.clone();
         // Every draft on disk that no tab reopens below stays preserved, whatever the reason.
         if let Some(dir) = base_dir.as_deref() {
@@ -6204,6 +6425,7 @@ impl App {
 
                 for (saved_i, saved_tab) in saved_win.tabs.into_iter().enumerate() {
                     let was_active = saved_i == saved_win.active;
+                    let pinned = saved_tab.pinned;
                     let added = match saved_tab.path.as_deref() {
                         None => {
                             if let Some(ref draft_id) = saved_tab.draft_id {
@@ -6354,6 +6576,9 @@ impl App {
                             }
                         }
                     };
+                    if let (true, Some(tab)) = (added, self.windows[win_idx].selected_mut()) {
+                        tab.pinned = pinned;
+                    }
                     if added && was_active && !self.windows[win_idx].tabs.is_empty() {
                         active_target = self.windows[win_idx].tabs.len() - 1;
                     }
@@ -6379,10 +6604,12 @@ impl App {
             }
         }
         if let Some(dir) = base_dir.as_deref() {
-            // The next snapshot drops these tabs, so keep their details with the drafts.
-            if saved_draft_ids
-                .iter()
-                .any(|id| self.preserved_draft_ids.contains(id))
+            // The next snapshot drops these tabs, so keep their details with the drafts. With
+            // restore off the manifest was not read, but may still describe them.
+            if (!self.settings.restore_session && !self.preserved_draft_ids.is_empty())
+                || saved_draft_ids
+                    .iter()
+                    .any(|id| self.preserved_draft_ids.contains(id))
             {
                 let _ = session::backup_manifest(dir);
             }
@@ -6582,12 +6809,13 @@ impl App {
         self.windows.iter().position(|window| window.id == id)
     }
 
-    fn find_open_path(&self, path: &Path) -> Option<(usize, usize)> {
+    /// Finds the tab showing `path`. Never touches the disk; see `Tab::is_file`.
+    fn find_open_path(&self, path: &Path, canonical: Option<&Path>) -> Option<(usize, usize)> {
         for (win_idx, window) in self.windows.iter().enumerate() {
             if let Some(tab_idx) = window
                 .tabs
                 .iter()
-                .position(|tab| tab.path.as_ref().is_some_and(|old| paths_match(old, path)))
+                .position(|tab| tab.is_file(path, canonical))
             {
                 return Some((win_idx, tab_idx));
             }
@@ -7108,6 +7336,7 @@ impl App {
             id,
             edit,
             path: None,
+            canonical: None,
             label: "Untitled".into(),
             format: FileFormat::default(),
             disk_encoding: None,
@@ -7271,7 +7500,11 @@ impl App {
         let mut to_open = Vec::with_capacity(paths.len());
         if replace.is_none() {
             for path in paths {
-                if let Some((win_idx, tab_idx)) = self.find_open_path(&path) {
+                // Other spellings of an open file are found once the worker has resolved the path.
+                let open = self
+                    .find_open_path(&path, None)
+                    .filter(|&(win, tab)| self.windows[win].tabs[tab].path.as_ref() == Some(&path));
+                if let Some((win_idx, tab_idx)) = open {
                     let hwnd = self.windows[win_idx].hwnd;
                     self.windows[win_idx].activate(tab_idx);
                     unsafe { SetForegroundWindow(hwnd) };
@@ -7419,6 +7652,7 @@ impl App {
     }
 
     fn finish_jobs(&mut self) {
+        self.poll_autosave();
         while let Ok(job) = self.receive.try_recv() {
             match job {
                 Job::Opened {
@@ -7441,6 +7675,9 @@ impl App {
                         let mut autosave_win: Option<usize> = None;
                         let mut reloaded_tab_id: Option<u64> = None;
                         let indent = self.format_options.indent;
+                        if data.is_ok() {
+                            self.settle_autosave();
+                        }
                         let preserved = &self.preserved_draft_ids;
                         let session_dir = self.session_dir.clone();
                         for (win_idx, win) in self.windows.iter_mut().enumerate() {
@@ -7555,7 +7792,9 @@ impl App {
                     }
                     match data {
                         Ok(loaded) => {
-                            if let Some((win_idx, tab_idx)) = self.find_open_path(&path) {
+                            if let Some((win_idx, tab_idx)) =
+                                self.find_open_path(&path, loaded.canonical())
+                            {
                                 let hwnd = self.windows[win_idx].hwnd;
                                 self.windows[win_idx].activate(tab_idx);
                                 unsafe { SetForegroundWindow(hwnd) };
@@ -8097,7 +8336,7 @@ impl App {
         if !matches!(encoding, Encoding::Windows1252 | Encoding::Latin1) {
             return None;
         }
-        let same_target = tab.path.as_ref().is_some_and(|old| paths_match(old, path));
+        let same_target = tab.is_file(path, tab.resolve_target(path).as_deref());
         let target_language = if same_target {
             tab.language
         } else {
@@ -8169,18 +8408,13 @@ impl App {
                 clean: false,
             };
         };
-        let same_target = tab.path.as_ref().is_some_and(|old| paths_match(old, &path));
+        let target = tab.resolve_target(&path);
+        let same_target = tab.is_file(&path, target.as_deref());
         if self
             .windows
             .iter()
             .flat_map(|window| &window.tabs)
-            .any(|other| {
-                other.id != tab.id
-                    && other
-                        .path
-                        .as_ref()
-                        .is_some_and(|old| paths_match(old, &path))
-            })
+            .any(|other| other.id != tab.id && other.is_file(&path, target.as_deref()))
         {
             let hwnd = window.hwnd;
             self.push_alert(hwnd, "That file is already open in another tab.");
@@ -8248,6 +8482,8 @@ impl App {
         }
         match document::save(&path, to_write, effective_format, expected) {
             Ok(stamp) => {
+                self.settle_autosave();
+                let canonical = std::fs::canonicalize(&path).ok();
                 let window = &mut self.windows[index];
                 let tab = &mut window.tabs[tab_index];
                 if let Some(formatted) = staged {
@@ -8289,6 +8525,7 @@ impl App {
                 let saved_path = path.clone();
                 tab.label = file_label(&path);
                 tab.path = Some(path);
+                tab.canonical = canonical;
                 tab.mode = Mode::Edit { stamp: Some(stamp) };
                 tab.reload_token += 1;
                 message(tab.edit, EM_SETMODIFY, usize::from(!clean), 0);
@@ -8356,6 +8593,7 @@ impl App {
         let Some(tab_index) = self.windows[index].tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
+        self.settle_autosave();
         self.windows[index].cancel_tab_requests(tab_id);
         let window = &mut self.windows[index];
         let removed = window.tabs.remove(tab_index);
@@ -8601,12 +8839,12 @@ impl App {
     }
 
     fn begin_update_restart(&mut self, window_id: u64, exe: PathBuf) {
-        if self.settings.restore_session {
+        if self.keeps_session() {
             let has_unsaved = self
                 .windows
                 .iter()
                 .any(|w| w.tabs.iter().any(Tab::needs_recovery));
-            let outcome = self.snapshot_session(true);
+            let outcome = self.snapshot_session();
             self.save_settings();
             if has_unsaved && outcome != SnapshotOutcome::Ok {
                 self.deferred.push_front(ModalTask::UpdateRecoveryFailed {
@@ -8736,11 +8974,12 @@ impl App {
                     unsafe { DestroyWindow(self.notify_hwnd) };
                     self.notify_hwnd = null_mut();
                 }
-                self.instance_guard = None;
                 self.save_settings();
                 while !self.windows.is_empty() {
                     self.destroy_window(0);
                 }
+                // Last: the new instance reads the session folder as soon as it gets the mutex.
+                self.instance_guard = None;
             }
             Err(error) => {
                 self.shutting_down_for_update = false;
@@ -8763,9 +9002,9 @@ impl App {
             return;
         };
         let window_id = win.id;
-        if self.settings.restore_session && self.windows.len() == 1 {
+        if self.keeps_session() && self.windows.len() == 1 {
             let has_unsaved = win.tabs.iter().any(Tab::needs_recovery);
-            let outcome = self.snapshot_session(true);
+            let outcome = self.snapshot_session();
             if has_unsaved && outcome != SnapshotOutcome::Ok {
                 let reason = format_snapshot_error(&outcome);
                 self.deferred.push_back(ModalTask::CloseRecoveryFailed {
@@ -8787,6 +9026,7 @@ impl App {
     }
 
     fn close_all_windows_immediately(&mut self) {
+        self.settle_autosave();
         self.save_settings();
         self.close_attempt = None;
         for win in &mut self.windows {
@@ -8799,17 +9039,15 @@ impl App {
         unsafe { PostQuitMessage(0) };
     }
 
-    fn end_session_blocker(&mut self, hwnd: HWND) -> Option<&'static str> {
+    fn end_session_blocker(&mut self) -> Option<&'static str> {
         let mut tabs = self.windows.iter().flat_map(|win| &win.tabs);
-        if !self.settings.restore_session {
+        if !self.keeps_session() {
             return tabs
                 .any(Tab::dirty)
                 .then_some("Lightpad has unsaved changes. Save or close them first.");
         }
         let has_unsaved = tabs.any(Tab::needs_recovery);
-        // Every window is asked in turn; only the first needs to rewrite all drafts.
-        let first = self.windows.first().is_some_and(|win| win.hwnd == hwnd);
-        let saved = self.snapshot_session(first) == SnapshotOutcome::Ok;
+        let saved = self.snapshot_session() == SnapshotOutcome::Ok;
         (has_unsaved && !saved)
             .then_some("Lightpad couldn't save your unsaved changes for the next start.")
     }
@@ -8819,7 +9057,7 @@ impl App {
             .windows
             .iter()
             .any(|w| w.tabs.iter().any(Tab::needs_recovery));
-        let outcome = self.snapshot_session(true);
+        let outcome = self.snapshot_session();
         if has_unsaved && outcome != SnapshotOutcome::Ok {
             if let Some(win) = self.windows.first() {
                 let window_id = win.id;
@@ -8836,6 +9074,7 @@ impl App {
     }
 
     fn destroy_window(&mut self, index: usize) {
+        self.settle_autosave();
         self.save_settings();
         if self
             .close_attempt
@@ -8857,11 +9096,8 @@ impl App {
                 PostQuitMessage(0);
             }
         }
-        if !self.windows.is_empty()
-            && self.settings.restore_session
-            && !self.shutting_down_for_update
-        {
-            let _ = self.snapshot_session(true);
+        if !self.windows.is_empty() && self.keeps_session() && !self.shutting_down_for_update {
+            let _ = self.snapshot_session();
         }
     }
 
@@ -11019,17 +11255,6 @@ fn file_label(path: &Path) -> String {
         .into_owned()
 }
 
-fn paths_match(left: &Path, right: &Path) -> bool {
-    if left == right {
-        return true;
-    }
-    if let (Ok(l), Ok(r)) = (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
-        return l == r;
-    }
-    left.to_string_lossy()
-        .eq_ignore_ascii_case(&right.to_string_lossy())
-}
-
 fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Indent) -> bool {
     if let Mode::View { cancelled, .. } = &tab.mode {
         cancelled.store(true, Ordering::Relaxed);
@@ -11039,6 +11264,7 @@ fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Indent) -> boo
     tab.language = detected;
     tab.language_locked = detected != Language::Plain;
     tab.path = Some(path);
+    tab.canonical = loaded.canonical().map(Path::to_path_buf);
     tab.validation = ValidationState::Idle;
     tab.validation_seq += 1;
     tab.disk_conflict = false;
@@ -11051,6 +11277,7 @@ fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Indent) -> boo
             text,
             format,
             stamp,
+            ..
         } => {
             tab.format = format;
             tab.disk_encoding = Some(format.encoding());
@@ -11058,7 +11285,7 @@ fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Indent) -> boo
             editor::load(tab.edit, &text, false);
             false
         }
-        Loaded::View { file, page } => {
+        Loaded::View { file, page, .. } => {
             tab.format = file.format();
             tab.disk_encoding = Some(tab.format.encoding());
             let total = file.len();
@@ -12335,7 +12562,7 @@ impl App {
                 }
             }
             Exit => {
-                if self.settings.restore_session {
+                if self.keeps_session() {
                     self.exit_app();
                 } else {
                     self.queue_close_window(index);
@@ -12345,9 +12572,14 @@ impl App {
                 self.settings.restore_session = !self.settings.restore_session;
                 self.save_settings();
                 if self.settings.restore_session {
-                    let _ = self.snapshot_session(true);
-                    self.windows[index].notice = "Session & draft restore enabled".into();
+                    let _ = self.snapshot_session();
+                    self.windows[index].notice = if self.keeps_session() {
+                        "Session & draft restore enabled".into()
+                    } else {
+                        "Session & draft restore enabled for the next start".into()
+                    };
                 } else {
+                    self.settle_autosave();
                     if let Some(dir) = &self.session_dir {
                         session::clear_session(dir, &self.preserved_draft_ids);
                     }
@@ -12357,6 +12589,9 @@ impl App {
                             tab.disk_conflict = false;
                         }
                     }
+                    self.autosave_alert = None;
+                    self.autosave_retry = None;
+                    self.sync_recovery_banner();
                     self.windows[index].notice = "Session & draft restore disabled".into();
                 }
                 refresh(self.windows[index].hwnd);
@@ -13848,7 +14083,7 @@ impl App {
             }
             WM_TIMER if w == AUTOSAVE_TIMER => {
                 unsafe { KillTimer(hwnd, AUTOSAVE_TIMER) };
-                self.snapshot_session(false);
+                self.autosave(index);
             }
             WM_TIMER if w == SEARCH_TIMER => {
                 unsafe { KillTimer(hwnd, SEARCH_TIMER) };
@@ -14335,13 +14570,13 @@ fn end_session_message(hwnd: HWND, id: u32, w: WPARAM) -> LRESULT {
         if w != 0 {
             with_app(|app| {
                 app.save_settings();
-                app.snapshot_session(false)
+                app.snapshot_session()
             });
         }
         return 0;
     }
     let reason = APP.with(|slot| match slot.try_borrow_mut() {
-        Ok(mut app) => app.as_mut().and_then(|app| app.end_session_blocker(hwnd)),
+        Ok(mut app) => app.as_mut().and_then(|app| app.end_session_blocker()),
         Err(_) => Some("Lightpad is busy and may have unsaved changes."),
     });
     if let Some(reason) = reason {
@@ -14849,7 +15084,7 @@ mod tests {
         editor::replace(edit, "temporary text");
         assert!(editor::dirty(edit));
         assert!(app.windows[win].tabs[0].dirty());
-        app.snapshot_session(true);
+        app.snapshot_session();
         assert!(session::load_session(&session_dir).is_some());
 
         // Emptying an untitled tab clears Tab::dirty() even though RichEdit's modify bit is set.
@@ -15208,7 +15443,7 @@ mod tests {
         app.on_editor_changed(win, edit);
 
         assert!(matches!(
-            app.snapshot_session(true),
+            app.snapshot_session(),
             SnapshotOutcome::DraftWriteFailed(_)
         ));
         assert!(app.windows[win].tabs[0].dirty());
@@ -15279,7 +15514,7 @@ mod tests {
         editor::select(edit, 0, 0, false);
         editor::replace(edit, "committed v1");
         app.on_editor_changed(win, edit);
-        assert_eq!(app.snapshot_session(false), SnapshotOutcome::Ok);
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
 
         let first_draft_id = app.windows[win].tabs[0].draft_id.clone().unwrap();
         assert_eq!(
@@ -15296,7 +15531,7 @@ mod tests {
         perms.set_readonly(true);
         fs::set_permissions(&manifest_path, perms).unwrap();
 
-        let outcome = app.snapshot_session(false);
+        let outcome = app.snapshot_session();
         assert!(matches!(outcome, SnapshotOutcome::ManifestWriteFailed(_)));
 
         // Prior committed draft and manifest remain intact on disk and in tab state.
@@ -15320,7 +15555,7 @@ mod tests {
         perms_rw.set_readonly(false);
         fs::set_permissions(&manifest_path, perms_rw).unwrap();
 
-        assert_eq!(app.snapshot_session(false), SnapshotOutcome::Ok);
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
         let second_draft_id = app.windows[win].tabs[0].draft_id.clone().unwrap();
         assert_ne!(second_draft_id, first_draft_id);
         assert_eq!(
@@ -15354,7 +15589,7 @@ mod tests {
             assert_eq!(reopened.saved_draft_seq, 0);
             assert!(reopened.edit_seq >= 1);
         }
-        assert_eq!(app.snapshot_session(false), SnapshotOutcome::Ok);
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
         let draft_id = app.windows[win]
             .selected()
             .unwrap()
@@ -15374,7 +15609,7 @@ mod tests {
         editor::select(active_edit, 0, -1, false);
         editor::replace(active_edit, "two");
         app.on_editor_changed(win, active_edit);
-        assert_eq!(app.snapshot_session(false), SnapshotOutcome::Ok);
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
         let two_id = app.windows[win]
             .selected()
             .unwrap()
@@ -15389,7 +15624,7 @@ mod tests {
         assert_eq!(editor::text(active_edit), "one");
         assert!(app.windows[win].selected().unwrap().edit_seq > seq_before_undo);
         assert!(app.windows[win].selected().unwrap().draft_seq > draft_before_undo);
-        assert_eq!(app.snapshot_session(false), SnapshotOutcome::Ok);
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
         let one_id = app.windows[win]
             .selected()
             .unwrap()
@@ -15402,7 +15637,7 @@ mod tests {
         app.action(win, Action::Redo);
         assert_eq!(editor::text(active_edit), "two");
         assert!(app.windows[win].selected().unwrap().edit_seq > seq_before_redo);
-        assert_eq!(app.snapshot_session(false), SnapshotOutcome::Ok);
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
         let redo_id = app.windows[win]
             .selected()
             .unwrap()
@@ -15430,8 +15665,9 @@ mod tests {
         editor::replace(active_edit, "continuous typing");
         app.dirty_since = Some(Instant::now() - Duration::from_secs(20));
         app.on_editor_changed(win, active_edit);
-        // Periodic checkpoint should have fired synchronously on continuous edit and reset dirty_since!
+        // Periodic checkpoint should have fired on continuous edit and reset dirty_since!
         assert!(app.dirty_since.is_none());
+        app.settle_autosave();
         let cont_id = app.windows[win]
             .selected()
             .unwrap()
@@ -15475,7 +15711,7 @@ mod tests {
             editor::select(edit, 0, 0, false);
             editor::replace(edit, "new note");
             app.on_editor_changed(win, edit);
-            assert_eq!(app.snapshot_session(false), SnapshotOutcome::Ok);
+            assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
             assert_eq!(
                 session::read_draft(&session_dir, orphan_id).unwrap(),
                 "still readable"
@@ -15488,7 +15724,7 @@ mod tests {
                 app.windows[win].banner_data().1,
                 BannerKind::RecoveryFailed { .. }
             ));
-            assert_eq!(app.snapshot_session(true), SnapshotOutcome::Ok);
+            assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
             assert_eq!(
                 session::read_draft(&session_dir, orphan_id).unwrap(),
                 "still readable"
@@ -15511,7 +15747,7 @@ mod tests {
         let edit = app.windows[win].tabs[0].edit;
         editor::replace(edit, "note");
         app.on_editor_changed(win, edit);
-        assert_eq!(app.snapshot_session(false), SnapshotOutcome::Ok);
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
         (app, win)
     }
 
@@ -15667,6 +15903,337 @@ mod tests {
     }
 
     #[test]
+    fn bl061_failed_autosave_warns_once_and_backs_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        fs::create_dir_all(&session_dir).unwrap();
+        let blocker = session_dir.join("drafts");
+        fs::write(&blocker, "blocker").unwrap();
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        let win = app.new_window(true, None).unwrap();
+        let edit = app.windows[win].tabs[0].edit;
+        let type_late = |app: &mut App| {
+            editor::replace(edit, "x");
+            app.dirty_since = Some(Instant::now() - Duration::from_secs(20));
+            app.on_editor_changed(win, edit);
+            app.settle_autosave();
+        };
+        let banner = |app: &App| {
+            matches!(
+                app.windows[win].banner_data().1,
+                BannerKind::RecoveryFailed { can_open: false }
+            )
+        };
+
+        type_late(&mut app);
+        assert!(banner(&app));
+        // The next key must not try again straight away.
+        fs::remove_file(&blocker).unwrap();
+        type_late(&mut app);
+        assert!(session::load_session(&session_dir).is_none());
+        // A dismissed warning stays away while the same trouble goes on.
+        app.dismiss_recovery_banner(win);
+        assert!(!banner(&app));
+        fs::write(&blocker, "blocker").unwrap();
+        assert_ne!(app.snapshot_session(), SnapshotOutcome::Ok);
+        assert!(!banner(&app));
+        // Success ends the back-off, and the next failure warns again.
+        fs::remove_file(&blocker).unwrap();
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+        type_late(&mut app);
+        let id = app.windows[win].tabs[0].draft_id.clone().unwrap();
+        assert_eq!(session::read_draft(&session_dir, &id).unwrap(), "xxx");
+        fs::remove_dir_all(&blocker).unwrap();
+        fs::write(&blocker, "blocker").unwrap();
+        type_late(&mut app);
+        assert!(banner(&app));
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl061_instance_without_the_mutex_leaves_the_session_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let (mut owner, win) = preserved_draft_launch(&session_dir);
+        let id = owner.windows[win].tabs[0].draft_id.clone().unwrap();
+        let manifest = fs::read(session_dir.join("session.json")).unwrap();
+
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        app.instance_guard = Some(SingleInstanceGuard(null_mut()));
+        let win = app.restore_session(Vec::new()).unwrap();
+        // Nothing restored; the banner says edits here are not backed up.
+        let edit = app.windows[win].tabs[0].edit;
+        assert_eq!(editor::text(edit), "");
+        assert!(matches!(
+            app.windows[win].banner_data().1,
+            BannerKind::RecoveryFailed { can_open: false }
+        ));
+        editor::replace(edit, "second instance");
+        app.dirty_since = Some(Instant::now() - Duration::from_secs(20));
+        app.on_editor_changed(win, edit);
+        app.new_tab(win, None);
+        app.action(win, Action::ToggleRestoreSession);
+        app.action(win, Action::ToggleRestoreSession);
+        // Closing asks about the edits, as with session restore off.
+        app.test_hooks.save_prompts.push_back(IDCANCEL);
+        app.action(win, Action::Exit);
+        app.drain_deferred_for_test();
+        assert_eq!(app.windows.len(), 1);
+        assert!(app.test_hooks.save_prompts.is_empty());
+        app.test_hooks.save_prompts.push_back(IDNO);
+        app.action(win, Action::Exit);
+        app.drain_deferred_for_test();
+        assert!(app.windows.is_empty());
+        cleanup_app(app);
+
+        assert_eq!(
+            fs::read(session_dir.join("session.json")).unwrap(),
+            manifest
+        );
+        assert_eq!(session::read_draft(&session_dir, &id).unwrap(), "note");
+        assert_eq!(owner.snapshot_session(), SnapshotOutcome::Ok);
+        cleanup_app(owner);
+    }
+
+    #[test]
+    fn bl061_opened_drafts_name_their_file_with_restore_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let file = dir.path().join("notes.md");
+        fs::write(&file, "on disk").unwrap();
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        let win = app.new_window(false, None).unwrap();
+        assert!(app.new_tab(win, Some((file.clone(), load(&file).unwrap()))));
+        let edit = app.windows[win].tabs[0].edit;
+        editor::replace(edit, "mine ");
+        app.on_editor_changed(win, edit);
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+        cleanup_app(app);
+
+        for already_open in [true, false] {
+            let mut app = App::new().unwrap();
+            app.session_dir = Some(session_dir.clone());
+            app.settings.restore_session = false;
+            let win = app.restore_session(Vec::new()).unwrap();
+            if already_open {
+                assert!(app.new_tab(win, Some((file.clone(), load(&file).unwrap()))));
+            }
+            app.open_preserved_drafts(win);
+            let tab = app.windows[win].selected().unwrap();
+            assert_eq!(editor::text(tab.edit), "mine on disk");
+            assert_eq!(tab.path.is_none(), already_open);
+            assert_eq!(tab.language, Language::Markdown);
+            assert_eq!(
+                app.windows[win].notice.contains("notes.md"),
+                already_open,
+                "{}",
+                app.windows[win].notice
+            );
+            // Leave the draft on disk for the next round.
+            app.windows[win].tabs.last_mut().unwrap().draft_id = None;
+            cleanup_app(app);
+        }
+    }
+
+    #[test]
+    fn bl061_update_restart_deletes_drafts_before_letting_the_new_instance_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        session::write_draft(&session_dir, "d-1", "old").unwrap();
+        let name = format!("Local\\Lightpad.Test.BL061.{}", std::process::id());
+        let name = wide(&name);
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        app.settings.restore_session = false;
+        app.restore_session(Vec::new()).unwrap();
+        // The first window takes a while to close, so a guard released early shows.
+        for _ in 0..8 {
+            app.new_tab(0, None);
+        }
+        let win = app.new_window(true, None).unwrap();
+        app.open_preserved_drafts(win);
+        assert!(app.windows[win].selected().unwrap().draft_id.is_some());
+        let mutex = unsafe { CreateMutexW(null(), 1, name.as_ptr()) };
+        app.instance_guard = Some(SingleInstanceGuard(mutex));
+        let (ready, started) = mpsc::channel();
+        let folder = session_dir.clone();
+        let successor = thread::spawn(move || unsafe {
+            let mutex = CreateMutexW(null(), 0, name.as_ptr());
+            ready.send(()).unwrap();
+            WaitForSingleObject(mutex, 10_000);
+            let left = session::list_draft_ids(&folder);
+            ReleaseMutex(mutex);
+            CloseHandle(mutex);
+            left
+        });
+        started.recv().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        app.test_hooks.relaunch_results.push_back(Ok(()));
+        app.execute_update_relaunch(Path::new("unused.exe"));
+        assert!(successor.join().unwrap().is_empty());
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl072_pinned_tabs_stay_pinned_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let (mut app, win) = preserved_draft_launch(&session_dir);
+        app.windows[win].tabs[0].pinned = true;
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+        cleanup_app(app);
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir);
+        let win = app.restore_session(Vec::new()).unwrap();
+        assert!(app.windows[win].tabs[0].pinned);
+        cleanup_app(app);
+    }
+
+    /// Runs finished background work until the snapshot in flight has reached the app.
+    fn wait_for_autosave(app: &mut App, done: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(app) {
+            assert!(Instant::now() < deadline, "autosave did not finish");
+            thread::sleep(Duration::from_millis(5));
+            app.finish_jobs();
+        }
+    }
+
+    #[test]
+    fn bl062_unreachable_tabs_do_not_stall_open_or_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        // TEST-NET-1 never answers: touching this path takes seconds.
+        app.windows[win].tabs[0].path = Some(r"\\192.0.2.1\share\notes.txt".into());
+        assert!(app.new_tab(win, Some((a.clone(), load(&a).unwrap()))));
+        editor::replace(app.windows[win].selected().unwrap().edit, "new ");
+
+        let started = Instant::now();
+        assert!(app.save(win, 1));
+        app.open_paths(win, vec![b.clone()]);
+        wait_for_autosave(&mut app, |app| app.windows[win].tabs.len() == 3);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Another spelling of an open file still finds its tab, for opening and for saving.
+        let alias = dir.path().join("missing").join("..").join("A.TXT");
+        fs::create_dir(dir.path().join("missing")).unwrap();
+        app.open_paths(win, vec![alias.clone()]);
+        wait_for_autosave(&mut app, |app| app.windows[win].active_requests.is_empty());
+        assert_eq!(
+            (app.windows[win].tabs.len(), app.windows[win].active),
+            (3, 1)
+        );
+        assert!(!app.save_to_path(win, 2, alias));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "new a");
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl062_close_keeps_unchanged_drafts_as_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        for lost in [false, true] {
+            let (mut app, win) = preserved_draft_launch(&session_dir);
+            let before = session::list_draft_ids(&session_dir);
+            assert_eq!(before.len(), 1);
+            if lost {
+                session::delete_draft(&session_dir, before.iter().next().unwrap());
+            }
+            app.queue_close_window(win);
+            assert!(app.windows.is_empty());
+            let after = session::list_draft_ids(&session_dir);
+            assert_eq!(after.len(), 1);
+            assert_eq!(after == before, !lost);
+            cleanup_app(app);
+            fs::remove_dir_all(&session_dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn bl062_autosave_runs_in_the_background_and_never_outlives_its_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "a").unwrap();
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        let win = app.new_window(false, None).unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        let edit = app.windows[win].tabs[0].edit;
+        let type_late = |app: &mut App| {
+            editor::replace(edit, "x");
+            app.dirty_since = Some(Instant::now() - Duration::from_secs(20));
+            app.on_editor_changed(win, edit);
+        };
+        let has_draft = |app: &App| app.windows[win].tabs[0].draft_id.is_some();
+
+        // Typing hands the text over and does not wait for the write.
+        type_late(&mut app);
+        assert!(!has_draft(&app));
+        editor::replace(edit, "y");
+        app.on_editor_changed(win, edit);
+        wait_for_autosave(&mut app, has_draft);
+        let id = app.windows[win].tabs[0].draft_id.clone().unwrap();
+        assert_eq!(session::read_draft(&session_dir, &id).unwrap(), "xa");
+        // What was typed meanwhile is still due.
+        assert!(app.has_pending_draft_writes());
+
+        // Saving right behind an autosave leaves no draft, whichever finishes first.
+        for _ in 0..5 {
+            type_late(&mut app);
+            assert!(app.save(win, 0));
+            app.finish_jobs();
+            assert!(!has_draft(&app));
+            assert!(session::list_draft_ids(&session_dir).is_empty());
+        }
+
+        // Settling never leaves a second snapshot in flight, even when one is overdue.
+        let mut in_flight = 0;
+        for _ in 0..5 {
+            type_late(&mut app);
+            type_late(&mut app);
+            app.settle_autosave();
+            in_flight += usize::from(app.autosaving.is_some());
+            while app.autosaving.is_some() {
+                app.settle_autosave();
+            }
+            type_late(&mut app);
+            type_late(&mut app);
+            assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+            let id = app.windows[win].tabs[0].draft_id.clone().unwrap();
+            assert_eq!(
+                session::read_draft(&session_dir, &id).unwrap(),
+                editor::text(edit)
+            );
+        }
+        assert_eq!(in_flight, 0);
+        assert!(app.save(win, 0));
+
+        // A failure in the background reaches the banner.
+        fs::remove_dir_all(session_dir.join("drafts")).unwrap();
+        fs::write(session_dir.join("drafts"), "blocker").unwrap();
+        type_late(&mut app);
+        wait_for_autosave(&mut app, |app| app.windows[win].recovery_banner.is_some());
+        fs::remove_file(session_dir.join("drafts")).unwrap();
+
+        // So does closing: the last tab takes the session with it.
+        app.autosave_retry = None;
+        type_late(&mut app);
+        app.remove_tab_by_id(app.windows[win].id, app.windows[win].tabs[0].id);
+        assert!(app.windows.is_empty());
+        assert!(!session_dir.join("session.json").exists());
+        assert!(session::list_draft_ids(&session_dir).is_empty());
+        cleanup_app(app);
+    }
+
+    #[test]
     fn bl045_end_session_saves_drafts_or_blocks() {
         let send = |hwnd, id, w| unsafe { SendMessageW(hwnd, id, w, 0) };
         let blocked = |hwnd| {
@@ -15762,7 +16329,7 @@ mod tests {
             editor::select(edit, 0, -1, false);
             editor::replace(edit, "recovered draft text\n");
             app.on_editor_changed(win, edit);
-            assert_eq!(app.snapshot_session(true), SnapshotOutcome::Ok);
+            assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
             cleanup_app(app);
         }
         fs::remove_file(&file_path).unwrap();
@@ -15887,7 +16454,7 @@ mod tests {
         editor::replace(fresh_edit, "local draft");
         app.on_editor_changed(win, fresh_edit);
         app.windows[win].tabs[fresh_tab_idx].disk_conflict = true;
-        assert_eq!(app.snapshot_session(true), SnapshotOutcome::Ok);
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
         let fresh_draft = app.windows[win].tabs[fresh_tab_idx]
             .draft_id
             .clone()
@@ -16102,12 +16669,12 @@ mod tests {
             assert_eq!(handled, 1);
             let mut app = APP.with(|slot| slot.borrow_mut().take()).unwrap();
             let mut deadline = 0;
-            while app.find_open_path(&handoff_file).is_none() && deadline < 200 {
+            while app.find_open_path(&handoff_file, None).is_none() && deadline < 200 {
                 app.finish_jobs();
                 thread::sleep(Duration::from_millis(10));
                 deadline += 1;
             }
-            assert!(app.find_open_path(&handoff_file).is_some());
+            assert!(app.find_open_path(&handoff_file, None).is_some());
             cleanup_app(app);
         }
     }
@@ -16261,7 +16828,7 @@ mod tests {
             })
             .unwrap();
         app.finish_jobs();
-        assert!(app.find_open_path(&path_b).is_none());
+        assert!(app.find_open_path(&path_b, None).is_none());
         assert_eq!(app.windows[win].pending, 3);
 
         // Deliver A1, C, A2 -> all 3 open and pending reaches 0.
@@ -16278,9 +16845,9 @@ mod tests {
         }
         app.finish_jobs();
         assert_eq!(app.windows[win].pending, 0);
-        assert!(app.find_open_path(&path_a1).is_some());
-        assert!(app.find_open_path(&path_a2).is_some());
-        assert!(app.find_open_path(&path_c).is_some());
+        assert!(app.find_open_path(&path_a1, None).is_some());
+        assert!(app.find_open_path(&path_a2, None).is_some());
+        assert!(app.find_open_path(&path_c, None).is_some());
 
         // Queued reload delivered after cancel_pending is ignored and preserves tab state.
         app.windows[win].activate(0);
@@ -17153,7 +17720,7 @@ mod tests {
         app.remove_tab_by_id(win_id, big_id);
 
         // Hot Exit drafts it: a restart brings back the buffer, not the disk text.
-        assert_eq!(app.snapshot_session(false), SnapshotOutcome::Ok);
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
         {
             let mut restarted = App::new().unwrap();
             restarted.session_dir = Some(session_dir.clone());
@@ -17241,7 +17808,7 @@ mod tests {
         fs::write(&path, "state Y, never shown\n").unwrap();
         app.action(win, Action::ConflictKeep);
         assert!(!app.save(win, 0));
-        assert_eq!(app.snapshot_session(true), SnapshotOutcome::Ok);
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
         cleanup_app(app);
 
         // Hot Exit restore warns about the state it found, including a missing file.
@@ -17391,7 +17958,7 @@ mod tests {
             fs::write(&path, "outside edit\n").unwrap();
             app.check_active_tab_external_change(win);
             app.action(win, Action::ConflictKeep);
-            assert_eq!(app.snapshot_session(true), SnapshotOutcome::Ok);
+            assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
             cleanup_app(app);
         }
         for conflict in [false, true] {
@@ -17803,7 +18370,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), disk);
         assert!(app.windows[win].tabs[0].dirty());
         app.windows[win].tabs[0].draft_seq += 1;
-        assert_eq!(app.snapshot_session(true), SnapshotOutcome::Ok);
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
         cleanup_app(app);
 
         let mut app = App::new().unwrap();
@@ -17873,7 +18440,7 @@ mod tests {
         assert!(app.windows[win].notice.contains("special characters"));
         assert!(app.windows[win].tabs[0].dirty());
         app.windows[win].tabs[0].draft_seq += 1;
-        assert_eq!(app.snapshot_session(true), SnapshotOutcome::Ok);
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
         cleanup_app(app);
 
         // The draft holds the changed text, so a restored tab still has to ask.
@@ -17920,7 +18487,7 @@ mod tests {
         let edit = app.windows[win].tabs[0].edit;
         editor::load(edit, "OK!", false);
         message(edit, EM_SETMODIFY, 1, 0);
-        assert_eq!(app.snapshot_session(true), SnapshotOutcome::Ok);
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
         cleanup_app(app);
 
         let mut app = App::new().unwrap();
@@ -18045,7 +18612,7 @@ mod tests {
         );
 
         // Snapshot session, then add a missing file and an undecodable binary file to session.json.
-        assert_eq!(app.snapshot_session(true), SnapshotOutcome::Ok);
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
         let mut sess = session::load_session(&sess_dir).unwrap();
         sess.windows[0].tabs.push(SavedTab {
             draft_id: None,
