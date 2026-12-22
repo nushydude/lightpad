@@ -16,11 +16,7 @@ pub const COLOR_TAG: u32 = rgb(23, 112, 102);
 pub const COLOR_PUNCT: u32 = rgb(112, 118, 112);
 
 pub fn default_color(dark: bool) -> u32 {
-    if dark {
-        COLOR_DEFAULT_DARK
-    } else {
-        COLOR_DEFAULT
-    }
+    crate::chrome::Palette::for_theme(dark).ink
 }
 
 fn themed_color(color: u32, dark: bool) -> u32 {

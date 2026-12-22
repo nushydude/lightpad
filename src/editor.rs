@@ -825,7 +825,8 @@ unsafe extern "system" {
 
 pub fn set_control_dark_theme(control: HWND, dark: bool) {
     unsafe {
-        if dark {
+        // The dark control theme has fixed colours; the normal one follows high contrast.
+        if dark && crate::chrome::contrast().is_none() {
             SetWindowTheme(control, windows_sys::w!("DarkMode_Explorer"), null());
         } else {
             SetWindowTheme(control, windows_sys::w!("Explorer"), null());
@@ -974,6 +975,12 @@ pub fn apply_highlights(
     spans: &[crate::highlight::HighlightSpan],
     default_color: u32,
 ) {
+    // Syntax colours are not chosen to be readable on a contrast theme's background.
+    let spans = if crate::chrome::contrast().is_some() {
+        &[]
+    } else {
+        spans
+    };
     let was_dirty = dirty(control);
     let was_readonly =
         (unsafe { GetWindowLongW(control, GWL_STYLE) } as u32 & ES_READONLY as u32) != 0;

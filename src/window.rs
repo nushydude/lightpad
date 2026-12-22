@@ -264,6 +264,7 @@ fn acquire_or_handoff(launch: &LaunchArgs) -> Option<SingleInstanceGuard> {
 }
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_CAPTION_COLOR: u32 = 35;
+const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
 const APP_ICON_ID: usize = shell_assoc::APP_ICON_ID as usize;
 const CF_UNICODETEXT_CLIP: u32 = 13;
 const FIND_BUTTON: u32 = 701;
@@ -1076,6 +1077,7 @@ impl Controls {
                 self.query,
                 self.clear_query,
                 self.match_case,
+                self.whole_word,
                 self.regex,
                 self.multiline,
                 self.find,
@@ -1086,6 +1088,7 @@ impl Controls {
                 self.query,
                 self.clear_query,
                 self.match_case,
+                self.whole_word,
                 self.regex,
                 self.multiline,
                 self.find,
@@ -1168,6 +1171,10 @@ struct Window {
     gutter_width: i32,
     zoom: usize,
     hover: Hit,
+    /// The banner button that keys go to instead of the editor (F6), while it is there.
+    banner_focus: Option<Hit>,
+    /// The key that pressed a banner button and may still be held down.
+    banner_key: Option<u16>,
     open_menu: Option<TopMenu>,
     tracking_mouse: bool,
     drag: Option<(usize, POINT)>,
@@ -1775,20 +1782,7 @@ impl Window {
         unsafe {
             DeleteObject(std::mem::replace(&mut self.paper_brush, new_paper));
             DeleteObject(std::mem::replace(&mut self.input_brush, new_input));
-            let dark_flag: u32 = u32::from(dark);
-            DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &dark_flag as *const _ as _,
-                size_of::<u32>() as u32,
-            );
-            let caption = p.bar;
-            DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_CAPTION_COLOR,
-                &caption as *const _ as _,
-                size_of::<u32>() as u32,
-            );
+            theme_title_bar(self.hwnd, dark);
         }
         for control in self.controls.ui_handles() {
             editor::set_control_dark_theme(control, dark);
@@ -2194,6 +2188,26 @@ impl Window {
         }
     }
 
+    /// What Tab goes round: the open panel, then the results below the editor.
+    fn tab_order(&self) -> Vec<HWND> {
+        let c = &self.controls;
+        let mut order = c.tab_order(self.panel());
+        if self.results_height() > 0 {
+            order.extend([c.results_refresh, c.results_close, c.results_list]);
+        }
+        order
+    }
+
+    /// The banner buttons the keyboard can reach.
+    fn banner_hits(&self) -> Vec<Hit> {
+        let (label, kind) = self.banner_data();
+        self.chrome
+            .banner_buttons(client(self.hwnd).right, &kind.banner(label.as_deref()))
+            .into_iter()
+            .map(|(hit, _)| hit)
+            .collect()
+    }
+
     fn focus_editor(&self) {
         if self.selected().is_some() {
             unsafe { SetFocus(self.active_edit()) };
@@ -2581,32 +2595,7 @@ impl Window {
             })
             .collect();
         let snap = self.chrome_snapshot(updating);
-        let banner = match (&snap.banner_label, snap.banner_kind) {
-            (Some(label), BannerKind::Progress(fraction)) => Banner::Progress { label, fraction },
-            (
-                Some(label),
-                BannerKind::LargeFile {
-                    can_prev,
-                    can_next,
-                    can_pretty,
-                    pretty,
-                    wrap,
-                },
-            ) => Banner::LargeFile {
-                label,
-                can_prev,
-                can_next,
-                can_pretty,
-                pretty,
-                wrap,
-            },
-            (Some(label), BannerKind::Conflict) => Banner::Conflict { label },
-            (Some(message), BannerKind::ExternalChanged) => Banner::ExternalChanged { message },
-            (Some(message), BannerKind::RecoveryFailed { can_open }) => {
-                Banner::RecoveryFailed { message, can_open }
-            }
-            _ => Banner::None,
-        };
+        let banner = snap.banner_kind.banner(snap.banner_label.as_deref());
         let parse_state = match (snap.parse_text.as_deref(), snap.parse_is_err) {
             (Some(msg), true) => ParseState::Error(msg),
             (Some(msg), false) => ParseState::Valid(msg),
@@ -2651,6 +2640,7 @@ impl Window {
                 active: self.active,
                 first_tab: self.first_tab,
                 hover: self.hover,
+                focus: self.banner_focus,
                 open_menu: self.open_menu,
                 status: &snap.status,
                 status_is_error: snap.status_is_error,
@@ -2753,6 +2743,38 @@ enum BannerKind {
         pretty: bool,
         wrap: bool,
     },
+}
+
+impl BannerKind {
+    fn banner(self, label: Option<&str>) -> Banner<'_> {
+        let Some(label) = label else {
+            return Banner::None;
+        };
+        match self {
+            Self::None => Banner::None,
+            Self::Progress(fraction) => Banner::Progress { label, fraction },
+            Self::Conflict => Banner::Conflict { label },
+            Self::ExternalChanged => Banner::ExternalChanged { message: label },
+            Self::RecoveryFailed { can_open } => Banner::RecoveryFailed {
+                message: label,
+                can_open,
+            },
+            Self::LargeFile {
+                can_prev,
+                can_next,
+                can_pretty,
+                pretty,
+                wrap,
+            } => Banner::LargeFile {
+                label,
+                can_prev,
+                can_next,
+                can_pretty,
+                pretty,
+                wrap,
+            },
+        }
+    }
 }
 
 struct WindowChromeSnapshot {
@@ -2925,6 +2947,7 @@ enum AfterSave {
 #[cfg(test)]
 #[derive(Default)]
 struct TestHooks {
+    contrast: Option<Palette>,
     save_prompts: VecDeque<i32>,
     save_paths: VecDeque<Option<PathBuf>>,
     recovery_choices: VecDeque<Option<RecoveryCloseChoice>>,
@@ -3155,6 +3178,8 @@ impl NavHistory {
 struct App {
     instance: HINSTANCE,
     notify_hwnd: HWND,
+    /// The last input was a key, not a click.
+    keyboard_used: bool,
     instance_guard: Option<SingleInstanceGuard>,
     last_active_window: Option<u64>,
     windows: Vec<Window>,
@@ -3601,7 +3626,8 @@ fn execute_modal_task(task: ModalTask, app_access: &mut impl AppAccess, ui: &mut
                             app.windows[idx].chrome.top_menu_rects()
                         })
                         .flatten();
-                    let _hook = rects.map(|rects| MenuHoverHook::install(hwnd, active_top, rects));
+                    let _hook =
+                        rects.map(|rects| MenuHoverHook::install(hwnd, &menu, active_top, rects));
                     let chosen = menu.show(hwnd, point);
                     drop(_hook);
                     (chosen, take_hovered_next_menu())
@@ -4219,6 +4245,26 @@ enum SavePrep {
     Prompt { hwnd: HWND, initial: String },
 }
 
+fn theme_title_bar(hwnd: HWND, dark: bool) {
+    let (dark, caption) = match chrome::contrast() {
+        Some(_) => (0, DWMWA_COLOR_DEFAULT),
+        None => (u32::from(dark), Palette::for_theme(dark).bar),
+    };
+    for (attribute, value) in [
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, dark),
+        (DWMWA_CAPTION_COLOR, caption),
+    ] {
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute,
+                &value as *const u32 as _,
+                size_of::<u32>() as u32,
+            )
+        };
+    }
+}
+
 fn client(hwnd: HWND) -> RECT {
     let mut rect = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rect) };
@@ -4522,22 +4568,7 @@ fn show_update_dialog(owner: HWND, info: &UpdateInfo, dark: bool) -> bool {
     let title_font = create_dialog_font(w!("Segoe UI"), s(18), FW_SEMIBOLD as i32);
     let body_font = create_dialog_font(w!("Segoe UI"), s(13), FW_NORMAL as i32);
 
-    unsafe {
-        let dark_flag = u32::from(dark);
-        DwmSetWindowAttribute(
-            dlg,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark_flag as *const _ as _,
-            size_of::<u32>() as u32,
-        );
-        let caption = palette.bar;
-        DwmSetWindowAttribute(
-            dlg,
-            DWMWA_CAPTION_COLOR,
-            &caption as *const _ as _,
-            size_of::<u32>() as u32,
-        );
-    }
+    theme_title_bar(dlg, dark);
 
     let mut client = RECT::default();
     unsafe { GetClientRect(dlg, &mut client) };
@@ -4959,22 +4990,7 @@ fn show_picker_dialog(owner: HWND, title: &str, items: &[PickerItem], dark: bool
         unsafe { DeleteObject(bg_brush as _) };
         return None;
     }
-    unsafe {
-        let dark_flag = u32::from(dark);
-        DwmSetWindowAttribute(
-            dlg,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark_flag as *const _ as _,
-            size_of::<u32>() as u32,
-        );
-        let caption = pal.bar;
-        DwmSetWindowAttribute(
-            dlg,
-            DWMWA_CAPTION_COLOR,
-            &caption as *const _ as _,
-            size_of::<u32>() as u32,
-        );
-    }
+    theme_title_bar(dlg, dark);
 
     let mut rc: RECT = unsafe { zeroed() };
     unsafe { GetClientRect(dlg, &mut rc) };
@@ -5189,22 +5205,7 @@ fn show_recovery_close_dialog(
     let title_font = create_dialog_font(w!("Segoe UI"), s(16), FW_SEMIBOLD as i32);
     let body_font = create_dialog_font(w!("Segoe UI"), s(13), FW_NORMAL as i32);
 
-    unsafe {
-        let dark_flag = u32::from(dark);
-        DwmSetWindowAttribute(
-            dlg,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark_flag as *const _ as _,
-            size_of::<u32>() as u32,
-        );
-        let caption = palette.bar;
-        DwmSetWindowAttribute(
-            dlg,
-            DWMWA_CAPTION_COLOR,
-            &caption as *const _ as _,
-            size_of::<u32>() as u32,
-        );
-    }
+    theme_title_bar(dlg, dark);
 
     let mut client = RECT::default();
     unsafe { GetClientRect(dlg, &mut client) };
@@ -5829,9 +5830,12 @@ impl App {
         let session_dir = None;
         #[cfg(not(test))]
         let session_dir = crate::settings::data_dir();
+        #[cfg(not(test))]
+        chrome::set_contrast(chrome::system_contrast());
         Ok(Self {
             instance,
             notify_hwnd,
+            keyboard_used: false,
             instance_guard: None,
             last_active_window: None,
             windows: Vec::new(),
@@ -5919,9 +5923,22 @@ impl App {
         self.settings.save();
     }
 
+    /// The user's theme, or in high contrast whether Windows' own colours are dark.
+    fn is_dark(&self) -> bool {
+        chrome::contrast().map_or_else(|| self.settings.theme.is_dark(), |p| p.is_dark())
+    }
+
+    /// Reads the high-contrast setting. Tests inject it instead.
+    fn system_contrast(&self) -> Option<Palette> {
+        #[cfg(test)]
+        return self.test_hooks.contrast;
+        #[cfg(not(test))]
+        chrome::system_contrast()
+    }
+
     fn set_theme_mode(&mut self, mode: ThemeMode) {
         self.settings.theme = mode;
-        let dark = mode.is_dark();
+        let dark = self.is_dark();
         for win in &mut self.windows {
             if win.dark != dark {
                 win.apply_theme(dark);
@@ -5931,12 +5948,13 @@ impl App {
     }
 
     fn refresh_system_theme(&mut self) {
-        if self.settings.theme != ThemeMode::System {
+        let changed = chrome::set_contrast(self.system_contrast());
+        if !changed && self.settings.theme != ThemeMode::System {
             return;
         }
-        let dark = ThemeMode::System.is_dark();
+        let dark = self.is_dark();
         for win in &mut self.windows {
-            if win.dark != dark {
+            if changed || win.dark != dark {
                 win.apply_theme(dark);
             }
         }
@@ -7361,7 +7379,7 @@ impl App {
                 );
             }
         }
-        let dark = self.settings.theme.is_dark();
+        let dark = self.is_dark();
         let palette = Palette::for_theme(dark);
         let edit_font = font(&chrome, w!("Consolas"), 16);
         let ui_font = font(&chrome, w!("Segoe UI"), 14);
@@ -7396,20 +7414,7 @@ impl App {
         };
         unsafe {
             DragAcceptFiles(hwnd, 1);
-            let dark_flag = u32::from(dark);
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &dark_flag as *const _ as _,
-                size_of::<u32>() as u32,
-            );
-            let caption = palette.bar;
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_CAPTION_COLOR,
-                &caption as *const _ as _,
-                size_of::<u32>() as u32,
-            );
+            theme_title_bar(hwnd, dark);
         }
         for control in controls.ui_handles() {
             message(control, WM_SETFONT, ui_font as usize, 1);
@@ -7451,6 +7456,8 @@ impl App {
             gutter_width: 0,
             zoom: self.settings.zoom,
             hover: Hit::None,
+            banner_focus: None,
+            banner_key: None,
             open_menu: None,
             tracking_mouse: false,
             drag: None,
@@ -9366,32 +9373,7 @@ impl App {
         }
         let client_rect = client(window.hwnd);
         let snap = window.chrome_snapshot(self.installing_update);
-        let banner = match (&snap.banner_label, snap.banner_kind) {
-            (Some(label), BannerKind::Progress(fraction)) => Banner::Progress { label, fraction },
-            (
-                Some(label),
-                BannerKind::LargeFile {
-                    can_prev,
-                    can_next,
-                    can_pretty,
-                    pretty,
-                    wrap,
-                },
-            ) => Banner::LargeFile {
-                label,
-                can_prev,
-                can_next,
-                can_pretty,
-                pretty,
-                wrap,
-            },
-            (Some(label), BannerKind::Conflict) => Banner::Conflict { label },
-            (Some(message), BannerKind::ExternalChanged) => Banner::ExternalChanged { message },
-            (Some(message), BannerKind::RecoveryFailed { can_open }) => {
-                Banner::RecoveryFailed { message, can_open }
-            }
-            _ => Banner::None,
-        };
+        let banner = snap.banner_kind.banner(snap.banner_label.as_deref());
         let status_segments = window.selected().map(|tab| StatusSegments {
             encoding: tab.format.label(),
             eol: tab.format.eol_label(),
@@ -11603,6 +11585,7 @@ fn jump_and_highlight_large(
 
 struct MenuHoverState {
     hwnd: HWND,
+    menu: HMENU,
     active: TopMenu,
     rects: [(TopMenu, RECT); 7],
     last_screen_pt: Option<(i32, i32)>,
@@ -11628,6 +11611,36 @@ fn hovered_other_top_menu(
     None
 }
 
+/// The menu beside the open one that Left or Right leads to, unless the key is needed to open or
+/// close a submenu.
+fn top_menu_beside(menu: HMENU, active: TopMenu, key: u16) -> Option<TopMenu> {
+    let highlighted = |menu| {
+        (0..unsafe { GetMenuItemCount(menu) })
+            .find(|&at| unsafe { GetMenuState(menu, at as u32, MF_BYPOSITION) } & MF_HILITE != 0)
+    };
+    let mut open = menu;
+    while let Some(at) = highlighted(open) {
+        let submenu = unsafe { GetSubMenu(open, at) };
+        if submenu.is_null() {
+            break;
+        }
+        if highlighted(submenu).is_none() {
+            if key == VK_RIGHT {
+                return None;
+            }
+            break;
+        }
+        open = submenu;
+    }
+    let count = TopMenu::ALL.len();
+    let at = TopMenu::ALL.iter().position(|&top| top == active)?;
+    match key {
+        VK_RIGHT => Some(TopMenu::ALL[(at + 1) % count]),
+        VK_LEFT if open == menu => Some(TopMenu::ALL[(at + count - 1) % count]),
+        _ => None,
+    }
+}
+
 unsafe extern "system" fn menu_msg_filter_proc(
     code: i32,
     wparam: WPARAM,
@@ -11635,6 +11648,19 @@ unsafe extern "system" fn menu_msg_filter_proc(
 ) -> LRESULT {
     if code == MSGF_MENU as i32 && lparam != 0 {
         let msg = unsafe { &*(lparam as *const MSG) };
+        if msg.message == WM_KEYDOWN {
+            let switched = MENU_HOVER_STATE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let state = guard.as_mut()?;
+                let target = top_menu_beside(state.menu, state.active, msg.wParam as u16)?;
+                state.next_menu = Some(target);
+                Some(target)
+            });
+            if switched.is_some() {
+                unsafe { EndMenu() };
+                return 1;
+            }
+        }
         if msg.message == WM_MOUSEMOVE {
             let switch_to = MENU_HOVER_STATE.with(|slot| {
                 let mut guard = slot.borrow_mut();
@@ -11662,7 +11688,7 @@ unsafe extern "system" fn menu_msg_filter_proc(
 struct MenuHoverHook(HHOOK);
 
 impl MenuHoverHook {
-    fn install(hwnd: HWND, active: TopMenu, rects: [(TopMenu, RECT); 7]) -> Self {
+    fn install(hwnd: HWND, menu: &Popup, active: TopMenu, rects: [(TopMenu, RECT); 7]) -> Self {
         let mut cursor = POINT::default();
         let initial_pt = if unsafe { GetCursorPos(&mut cursor) } != 0 {
             Some((cursor.x, cursor.y))
@@ -11673,6 +11699,7 @@ impl MenuHoverHook {
         MENU_HOVER_STATE.with(|slot| {
             *slot.borrow_mut() = Some(MenuHoverState {
                 hwnd,
+                menu: menu.0,
                 active,
                 rects,
                 last_screen_pt: initial_pt,
@@ -13661,7 +13688,79 @@ impl App {
         }
     }
 
+    fn press_banner_button(&mut self, index: usize, hit: Hit) -> bool {
+        match hit {
+            Hit::CancelOp => self.cancel_active_operation(index),
+            Hit::ViewPrev => self.action(index, Action::PrevPage),
+            Hit::ViewNext => self.action(index, Action::NextPage),
+            Hit::ViewJump => self.action(index, Action::GoTo),
+            Hit::ViewPretty => self.toggle_view_pretty(index),
+            Hit::ViewWrap => self.action(index, Action::Wrap),
+            Hit::ConflictReload => self.action(index, Action::ConflictReload),
+            Hit::ConflictSaveCopy => self.action(index, Action::ConflictSaveCopy),
+            Hit::ConflictKeep => self.action(index, Action::ConflictKeep),
+            Hit::ExternalReload => self.action(index, Action::ExternalReload),
+            Hit::ExternalKeep => self.action(index, Action::ExternalKeep),
+            Hit::RecoveryDiscard => self.discard_preserved_recovery(index),
+            Hit::RecoveryOpen => self.open_preserved_drafts(index),
+            Hit::RecoveryDismiss => self.dismiss_recovery_banner(index),
+            _ => return false,
+        }
+        true
+    }
+
+    /// F6 moves the keys to the banner's buttons and back. Returns whether the key was used.
+    fn banner_shortcut(&mut self, index: usize, key: u16, shift: bool) -> bool {
+        let window = &mut self.windows[index];
+        if window.banner_focus.is_none() && key != VK_F6 {
+            return false;
+        }
+        let hits = window.banner_hits();
+        let at = window
+            .banner_focus
+            .and_then(|hit| hits.iter().position(|&h| h == hit));
+        let count = hits.len();
+        let next = match (at, key) {
+            (None, VK_F6) if count > 0 => Some(if shift { count - 1 } else { 0 }),
+            (Some(at), VK_LEFT) => Some((at + count - 1) % count),
+            (Some(at), VK_TAB) if shift => Some((at + count - 1) % count),
+            (Some(at), VK_RIGHT | VK_TAB) => Some((at + 1) % count),
+            (Some(at), VK_RETURN | VK_SPACE) => {
+                let hit = hits[at];
+                // The paged viewer's switches can be pressed again. The others are done with,
+                // and what is left of a long key press must not reach the text.
+                window.banner_key = Some(key);
+                window.banner_focus = matches!(
+                    hit,
+                    Hit::ViewPrev | Hit::ViewNext | Hit::ViewPretty | Hit::ViewWrap
+                )
+                .then_some(hit);
+                self.press_banner_button(index, hit);
+                return true;
+            }
+            (Some(_), VK_SHIFT | VK_LSHIFT | VK_RSHIFT) => return false,
+            _ => None,
+        };
+        if window.banner_focus.is_none() && next.is_none() {
+            return false;
+        }
+        window.banner_focus = next.map(|next| hits[next]);
+        refresh(window.hwnd);
+        next.is_some() || (at.is_some() && matches!(key, VK_F6 | VK_ESCAPE))
+    }
+
     fn shortcut(&mut self, msg: &MSG) -> bool {
+        if matches!(
+            msg.message,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+        ) {
+            self.keyboard_used = false;
+            for window in &mut self.windows {
+                if window.banner_focus.take().is_some() {
+                    refresh(window.hwnd);
+                }
+            }
+        }
         if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
             return false;
         }
@@ -13674,7 +13773,13 @@ impl App {
         let shift = down(VK_SHIFT);
         let alt = down(VK_MENU);
         let key = msg.wParam as u16;
+        self.keyboard_used = true;
         let window = &mut self.windows[index];
+        let held = msg.lParam & (1 << 30) != 0;
+        if held && window.banner_key == Some(key) {
+            return true;
+        }
+        window.banner_key = None;
         window.focus_pane(msg.hwnd);
         let in_panel_input = window.controls.is_text_input(msg.hwnd);
         let in_panel = window.controls.contains(msg.hwnd);
@@ -13714,6 +13819,13 @@ impl App {
         ) {
             return false;
         }
+        let plain = !control && !alt;
+        if (plain || window.banner_focus.is_some())
+            && self.banner_shortcut(index, if plain { key } else { 0 }, shift)
+        {
+            return true;
+        }
+        let window = &mut self.windows[index];
         if control && !shift && !alt && key == VK_K && !in_panel_input {
             window.chord_pending = true;
             window.notice =
@@ -13748,8 +13860,17 @@ impl App {
             self.jump_to_result(index);
             return true;
         }
-        if key == VK_TAB && !control && !alt && window.panel() != Panel::Hidden && in_panel {
-            let order = window.controls.tab_order(window.panel());
+        if key == VK_RETURN && msg.hwnd == window.controls.results_refresh {
+            self.refresh_active_results(index);
+            return true;
+        }
+        if key == VK_RETURN && msg.hwnd == window.controls.results_close {
+            window.clear_active_results();
+            window.focus_editor();
+            return true;
+        }
+        if key == VK_TAB && !control && !alt {
+            let order = window.tab_order();
             if let Some(pos) = order.iter().position(|&h| h == msg.hwnd) {
                 let next = if shift {
                     (pos + order.len() - 1) % order.len()
@@ -13759,6 +13880,10 @@ impl App {
                 unsafe { SetFocus(order[next]) };
                 if window.controls.is_text_input(order[next]) {
                     message(order[next], EM_SETSEL, 0, -1);
+                } else if order[next] == window.controls.results_list
+                    && message(order[next], LB_GETCURSEL, 0, 0) < 0
+                {
+                    message(order[next], LB_SETCURSEL, 0, 0);
                 }
                 return true;
             }
@@ -14127,7 +14252,14 @@ impl App {
                 self.windows[index].paint(update_label.as_deref(), updating);
             }
             WM_ERASEBKGND => return Some(1),
-            WM_SETTINGCHANGE => {
+            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+                if id == WM_SYSCOLORCHANGE {
+                    // Windows tells top-level windows only; Rich Edit needs it for selections.
+                    let window = &self.windows[index];
+                    for edit in window.editors().chain([window.preview]) {
+                        message(edit, id, 0, 0);
+                    }
+                }
                 self.refresh_system_theme();
             }
             WM_CTLCOLOREDIT => {
@@ -14323,6 +14455,9 @@ impl App {
             }
             WM_LBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONUP => {
                 let hit = self.hit_window(index, x, y);
+                if id == WM_LBUTTONDOWN && self.press_banner_button(index, hit) {
+                    return Some(0);
+                }
                 match (id, hit) {
                     (WM_LBUTTONDOWN, Hit::Menu(top)) => {
                         let anchor = self.windows[index].chrome.menu_anchor(top);
@@ -14336,28 +14471,6 @@ impl App {
                     }
                     (WM_LBUTTONDOWN, Hit::FormatBtn) => self.action(index, Action::Format),
                     (WM_LBUTTONDOWN, Hit::ParseBadge) => self.jump_to_diagnostic(index),
-                    (WM_LBUTTONDOWN, Hit::CancelOp) => self.cancel_active_operation(index),
-                    (WM_LBUTTONDOWN, Hit::ViewPrev) => self.action(index, Action::PrevPage),
-                    (WM_LBUTTONDOWN, Hit::ViewNext) => self.action(index, Action::NextPage),
-                    (WM_LBUTTONDOWN, Hit::ViewJump) => self.action(index, Action::GoTo),
-                    (WM_LBUTTONDOWN, Hit::ViewPretty) => self.toggle_view_pretty(index),
-                    (WM_LBUTTONDOWN, Hit::ViewWrap) => self.action(index, Action::Wrap),
-                    (WM_LBUTTONDOWN, Hit::ConflictReload) => {
-                        self.action(index, Action::ConflictReload)
-                    }
-                    (WM_LBUTTONDOWN, Hit::ConflictSaveCopy) => {
-                        self.action(index, Action::ConflictSaveCopy)
-                    }
-                    (WM_LBUTTONDOWN, Hit::ConflictKeep) => self.action(index, Action::ConflictKeep),
-                    (WM_LBUTTONDOWN, Hit::ExternalReload) => {
-                        self.action(index, Action::ExternalReload)
-                    }
-                    (WM_LBUTTONDOWN, Hit::ExternalKeep) => self.action(index, Action::ExternalKeep),
-                    (WM_LBUTTONDOWN, Hit::RecoveryDiscard) => {
-                        self.discard_preserved_recovery(index)
-                    }
-                    (WM_LBUTTONDOWN, Hit::RecoveryOpen) => self.open_preserved_drafts(index),
-                    (WM_LBUTTONDOWN, Hit::RecoveryDismiss) => self.dismiss_recovery_banner(index),
                     (WM_LBUTTONDOWN, Hit::StatusInfo) => self.action(index, Action::DocumentInfo),
                     (WM_LBUTTONDOWN, Hit::StatusEncoding) => {
                         let y_anchor =
@@ -14453,7 +14566,10 @@ impl App {
                         self.windows[index].clear_active_results();
                         self.windows[index].focus_editor();
                     }
-                    RESULTS_LIST if code == LBN_SELCHANGE || code == LBN_DBLCLK => {
+                    // Moving through the list with the keyboard stays there until Enter.
+                    RESULTS_LIST
+                        if code == LBN_DBLCLK || (code == LBN_SELCHANGE && !self.keyboard_used) =>
+                    {
                         self.jump_to_result(index);
                     }
                     MATCH_CASE_BUTTON => {
@@ -20163,6 +20279,265 @@ mod tests {
             let tabs = strip(&app, win);
             assert!(shows_active(&app, &tabs));
             assert!(tabs.len() >= full.min(last));
+        }
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl068_search_options_and_results_are_in_the_tab_order() {
+        let (mut app, win, edit) = app_with("one two one\none", Language::Plain);
+        app.windows[win].show_panel(Panel::Find);
+        let c = &app.windows[win].controls;
+        let (query, case, word, regex) = (c.query, c.match_case, c.whole_word, c.regex);
+        let (hide, refresh, close) = (c.hide, c.results_refresh, c.results_close);
+        let list = c.results_list;
+        let walk = |app: &mut App, from: HWND, modifiers: &[u16]| {
+            let mut order = vec![from];
+            loop {
+                let at = *order.last().unwrap();
+                assert!(press(app, at, modifiers, VK_TAB));
+                let next = unsafe { GetFocus() };
+                if next == from {
+                    return order;
+                }
+                assert!(!order.contains(&next), "Tab is stuck in {order:?}");
+                order.push(next);
+            }
+        };
+        let order = walk(&mut app, query, &[]);
+        let at = order.iter().position(|&h| h == case).unwrap();
+        assert_eq!(order[at..at + 3], [case, word, regex]);
+        assert!(!order.contains(&list));
+
+        unsafe { SetWindowTextW(query, w!("one")) };
+        app.find_all(win);
+        assert_eq!(app.windows[win].active_results().unwrap().hits.len(), 3);
+        let order = walk(&mut app, query, &[]);
+        assert_eq!(order[order.len() - 4..], [hide, refresh, close, list]);
+        let mut back = walk(&mut app, query, &[VK_SHIFT]);
+        back[1..].reverse();
+        assert_eq!(back, order);
+
+        // The list keeps the focus while the arrows move through it. Enter jumps.
+        let changed = (RESULTS_LIST | (LBN_SELCHANGE << 16)) as WPARAM;
+        unsafe { SetFocus(close) };
+        assert!(press(&mut app, close, &[], VK_TAB));
+        assert_eq!(message(list, LB_GETCURSEL, 0, 0), 0);
+        assert!(!press(&mut app, list, &[], VK_DOWN));
+        message(list, LB_SETCURSEL, 1, 0);
+        app.window_message(win, WM_COMMAND, changed, list as LPARAM);
+        assert_eq!(unsafe { GetFocus() }, list);
+        assert!(press(&mut app, list, &[], VK_RETURN));
+        assert_eq!(unsafe { GetFocus() }, edit);
+        assert_eq!(editor::selection(edit).start, 8);
+
+        // A click still jumps straight away.
+        unsafe { SetFocus(list) };
+        app.shortcut(&MSG {
+            hwnd: list,
+            message: WM_LBUTTONDOWN,
+            wParam: 0,
+            lParam: 0,
+            time: 0,
+            pt: POINT { x: 0, y: 0 },
+        });
+        message(list, LB_SETCURSEL, 2, 0);
+        app.window_message(win, WM_COMMAND, changed, list as LPARAM);
+        assert_eq!(unsafe { GetFocus() }, edit);
+
+        // Without the panel the results are a ring of their own, and Enter presses their buttons.
+        app.windows[win].show_panel(Panel::Hidden);
+        assert_eq!(walk(&mut app, list, &[]), [list, refresh, close]);
+        assert!(press(&mut app, close, &[], VK_RETURN));
+        assert!(app.windows[win].active_results().is_none());
+        assert_eq!(editor::text(edit), "one two one\none");
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl068_banner_buttons_work_from_the_keyboard() {
+        let (mut app, win, edit) = app_with("text", Language::Plain);
+        assert!(!press(&mut app, edit, &[], VK_F6), "no banner to go to");
+
+        app.windows[win].recovery_banner = Some(("Drafts were kept".into(), true));
+        assert!(press(&mut app, edit, &[], VK_F6));
+        assert!(press(&mut app, edit, &[], VK_TAB));
+        assert!(press(&mut app, edit, &[], VK_RIGHT));
+        assert!(press(&mut app, edit, &[], VK_RETURN));
+        assert!(app.windows[win].recovery_banner.is_none(), "Dismiss");
+
+        // Holding Enter does not go on into the document.
+        let held = MSG {
+            hwnd: edit,
+            message: WM_KEYDOWN,
+            wParam: VK_RETURN as usize,
+            lParam: 1 << 30,
+            time: 0,
+            pt: POINT { x: 0, y: 0 },
+        };
+        assert!(app.shortcut(&held));
+        assert!(!press(&mut app, edit, &[], VK_RETURN));
+        assert!(!app.shortcut(&held));
+
+        // Shift+Tab goes round to the last button, and Space presses it.
+        app.windows[win].selected_mut().unwrap().disk_conflict = true;
+        assert!(press(&mut app, edit, &[], VK_F6));
+        assert!(press(&mut app, edit, &[VK_SHIFT], VK_TAB));
+        assert!(press(&mut app, edit, &[], VK_SPACE));
+        assert!(!app.windows[win].selected().unwrap().disk_conflict);
+
+        // Escape, typing or a click hands the keys back to the text.
+        app.windows[win].selected_mut().unwrap().disk_conflict = true;
+        assert!(press(&mut app, edit, &[], VK_F6));
+        assert!(press(&mut app, edit, &[], VK_ESCAPE));
+        assert!(!press(&mut app, edit, &[], VK_RETURN));
+        assert!(press(&mut app, edit, &[], VK_F6));
+        assert!(!press(&mut app, edit, &[], VK_A));
+        assert!(!press(&mut app, edit, &[], VK_RETURN));
+        assert!(press(&mut app, edit, &[], VK_F6));
+        assert!(!app.shortcut(&MSG {
+            message: WM_LBUTTONDOWN,
+            ..held
+        }));
+        assert!(!press(&mut app, edit, &[], VK_RETURN));
+        assert!(app.windows[win].selected().unwrap().disk_conflict);
+
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.json");
+        fs::write(&big, format!("[{}1]", "{\"a\":1},".repeat(1_200_000))).unwrap();
+        assert!(app.new_tab(win, Some((big.clone(), load(&big).unwrap()))));
+        let edit = app.windows[win].active_edit();
+        let pretty = |app: &App| {
+            matches!(
+                app.windows[win].selected().unwrap().mode,
+                Mode::View { pretty: true, .. }
+            )
+        };
+        let was = pretty(&app);
+        // Back from the first button (Next, there is no previous page): Wrap, then Pretty.
+        assert!(press(&mut app, edit, &[], VK_F6));
+        assert!(press(&mut app, edit, &[], VK_LEFT));
+        assert!(press(&mut app, edit, &[], VK_LEFT));
+        assert!(press(&mut app, edit, &[], VK_RETURN));
+        assert_eq!(pretty(&app), !was);
+        assert!(press(&mut app, edit, &[], VK_SPACE), "the focus stays");
+        assert_eq!(pretty(&app), was);
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl068_left_and_right_move_between_menus_but_not_out_of_submenus() {
+        let highlight = |menu: HMENU, at: u32| {
+            let info = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_STATE,
+                fState: MFS_HILITE,
+                ..unsafe { zeroed() }
+            };
+            assert_ne!(unsafe { SetMenuItemInfoW(menu, at, 1, &info) }, 0);
+        };
+        let menu = Popup::new();
+        menu.item(1, "Plain", 0);
+        let beside = |active, key| top_menu_beside(menu.0, active, key);
+        // Nothing chosen yet, then a plain item: both keys leave, wrapping at the ends.
+        for _ in 0..2 {
+            assert_eq!(beside(TopMenu::Edit, VK_LEFT), Some(TopMenu::File));
+            assert_eq!(beside(TopMenu::Edit, VK_RIGHT), Some(TopMenu::Search));
+            assert_eq!(beside(TopMenu::File, VK_LEFT), Some(TopMenu::Help));
+            assert_eq!(beside(TopMenu::Help, VK_RIGHT), Some(TopMenu::File));
+            assert_eq!(beside(TopMenu::Help, VK_DOWN), None);
+            highlight(menu.0, 0);
+        }
+
+        let menu = Popup::new();
+        let submenu = Popup::new();
+        submenu.item(1, "Inner", 0);
+        menu.submenu("More", submenu);
+        let beside = |key| top_menu_beside(menu.0, TopMenu::Edit, key);
+        highlight(menu.0, 0);
+        assert_eq!(beside(VK_RIGHT), None, "opens the submenu");
+        assert_eq!(beside(VK_LEFT), Some(TopMenu::File));
+        highlight(unsafe { GetSubMenu(menu.0, 0) }, 0);
+        assert_eq!(beside(VK_LEFT), None, "closes the submenu");
+        assert_eq!(beside(VK_RIGHT), Some(TopMenu::Search));
+
+        // The menu can still get another key while it closes.
+        let rects = Chrome::new(96).top_menu_rects().unwrap();
+        let hook = MenuHoverHook::install(null_mut(), &menu, TopMenu::Edit, rects);
+        for (key, used) in [(VK_RIGHT, 1), (VK_ESCAPE, 0)] {
+            let mut msg: MSG = unsafe { zeroed() };
+            msg.message = WM_KEYDOWN;
+            msg.wParam = key as usize;
+            let msg = &msg as *const MSG as LPARAM;
+            let result = unsafe { menu_msg_filter_proc(MSGF_MENU as i32, 0, msg) };
+            assert_eq!(result, used);
+        }
+        drop(hook);
+        assert_eq!(take_hovered_next_menu(), Some(TopMenu::Search));
+    }
+
+    #[test]
+    fn bl068_high_contrast_follows_windows_and_gives_the_theme_back() {
+        let white = chrome::rgb(255, 255, 255);
+        let yellow = chrome::rgb(255, 255, 0);
+        let black_theme = Palette::high_contrast(|index| match index {
+            COLOR_WINDOW => 0,
+            COLOR_WINDOWTEXT => white,
+            _ => yellow,
+        });
+        let white_theme = Palette::high_contrast(|index| match index {
+            COLOR_WINDOW => white,
+            COLOR_WINDOWTEXT => 0,
+            _ => yellow,
+        });
+        let (mut app, win, edit) = app_with("fn main() {}", Language::Rust);
+        let ink = |edit| editor::ink(edit, 0, editor::length(edit));
+        let paper = |app: &mut App| {
+            let dc = unsafe { GetDC(app.windows[win].hwnd) };
+            app.window_message(win, WM_CTLCOLORSTATIC, dc as usize, 0);
+            let colors = unsafe { (GetBkColor(dc), GetTextColor(dc)) };
+            unsafe { ReleaseDC(app.windows[win].hwnd, dc) };
+            colors
+        };
+        for (mode, id) in [
+            (ThemeMode::Light, WM_SETTINGCHANGE),
+            (ThemeMode::Dark, WM_SYSCOLORCHANGE),
+            (ThemeMode::Dark, WM_THEMECHANGED),
+        ] {
+            app.set_theme_mode(mode);
+            let dark = mode == ThemeMode::Dark;
+            let own = Palette::for_theme(dark);
+            assert_eq!(paper(&mut app), (own.paper, own.ink));
+            highlight_tab_now(&mut app.windows[win].tabs[0], true, dark);
+            assert_eq!(ink(edit), None, "syntax colours");
+
+            app.test_hooks.contrast = Some(black_theme);
+            app.window_message(win, id, 0, 0);
+            assert_eq!(paper(&mut app), (0, white));
+            assert_eq!(ink(edit), Some(white), "no syntax colours");
+            assert!(app.windows[win].dark);
+
+            // New tabs, theme changes and another contrast theme follow too.
+            assert!(app.new_tab(win, None));
+            let added = app.windows[win].active_edit();
+            editor::replace(added, "new");
+            assert_eq!(ink(added), Some(white));
+            app.set_theme_mode(ThemeMode::Light);
+            app.set_theme_mode(mode);
+            assert_eq!(paper(&mut app), (0, white));
+            app.test_hooks.contrast = Some(white_theme);
+            app.window_message(win, id, 0, 0);
+            assert_eq!(paper(&mut app), (white, 0));
+            assert_eq!((ink(edit), ink(added)), (Some(0), Some(0)));
+
+            app.test_hooks.contrast = None;
+            app.window_message(win, id, 0, 0);
+            assert_eq!(app.settings.theme, mode);
+            assert_eq!(app.windows[win].dark, dark);
+            assert_eq!(paper(&mut app), (own.paper, own.ink));
+            assert_eq!(ink(edit), None, "syntax colours are back");
+            assert_eq!(ink(added), Some(own.ink));
+            app.windows[win].activate(0);
         }
         cleanup_app(app);
     }

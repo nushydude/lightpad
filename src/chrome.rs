@@ -1,16 +1,24 @@
 use crate::document::Language;
-use std::{mem::zeroed, ptr::null_mut};
+use std::{
+    cell::Cell,
+    mem::{size_of, zeroed},
+    ptr::null_mut,
+};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::{
-        BeginPaint, BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC,
-        CreateFontW, DC_BRUSH, DC_PEN, DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
-        DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
-        DrawTextW, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect, GetDC, GetStockObject, HDC, HFONT,
+        BeginPaint, BitBlt, CLEARTYPE_QUALITY, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HOTLIGHT,
+        COLOR_WINDOW, COLOR_WINDOWTEXT, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+        DC_BRUSH, DC_PEN, DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+        DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
+        EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect, GetDC, GetStockObject, GetSysColor, HDC, HFONT,
         NULL_PEN, PAINTSTRUCT, ReleaseDC, RoundRect, SRCCOPY, SelectObject, SetBkMode,
         SetDCBrushColor, SetDCPenColor, SetTextColor, TRANSPARENT,
     },
-    UI::WindowsAndMessaging::GetClientRect,
+    UI::{
+        Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+        WindowsAndMessaging::{GetClientRect, SPI_GETHIGHCONTRAST, SystemParametersInfoW},
+    },
 };
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
@@ -22,7 +30,38 @@ pub const BAR: u32 = rgb(242, 241, 235);
 pub const INK: u32 = rgb(43, 49, 44);
 pub const MUTED: u32 = rgb(107, 114, 105);
 
-#[derive(Clone, Copy)]
+thread_local! {
+    /// The palette that replaces both themes while Windows is in high contrast.
+    static CONTRAST: Cell<Option<Palette>> = const { Cell::new(None) };
+}
+
+pub fn contrast() -> Option<Palette> {
+    CONTRAST.get()
+}
+
+/// Returns whether the colours changed.
+pub fn set_contrast(palette: Option<Palette>) -> bool {
+    CONTRAST.replace(palette) != palette
+}
+
+/// What Windows asks for now: its own colours in high contrast, nothing otherwise.
+#[cfg_attr(test, allow(dead_code))]
+pub fn system_contrast() -> Option<Palette> {
+    let mut info: HIGHCONTRASTW = unsafe { zeroed() };
+    info.cbSize = size_of::<HIGHCONTRASTW>() as u32;
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            info.cbSize,
+            &mut info as *mut _ as _,
+            0,
+        )
+    };
+    (read != 0 && info.dwFlags & HCF_HIGHCONTRASTON != 0)
+        .then(|| Palette::high_contrast(|index| unsafe { GetSysColor(index) }))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
     pub paper: u32,
     pub bar: u32,
@@ -123,8 +162,55 @@ impl Palette {
         input_bg: rgb(36, 40, 37),
     };
 
-    pub const fn for_theme(dark: bool) -> Self {
-        if dark { Self::DARK } else { Self::LIGHT }
+    pub fn for_theme(dark: bool) -> Self {
+        contrast().unwrap_or(if dark { Self::DARK } else { Self::LIGHT })
+    }
+
+    /// Text and lines in the window text colour on the plain window colour, the one pairing that
+    /// every contrast theme keeps readable.
+    pub fn high_contrast(system: impl Fn(i32) -> u32) -> Self {
+        let paper = system(COLOR_WINDOW);
+        let ink = system(COLOR_WINDOWTEXT);
+        let accent = system(COLOR_HOTLIGHT);
+        let gray = system(COLOR_GRAYTEXT);
+        Self {
+            paper,
+            bar: paper,
+            gutter_bg: paper,
+            ink,
+            muted: ink,
+            disabled_ink: gray,
+            line: ink,
+            green: accent,
+            green_border: accent,
+            format_bg: paper,
+            format_hover: paper,
+            pill_bg: paper,
+            pill_hover: paper,
+            menu_hover: paper,
+            tab_hover: paper,
+            close_hover: paper,
+            ok_bg: paper,
+            ok_border: ink,
+            ok_ink: ink,
+            err_bg: paper,
+            err_hover: paper,
+            err_border: ink,
+            err_ink: ink,
+            update_bg: paper,
+            update_hover: paper,
+            update_border: ink,
+            banner_bg: paper,
+            progress_track: gray,
+            progress_fill: system(COLOR_HIGHLIGHT),
+            input_bg: paper,
+        }
+    }
+
+    /// Whether light text belongs on this palette's background.
+    pub fn is_dark(&self) -> bool {
+        let [r, g, b, _] = self.paper.to_le_bytes().map(u32::from);
+        r * 299 + g * 587 + b * 114 < 128_000
     }
 }
 
@@ -269,6 +355,8 @@ pub struct View<'a> {
     pub active: usize,
     pub first_tab: usize,
     pub hover: Hit,
+    /// The banner button that has the keyboard.
+    pub focus: Option<Hit>,
     pub open_menu: Option<TopMenu>,
     pub status: &'a str,
     pub status_is_error: bool,
@@ -745,6 +833,61 @@ impl Chrome {
         (open, discard, dismiss)
     }
 
+    /// The buttons of a banner that can be pressed, from left to right.
+    pub fn banner_buttons(&self, width: i32, banner: &Banner<'_>) -> Vec<(Hit, RECT)> {
+        if self.distraction_free {
+            return Vec::new();
+        }
+        let buttons = match *banner {
+            Banner::None => Vec::new(),
+            Banner::Progress { .. } => {
+                vec![(Hit::CancelOp, Some(self.banner_cancel_rect(width)))]
+            }
+            Banner::LargeFile {
+                can_prev,
+                can_next,
+                can_pretty,
+                ..
+            } => {
+                let (prev, next, jump, pretty, wrap) = self.large_file_buttons(width, can_pretty);
+                vec![
+                    (Hit::ViewPrev, can_prev.then_some(prev)),
+                    (Hit::ViewNext, can_next.then_some(next)),
+                    (Hit::ViewJump, Some(jump)),
+                    (Hit::ViewPretty, pretty),
+                    (Hit::ViewWrap, Some(wrap)),
+                ]
+            }
+            Banner::Conflict { .. } => {
+                let (reload, save_copy, keep) = self.conflict_buttons(width);
+                vec![
+                    (Hit::ConflictReload, Some(reload)),
+                    (Hit::ConflictSaveCopy, Some(save_copy)),
+                    (Hit::ConflictKeep, Some(keep)),
+                ]
+            }
+            Banner::ExternalChanged { .. } => {
+                let (reload, keep) = self.external_changed_buttons(width);
+                vec![
+                    (Hit::ExternalReload, Some(reload)),
+                    (Hit::ExternalKeep, Some(keep)),
+                ]
+            }
+            Banner::RecoveryFailed { can_open, .. } => {
+                let (open, discard, dismiss) = self.recovery_failed_buttons(width, can_open);
+                vec![
+                    (Hit::RecoveryOpen, open),
+                    (Hit::RecoveryDiscard, discard),
+                    (Hit::RecoveryDismiss, Some(dismiss)),
+                ]
+            }
+        };
+        buttons
+            .into_iter()
+            .filter_map(|(hit, rect)| Some((hit, rect.filter(|r| r.right > r.left)?)))
+            .collect()
+    }
+
     fn measure_small_width(&self, dc: Option<HDC>, value: &str) -> i32 {
         if value.is_empty() {
             return 0;
@@ -916,73 +1059,11 @@ impl Chrome {
         }
         let banner_h = self.banner_h(input.banner);
         if banner_h > 0 && input.y < self.top() + banner_h {
-            match input.banner {
-                Banner::Progress { .. } => {
-                    if contains(&self.banner_cancel_rect(input.width), input.x, input.y) {
-                        return Hit::CancelOp;
-                    }
-                }
-                Banner::LargeFile {
-                    can_prev,
-                    can_next,
-                    can_pretty,
-                    ..
-                } => {
-                    let (prev, next, jump, pretty, wrap) =
-                        self.large_file_buttons(input.width, *can_pretty);
-                    if *can_prev && contains(&prev, input.x, input.y) {
-                        return Hit::ViewPrev;
-                    }
-                    if *can_next && contains(&next, input.x, input.y) {
-                        return Hit::ViewNext;
-                    }
-                    if contains(&jump, input.x, input.y) {
-                        return Hit::ViewJump;
-                    }
-                    if pretty.is_some_and(|r| contains(&r, input.x, input.y)) {
-                        return Hit::ViewPretty;
-                    }
-                    if contains(&wrap, input.x, input.y) {
-                        return Hit::ViewWrap;
-                    }
-                }
-                Banner::Conflict { .. } => {
-                    let (reload, save_copy, keep) = self.conflict_buttons(input.width);
-                    if contains(&reload, input.x, input.y) {
-                        return Hit::ConflictReload;
-                    }
-                    if contains(&save_copy, input.x, input.y) {
-                        return Hit::ConflictSaveCopy;
-                    }
-                    if contains(&keep, input.x, input.y) {
-                        return Hit::ConflictKeep;
-                    }
-                }
-                Banner::ExternalChanged { .. } => {
-                    let (reload, keep) = self.external_changed_buttons(input.width);
-                    if contains(&reload, input.x, input.y) {
-                        return Hit::ExternalReload;
-                    }
-                    if contains(&keep, input.x, input.y) {
-                        return Hit::ExternalKeep;
-                    }
-                }
-                Banner::RecoveryFailed { can_open, .. } => {
-                    let (open, discard, dismiss) =
-                        self.recovery_failed_buttons(input.width, *can_open);
-                    if open.is_some_and(|r| contains(&r, input.x, input.y)) {
-                        return Hit::RecoveryOpen;
-                    }
-                    if discard.is_some_and(|r| contains(&r, input.x, input.y)) {
-                        return Hit::RecoveryDiscard;
-                    }
-                    if contains(&dismiss, input.x, input.y) {
-                        return Hit::RecoveryDismiss;
-                    }
-                }
-                Banner::None => {}
-            }
-            return Hit::None;
+            return self
+                .banner_buttons(input.width, input.banner)
+                .into_iter()
+                .find(|(_, r)| contains(r, input.x, input.y))
+                .map_or(Hit::None, |(hit, _)| hit);
         }
         if input.status_segments.is_some() && input.height > 0 {
             let status_top = (input.height - self.bottom()).max(self.top() + banner_h);
@@ -1852,6 +1933,13 @@ impl Chrome {
                     }
                     Banner::None => {}
                 }
+                let focused = self
+                    .banner_buttons(width, &view.banner)
+                    .into_iter()
+                    .find(|&(hit, _)| view.focus == Some(hit));
+                if let Some((_, r)) = focused {
+                    frame(dc, r, s(2), p.ink);
+                }
             }
 
             // Status bar
@@ -2142,6 +2230,9 @@ fn tab_badge(language: Language, dark: bool, active: bool) -> (&'static str, u32
         Language::Shell => "$_",
         Language::Sql => "SQ",
     };
+    if let Some(p) = contrast() {
+        return (glyph, p.paper, p.line, p.ink);
+    }
 
     if dark {
         let (bg, border, ink) = match language {
@@ -2206,6 +2297,30 @@ unsafe fn fill(dc: HDC, rect: RECT, color: u32) {
     }
 }
 
+unsafe fn frame(dc: HDC, r: RECT, t: i32, color: u32) {
+    let sides = [
+        RECT {
+            bottom: r.top + t,
+            ..r
+        },
+        RECT {
+            top: r.bottom - t,
+            ..r
+        },
+        RECT {
+            right: r.left + t,
+            ..r
+        },
+        RECT {
+            left: r.right - t,
+            ..r
+        },
+    ];
+    for side in sides {
+        unsafe { fill(dc, side, color) };
+    }
+}
+
 unsafe fn round_rect(dc: HDC, rect: RECT, radius: i32, fill_color: u32, border: Option<u32>) {
     unsafe {
         let old_brush = SelectObject(dc, GetStockObject(DC_BRUSH));
@@ -2256,6 +2371,10 @@ fn measure_text_width(dc: HDC, value: &str) -> i32 {
 }
 
 fn text(dc: HDC, value: &str, mut rect: RECT, color: u32, align: u32) {
+    // An empty vector's pointer is not one DrawTextW may read.
+    if value.is_empty() {
+        return;
+    }
     let wide: Vec<u16> = value.encode_utf16().collect();
     unsafe {
         SetTextColor(dc, color);
@@ -2272,6 +2391,7 @@ fn text(dc: HDC, value: &str, mut rect: RECT, color: u32, align: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Graphics::Gdi::GetPixel;
 
     #[test]
     fn hit_testing_covers_top_menu_controls_and_tabs() {
@@ -2743,5 +2863,57 @@ mod tests {
             assert!(narrow.right > narrow.left);
             assert!(narrow.bottom > narrow.top);
         }
+    }
+
+    #[test]
+    fn bl068_the_focused_banner_button_is_marked() {
+        let chrome = Chrome::new(96);
+        let (width, upper) = (900, 100);
+        let banner = Banner::Conflict { label: "Changed" };
+        let paint = |focus| unsafe {
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, width, upper + chrome.bottom());
+            let old = SelectObject(dc, bitmap as _);
+            let view = View {
+                tabs: &[],
+                active: 0,
+                first_tab: 0,
+                hover: Hit::None,
+                focus,
+                open_menu: None,
+                status: "",
+                status_is_error: false,
+                detail: "",
+                language_label: "",
+                can_format: false,
+                parse_state: ParseState::None,
+                update_label: None,
+                banner: banner.clone(),
+                panel_height: 0,
+                results_height: 0,
+                dark: false,
+                gutter: None,
+                divider: None,
+            };
+            let p = Palette::LIGHT;
+            chrome.draw(dc, width, upper, upper, &view, &Default::default(), &p);
+            let edges: Vec<bool> = chrome
+                .banner_buttons(width, &banner)
+                .iter()
+                .map(|(_, r)| {
+                    let y = (r.top + r.bottom) / 2;
+                    let marks = [(r.left, y), (r.right - 1, y), (r.left + 20, r.top)];
+                    marks.map(|(x, y)| GetPixel(dc, x, y)) == [p.ink; 3]
+                })
+                .collect();
+            SelectObject(dc, old);
+            DeleteObject(bitmap as _);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), screen);
+            edges
+        };
+        assert_eq!(paint(None), [false; 3]);
+        assert_eq!(paint(Some(Hit::ConflictSaveCopy)), [false, true, false]);
     }
 }
