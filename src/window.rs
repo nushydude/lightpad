@@ -50,10 +50,10 @@ use crate::{
         self, Banner, Chrome, ChromeOptions, Gutter, Hit, HitInput, Palette, ParseState,
         StatusSegments, TopMenu,
     },
-    diff,
+    diff::{self, DiffSummary},
     document::{
-        self, Encoding, Eol, FileFormat, Language, LargeFile, OpenEncodingHint, Opened, PAGE_BYTES,
-        Page, Stamp,
+        self, Encoding, Eol, FileFormat, Followed, Language, LargeFile, OpenEncodingHint, Opened,
+        PAGE_BYTES, Page, Stamp,
     },
     edit_ops,
     editor::{self, message, wide},
@@ -80,9 +80,17 @@ const SEARCH_TIMER: usize = 4;
 const PREVIEW_TIMER: usize = 5;
 const TOAST_TIMER: usize = 6;
 const SEL_OVERLAY_TIMER: usize = 7;
+const COMPARE_TIMER: usize = 8;
+const FOLLOW_TIMER: usize = 9;
+const FOLLOW_POLL_MS: u32 = 500;
 const SEL_OVERLAY_DEBOUNCE_MS: u32 = 120;
 const VALIDATE_DEBOUNCE_MS: u32 = 250;
 const PROGRESS_REFRESH_MS: u32 = 120;
+const COMPARE_DEBOUNCE_MS: u32 = 250;
+/// Two texts of up to this many UTF-16 units together are compared again on every edit.
+const COMPARE_LIVE_UNITS: i32 = 64 * 1024;
+/// Larger pairs than this are compared on another thread.
+const COMPARE_UI_UNITS: i32 = 512 * 1024;
 const AUTOSAVE_DEBOUNCE_MS: u32 = 5_000;
 const AUTOSAVE_MAX_WAIT: Duration = Duration::from_secs(15);
 const AUTOSAVE_MAX_BACKOFF: Duration = Duration::from_secs(240);
@@ -406,6 +414,7 @@ enum Action {
     ZoomReset,
     NextPage,
     PrevPage,
+    FollowFile,
     CheckUpdates,
     InstallUpdate,
     ChannelStable,
@@ -528,6 +537,7 @@ impl Action {
         Self::ZoomReset,
         Self::NextPage,
         Self::PrevPage,
+        Self::FollowFile,
         Self::CheckUpdates,
         Self::InstallUpdate,
         Self::ChannelStable,
@@ -670,6 +680,8 @@ struct ReloadSpec {
     forced_encoding: Option<Encoding>,
     preferred_encoding: Option<Encoding>,
     restore_pos: Option<(i32, i32, i32)>,
+    /// The page to come back to in the paged viewer.
+    restore_page: Option<u64>,
 }
 
 impl ReloadSpec {
@@ -681,6 +693,7 @@ impl ReloadSpec {
             forced_encoding: None,
             preferred_encoding: None,
             restore_pos: None,
+            restore_page: None,
         }
     }
 }
@@ -691,6 +704,20 @@ enum ValidationState {
     Idle,
     Valid,
     Error(Diagnostic),
+}
+
+/// A paged file whose end is being followed.
+#[derive(Default)]
+struct Follow {
+    /// Go to the end, wherever the view is.
+    jump: bool,
+    /// The page last shown because it was the end of the file, which may have grown since.
+    tail_page: Option<u64>,
+    /// The pane that was last scrolled to the end, and its view then. A pane that has become too
+    /// short to show the end still follows it until the user scrolls up.
+    rested: Option<(HWND, editor::ViewPlace)>,
+    /// Why nothing new appears.
+    problem: Option<&'static str>,
 }
 
 struct Tab {
@@ -721,11 +748,17 @@ struct Tab {
     external_changed: bool,
     warned_stamp: Option<Stamp>,
     pinned: bool,
+    follow: Option<Follow>,
+    /// A thread is looking for new text in the file. It can hang if the file is out of reach.
+    polling: bool,
     search: TabSearchState,
 }
 
 /// Identifies the text a tab's editor holds: the edit revision and, in the paged viewer, the page.
-type TextRev = (u64, u64, bool);
+type TextRev = (u64, u64, u64, bool);
+
+/// The texts in the two panes of a comparison.
+type ComparedText = [(u64, TextRev); 2];
 
 impl Tab {
     fn new(id: u64, edit: HWND) -> Self {
@@ -754,6 +787,8 @@ impl Tab {
             external_changed: false,
             warned_stamp: None,
             pinned: false,
+            follow: None,
+            polling: false,
             search: TabSearchState::default(),
         }
     }
@@ -781,8 +816,10 @@ impl Tab {
 
     fn text_rev(&self) -> TextRev {
         match self.mode {
-            Mode::View { start, pretty, .. } => (self.edit_seq, start, pretty),
-            Mode::Edit { .. } | Mode::Unloaded(_) => (self.edit_seq, 0, false),
+            Mode::View {
+                start, end, pretty, ..
+            } => (self.edit_seq, start, end, pretty),
+            Mode::Edit { .. } | Mode::Unloaded(_) => (self.edit_seq, 0, 0, false),
         }
     }
 
@@ -1022,6 +1059,17 @@ enum Job {
         window: u64,
         result: Result<PathBuf, String>,
     },
+    Followed {
+        tab: u64,
+        rev: TextRev,
+        to_end: bool,
+        result: io::Result<Followed>,
+    },
+    Compared {
+        window: u64,
+        text: ComparedText,
+        summary: DiffSummary,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1253,6 +1301,21 @@ enum SplitMode {
     SplitEditor { right_tab_id: u64 },
 }
 
+/// The comparison on screen.
+struct Comparison {
+    text: ComparedText,
+    edits: [HWND; 2],
+    summary: DiffSummary,
+}
+
+/// A step to the next or previous difference, or to the first one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffStep {
+    First,
+    Next,
+    Previous,
+}
+
 /// The settings each window has its own copy of.
 #[derive(Clone, Copy)]
 struct ViewPrefs {
@@ -1367,6 +1430,12 @@ struct Window {
     visual_aids: editor::VisualAids,
     /// The line-number setting while distraction-free mode hides them.
     distraction_free_backup: Option<bool>,
+    comparison: Option<Comparison>,
+    /// Another thread is comparing two texts.
+    comparing: bool,
+    /// A step that waits for that thread.
+    pending_step: Option<(DiffStep, ComparedText)>,
+    follow_timer: bool,
     /// What this window last contributed to the settings.
     saved_prefs: ViewPrefs,
 }
@@ -1983,12 +2052,14 @@ impl Window {
         for control in self.controls.mono_handles() {
             editor::set_control_dark_theme(control, dark);
         }
+        let followed = self.follows_end();
         for tab in self.tabs.iter_mut().filter(|tab| !tab.edit.is_null()) {
             editor::set_background(tab.edit, p.paper, dark);
             highlight_tab_now(tab, self.syntax_highlight, dark);
         }
         editor::set_background(self.split_clone, p.paper, dark);
         self.highlight_clone();
+        self.keep_following(followed);
         editor::set_background(self.preview, p.paper, dark);
         self.update_preview(true);
         if self.toast_text.is_some() && !self.toast.is_null() {
@@ -2018,6 +2089,7 @@ impl Window {
 
     fn layout(&mut self) {
         self.settle_split();
+        let followed = self.follows_end();
         let client = client(self.hwnd);
         // A minimised window has no width, and must not lose its place.
         if client.right > 0 {
@@ -2249,7 +2321,10 @@ impl Window {
         } else {
             self.clone_rev = None;
             self.clone_focused = false;
+            self.sync_comparison();
         }
+        self.sync_follow_timer();
+        self.keep_following(followed);
         self.layout_toast();
         refresh(self.hwnd);
     }
@@ -2549,8 +2624,222 @@ impl Window {
         }
     }
 
+    /// Runs the timer only while the active tab follows its file.
+    fn sync_follow_timer(&mut self) {
+        let on = self.selected().is_some_and(|tab| tab.follow.is_some());
+        if on != self.follow_timer {
+            self.follow_timer = on;
+            unsafe {
+                if on {
+                    SetTimer(self.hwnd, FOLLOW_TIMER, FOLLOW_POLL_MS, None);
+                } else {
+                    KillTimer(self.hwnd, FOLLOW_TIMER);
+                }
+            }
+        }
+    }
+
+    /// Whether new text in a followed file scrolls into view: the user is at its end.
+    fn follows_end(&self) -> bool {
+        let Some(tab) = self.selected() else {
+            return false;
+        };
+        let (
+            Some(follow),
+            Mode::View {
+                start, end, total, ..
+            },
+        ) = (&tab.follow, &tab.mode)
+        else {
+            return false;
+        };
+        let edit = self.active_edit();
+        let rested = || {
+            follow
+                .rested
+                .is_some_and(|(pane, (old_width, old_height, old_top))| {
+                    let (width, height, top) = editor::view_place(edit);
+                    pane == edit
+                        && (width, height) == (old_width, old_height)
+                        && top >= old_top
+                        && !editor::has_selection(edit)
+                })
+        };
+        follow.jump
+            || ((end == total || follow.tail_page == Some(*start))
+                && (editor::rests_at_end(edit) || rested()))
+    }
+
+    /// Goes back to the end after something other than the user moved the view. `followed` tells
+    /// whether it was at the end before.
+    fn keep_following(&mut self, followed: bool) {
+        let edit = self.active_edit();
+        if let Some(follow) = self.selected_mut().and_then(|tab| tab.follow.as_mut()) {
+            let followed = followed && !follow.jump;
+            if followed {
+                editor::scroll_to_end(edit);
+            }
+            follow.rested = followed.then(|| (edit, editor::view_place(edit)));
+        }
+    }
+
+    /// Shows what `document::follow` found in the active tab's file.
+    fn show_followed(
+        &mut self,
+        grown: LargeFile,
+        page: Option<Page>,
+        restarted: bool,
+        to_end: bool,
+        indent: Indent,
+    ) {
+        let (syntax_highlight, dark) = (self.syntax_highlight, self.dark);
+        let active = self.active_edit();
+        let clone = self.clone_tab().map(|_| self.split_clone);
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let Mode::View {
+            file,
+            bom,
+            start,
+            total,
+            raw_text,
+            pretty,
+            back,
+            match_end,
+            ..
+        } = &mut tab.mode
+        else {
+            return;
+        };
+        if restarted {
+            tab.format = grown.format();
+            tab.disk_encoding = Some(tab.format.encoding());
+            tab.edit_seq += 1;
+        }
+        *bom = grown.bom();
+        *total = grown.len();
+        *file = Some(grown);
+        let panes: Vec<_> = [Some(tab.edit), clone]
+            .into_iter()
+            .flatten()
+            .map(|edit| {
+                let at_end = if edit == active {
+                    to_end
+                } else {
+                    editor::rests_at_end(edit)
+                };
+                (edit, at_end)
+            })
+            .collect();
+        if let Some(page) = page {
+            let same_page = !restarted && page.start == *start;
+            if !same_page {
+                back.clear();
+                *match_end = None;
+            }
+            let added = page
+                .text
+                .strip_prefix(raw_text.as_str())
+                .filter(|_| same_page && !*pretty)
+                .map(str::to_owned);
+            if let (Some(added), Mode::View { end, raw_text, .. }) = (added, &mut tab.mode) {
+                *end = page.end;
+                *raw_text = page.text;
+                editor::append(tab.edit, &added);
+            } else {
+                let view = editor::view_state(tab.edit);
+                put_page(tab, page, indent, syntax_highlight, dark);
+                if same_page {
+                    editor::restore_view(tab.edit, &view, None);
+                } else {
+                    editor::collapse_to_end(tab.edit);
+                }
+            }
+        }
+        if let (Some(follow), Mode::View { start, .. }) = (&mut tab.follow, &tab.mode) {
+            follow.problem = None;
+            if to_end {
+                follow.tail_page = Some(*start);
+                if std::mem::take(&mut follow.jump) {
+                    editor::collapse_to_end(active);
+                }
+            }
+        }
+        self.sync_clone();
+        for (edit, _) in panes.into_iter().filter(|&(_, at_end)| at_end) {
+            editor::scroll_to_end(edit);
+        }
+        self.keep_following(to_end);
+    }
+
+    /// What the panes of a comparison show, or `None` when nothing is being compared.
+    fn compared_text(&self) -> Option<(ComparedText, [HWND; 2])> {
+        let SplitMode::Compare { right_tab_id, .. } = self.split_mode else {
+            return None;
+        };
+        let right = self.tabs.iter().find(|tab| tab.id == right_tab_id)?;
+        let sides = [self.left_tab()?, right];
+        Some((
+            sides.map(|tab| (tab.id, tab.text_rev())),
+            sides.map(|tab| tab.edit),
+        ))
+    }
+
+    /// Drops the colours of a comparison that has ended, and has a changed one done again: at once
+    /// if it is small, else after a pause.
+    fn sync_comparison(&mut self) {
+        let shown = self.compared_text();
+        // Another page has nothing to do with the old colours, but an edit moves few of them.
+        let page = |(tab, rev): (u64, TextRev)| (tab, rev.1, rev.3);
+        let ended = |old: &Comparison| {
+            shown.is_none_or(|(text, edits)| {
+                edits != old.edits || text.map(page) != old.text.map(page)
+            })
+        };
+        if let Some(old) = self.comparison.take_if(|old| ended(old)) {
+            for edit in old.edits {
+                editor::set_diff_bands(edit, Vec::new());
+            }
+        }
+        let Some((text, edits)) = shown else {
+            self.pending_step = None;
+            return;
+        };
+        // The user has gone on to edit, so the caret must stay.
+        if self.pending_step.take_if(|(_, of)| *of != text).is_some() {
+            self.notice.clear();
+        }
+        if self.comparison.as_ref().is_some_and(|c| c.text == text) {
+            return;
+        }
+        if compared_units(edits) <= COMPARE_LIVE_UNITS {
+            self.compare_now(text, edits);
+        } else {
+            unsafe { SetTimer(self.hwnd, COMPARE_TIMER, COMPARE_DEBOUNCE_MS, None) };
+        }
+    }
+
+    fn compare_now(&mut self, text: ComparedText, edits: [HWND; 2]) {
+        let [left, right] = edits.map(editor::raw_utf16);
+        self.show_comparison(text, edits, diff::diff_units(&left, &right));
+    }
+
+    fn show_comparison(&mut self, text: ComparedText, edits: [HWND; 2], summary: DiffSummary) {
+        for (edit, bands) in edits.into_iter().zip(summary.bands()) {
+            editor::set_diff_bands(edit, bands);
+        }
+        self.comparison = Some(Comparison {
+            text,
+            edits,
+            summary,
+        });
+    }
+
     /// Makes the clone show the text of its tab's editor and returns what changed, if known.
+    /// A comparison of that text is brought up to date too.
     fn sync_clone(&mut self) -> Option<editor::Change> {
+        self.sync_comparison();
         let tab = self.clone_tab()?;
         let (id, edit, viewing, rev) = (tab.id, tab.edit, tab.viewing(), tab.text_rev());
         if self.clone_tab == id && self.clone_rev == Some(rev) {
@@ -2600,7 +2889,7 @@ impl Window {
         self.clone_rev = match editor::mirror(self.split_clone, edit, true) {
             editor::Mirrored::Same => return None,
             // Both now hold the revision `text_changed` is about to record.
-            editor::Mirrored::Changed(_) => Some((rev.0 + 1, rev.1, rev.2)),
+            editor::Mirrored::Changed(_) => Some((rev.0 + 1, rev.1, rev.2, rev.3)),
             editor::Mirrored::Differs => None,
         };
         Some(edit)
@@ -2608,7 +2897,8 @@ impl Window {
 
     /// Recolours the clone for the current language and theme.
     fn highlight_clone(&self) {
-        let language = self.clone_tab().map_or(Language::Plain, |tab| tab.language);
+        let coloured = self.clone_tab().filter(|tab| tab.follow.is_none());
+        let language = coloured.map_or(Language::Plain, |tab| tab.language);
         highlight_edit_now(self.split_clone, language, self.syntax_highlight, self.dark);
     }
 
@@ -2811,6 +3101,24 @@ impl Window {
                     }
                     Mode::Unloaded(_) => "Not available · F5 to try again".into(),
                     Mode::View { file: None, .. } => "Searching file…".into(),
+                    Mode::View {
+                        start, end, total, ..
+                    } if tab.follow.is_some() => {
+                        let problem = tab.follow.as_ref().and_then(|follow| follow.problem);
+                        let state = if let Some(problem) = problem {
+                            format!("Following  ·  {problem}")
+                        } else if self.follows_end() {
+                            "Following".into()
+                        } else {
+                            "Following paused, scroll to the end to resume".into()
+                        };
+                        format!(
+                            "{state}  ·  {}–{} / {}",
+                            byte_size(*start),
+                            byte_size(*end),
+                            byte_size(*total),
+                        )
+                    }
                     Mode::View {
                         start, end, total, ..
                     } => format!(
@@ -5673,6 +5981,11 @@ fn show_recovery_close_dialog(
     choice
 }
 
+fn compared_units(edits: [HWND; 2]) -> i32 {
+    let [left, right] = edits.map(editor::length);
+    left.saturating_add(right)
+}
+
 fn refresh(hwnd: HWND) {
     unsafe { InvalidateRect(hwnd, null(), 0) };
 }
@@ -7017,7 +7330,11 @@ impl App {
                 return;
             };
             tab.reload_token += 1;
-            let restore_pos = if preserve_pos && !tab.viewing() {
+            let restore_page = match tab.mode {
+                Mode::View { start, .. } if preserve_pos => Some(start),
+                _ => None,
+            };
+            let restore_pos = if preserve_pos {
                 let caret = editor::selection(tab.edit);
                 let first_vis = message(tab.edit, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32;
                 Some((caret.start, caret.end, first_vis))
@@ -7035,6 +7352,7 @@ impl App {
                     forced_encoding,
                     preferred_encoding,
                     restore_pos,
+                    restore_page,
                     ..ReloadSpec::new(tab.id, tab.reload_token, tab.edit_seq)
                 },
             )
@@ -7580,6 +7898,10 @@ impl App {
             toast_text: None,
             visual_aids: editor::VisualAids::default(),
             distraction_free_backup: None,
+            comparison: None,
+            comparing: false,
+            pending_step: None,
+            follow_timer: false,
             saved_prefs: ViewPrefs {
                 wrap: self.settings.wrap,
                 zoom: self.settings.zoom,
@@ -7871,6 +8193,16 @@ impl App {
                     }
                     data => data,
                 };
+                let data = data.and_then(|mut loaded| {
+                    if let (Loaded::View { file, page, .. }, Some(at)) =
+                        (&mut loaded, replace.and_then(|spec| spec.restore_page))
+                    {
+                        // The file may have become shorter.
+                        let last = file.len().saturating_sub(PAGE_BYTES);
+                        *page = file.page(if at < file.len() { at } else { last })?;
+                    }
+                    Ok(loaded)
+                });
                 if send
                     .send(Job::Opened {
                         window: id,
@@ -7940,6 +8272,7 @@ impl App {
                         let mut revalidate_win: Option<usize> = None;
                         let mut autosave_win: Option<usize> = None;
                         let mut reloaded_tab_id: Option<u64> = None;
+                        let mut restore: Option<(HWND, (i32, i32, i32))> = None;
                         let indent = self.format_options.indent;
                         if data.is_ok() {
                             self.settle_autosave();
@@ -7952,6 +8285,7 @@ impl App {
                             else {
                                 continue;
                             };
+                            let followed_end = tab_pos == win.active && win.follows_end();
                             let tab = &mut win.tabs[tab_pos];
                             if tab.reload_token != spec.reload_token {
                                 break;
@@ -7981,25 +8315,9 @@ impl App {
                                         }
                                     }
                                     let auto_wrap = fill_tab(tab, path, loaded, indent);
-                                    if let Some((sel_start, sel_end, first_vis)) = spec.restore_pos
-                                    {
-                                        if !tab.viewing() {
-                                            let max = editor::length(tab.edit);
-                                            editor::select(
-                                                tab.edit,
-                                                sel_start.clamp(0, max),
-                                                sel_end.clamp(0, max),
-                                                false,
-                                            );
-                                            let current_vis =
-                                                message(tab.edit, EM_GETFIRSTVISIBLELINE, 0, 0)
-                                                    .max(0)
-                                                    as i32;
-                                            let delta = first_vis - current_vis;
-                                            if delta != 0 {
-                                                message(tab.edit, EM_LINESCROLL, 0, delta as isize);
-                                            }
-                                        }
+                                    restore = spec.restore_pos.map(|pos| (tab.edit, pos));
+                                    if let Some(follow) = &mut tab.follow {
+                                        follow.jump |= followed_end;
                                     }
                                     tab.saved_draft_seq = tab.draft_seq;
                                     reloaded_tab_id = Some(tab.id);
@@ -8043,6 +8361,22 @@ impl App {
                         }
                         if let Some(win_idx) = revalidate_win {
                             self.run_validation_for_active(win_idx);
+                        }
+                        // Colouring a page scrolls to the caret, so this comes after it.
+                        if let Some((edit, (sel_start, sel_end, first_vis))) = restore {
+                            let max = editor::length(edit);
+                            editor::select(
+                                edit,
+                                sel_start.clamp(0, max),
+                                sel_end.clamp(0, max),
+                                false,
+                            );
+                            let current_vis =
+                                message(edit, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32;
+                            let delta = first_vis - current_vis;
+                            if delta != 0 {
+                                message(edit, EM_LINESCROLL, 0, delta as isize);
+                            }
                         }
                         if let Some((hwnd, msg)) = reload_error {
                             self.push_alert(hwnd, msg);
@@ -8211,6 +8545,33 @@ impl App {
                     }
                     if let Some((hwnd, msg)) = search_err {
                         self.push_alert(hwnd, msg);
+                    }
+                }
+                Job::Followed {
+                    tab,
+                    rev,
+                    to_end,
+                    result,
+                } => self.finish_poll(tab, rev, to_end, result),
+                Job::Compared {
+                    window,
+                    text,
+                    summary,
+                } => {
+                    let Some(index) = self.index_by_id(window) else {
+                        continue;
+                    };
+                    let win = &mut self.windows[index];
+                    win.comparing = false;
+                    match win.compared_text() {
+                        Some((shown, edits)) if shown == text => {
+                            win.show_comparison(text, edits, summary);
+                        }
+                        // The text has changed since, so compare it again after a pause.
+                        _ => win.sync_comparison(),
+                    }
+                    if let Some((step, _)) = win.pending_step.take() {
+                        self.step_diff(index, step);
                     }
                 }
                 Job::SearchedAll {
@@ -10986,6 +11347,12 @@ impl App {
                 CloseSplit,
                 window.split_pane_active(),
             ),
+            (
+                "View: Follow End of File",
+                "",
+                FollowFile,
+                window.selected().is_some_and(Tab::viewing),
+            ),
             ("View: Toggle Always on Top", "", ToggleAlwaysOnTop, true),
             ("View: Zoom In", "Ctrl++", ZoomIn, true),
             ("View: Zoom Out", "Ctrl+-", ZoomOut, true),
@@ -11101,48 +11468,212 @@ impl App {
             hunk_index: 0,
         };
         if self.windows[index].set_split(mode) {
-            self.step_diff(index, true, true);
+            self.step_diff(index, DiffStep::First);
         }
     }
 
-    fn step_diff(&mut self, index: usize, forward: bool, initial: bool) {
+    /// Starts following the file in the active tab, resumes at its end, or stops if it is there.
+    fn toggle_follow(&mut self, index: usize) {
+        let window = &mut self.windows[index];
+        let following = window.follows_end();
+        let Some(tab) = window.selected_mut().filter(|tab| tab.viewing()) else {
+            return;
+        };
+        tab.follow = (!following).then(|| Follow {
+            jump: true,
+            ..Follow::default()
+        });
+        window.notice.clear();
+        window.sync_follow_timer();
+        refresh(window.hwnd);
+        // Followed text has no syntax colours: colouring the page for every new line is too slow.
+        self.run_validation_for_active(index);
+        if following {
+            editor::scroll_to_end(self.windows[index].active_edit());
+        }
+        self.poll_followed(index);
+    }
+
+    /// Looks for new text in the active tab's file on another thread, one look at a time.
+    fn poll_followed(&mut self, index: usize) {
+        let window = &mut self.windows[index];
+        let to_end = window.follows_end();
+        let Some(tab) = window.selected_mut() else {
+            return;
+        };
+        let (Some(_), false, Some(path)) = (&tab.follow, tab.polling, &tab.path) else {
+            return;
+        };
+        let Mode::View {
+            file: Some(file),
+            start,
+            end,
+            ..
+        } = &tab.mode
+        else {
+            return;
+        };
+        let from = file.follow_from(*start, *end, to_end);
+        let path = path.clone();
+        let (id, rev) = (tab.id, tab.text_rev());
+        tab.polling = true;
+        let send = self.send.clone();
+        let notify = self.notify_hwnd as usize;
+        let ui = self.main_thread;
+        thread::spawn(move || {
+            let job = Job::Followed {
+                tab: id,
+                rev,
+                to_end,
+                result: document::follow(&path, &from),
+            };
+            if send.send(job).is_ok() {
+                wake_ui(notify as HWND, ui);
+            }
+        });
+    }
+
+    fn finish_poll(&mut self, id: u64, rev: TextRev, to_end: bool, result: io::Result<Followed>) {
+        let indent = self.format_options.indent;
+        let found = self.windows.iter().enumerate().find_map(|(index, window)| {
+            let pos = window.tabs.iter().position(|tab| tab.id == id)?;
+            Some((index, pos))
+        });
+        let Some((index, pos)) = found else {
+            return;
+        };
+        let window = &mut self.windows[index];
+        window.tabs[pos].polling = false;
+        // If anything changed since, the next look starts from there.
+        let current = pos == window.active && window.follows_end() == to_end;
+        let tab = &mut window.tabs[pos];
+        let searching = matches!(tab.mode, Mode::View { file: None, .. });
+        if !current || searching || tab.text_rev() != rev {
+            return;
+        }
+        let Some(follow) = &mut tab.follow else {
+            return;
+        };
+        // The view may reach the end of this page after the file has outgrown it.
+        if let Mode::View {
+            start, end, total, ..
+        } = &tab.mode
+        {
+            if end == total {
+                follow.tail_page = Some(*start);
+            }
+        }
+        let mut restarted_file = false;
+        match result {
+            Err(_) => follow.problem = Some("the file can't be read right now"),
+            Ok(Followed::Restarted) => {
+                follow.problem = Some("the file was replaced, scroll to the end to see it");
+            }
+            Ok(Followed::Unchanged) => {
+                follow.problem = None;
+                if std::mem::take(&mut follow.jump) {
+                    editor::collapse_to_end(window.active_edit());
+                    window.keep_following(true);
+                }
+            }
+            Ok(Followed::Grown {
+                file,
+                page,
+                restarted,
+            }) => {
+                restarted_file = restarted;
+                window.show_followed(file, page, restarted, to_end, indent);
+                if restarted {
+                    window.notice = "The file was replaced or cut short".into();
+                } else if to_end {
+                    window.notice.clear();
+                }
+            }
+        }
+        refresh(window.hwnd);
+        if restarted_file {
+            self.mark_search_results_stale(id);
+        }
+    }
+
+    /// Compares what the panes show unless that is done already. Returns false if the result
+    /// has to come from another thread.
+    fn update_comparison(&mut self, index: usize) -> bool {
+        let window = &mut self.windows[index];
+        unsafe { KillTimer(window.hwnd, COMPARE_TIMER) };
+        let Some((text, edits)) = window.compared_text() else {
+            return false;
+        };
+        if window.comparison.as_ref().is_some_and(|c| c.text == text) {
+            return true;
+        }
+        if compared_units(edits) <= COMPARE_UI_UNITS {
+            window.compare_now(text, edits);
+            return true;
+        }
+        if !window.comparing {
+            window.comparing = true;
+            let id = window.id;
+            let [left, right] = edits.map(editor::raw_utf16);
+            let send = self.send.clone();
+            let notify = self.notify_hwnd as usize;
+            let ui = self.main_thread;
+            thread::spawn(move || {
+                let summary = diff::diff_units(&left, &right);
+                let job = Job::Compared {
+                    window: id,
+                    text,
+                    summary,
+                };
+                if send.send(job).is_ok() {
+                    wake_ui(notify as HWND, ui);
+                }
+            });
+        }
+        false
+    }
+
+    fn step_diff(&mut self, index: usize, step: DiffStep) {
         let Some(win) = self.windows.get_mut(index) else {
             return;
         };
-        let SplitMode::Compare {
-            right_tab_id,
-            hunk_index,
-        } = win.split_mode
-        else {
+        if !matches!(win.split_mode, SplitMode::Compare { .. }) {
             win.notice = "Start a side-by-side comparison first".into();
             refresh(win.hwnd);
             return;
-        };
-        let Some(left_tab) = win.left_tab() else {
-            return;
-        };
-        let Some(right_tab) = win.tabs.iter().find(|t| t.id == right_tab_id) else {
+        }
+        let Some((text, _)) = win.compared_text() else {
             win.split_mode = SplitMode::None;
             win.layout();
             return;
         };
-        let left_edit = left_tab.edit;
-        let right_edit = right_tab.edit;
-        let left_text = editor::text(left_edit);
-        let right_text = editor::text(right_edit);
-        let summary = diff::diff_lines(&left_text, &right_text);
+        let ready = self.update_comparison(index);
+        let win = &mut self.windows[index];
+        win.pending_step = (!ready).then_some((step, text));
+        let (
+            SplitMode::Compare {
+                right_tab_id,
+                hunk_index,
+            },
+            Some(comparison),
+            true,
+        ) = (win.split_mode, &win.comparison, ready)
+        else {
+            win.notice = "Comparing…".into();
+            refresh(win.hwnd);
+            return;
+        };
+        let summary = &comparison.summary;
         if summary.is_identical() {
             win.notice = "Buffers are identical (0 differences)".into();
             refresh(win.hwnd);
             return;
         }
         let total = summary.hunks.len();
-        let next_idx = if initial {
-            0
-        } else if forward {
-            (hunk_index + 1) % total
-        } else {
-            (hunk_index + total - 1) % total
+        let next_idx = match step {
+            DiffStep::First => 0,
+            DiffStep::Next => (hunk_index + 1) % total,
+            DiffStep::Previous => (hunk_index + total - 1) % total,
         };
         win.split_mode = SplitMode::Compare {
             right_tab_id,
@@ -11150,11 +11681,14 @@ impl App {
         };
         let hunk = &summary.hunks[next_idx];
         let wrap = win.wrap;
-        if let Some(off) = editor::line_offset(left_edit, wrap, hunk.left_line as i32) {
-            editor::select(left_edit, off, off, true);
-        }
-        if let Some(off) = editor::line_offset(right_edit, wrap, hunk.right_line as i32) {
-            editor::select(right_edit, off, off, true);
+        for (edit, line) in comparison
+            .edits
+            .into_iter()
+            .zip([hunk.left_line, hunk.right_line])
+        {
+            if let Some(off) = editor::line_offset(edit, wrap, line as i32) {
+                editor::select(edit, off, off, true);
+            }
         }
         win.notice = format!(
             "Diff {} of {} · Ln {} ↔ Ln {} (+{} -{} ~{})",
@@ -11450,6 +11984,7 @@ fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Indent) -> boo
         } => {
             tab.format = format;
             tab.disk_encoding = Some(format.encoding());
+            tab.follow = None;
             tab.mode = Mode::Edit { stamp: Some(stamp) };
             editor::load(tab.edit, &text, false);
             false
@@ -11460,7 +11995,11 @@ fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Indent) -> boo
             let total = file.len();
             let bom = file.bom();
             let very_long = has_very_long_line(&page.text);
-            let pretty = very_long && format::can_pretty_slice(tab.language);
+            // Reloading keeps the choice made for this file.
+            let pretty = match tab.mode {
+                Mode::View { pretty, .. } => pretty,
+                Mode::Edit { .. } | Mode::Unloaded(_) => very_long,
+            } && format::can_pretty_slice(tab.language);
             let display = if pretty {
                 format::pretty_slice(tab.language, &page.text, indent)
             } else {
@@ -11535,6 +12074,7 @@ fn fill_draft_tab(tab: &mut Tab, saved: SavedTab, text: &str, syntax_highlight: 
 }
 
 fn highlight_tab_now(tab: &mut Tab, enabled: bool, dark: bool) {
+    let enabled = enabled && tab.follow.is_none();
     tab.has_highlights = highlight_edit_now(tab.edit, tab.language, enabled, dark);
 }
 
@@ -11563,14 +12103,10 @@ fn show_page(
     syntax_highlight: bool,
     dark: bool,
 ) -> io::Result<bool> {
-    let language = tab.language;
     let Mode::View {
         file: Some(file),
         start,
-        end,
         total,
-        raw_text,
-        pretty,
         back,
         match_end,
         ..
@@ -11595,9 +12131,26 @@ fn show_page(
         PageMove::Jump => back.clear(),
         PageMove::Next => {}
     }
+    *match_end = None;
+    put_page(tab, page, indent, syntax_highlight, dark);
+    Ok(had_invalid_utf8)
+}
+
+/// Shows a page that has been read.
+fn put_page(tab: &mut Tab, page: Page, indent: Indent, syntax_highlight: bool, dark: bool) {
+    let language = tab.language;
+    let Mode::View {
+        start,
+        end,
+        raw_text,
+        pretty,
+        ..
+    } = &mut tab.mode
+    else {
+        return;
+    };
     *start = page.start;
     *end = page.end;
-    *match_end = None;
     let display = if *pretty && format::can_pretty_slice(language) {
         format::pretty_slice(language, &page.text, indent)
     } else {
@@ -11606,13 +12159,12 @@ fn show_page(
     *raw_text = page.text;
     editor::load(tab.edit, &display, true);
     let default_ink = highlight::default_color(dark);
-    if syntax_highlight && language != Language::Plain {
+    if syntax_highlight && language != Language::Plain && tab.follow.is_none() {
         let spans = highlight::tokenize(language, &display, dark);
         editor::apply_highlights(tab.edit, &spans, default_ink);
     } else {
         editor::apply_highlights(tab.edit, &[], default_ink);
     }
-    Ok(had_invalid_utf8)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12585,6 +13137,11 @@ impl App {
                     menu.separator();
                     menu.action(PrevPage, "Previous page\tAlt+Left", 0);
                     menu.action(NextPage, "Next page\tAlt+Right", 0);
+                    menu.action(
+                        FollowFile,
+                        "Follow end of file",
+                        if window.follows_end() { MF_CHECKED } else { 0 },
+                    );
                 }
             }
             MenuKind::Top(TopMenu::Tabs) => {
@@ -13017,8 +13574,9 @@ impl App {
                     kind: PickerKind::CompareTab,
                 });
             }
-            NextDiff => self.step_diff(index, true, false),
-            PrevDiff => self.step_diff(index, false, false),
+            FollowFile => self.toggle_follow(index),
+            NextDiff => self.step_diff(index, DiffStep::Next),
+            PrevDiff => self.step_diff(index, DiffStep::Previous),
             CloseSplit => {
                 let win = &mut self.windows[index];
                 win.set_split(SplitMode::None);
@@ -13687,6 +14245,7 @@ impl App {
                     Replace if !viewing => window.show_panel(Panel::Replace),
                     GoTo => window.show_panel(Panel::GoTo),
                     Wrap | ZoomIn | ZoomOut | ZoomReset => {
+                        let followed = window.follows_end();
                         match action {
                             Wrap => window.wrap = !window.wrap,
                             ZoomIn => window.zoom = (window.zoom + 10).min(250),
@@ -13697,6 +14256,7 @@ impl App {
                         for edit in window.editors() {
                             editor::set_view(edit, window.wrap, window.zoom);
                         }
+                        window.keep_following(followed);
                         editor::set_view(window.preview, true, window.zoom);
                         window.update_preview(false);
                         let hwnd = window.hwnd;
@@ -13778,6 +14338,7 @@ impl App {
                         refresh(hwnd);
                     }
                     ToggleSyntax => {
+                        let followed = window.follows_end();
                         window.syntax_highlight = !window.syntax_highlight;
                         let enabled = window.syntax_highlight;
                         let dark = window.dark;
@@ -13785,6 +14346,7 @@ impl App {
                             highlight_tab_now(tab, enabled, dark);
                         }
                         window.highlight_clone();
+                        window.keep_following(followed);
                         window.notice = if enabled {
                             "Syntax highlighting enabled".into()
                         } else {
@@ -14494,6 +15056,12 @@ impl App {
             }
             WM_TIMER if w == TOAST_TIMER => {
                 self.windows[index].hide_toast();
+            }
+            WM_TIMER if w == FOLLOW_TIMER => {
+                self.poll_followed(index);
+            }
+            WM_TIMER if w == COMPARE_TIMER => {
+                self.update_comparison(index);
             }
             WM_TIMER if w == SEL_OVERLAY_TIMER => {
                 unsafe { KillTimer(hwnd, SEL_OVERLAY_TIMER) };
@@ -20419,6 +20987,466 @@ mod tests {
         check("dpi", "font", heights[0] > 0 && heights[0] == heights[1]);
         cleanup_app(app);
         assert_eq!(bad, []);
+    }
+
+    /// Two tabs with these texts, compared, with `left` in the active one.
+    fn compare_texts(app: &mut App, left: &str, right: &str) -> (usize, [HWND; 2]) {
+        let win = app.new_window(true, None).unwrap();
+        assert!(app.new_tab(win, None));
+        let edits = [0, 1].map(|pos| app.windows[win].tabs[pos].edit);
+        editor::load(edits[0], left, false);
+        editor::load(edits[1], right, false);
+        app.windows[win].activate(0);
+        app.action(win, Action::CompareWithTab);
+        (win, edits)
+    }
+
+    fn wait_for(app: &mut App, what: &str, mut done: impl FnMut(&mut App) -> bool) {
+        for _ in 0..1_000 {
+            app.finish_jobs();
+            if done(app) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[test]
+    fn bl066_compare_colours_both_panes_and_follows_edits() {
+        let mut app = App::new().unwrap();
+        let (win, [left, right]) =
+            compare_texts(&mut app, "same\nold\ngone\nlast", "same\nnew\nlast\nmore");
+        let lines = |edit| -> Vec<(DiffKind, usize, usize)> {
+            let bands = editor::diff_bands(edit);
+            bands.iter().map(|b| (b.kind, b.start, b.end)).collect()
+        };
+        use diff::DiffKind::{self, Added, Changed, Removed};
+        assert_eq!(lines(left), [(Changed, 2, 3), (Removed, 3, 4)]);
+        assert_eq!(lines(right), [(Changed, 2, 3), (Added, 4, 5)]);
+        assert!(!editor::dirty(left) && !editor::can_undo(left));
+
+        // F7 uses the comparison that is already there.
+        let cached = &mut app.windows[win].comparison.as_mut().unwrap().summary;
+        cached.added_lines = 77;
+        app.action(win, Action::NextDiff);
+        let notice = &app.windows[win].notice;
+        assert!(notice.contains("Diff 2 of 2") && notice.contains("+77"));
+
+        // An edit in either pane brings both up to date, and so does undoing it.
+        editor::select(right, 0, 0, false);
+        editor::replace(right, "top\n");
+        app.on_editor_changed(win, right);
+        assert_eq!(
+            lines(right),
+            [(Added, 1, 2), (Changed, 3, 4), (Added, 5, 6)]
+        );
+        app.windows[win].focus_pane(right);
+        assert_eq!(lines(right).len(), 3);
+        app.action(win, Action::Undo);
+        assert_eq!(lines(right), [(Changed, 2, 3), (Added, 4, 5)]);
+        editor::select(left, 0, -1, false);
+        editor::replace(left, "same\nnew\nlast\nmore");
+        app.on_editor_changed(win, left);
+        assert_eq!((lines(left), lines(right)), (vec![], vec![]));
+        app.action(win, Action::NextDiff);
+        assert!(app.windows[win].notice.contains("identical"));
+
+        // The colours go when the comparison does.
+        editor::replace(left, "\nx");
+        app.on_editor_changed(win, left);
+        assert_eq!(lines(left).len(), 1);
+        app.action(win, Action::CloseSplit);
+        assert_eq!((lines(left), lines(right)), (vec![], vec![]));
+        assert!(app.windows[win].comparison.is_none());
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl066_long_texts_are_compared_after_a_pause_or_on_another_thread() {
+        let mut app = App::new().unwrap();
+        let text = |lines: usize| -> String { (0..lines).map(|i| format!("line {i}\n")).collect() };
+        let bands = |edit| editor::diff_bands(edit).len();
+
+        // Too long for every key, short enough for the UI thread.
+        let medium = text(10_000);
+        let (win, [left, right]) = compare_texts(&mut app, &medium, &medium);
+        assert!(app.windows[win].notice.contains("identical"));
+        editor::select(left, 0, 0, false);
+        editor::replace(left, "x");
+        app.on_editor_changed(win, left);
+        assert_eq!(bands(right), 0);
+        let hwnd = app.windows[win].hwnd;
+        app.window_message(win, WM_TIMER, COMPARE_TIMER, 0);
+        assert_eq!((bands(left), bands(right)), (1, 1));
+        assert!(!app.windows[win].comparing);
+
+        // Longer ones never run here, and the step waits for the result.
+        let long = text(60_000);
+        editor::load(left, &format!("{long}left"), false);
+        editor::load(right, &format!("{long}right"), false);
+        app.on_editor_changed(win, left);
+        app.on_editor_changed(win, right);
+        app.action(win, Action::NextDiff);
+        assert_eq!(app.windows[win].notice, "Comparing…");
+        // The text changes before the result arrives, so the step must not move the caret.
+        editor::select(left, 0, 0, false);
+        editor::replace(left, "x");
+        app.on_editor_changed(win, left);
+        wait_for(&mut app, "the outdated comparison", |app| {
+            !app.windows[win].comparing
+        });
+        app.window_message(win, WM_TIMER, COMPARE_TIMER, 0);
+        wait_for(&mut app, "the comparison", |app| {
+            !app.windows[win].comparing
+        });
+        assert_eq!((bands(left), bands(right)), (2, 2));
+        assert_eq!(editor::selection(left).start, 1);
+        assert!(!app.windows[win].notice.contains("Diff"));
+
+        // A step asked for after the edit still waits for its result.
+        editor::replace(left, "y");
+        app.on_editor_changed(win, left);
+        app.action(win, Action::NextDiff);
+        wait_for(&mut app, "the comparison", |app| {
+            app.windows[win].notice.contains("of 2")
+        });
+        assert_eq!((bands(left), bands(right)), (2, 2));
+        assert!(!app.windows[win].comparing && app.windows[win].hwnd == hwnd);
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl066_compare_follows_the_page_of_a_large_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.log");
+        let line = "a line of the log\n";
+        let mut body = line.repeat(500_000);
+        body.replace_range(0..1, "A");
+        fs::write(&path, body).unwrap();
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        let plain = app.windows[win].tabs[0].edit;
+        editor::load(plain, &line.repeat(3), false);
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        let paged = app.windows[win].tabs[1].edit;
+        app.action(win, Action::CompareWithTab);
+        assert!(app.windows[win].notice.contains("Diff 1 of"));
+        assert!(!editor::diff_bands(paged).is_empty());
+        app.action(win, Action::NextPage);
+        assert!(editor::diff_bands(paged).is_empty());
+        app.window_message(win, WM_TIMER, COMPARE_TIMER, 0);
+        assert!(!editor::diff_bands(paged).is_empty());
+        cleanup_app(app);
+    }
+
+    fn append_to(path: &Path, text: &str) {
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+    }
+
+    /// Lets one look for new text run to its end.
+    fn poll_once(app: &mut App, win: usize) {
+        app.window_message(win, WM_TIMER, FOLLOW_TIMER, 0);
+        wait_for(app, "a look at the file", |app| {
+            !app.windows[win].tabs.iter().any(|tab| tab.polling)
+        });
+    }
+
+    fn paged_log(app: &mut App, path: &Path) -> (usize, HWND) {
+        fs::write(path, "a line of the log\n".repeat(500_000)).unwrap();
+        let win = app.new_window(true, None).unwrap();
+        assert!(app.new_tab(win, Some((path.to_path_buf(), load(path).unwrap()))));
+        (win, app.windows[win].tabs[1].edit)
+    }
+
+    #[test]
+    fn bl067_reload_keeps_the_page_and_the_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        let mut app = App::new().unwrap();
+        let (win, edit) = paged_log(&mut app, &path);
+        app.action(win, Action::NextPage);
+        app.action(win, Action::NextPage);
+        message(edit, EM_LINESCROLL, 0, 100);
+        let place = |app: &App| {
+            let tab = &app.windows[win].tabs[1];
+            let Mode::View { start, .. } = tab.mode else {
+                panic!()
+            };
+            (start, message(edit, EM_GETFIRSTVISIBLELINE, 0, 0))
+        };
+        let before = place(&app);
+        assert!(before.0 > PAGE_BYTES && before.1 > 0);
+        append_to(&path, "new\n");
+        let reload = |app: &mut App| {
+            app.windows[win].notice.clear();
+            app.action(win, Action::Reload);
+            wait_for(app, "the reload", |app| {
+                app.windows[win].notice.starts_with("Reloaded")
+            });
+        };
+        reload(&mut app);
+        assert_eq!(place(&app), before);
+
+        // The page is gone: show the last one.
+        let short = "short\n".repeat(1_500_000);
+        fs::write(&path, &short).unwrap();
+        let tab = &mut app.windows[win].tabs[1];
+        let Mode::View { start, .. } = &mut tab.mode else {
+            panic!()
+        };
+        *start = 50_000_000;
+        reload(&mut app);
+        assert!(place(&app).0 < short.len() as u64);
+        assert!(!editor::text(edit).is_empty());
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl067_follow_scrolls_with_new_text_until_the_user_scrolls_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        let mut app = App::new().unwrap();
+        let (win, edit) = paged_log(&mut app, &path);
+        let top = || message(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+        let status = |app: &App| app.windows[win].chrome_snapshot(false).status;
+
+        // Nothing runs until it is asked for.
+        assert!(!app.windows[win].follow_timer);
+        app.window_message(win, WM_TIMER, FOLLOW_TIMER, 0);
+        assert!(!app.windows[win].tabs[1].polling);
+
+        app.action(win, Action::FollowFile);
+        assert!(app.windows[win].follow_timer);
+        poll_once(&mut app, win);
+        assert!(editor::rests_at_end(edit));
+        assert!(status(&app).starts_with("Following  ·"), "{}", status(&app));
+
+        append_to(&path, "one\ntwo");
+        poll_once(&mut app, win);
+        assert!(editor::text(edit).ends_with("log\none\ntwo"));
+        assert!(editor::rests_at_end(edit));
+        append_to(&path, " and a half\n");
+        poll_once(&mut app, win);
+        assert!(editor::text(edit).ends_with("log\none\ntwo and a half\n"));
+        assert!(editor::is_read_only(edit) && !editor::dirty(edit) && !editor::can_undo(edit));
+
+        // Scrolled up, the view stays although text arrives.
+        message(edit, WM_VSCROLL, SB_PAGEUP as usize, 0);
+        message(edit, WM_VSCROLL, SB_PAGEUP as usize, 0);
+        let there = top();
+        append_to(&path, "three\n");
+        poll_once(&mut app, win);
+        assert!(editor::text(edit).ends_with("three\n"));
+        assert_eq!(top(), there);
+        assert!(status(&app).starts_with("Following paused"));
+
+        // The page fills up meanwhile; the end of it leads on to the end of the file.
+        append_to(&path, &"filler line\n".repeat(60_000));
+        poll_once(&mut app, win);
+        assert_eq!(top(), there);
+        editor::scroll_to_end(edit);
+        append_to(&path, "last\n");
+        poll_once(&mut app, win);
+        assert!(editor::text(edit).ends_with("filler line\nlast\n"));
+        assert!(editor::rests_at_end(edit));
+
+        // Selected text is not scrolled away.
+        editor::select(edit, 0, 5, false);
+        editor::scroll_to_end(edit);
+        append_to(&path, "x\n");
+        poll_once(&mut app, win);
+        assert_eq!(editor::selection(edit).end, 5);
+
+        // The same command resumes, and at the end it stops.
+        app.action(win, Action::FollowFile);
+        poll_once(&mut app, win);
+        assert!(editor::rests_at_end(edit));
+        app.action(win, Action::FollowFile);
+        assert!(app.windows[win].tabs[1].follow.is_none() && !app.windows[win].follow_timer);
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl067_followed_text_is_not_coloured() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.json");
+        let line = format!("\"{}\"\n", "x".repeat(200));
+        fs::write(&path, line.repeat(42_000)).unwrap();
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        let edit = app.windows[win].tabs[1].edit;
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        let plain = Some(highlight::default_color(app.windows[win].dark));
+        let inks = || [edit, clone].map(|edit| editor::ink(edit, 0, editor::length(edit)));
+        assert!(app.windows[win].tabs[1].has_highlights);
+        assert_ne!(inks(), [plain; 2]);
+
+        app.action(win, Action::FollowFile);
+        poll_once(&mut app, win);
+        assert_eq!(inks(), [plain; 2]);
+        append_to(&path, &line);
+        poll_once(&mut app, win);
+        assert_eq!(inks(), [plain; 2]);
+        assert!(!app.windows[win].tabs[1].has_highlights);
+
+        app.action(win, Action::FollowFile);
+        assert!(app.windows[win].tabs[1].follow.is_none());
+        assert!(app.windows[win].tabs[1].has_highlights);
+        assert_ne!(inks(), [plain; 2]);
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl067_follow_goes_on_when_the_pane_gets_shorter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        let mut app = App::new().unwrap();
+        let (win, edit) = paged_log(&mut app, &path);
+        let hwnd = app.windows[win].hwnd;
+        app.action(win, Action::FollowFile);
+        poll_once(&mut app, win);
+        let arrives = |app: &mut App, text: &str| {
+            append_to(&path, text);
+            poll_once(app, win);
+            assert!(editor::text(edit).ends_with(text));
+            assert!(app.windows[win].follows_end(), "after {text}");
+        };
+
+        app.windows[win].show_panel(Panel::Find);
+        arrives(&mut app, "find\n");
+        assert!(editor::rests_at_end(edit));
+        app.windows[win].show_panel(Panel::Hidden);
+        arrives(&mut app, "no find\n");
+
+        unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+        assert_eq!(client(hwnd).bottom, 0);
+        app.windows[win].layout();
+        arrives(&mut app, "minimised\n");
+        arrives(&mut app, "still minimised\n");
+        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        app.windows[win].layout();
+        assert!(app.windows[win].follows_end() && editor::rests_at_end(edit));
+        arrives(&mut app, "restored\n");
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                700,
+                400,
+                SWP_NOMOVE | SWP_NOACTIVATE,
+            )
+        };
+        app.windows[win].layout();
+        arrives(&mut app, "smaller\n");
+        app.action(win, Action::Wrap);
+        app.action(win, Action::ZoomIn);
+        arrives(&mut app, "zoomed\n");
+
+        // A real scroll still pauses, and a later layout does not undo that.
+        message(edit, WM_VSCROLL, SB_LINEUP as usize, 0);
+        message(edit, WM_VSCROLL, SB_PAGEUP as usize, 0);
+        assert!(!app.windows[win].follows_end());
+        app.windows[win].show_panel(Panel::Find);
+        app.windows[win].show_panel(Panel::Hidden);
+        assert!(!app.windows[win].follows_end());
+        // So does a selection.
+        editor::scroll_to_end(edit);
+        assert!(app.windows[win].follows_end());
+        editor::select(edit, 0, 3, false);
+        app.windows[win].show_panel(Panel::Find);
+        assert!(!app.windows[win].follows_end());
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl067_follow_resumes_from_the_end_of_an_outgrown_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        let mut app = App::new().unwrap();
+        let (win, edit) = paged_log(&mut app, &path);
+        let len = fs::metadata(&path).unwrap().len();
+        let tab = &mut app.windows[win].tabs[1];
+        let from = len - PAGE_BYTES / 2;
+        show_page(tab, from, PageMove::Jump, Indent::Spaces2, false, false).unwrap();
+        // Already on the last page, so there is nothing new to show.
+        app.action(win, Action::FollowFile);
+        poll_once(&mut app, win);
+        message(edit, WM_VSCROLL, SB_TOP as usize, 0);
+        append_to(&path, &"filler line\n".repeat(60_000));
+        poll_once(&mut app, win);
+        assert!(!app.windows[win].follows_end());
+        editor::scroll_to_end(edit);
+        poll_once(&mut app, win);
+        append_to(&path, "last\n");
+        poll_once(&mut app, win);
+        assert!(editor::text(edit).ends_with("last\n"));
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl067_follow_survives_rotation_and_reload_and_stops_with_its_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        let mut app = App::new().unwrap();
+        let (win, edit) = paged_log(&mut app, &path);
+        app.action(win, Action::FollowFile);
+        poll_once(&mut app, win);
+
+        // F5 at the end stays there.
+        append_to(&path, "more\n".repeat(200).as_str());
+        app.action(win, Action::Reload);
+        wait_for(&mut app, "the reload", |app| {
+            app.windows[win].notice.starts_with("Reloaded")
+        });
+        poll_once(&mut app, win);
+        assert!(editor::text(edit).ends_with("more\n") && editor::rests_at_end(edit));
+
+        // Renamed away, then created again with little text.
+        fs::rename(&path, dir.path().join("app.1.log")).unwrap();
+        poll_once(&mut app, win);
+        app.windows[win].notice.clear();
+        let status = app.windows[win].chrome_snapshot(false).status;
+        assert!(status.contains("can't be read"), "{status}");
+        fs::write(&path, "fresh\n").unwrap();
+        poll_once(&mut app, win);
+        assert_eq!(editor::text(edit), "fresh\n");
+        append_to(&path, "start\n");
+        poll_once(&mut app, win);
+        assert_eq!(editor::text(edit), "fresh\nstart\n");
+
+        // The split view shows the same.
+        app.action(win, Action::SplitEditor);
+        append_to(&path, "again\n");
+        poll_once(&mut app, win);
+        let clone = app.windows[win].split_clone;
+        assert_eq!(editor::text(clone), "fresh\nstart\nagain\n");
+        app.action(win, Action::CloseSplit);
+
+        // Another tab in front: nobody looks at the file.
+        app.windows[win].activate(0);
+        assert!(!app.windows[win].follow_timer);
+        app.window_message(win, WM_TIMER, FOLLOW_TIMER, 0);
+        assert!(!app.windows[win].tabs[1].polling);
+        append_to(&path, "meanwhile\n");
+        app.windows[win].activate(1);
+        assert!(app.windows[win].follow_timer);
+        poll_once(&mut app, win);
+        assert!(editor::text(edit).ends_with("again\nmeanwhile\n"));
+
+        // Closing the tab during a look drops the result.
+        app.window_message(win, WM_TIMER, FOLLOW_TIMER, 0);
+        let (window_id, tab_id) = (app.windows[win].id, app.windows[win].tabs[1].id);
+        app.remove_tab_by_id(window_id, tab_id);
+        assert!(!app.windows[win].follow_timer);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        app.finish_jobs();
+        cleanup_app(app);
     }
 
     #[test]

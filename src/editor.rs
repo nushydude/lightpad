@@ -32,6 +32,7 @@ use windows_sys::Win32::{
     },
 };
 
+use crate::diff::{DiffBand, DiffKind};
 use crate::multi_cursor::{self, Cursors, Op, Outcome, Sel};
 
 const EX_GET_SEL: u32 = WM_USER + 52;
@@ -271,6 +272,8 @@ struct EditSubclassState {
     visual_aids: VisualAids,
     bracket_pair: Option<(usize, usize)>,
     occurrence_hits: Vec<(usize, usize)>,
+    /// Lines that differ from the other pane while comparing.
+    diff_bands: Vec<DiffBand>,
 }
 
 unsafe extern "system" fn edit_subclass_proc(
@@ -922,6 +925,7 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
             visual_aids: VisualAids::default(),
             bracket_pair: None,
             occurrence_hits: Vec::new(),
+            diff_bands: Vec::new(),
         });
         let state_ptr = Box::into_raw(state);
         unsafe { SetPropW(control, SUBCLASS_PROP, state_ptr as HANDLE) };
@@ -1073,6 +1077,63 @@ pub fn load(control: HWND, text: &str, read_only: bool) {
     message(control, EM_SETREADONLY, usize::from(read_only), 0);
 }
 
+/// Adds `text` to the end of a read-only control. The view stays where it is, and so does the
+/// selection, except that a caret at the end stays at the end.
+pub fn append(control: HWND, text: &str) {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let end = length(control);
+    let mut view = view_state(control);
+    let mask = message(control, GET_EVENT_MASK, 0, 0);
+    message(control, WM_SETREDRAW, 0, 0);
+    message(control, SET_EVENT_MASK, 0, 0);
+    message(control, EM_SETREADONLY, 0, 0);
+    select(control, end, end, false);
+    stream_plain(control, &units, SFF_SELECTION);
+    invalidate_line_index(control);
+    if view.selection.start == end {
+        let end = length(control);
+        view.selection = Selection { start: end, end };
+    }
+    restore_view(control, &view, None);
+    message(control, EM_EMPTYUNDOBUFFER, 0, 0);
+    message(control, EM_SETMODIFY, 0, 0);
+    message(control, EM_SETREADONLY, 1, 0);
+    message(control, SET_EVENT_MASK, 0, mask);
+    message(control, WM_SETREDRAW, 1, 0);
+    unsafe { InvalidateRect(control, null(), 0) };
+}
+
+/// The width and height of a control and the first character in view.
+pub type ViewPlace = (i32, i32, i32);
+
+pub fn view_place(control: HWND) -> ViewPlace {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(control, &mut client) };
+    (client.right, client.bottom, view_state(control).top)
+}
+
+/// Whether the end of the text is in view and nothing is selected.
+pub fn rests_at_end(control: HWND) -> bool {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(control, &mut client) };
+    let end = length(control).max(0) as usize;
+    let middle = char_pos(control, end).y + overlay_line_height(control) / 2;
+    middle <= client.bottom && !has_selection(control)
+}
+
+/// Moves the caret and the view to the end of the text.
+pub fn collapse_to_end(control: HWND) {
+    let end = length(control);
+    select(control, end, end, false);
+    scroll_to_end(control);
+}
+
+pub fn scroll_to_end(control: HWND) {
+    // RichEdit scrolls only as far as it has laid out, and asking for a position lays out the text.
+    char_pos(control, length(control).max(0) as usize);
+    message(control, WM_VSCROLL, SB_BOTTOM as usize, 0);
+}
+
 pub fn length(control: HWND) -> i32 {
     let options = TextOptions {
         flags: GTL_PRECISE | GTL_NUMCHARS,
@@ -1081,7 +1142,7 @@ pub fn length(control: HWND) -> i32 {
     message(control, GET_TEXT_LENGTH, &options as *const _ as usize, 0).max(0) as i32
 }
 
-fn raw_utf16(control: HWND) -> Vec<u16> {
+pub fn raw_utf16(control: HWND) -> Vec<u16> {
     let mut buffer = vec![0u16; length(control) as usize + 1];
     let options = GetText {
         byte_length: (buffer.len() * 2) as u32,
@@ -1864,6 +1925,66 @@ pub fn set_visual_aids(control: HWND, aids: VisualAids) {
     }
 }
 
+/// Colours the lines that differ from the other pane, in ascending order.
+pub fn set_diff_bands(control: HWND, bands: Vec<DiffBand>) {
+    if let Some(state) = subclass_state(control) {
+        if state.diff_bands != bands {
+            state.diff_bands = bands;
+            unsafe { InvalidateRect(control, null(), 0) };
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn diff_bands(control: HWND) -> Vec<DiffBand> {
+    subclass_state(control).map_or_else(Vec::new, |state| state.diff_bands.clone())
+}
+
+/// The visible rows that differ: their kind, top and bottom.
+fn visible_diff_rows(control: HWND, height: i32) -> Vec<(DiffKind, i32, i32)> {
+    if subclass_state(control).is_none_or(|state| state.diff_bands.is_empty()) {
+        return Vec::new();
+    }
+    let first = message(control, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize;
+    let mut rows: Vec<(usize, i32)> = Vec::new();
+    let mut end = None;
+    for row in first.. {
+        let start = message(control, EM_LINEINDEX, row, 0);
+        if start < 0 {
+            break;
+        }
+        let y = char_pos(control, start as usize).y;
+        if y >= height {
+            end = Some(y);
+            break;
+        }
+        rows.push((start as usize, y));
+    }
+    let end = end.unwrap_or_else(|| {
+        rows.last()
+            .map_or(0, |&(_, y)| y + overlay_line_height(control))
+    });
+    // A wrapped line has several rows, which all get its colour.
+    let lines: Vec<usize> = with_line_index(control, |index| {
+        let line = |&(start, _): &(usize, i32)| index.logical_caret(start).0 as usize;
+        rows.iter().map(line).collect()
+    });
+    let bottoms = rows.iter().skip(1).map(|&(_, y)| y).chain([end]);
+    let Some(state) = subclass_state(control) else {
+        return Vec::new();
+    };
+    let bands = &state.diff_bands;
+    lines
+        .into_iter()
+        .zip(&rows)
+        .zip(bottoms)
+        .filter_map(|((line, &(_, top)), bottom)| {
+            let band = bands.get(bands.partition_point(|band| band.end <= line))?;
+            (band.start <= line).then_some((band.kind, top, bottom))
+        })
+        .collect()
+}
+
 /// Recomputes bracket-match and selection-occurrence overlays for `control`.
 pub fn refresh_selection_overlays(control: HWND, allow_brackets: bool) {
     let Some(state) = subclass_state(control) else {
@@ -2440,12 +2561,13 @@ fn overlay_line_height(control: HWND) -> i32 {
 /// Paints RichEdit, then draws the extra selections and carets clipped to the repainted area.
 unsafe fn paint_with_cursors(hwnd: HWND, orig: WNDPROC, w: WPARAM, l: LPARAM) -> LRESULT {
     let multi = multi_cursor_snapshot(hwnd);
-    let (aids, dark, bracket_pair, occurrences) = match subclass_state(hwnd) {
+    let (aids, dark, bracket_pair, occurrences, comparing) = match subclass_state(hwnd) {
         Some(state) => (
             state.visual_aids,
             state.dark,
             state.bracket_pair,
             state.occurrence_hits.clone(),
+            !state.diff_bands.is_empty(),
         ),
         None => {
             return unsafe { CallWindowProcW(orig, hwnd, WM_PAINT, w, l) };
@@ -2455,7 +2577,8 @@ unsafe fn paint_with_cursors(hwnd: HWND, orig: WNDPROC, w: WPARAM, l: LPARAM) ->
         || aids.highlight_current_line
         || aids.show_whitespace
         || bracket_pair.is_some()
-        || !occurrences.is_empty();
+        || !occurrences.is_empty()
+        || comparing;
     if !needs_overlay {
         return unsafe { CallWindowProcW(orig, hwnd, WM_PAINT, w, l) };
     }
@@ -2507,6 +2630,24 @@ unsafe fn draw_visual_overlays(
         let pixel = CreateCompatibleBitmap(dc, 1, 1);
         if !mem.is_null() && !pixel.is_null() {
             let old = SelectObject(mem, pixel as _);
+
+            // Lines that differ from the other pane (BL-066).
+            for (kind, top, bottom) in visible_diff_rows(control, client.bottom) {
+                let color = match kind {
+                    DiffKind::Removed => 0x0030_40E0,
+                    DiffKind::Added => 0x0050_A030,
+                    DiffKind::Changed => 0x0020_A0E0,
+                };
+                SetPixel(mem, 0, 0, color);
+                let blend = BLENDFUNCTION {
+                    BlendOp: 0,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: if dark { 70 } else { 50 },
+                    AlphaFormat: 0,
+                };
+                let (width, height) = (client.right.max(1), (bottom - top).max(1));
+                AlphaBlend(dc, 0, top, width, height, mem, 0, 0, 1, 1, blend);
+            }
 
             // 1. Current line highlight (BL-030): subtle full-width band keeping text/selection legible.
             if aids.highlight_current_line && !has_multi {
@@ -4303,5 +4444,126 @@ mod tests {
             bad.len(),
             &bad[..bad.len().min(5)]
         );
+    }
+
+    #[test]
+    fn bl066_diff_rows_follow_wrapping_and_scrolling() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        unsafe { MoveWindow(edit, 0, 0, 300, 100, 0) };
+        set_view(edit, true, 100);
+        let long = "word ".repeat(60);
+        load(edit, &format!("one\n{long}\nthree\nfour"), false);
+        let band = |kind, start, end| DiffBand { kind, start, end };
+        set_diff_bands(
+            edit,
+            vec![band(DiffKind::Changed, 2, 3), band(DiffKind::Removed, 4, 5)],
+        );
+        let line_top = |line| {
+            let start = line_offset(edit, true, line).unwrap();
+            char_pos(edit, start as usize).y
+        };
+        let rows = visible_diff_rows(edit, 10_000);
+        let changed: Vec<_> = rows.iter().filter(|r| r.0 == DiffKind::Changed).collect();
+        assert!(changed.len() > 2, "{rows:?}");
+        assert_eq!(changed[0].1, line_top(2));
+        assert!(changed.windows(2).all(|pair| pair[0].2 == pair[1].1));
+        assert_eq!(changed.last().unwrap().2, line_top(3));
+        let removed = rows.last().unwrap();
+        assert_eq!((removed.0, removed.1), (DiffKind::Removed, line_top(4)));
+        assert!(removed.2 > removed.1);
+
+        // Scrolled into the middle of the wrapped line.
+        message(edit, EM_LINESCROLL, 0, 2);
+        let scrolled = visible_diff_rows(edit, 10_000);
+        assert_eq!(scrolled.len(), rows.len() - 1);
+        assert_eq!(scrolled[0].0, DiffKind::Changed);
+
+        // Colours leave the text, its undo history and the unsaved state alone.
+        assert!(!dirty(edit) && !can_undo(edit));
+        assert_eq!(
+            ink(edit, 0, 5),
+            Some(crate::highlight::default_color(false))
+        );
+        set_diff_bands(edit, Vec::new());
+        assert!(visible_diff_rows(edit, 10_000).is_empty());
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn bl066_diff_rows_are_painted_in_both_themes() {
+        use windows_sys::Win32::Graphics::Gdi::GetPixel;
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        unsafe {
+            SetWindowPos(
+                host,
+                null_mut(),
+                0,
+                0,
+                340,
+                240,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            MoveWindow(edit, 0, 0, 300, 200, 0);
+        }
+        load(edit, "one\ntwo\nthree", false);
+        set_visual_aids(
+            edit,
+            VisualAids {
+                highlight_current_line: false,
+                ..VisualAids::default()
+            },
+        );
+        let top = |line: i32| char_pos(edit, line_offset(edit, true, line).unwrap() as usize).y;
+        for dark in [false, true] {
+            let paper = crate::chrome::Palette::for_theme(dark).paper;
+            set_background(edit, paper, dark);
+            let mut client = RECT::default();
+            let sample = |kind: Option<DiffKind>| unsafe {
+                let dc = GetDC(edit);
+                let mem = CreateCompatibleDC(dc);
+                let bitmap = CreateCompatibleBitmap(dc, 300, 200);
+                let old = SelectObject(mem, bitmap as _);
+                let brush = CreateSolidBrush(paper);
+                FillRect(
+                    mem,
+                    &RECT {
+                        left: 0,
+                        top: 0,
+                        right: 300,
+                        bottom: 200,
+                    },
+                    brush,
+                );
+                let bands = kind.map(|kind| DiffBand {
+                    kind,
+                    start: 2,
+                    end: 3,
+                });
+                set_diff_bands(edit, bands.into_iter().collect());
+                let aids = subclass_state(edit).unwrap().visual_aids;
+                draw_visual_overlays(edit, mem, aids, dark, None, &[], false);
+                let colors = [1, 2, 3].map(|line| GetPixel(mem, 250, top(line) + 3));
+                SelectObject(mem, old);
+                DeleteObject(bitmap as _);
+                DeleteObject(brush as _);
+                DeleteDC(mem);
+                ReleaseDC(edit, dc);
+                colors
+            };
+            unsafe { GetClientRect(edit, &mut client) };
+            assert!(client.bottom > top(3));
+            let plain = sample(None);
+            assert_eq!(plain, [paper; 3]);
+            let mut seen = vec![paper];
+            for kind in [DiffKind::Changed, DiffKind::Removed, DiffKind::Added] {
+                let colors = sample(Some(kind));
+                assert_eq!([colors[0], colors[2]], [paper; 2]);
+                assert!(!seen.contains(&colors[1]), "{kind:?} dark: {dark}");
+                seen.push(colors[1]);
+            }
+        }
+        unsafe { DestroyWindow(host) };
     }
 }
