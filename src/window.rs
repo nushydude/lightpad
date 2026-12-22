@@ -6299,7 +6299,8 @@ impl App {
         };
         self.finish_checkpoint(running.marks, &outcome);
         if running.again {
-            self.schedule_autosave(0);
+            // By timer, as whoever waited for this snapshot needs none to be in flight now.
+            self.arm_autosave(0, Duration::ZERO);
         }
     }
 
@@ -16192,6 +16193,28 @@ mod tests {
             assert!(!has_draft(&app));
             assert!(session::list_draft_ids(&session_dir).is_empty());
         }
+
+        // Settling never leaves a second snapshot in flight, even when one is overdue.
+        let mut in_flight = 0;
+        for _ in 0..5 {
+            type_late(&mut app);
+            type_late(&mut app);
+            app.settle_autosave();
+            in_flight += usize::from(app.autosaving.is_some());
+            while app.autosaving.is_some() {
+                app.settle_autosave();
+            }
+            type_late(&mut app);
+            type_late(&mut app);
+            assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+            let id = app.windows[win].tabs[0].draft_id.clone().unwrap();
+            assert_eq!(
+                session::read_draft(&session_dir, &id).unwrap(),
+                editor::text(edit)
+            );
+        }
+        assert_eq!(in_flight, 0);
+        assert!(app.save(win, 0));
 
         // A failure in the background reaches the banner.
         fs::remove_dir_all(session_dir.join("drafts")).unwrap();
