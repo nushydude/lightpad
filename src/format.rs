@@ -7,6 +7,10 @@
 //! JSON output is capped at 32 MiB while it is being generated.
 
 use crate::document::Language;
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    thread,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Indent {
@@ -68,12 +72,57 @@ impl Diagnostic {
     }
 }
 
+/// The parsers recurse on nested input, and overflowing a stack ends the process. 200 nested
+/// arrays in JavaScript can use up the UI thread's 1 MiB. This is only reserved, not committed.
+const PARSER_STACK_BYTES: usize = 64 * 1024 * 1024;
+
+/// Text that makes everything guarded against panics panic.
+#[cfg(test)]
+pub const TEST_PANIC: &str = "lightpad-test-panic";
+
+/// Runs `run` over `input`, giving `None` if it panics.
+pub fn catch_panic<T>(input: &str, run: impl FnOnce(&str) -> T) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(test)]
+        assert!(!input.contains(TEST_PANIC), "injected panic");
+        run(input)
+    }))
+    .ok()
+}
+
+/// Runs a third-party parser over `input` so that neither a panic nor deep nesting takes the
+/// app down with it.
+fn isolated<T: Send>(input: &str, run: impl FnOnce(&str) -> T + Send) -> Result<T, String> {
+    thread::scope(|scope| {
+        thread::Builder::new()
+            .stack_size(PARSER_STACK_BYTES)
+            .spawn_scoped(scope, || catch_panic(input, run))
+            .map_err(|e| e.to_string())?
+            .join()
+            .ok()
+            .flatten()
+            .ok_or_else(|| "The formatter failed on this document".into())
+    })
+}
+
 #[cfg(test)]
 fn format_document(language: Language, input: &str) -> Result<String, String> {
     format_document_for(language, None, input, FormatOptions::default())
 }
 
 pub fn format_document_for(
+    language: Language,
+    extension: Option<&str>,
+    input: &str,
+    options: FormatOptions,
+) -> Result<String, String> {
+    isolated(input, |input| {
+        format_with_parser(language, extension, input, options)
+    })
+    .and_then(|result| result)
+}
+
+fn format_with_parser(
     language: Language,
     extension: Option<&str>,
     input: &str,
@@ -113,6 +162,23 @@ pub fn validate_document(
     if input.trim().is_empty() {
         return Ok(());
     }
+    isolated(input, |input| {
+        validate_with_parser(language, extension, input)
+    })
+    .unwrap_or_else(|message| {
+        Err(Diagnostic {
+            line: None,
+            column: None,
+            message,
+        })
+    })
+}
+
+fn validate_with_parser(
+    language: Language,
+    extension: Option<&str>,
+    input: &str,
+) -> Result<(), Diagnostic> {
     match language {
         Language::Json => {
             serde_json::from_str::<serde::de::IgnoredAny>(input).map_err(|e| Diagnostic {
@@ -363,6 +429,10 @@ fn format_parsed_markup(input: &str, xml: bool, indent: Indent) -> Result<String
 }
 
 pub fn minify_json(input: &str) -> Result<String, String> {
+    isolated(input, minify_json_tokens).and_then(|result| result)
+}
+
+fn minify_json_tokens(input: &str) -> Result<String, String> {
     serde_json::from_str::<serde::de::IgnoredAny>(input)
         .map_err(|e| format!("Invalid JSON: {e}"))?;
     let bytes = input.as_bytes();
@@ -582,11 +652,12 @@ pub fn can_pretty_slice(language: Language) -> bool {
 /// Tolerant, streaming pretty-printer for arbitrary mid-file slices in the read-only
 /// large-file viewer. Never fails on truncated start/end tags or objects.
 pub fn pretty_slice(language: Language, input: &str, indent: Indent) -> String {
-    match language {
+    catch_panic(input, |input| match language {
         Language::Xml | Language::Html => pretty_markup_slice(input, indent.unit()),
         Language::Json | Language::Jsonc => pretty_json_slice(input, indent.unit()),
         _ => input.to_owned(),
-    }
+    })
+    .unwrap_or_else(|| input.to_owned())
 }
 
 fn push_indent(out: &mut String, depth: usize, unit: &str) {
@@ -756,6 +827,18 @@ fn pretty_json_slice(input: &str, unit: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bl063_deep_nesting_does_not_overflow_the_stack() {
+        let script = format!("x = {}1{};", "[".repeat(300), "]".repeat(300));
+        assert!(format_document(Language::JavaScript, &script).is_ok());
+        assert_eq!(
+            validate_document(Language::JavaScript, None, &script),
+            Ok(())
+        );
+        let markup = format!("{}x{}", "<d>".repeat(1000), "</d>".repeat(1000));
+        assert!(format_document(Language::Xml, &markup).is_ok());
+    }
 
     #[test]
     fn json_preserves_duplicate_keys_number_spellings_and_strings() {

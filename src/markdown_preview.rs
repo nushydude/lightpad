@@ -10,6 +10,8 @@ use std::collections::HashMap;
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
+use crate::format::catch_panic;
+
 /// Larger documents show a notice instead of re-rendering on every keystroke.
 pub const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 
@@ -1428,6 +1430,11 @@ pub fn render(source: &str, opts: RenderOptions) -> Rendered {
             opts,
         );
     }
+    catch_panic(source, |source| render_events(source, opts))
+        .unwrap_or_else(|| Rendered::notice("This document can't be previewed.", opts))
+}
+
+fn render_events(source: &str, opts: RenderOptions) -> Rendered {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS

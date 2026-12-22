@@ -17670,6 +17670,71 @@ mod tests {
     }
 
     #[test]
+    fn bl063_formatter_and_lexer_panics_are_ordinary_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.json");
+        let bad = format!("{{\"a\":\"{}\"}}", format::TEST_PANIC);
+        fs::write(&path, &bad).unwrap();
+        let mut app = App::new().unwrap();
+        app.format_on_save = true;
+        let win = app.new_window(false, None).unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        let edit = app.windows[win].tabs[0].edit;
+        let wait = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done(app) {
+                assert!(Instant::now() < deadline, "a worker never answered");
+                app.finish_jobs();
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Format and Minify report an error and can run again.
+        for minify in [false, true, false] {
+            app.format(win, minify);
+            assert!(app.windows[win].tabs[0].formatting);
+            wait(&mut app, &|app| !app.windows[win].tabs[0].formatting);
+        }
+        app.drain_deferred_for_test();
+        assert_eq!(app.test_hooks.alerts.len(), 3);
+        assert_eq!(editor::text(edit), bad);
+
+        // Format on save still saves, unformatted.
+        let edited = format!("{bad} ");
+        editor::load(edit, &edited, false);
+        message(edit, EM_SETMODIFY, 1, 0);
+        assert!(app.save(win, 0));
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        assert!(app.windows[win].notice.contains("format skipped"));
+
+        // The shared validation and highlighting worker reports it and keeps serving.
+        app.settings.live_diagnostics = true;
+        app.run_validation_for_active(win);
+        wait(&mut app, &|app| {
+            matches!(
+                app.windows[win].tabs[0].validation,
+                ValidationState::Error(_)
+            )
+        });
+        assert!(!app.windows[win].tabs[0].has_highlights);
+        editor::load(edit, "{\"a\":1}", false);
+        app.run_validation_for_active(win);
+        wait(&mut app, &|app| {
+            app.windows[win].tabs[0].validation == ValidationState::Valid
+        });
+        assert!(app.windows[win].tabs[0].has_highlights);
+
+        // The preview renders on the UI thread and shows a note instead.
+        let path = dir.path().join("bad.md");
+        fs::write(&path, format!("# {}\n", format::TEST_PANIC)).unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        app.action(win, Action::ToggleMarkdownPreview);
+        assert!(editor::text(app.windows[win].preview).contains("can't be previewed"));
+
+        cleanup_app(app);
+    }
+
+    #[test]
     fn bl060_first_save_of_a_mixed_eol_file_asks_and_the_answer_survives_restore() {
         let dir = tempfile::tempdir().unwrap();
         let sess_dir = dir.path().join("session");
