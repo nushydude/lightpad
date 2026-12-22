@@ -1705,6 +1705,18 @@ impl Window {
             editor::set_background(tab.edit, p.paper, dark);
             highlight_tab_now(tab, self.syntax_highlight, dark);
         }
+        editor::set_background(self.split_clone, p.paper, dark);
+        if let SplitMode::SplitEditor { right_tab_id } = self.split_mode {
+            let language = self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == right_tab_id)
+                .map_or(Language::Plain, |tab| tab.language);
+            highlight_edit_now(self.split_clone, language, self.syntax_highlight, dark);
+        } else {
+            // Not shown; drop stale colours so the next split reloads it in this theme.
+            editor::load(self.split_clone, "", false);
+        }
         editor::set_background(self.preview, p.paper, dark);
         self.update_preview(true);
         if self.toast_text.is_some() && !self.toast.is_null() {
@@ -2050,6 +2062,14 @@ impl Window {
         }
     }
 
+    /// Undo and redo bring text back in the colours it had, possibly from the other theme.
+    /// Highlighted tabs are recoloured by the validation pass that follows every edit.
+    fn restore_default_ink(&self) {
+        if let Some(tab) = self.selected().filter(|tab| !tab.has_highlights) {
+            editor::apply_highlights(tab.edit, &[], highlight::default_color(self.dark));
+        }
+    }
+
     fn sync_split_clone_from_active(&mut self) {
         let SplitMode::SplitEditor { right_tab_id } = self.split_mode else {
             return;
@@ -2071,13 +2091,7 @@ impl Window {
         let old_vis = message(self.split_clone, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32;
         self.syncing_split_clone = true;
         editor::load(self.split_clone, &text, viewing);
-        let default_ink = highlight::default_color(self.dark);
-        if self.syntax_highlight && language != Language::Plain {
-            let spans = highlight::tokenize(language, &text, self.dark);
-            editor::apply_highlights(self.split_clone, &spans, default_ink);
-        } else {
-            editor::apply_highlights(self.split_clone, &[], default_ink);
-        }
+        highlight_edit_now(self.split_clone, language, self.syntax_highlight, self.dark);
         let max = editor::length(self.split_clone);
         editor::select(
             self.split_clone,
@@ -11009,16 +11023,18 @@ fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Indent) -> boo
 }
 
 fn highlight_tab_now(tab: &mut Tab, enabled: bool, dark: bool) {
-    let default_ink = highlight::default_color(dark);
-    if !enabled || tab.language == Language::Plain {
-        editor::apply_highlights(tab.edit, &[], default_ink);
-        tab.has_highlights = false;
-        return;
-    }
-    let text = editor::text(tab.edit);
-    let spans = highlight::tokenize(tab.language, &text, dark);
-    tab.has_highlights = !spans.is_empty();
-    editor::apply_highlights(tab.edit, &spans, default_ink);
+    tab.has_highlights = highlight_edit_now(tab.edit, tab.language, enabled, dark);
+}
+
+/// Recolours the whole control for the theme and returns whether it has syntax colours.
+fn highlight_edit_now(edit: HWND, language: Language, enabled: bool, dark: bool) -> bool {
+    let spans = if enabled && language != Language::Plain {
+        highlight::tokenize(language, &editor::text(edit), dark)
+    } else {
+        Vec::new()
+    };
+    editor::apply_highlights(edit, &spans, highlight::default_color(dark));
+    !spans.is_empty()
 }
 
 enum PageMove {
@@ -13010,6 +13026,7 @@ impl App {
                                     probe_en_change(edit, || message(edit, EM_UNDO, 0, 0));
                                 edited = ret != 0 || seen;
                                 if edited {
+                                    window.restore_default_ink();
                                     window.sync_split_clone_from_active();
                                 }
                             }
@@ -13018,6 +13035,7 @@ impl App {
                                     probe_en_change(edit, || message(edit, editor::REDO, 0, 0));
                                 edited = ret != 0 || seen;
                                 if edited {
+                                    window.restore_default_ink();
                                     window.sync_split_clone_from_active();
                                 }
                             }
@@ -13291,6 +13309,14 @@ impl App {
                 None => refresh(window.hwnd),
             }
             return true;
+        }
+        if editor::is_altgr_text(
+            control,
+            alt,
+            down(VK_RMENU),
+            control && alt && editor::ctrl_alt_types_text(key),
+        ) {
+            return false;
         }
         if control && !shift && !alt && key == VK_K && !in_panel_input {
             window.chord_pending = true;
@@ -13599,6 +13625,7 @@ impl App {
             (true, true, false, VK_O) => DocumentOutline,
             (true, true, false, VK_BACK) if !in_panel_input => GoToLastEdit,
             (false, false, true, VK_L) => ToggleInSelection,
+            (false, false, true, VK_BACK) if !in_panel_input => Undo,
             (true, _, false, VK_Z) if !in_panel_input => {
                 if shift {
                     Redo
@@ -18128,6 +18155,165 @@ mod tests {
         app.windows[win].layout();
         assert!(app.windows[win].split_pane_active());
 
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn dark_theme_recolours_plain_text_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let txt = dir.path().join("a.txt");
+        fs::write(&txt, "plain text\n").unwrap();
+        let big = dir.path().join("big.log");
+        fs::write(&big, "log line\n".repeat(1024 * 1024)).unwrap();
+        let light = Some(highlight::default_color(false));
+        let dark = Some(highlight::default_color(true));
+        let ink = |edit| editor::ink(edit, 0, editor::length(edit));
+
+        let mut app = App::new().unwrap();
+        app.set_theme_mode(ThemeMode::Dark);
+        let win = app.new_window(true, None).unwrap();
+        for path in [&txt, &big] {
+            assert!(app.new_tab(win, Some((path.clone(), load(path).unwrap()))));
+        }
+        let [scratch, plain, paged] = [0, 1, 2].map(|i| app.windows[win].tabs[i].edit);
+        assert!(app.windows[win].tabs[2].viewing());
+        app.run_validation_for_active(win);
+        assert_eq!(ink(plain), dark);
+        assert_eq!(ink(paged), dark);
+        app.action(win, Action::NextPage);
+        assert_eq!(ink(paged), dark);
+
+        fs::write(&txt, "changed on disk\n").unwrap();
+        app.windows[win].activate(1);
+        app.force_reload_active_tab(win);
+        for _ in 0..500 {
+            app.finish_jobs();
+            if editor::text(plain) == "changed on disk\n" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(editor::text(plain), "changed on disk\n");
+        assert_eq!(ink(plain), dark);
+
+        // Toggling recolours active, background and split views without touching dirty or undo.
+        editor::replace(scratch, "keep");
+        editor::select(scratch, 1, 3, false);
+        editor::replace(scratch, "");
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        assert_eq!(ink(clone), dark);
+        for (mode, expected) in [(ThemeMode::Light, light), (ThemeMode::Dark, dark)] {
+            app.set_theme_mode(mode);
+            for edit in [scratch, plain, paged, clone] {
+                assert_eq!(ink(edit), expected);
+            }
+            assert!(!editor::dirty(plain) && !editor::can_undo(plain));
+            assert!(editor::dirty(scratch));
+        }
+
+        // Undo and redo bring text back in the current theme, not the one it was typed in.
+        app.set_theme_mode(ThemeMode::Light);
+        app.windows[win].activate(0);
+        app.action(win, Action::Undo);
+        assert_eq!(editor::text(scratch), "keep");
+        assert_eq!(ink(scratch), light);
+        app.action(win, Action::Redo);
+        assert_eq!(editor::text(scratch), "kp");
+        assert_eq!(ink(scratch), light);
+        app.action(win, Action::Undo);
+        app.action(win, Action::Undo);
+        assert_eq!(editor::text(scratch), "");
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn alt_backspace_runs_the_undo_action() {
+        let mut app = App::new().unwrap();
+        app.set_theme_mode(ThemeMode::Dark);
+        let win = app.new_window(true, None).unwrap();
+        let edit = app.windows[win].selected().unwrap().edit;
+        editor::replace(edit, "keep");
+        editor::select(edit, 1, 3, false);
+        editor::replace(edit, "");
+        app.set_theme_mode(ThemeMode::Light);
+        let mut state = [0u8; 256];
+        state[VK_MENU as usize] = 0x80;
+        unsafe { SetKeyboardState(state.as_ptr()) };
+        let handled = app.shortcut(&MSG {
+            hwnd: edit,
+            message: WM_SYSKEYDOWN,
+            wParam: VK_BACK as usize,
+            lParam: 1 << 29,
+            time: 0,
+            pt: POINT { x: 0, y: 0 },
+        });
+        unsafe { SetKeyboardState([0u8; 256].as_ptr()) };
+        assert!(handled);
+        assert_eq!(editor::text(edit), "keep");
+        assert_eq!(
+            editor::ink(edit, 0, 4),
+            Some(highlight::default_color(false))
+        );
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn altgr_types_instead_of_running_ctrl_alt_shortcuts() {
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        let edit = app.windows[win].selected().unwrap().edit;
+        let press = |app: &mut App, modifiers: &[u16], key: u16| {
+            let mut state = [0u8; 256];
+            for &modifier in modifiers {
+                state[modifier as usize] = 0x80;
+            }
+            unsafe { SetKeyboardState(state.as_ptr()) };
+            let mut msg: MSG = unsafe { zeroed() };
+            msg.hwnd = edit;
+            msg.message = WM_KEYDOWN;
+            msg.wParam = key as usize;
+            let consumed = app.shortcut(&msg);
+            unsafe { SetKeyboardState([0u8; 256].as_ptr()) };
+            consumed
+        };
+        let altgr = [VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU];
+        let left = [VK_CONTROL, VK_LCONTROL, VK_MENU, VK_LMENU];
+
+        // AltGr+F types a bracket on this layout; AltGr+Down types nothing.
+        editor::TEST_ALTGR_KEY.set(Some(VK_F));
+        assert!(!press(&mut app, &altgr, VK_F));
+        assert_eq!(app.windows[win].panel(), Panel::Hidden);
+        editor::load(edit, "a\nb", false);
+        assert!(press(&mut app, &altgr, VK_DOWN));
+        assert_eq!(editor::cursor_count(edit), 2);
+        assert!(press(&mut app, &left, VK_F));
+        assert_eq!(app.windows[win].panel(), Panel::Find);
+
+        // A layout without AltGr characters keeps the shortcut on either Alt key.
+        app.windows[win].show_panel(Panel::Hidden);
+        editor::TEST_ALTGR_KEY.set(Some(0));
+        assert!(press(&mut app, &altgr, VK_F));
+        assert_eq!(app.windows[win].panel(), Panel::Find);
+        editor::TEST_ALTGR_KEY.set(None);
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn saving_an_rtf_file_keeps_its_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("letter.rtf");
+        let source = "{\\rtf1\\ansi\r\n{\\b Dear} reader\\par\r\n}\r\n";
+        fs::write(&path, source).unwrap();
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        let edit = app.windows[win].selected().unwrap().edit;
+        let end = editor::length(edit);
+        editor::select(edit, end, end, false);
+        editor::replace(edit, "x");
+        assert!(app.save(win, 1));
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{source}x"));
         cleanup_app(app);
     }
 
