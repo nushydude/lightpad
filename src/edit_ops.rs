@@ -338,7 +338,11 @@ pub fn toggle_comment(
                         if l.trim().is_empty() && has_non_empty {
                             (*l).to_owned()
                         } else {
-                            let split = min_indent.min(l.len());
+                            // Lines may indent with different-width characters (space, NBSP).
+                            let mut split = min_indent;
+                            while !l.is_char_boundary(split) {
+                                split -= 1;
+                            }
                             format!("{}{} {}", &l[..split], prefix, &l[split..])
                         }
                     })
@@ -821,6 +825,15 @@ pub fn transform_case(text: &str, start: usize, end: usize, upper: bool) -> (Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comment_toggle_handles_mixed_width_indentation() {
+        let text = " a\n\u{a0}b\n\u{3000} c";
+        let (commented, s, e) = toggle_comment(text, 0, text.len(), Language::Rust).unwrap();
+        assert_eq!(commented, " // a\n// \u{a0}b\n// \u{3000} c");
+        let (restored, ..) = toggle_comment(&commented, s, e, Language::Rust).unwrap();
+        assert_eq!(restored, text);
+    }
 
     #[test]
     fn duplicate_and_move_lines() {
