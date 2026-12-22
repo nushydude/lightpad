@@ -294,6 +294,7 @@ pub enum Banner<'a> {
     #[allow(dead_code)]
     ExternalChanged {
         message: &'a str,
+        can_keep: bool,
     },
     #[allow(dead_code)]
     RecoveryFailed {
@@ -805,13 +806,14 @@ impl Chrome {
         (reload, save_copy, keep)
     }
 
-    fn external_changed_buttons(&self, width: i32) -> (RECT, RECT) {
+    /// There is nothing to keep while the tab has no text.
+    fn external_changed_buttons(&self, width: i32, can_keep: bool) -> (RECT, Option<RECT>) {
         let s = |v| self.scale(v);
         let top = self.top() + s(5);
         let bottom = self.top() + self.banner_height() - s(5);
         let mut right = (width - s(12)).max(0);
 
-        let keep = self.banner_button_right(&mut right, s(96), top, bottom);
+        let keep = can_keep.then(|| self.banner_button_right(&mut right, s(96), top, bottom));
         let reload = self.banner_button_right(&mut right, s(72), top, bottom);
         (reload, keep)
     }
@@ -835,9 +837,6 @@ impl Chrome {
 
     /// The buttons of a banner that can be pressed, from left to right.
     pub fn banner_buttons(&self, width: i32, banner: &Banner<'_>) -> Vec<(Hit, RECT)> {
-        if self.distraction_free {
-            return Vec::new();
-        }
         let buttons = match *banner {
             Banner::None => Vec::new(),
             Banner::Progress { .. } => {
@@ -866,11 +865,11 @@ impl Chrome {
                     (Hit::ConflictKeep, Some(keep)),
                 ]
             }
-            Banner::ExternalChanged { .. } => {
-                let (reload, keep) = self.external_changed_buttons(width);
+            Banner::ExternalChanged { can_keep, .. } => {
+                let (reload, keep) = self.external_changed_buttons(width, can_keep);
                 vec![
                     (Hit::ExternalReload, Some(reload)),
-                    (Hit::ExternalKeep, Some(keep)),
+                    (Hit::ExternalKeep, keep),
                 ]
             }
             Banner::RecoveryFailed { can_open, .. } => {
@@ -1004,13 +1003,10 @@ impl Chrome {
     }
 
     pub fn hit_test(&self, input: &HitInput<'_>) -> Hit {
-        if self.distraction_free {
-            return Hit::None;
-        }
         fn contains(r: &RECT, x: i32, y: i32) -> bool {
             x >= r.left && x < r.right && y >= r.top && y < r.bottom
         }
-        if input.y < self.menu_bar_height() {
+        if !self.distraction_free && input.y < self.menu_bar_height() {
             for (menu, rect) in self.menu_rects() {
                 if contains(&rect, input.x, input.y) {
                     return Hit::Menu(menu);
@@ -1154,8 +1150,6 @@ impl Chrome {
                         },
                         p.paper,
                     );
-                    EndPaint(hwnd, &ps);
-                    return;
                 }
                 let bottom = self.bottom().min(height);
                 let banner_h = self.banner_h(&view.banner);
@@ -1451,6 +1445,13 @@ impl Chrome {
                 null_mut()
             };
             SetBkMode(dc, TRANSPARENT as i32);
+            if self.distraction_free {
+                self.draw_banner(dc, width, banner_bottom, view, p);
+                if !old.is_null() {
+                    SelectObject(dc, old);
+                }
+                return;
+            }
 
             // Row 1 (left): Top Menu Bar
             for (menu, rect) in self.menu_rects() {
@@ -1695,8 +1696,25 @@ impl Chrome {
                 text(dc, &badge, ov, p.muted, DT_CENTER);
             }
 
-            // Banner content (Progress + Cancel, or Large-File Viewer bar)
-            if banner_h > 0 {
+            self.draw_banner(dc, width, banner_bottom, view, p);
+            self.draw_status(dc, width, status_top, view, options, p);
+            if !old.is_null() {
+                SelectObject(dc, old);
+            }
+        }
+    }
+
+    unsafe fn draw_banner(
+        &self,
+        dc: HDC,
+        width: i32,
+        banner_bottom: i32,
+        view: &View<'_>,
+        p: &Palette,
+    ) {
+        let s = |v| self.scale(v);
+        unsafe {
+            if self.banner_h(&view.banner) > 0 {
                 if !self.small.is_null() {
                     SelectObject(dc, self.small as _);
                 }
@@ -1856,8 +1874,8 @@ impl Chrome {
                             p,
                         );
                     }
-                    Banner::ExternalChanged { message } => {
-                        let (reload_r, keep_r) = self.external_changed_buttons(width);
+                    Banner::ExternalChanged { message, can_keep } => {
+                        let (reload_r, keep_r) = self.external_changed_buttons(width, can_keep);
                         text(
                             dc,
                             message,
@@ -1878,14 +1896,16 @@ impl Chrome {
                             BannerBtnStyle::Primary,
                             p,
                         );
-                        self.draw_banner_button(
-                            dc,
-                            keep_r,
-                            "Keep Current",
-                            view.hover == Hit::ExternalKeep,
-                            BannerBtnStyle::Neutral,
-                            p,
-                        );
+                        if let Some(keep_r) = keep_r {
+                            self.draw_banner_button(
+                                dc,
+                                keep_r,
+                                "Keep Current",
+                                view.hover == Hit::ExternalKeep,
+                                BannerBtnStyle::Neutral,
+                                p,
+                            );
+                        }
                     }
                     Banner::RecoveryFailed { message, can_open } => {
                         let (open_r, discard_r, dismiss_r) =
@@ -1941,8 +1961,21 @@ impl Chrome {
                     frame(dc, r, s(2), p.ink);
                 }
             }
+        }
+    }
 
-            // Status bar
+    unsafe fn draw_status(
+        &self,
+        dc: HDC,
+        width: i32,
+        status_top: i32,
+        view: &View<'_>,
+        options: &ChromeOptions<'_>,
+        p: &Palette,
+    ) {
+        let s = |v| self.scale(v);
+        let height = status_top + self.bottom();
+        unsafe {
             if !self.small.is_null() {
                 SelectObject(dc, self.small as _);
             }
@@ -2028,9 +2061,6 @@ impl Chrome {
                     p.muted,
                     DT_RIGHT,
                 );
-            }
-            if !old.is_null() {
-                SelectObject(dc, old);
             }
         }
     }
@@ -2572,8 +2602,10 @@ mod tests {
 
             let ext = Banner::ExternalChanged {
                 message: "File changed on disk",
+                can_keep: true,
             };
-            let (ext_reload, ext_keep) = chrome.external_changed_buttons(width);
+            let (ext_reload, ext_keep) = chrome.external_changed_buttons(width, true);
+            let ext_keep = ext_keep.unwrap();
             assert!(ext_reload.right < ext_keep.left);
             assert_eq!(
                 chrome.hit(
