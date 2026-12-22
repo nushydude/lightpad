@@ -2,6 +2,7 @@
 
 use super::dialogs::centered_origin;
 use super::menus::{hovered_other_top_menu, menu_msg_filter_proc, top_menu_beside};
+use super::session_flow::{decode_handoff_paths, encode_handoff_paths};
 use super::*;
 use std::fs;
 use windows_sys::Win32::System::Shutdown::ShutdownBlockReasonQuery;
