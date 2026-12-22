@@ -1222,6 +1222,22 @@ fn colour_visible(control: HWND) {
     set_colours(control, default_color, &parts);
 }
 
+/// Stops painting until `resume_redraw`. Does nothing to a hidden control: turning its painting
+/// back on would show it, on top of the tab that is active.
+fn pause_redraw(control: HWND) -> bool {
+    let shown = unsafe { GetWindowLongW(control, GWL_STYLE) } as u32 & WS_VISIBLE != 0;
+    if shown {
+        message(control, WM_SETREDRAW, 0, 0);
+    }
+    shown
+}
+
+fn resume_redraw(control: HWND, shown: bool) {
+    if shown {
+        message(control, WM_SETREDRAW, 1, 0);
+    }
+}
+
 /// Gives the whole text `default_color` and then `spans` their own. This is no edit: selection,
 /// scroll position, undo history and the modified flag stay as they are.
 fn set_colours(control: HWND, default_color: u32, spans: &[HighlightSpan]) {
@@ -1231,7 +1247,7 @@ fn set_colours(control: HWND, default_color: u32, spans: &[HighlightSpan]) {
     let mut scroll = POINT { x: 0, y: 0 };
     let at = &mut scroll as *mut POINT as isize;
     message(control, GET_SCROLL_POS, 0, at);
-    message(control, WM_SETREDRAW, 0, 0);
+    let shown = pause_redraw(control);
     message(control, SET_EVENT_MASK, 0, 0);
     if was_readonly {
         message(control, EM_SETREADONLY, 0, 0);
@@ -1255,7 +1271,7 @@ fn set_colours(control: HWND, default_color: u32, spans: &[HighlightSpan]) {
     }
     message(control, EM_SETMODIFY, usize::from(was_dirty), 0);
     message(control, SET_EVENT_MASK, 0, mask);
-    message(control, WM_SETREDRAW, 1, 0);
+    resume_redraw(control, shown);
     unsafe { InvalidateRect(control, null(), 0) };
 }
 
@@ -1288,7 +1304,7 @@ pub fn append(control: HWND, text: &str) {
     let end = length(control);
     let mut view = view_state(control);
     let mask = message(control, GET_EVENT_MASK, 0, 0);
-    message(control, WM_SETREDRAW, 0, 0);
+    let shown = pause_redraw(control);
     message(control, SET_EVENT_MASK, 0, 0);
     message(control, EM_SETREADONLY, 0, 0);
     select(control, end, end, false);
@@ -1303,7 +1319,7 @@ pub fn append(control: HWND, text: &str) {
     message(control, EM_SETMODIFY, 0, 0);
     message(control, EM_SETREADONLY, 1, 0);
     message(control, SET_EVENT_MASK, 0, mask);
-    message(control, WM_SETREDRAW, 1, 0);
+    resume_redraw(control, shown);
     unsafe { InvalidateRect(control, null(), 0) };
 }
 
@@ -1740,7 +1756,11 @@ fn typed_change(control: HWND) -> Option<Change> {
         old_end: old_len - tail,
         new_end: new_len - tail,
     };
-    (change.old_end >= start && change.new_end >= start).then_some(change)
+    // Typing a character that joins its neighbours can also change text outside the selection.
+    (change.old_end >= start
+        && change.new_end >= start
+        && simple_units(control, change.start, change.new_end).is_some())
+    .then_some(change)
 }
 
 /// Replaces a range as plain text (even if it starts with `{\rtf`) and moves the selection.
@@ -1830,7 +1850,7 @@ fn apply_change(
     let mut rewritten = false;
     let view = view_state(control);
     let mask = message(control, GET_EVENT_MASK, 0, 0);
-    message(control, WM_SETREDRAW, 0, 0);
+    let shown = pause_redraw(control);
     message(control, SET_EVENT_MASK, 0, 0);
     message(control, STOP_GROUP_TYPING, 0, 0);
     if let Some(caret) = undo_caret.filter(|_| !units.iter().copied().all(stands_alone)) {
@@ -1857,7 +1877,7 @@ fn apply_change(
     message(control, STOP_GROUP_TYPING, 0, 0);
     restore_view(control, &view, Some(change));
     message(control, SET_EVENT_MASK, 0, mask);
-    message(control, WM_SETREDRAW, 1, 0);
+    resume_redraw(control, shown);
     if rewritten {
         expire_colours(control);
     } else {
@@ -2050,7 +2070,7 @@ fn is_mutating_message(msg: u32, w: WPARAM) -> bool {
         || (msg == WM_SYSKEYDOWN && w as u16 == VK_BACK)
 }
 
-/// Keys whose edit always lies between the selection before and after them.
+/// Keys whose edit lies between the selection before and after them, if the new text stands alone.
 fn is_typing_message(msg: u32, w: WPARAM) -> bool {
     match msg {
         WM_CHAR => (w >= 0x20 && !(0xD800..0xE000).contains(&w)) || matches!(w, 0x08 | 0x09 | 0x0D),
@@ -2454,7 +2474,7 @@ fn apply_cursor_ops(control: HWND, cursors: Cursors, ops: Vec<Op>) {
     }
     invalidate_line_index(control);
     let mask = message(control, GET_EVENT_MASK, 0, 0);
-    message(control, WM_SETREDRAW, 0, 0);
+    let shown = pause_redraw(control);
     message(control, SET_EVENT_MASK, 0, 0);
     {
         let _group = EditCollection::begin(control);
@@ -2468,7 +2488,7 @@ fn apply_cursor_ops(control: HWND, cursors: Cursors, ops: Vec<Op>) {
         }
     }
     message(control, SET_EVENT_MASK, 0, mask);
-    message(control, WM_SETREDRAW, 1, 0);
+    resume_redraw(control, shown);
     invalidate_line_index(control);
     show_primary(control, &cursors, true);
     store_cursors(control, cursors);
@@ -3352,7 +3372,7 @@ pub fn render_preview(control: HWND, rendered: &crate::markdown_preview::Rendere
         &mut scroll as *mut POINT as isize,
     );
     let current_zoom = zoom(control);
-    message(control, WM_SETREDRAW, 0, 0);
+    let shown = pause_redraw(control);
     message(control, SET_EVENT_MASK, 0, 0);
     message(control, EM_SETREADONLY, 0, 0);
 
@@ -3400,7 +3420,7 @@ pub fn render_preview(control: HWND, rendered: &crate::markdown_preview::Rendere
     message(control, SET_SCROLL_POS, 0, &scroll as *const POINT as isize);
     message(control, EM_SETREADONLY, 1, 0);
     message(control, SET_EVENT_MASK, 0, ENM_LINK);
-    message(control, WM_SETREDRAW, 1, 0);
+    resume_redraw(control, shown);
     unsafe { InvalidateRect(control, null(), 1) };
 }
 
@@ -4126,6 +4146,8 @@ mod tests {
                     for spans in [&spans[..], &[]] {
                         apply_highlights(edit, spans, crate::highlight::COLOR_DEFAULT);
                         assert_eq!(view(), before, "hidden={hidden} wrap={wrap} caret={caret}");
+                        let shown = unsafe { GetWindowLongW(edit, GWL_STYLE) } as u32 & WS_VISIBLE;
+                        assert_eq!(shown == 0, hidden, "colouring shows a hidden tab");
                     }
                 }
                 unsafe { DestroyWindow(edit) };
@@ -4516,6 +4538,33 @@ mod tests {
             let new = LineIndex::from_utf16(&text);
             assert_eq!((&index.starts, index.len), (&new.starts, new.len));
         }
+    }
+
+    #[test]
+    fn bl050_joining_characters_typed_over_a_selection_keep_the_line_index_right() {
+        let host = test_host();
+        let edit = create(host, null_mut(), null_mut());
+        let mut bad = Vec::new();
+        for body in ["ab\ncd\nef", "a❤\nb\n\nc"] {
+            for unit in [0xFE0F, 0x200D, 0x301, 0x61, 0x0D] {
+                for start in 0..=body.encode_utf16().count() as i32 {
+                    for end in start..=body.encode_utf16().count() as i32 {
+                        load(edit, body, false);
+                        select(edit, start, end, true);
+                        caret(edit, true);
+                        message(edit, WM_CHAR, unit, 0);
+                        if !line_index_is_right(edit) {
+                            bad.push((body, unit, start, end));
+                        }
+                    }
+                }
+            }
+        }
+        unsafe {
+            DestroyWindow(edit);
+            DestroyWindow(host);
+        }
+        assert_eq!(bad, []);
     }
 
     #[test]
