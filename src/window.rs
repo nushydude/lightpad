@@ -96,6 +96,11 @@ const NOTIFY_WINDOW_TITLE: *const u16 = w!("Lightpad.SingleInstance");
 const TOAST_CLASS_NAME: *const u16 = w!("Lightpad.Toast");
 const IPC_ACTIVATE_MAGIC: usize = 0x4C50_4143; // "LPAC"
 
+#[cfg(test)]
+thread_local! {
+    static LOAD_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct SingleInstanceGuard(HANDLE);
 
 impl SingleInstanceGuard {
@@ -2257,6 +2262,19 @@ impl Window {
         self.activate(self.active);
     }
 
+    /// Makes the editor of a restored tab that has none yet.
+    fn ensure_editor(&mut self, index: usize) -> bool {
+        if self.tabs[index].edit.is_null() {
+            let edit = self.create_editor(unsafe { GetModuleHandleW(null()) });
+            if edit.is_null() {
+                return false;
+            }
+            message(edit, EM_SETREADONLY, 1, 0);
+            self.tabs[index].edit = edit;
+        }
+        true
+    }
+
     /// Reads a restored tab if that has not happened yet, or failed before. Anything that needs the
     /// text of a tab the user may not have looked at calls this first; false means there is none.
     fn ensure_loaded(&mut self, index: usize) -> bool {
@@ -2264,16 +2282,13 @@ impl Window {
         match self.tabs.get(index) {
             None => return false,
             Some(tab) if tab.unloaded().is_none() => return true,
-            Some(tab) if tab.edit.is_null() => {
-                let edit = self.create_editor(unsafe { GetModuleHandleW(null()) });
-                if edit.is_null() {
-                    return false;
-                }
-                message(edit, EM_SETREADONLY, 1, 0);
-                self.tabs[index].edit = edit;
-            }
             Some(_) => {}
         }
+        if !self.ensure_editor(index) {
+            return false;
+        }
+        #[cfg(test)]
+        LOAD_ATTEMPTS.with(|count| count.set(count.get() + 1));
         let tab = &mut self.tabs[index];
         let loaded = tab.load(syntax_highlight, dark);
         match (loaded, &mut tab.mode) {
@@ -2293,6 +2308,14 @@ impl Window {
             }
             (Err(_), _) => false,
         }
+    }
+
+    /// Shows the tab of a file the user opened again, which also retries one that can't be read.
+    fn reopen_tab(&mut self, index: usize) {
+        if index == self.active {
+            self.ensure_loaded(index);
+        }
+        self.activate(index);
     }
 
     fn show_tab(&mut self, index: usize, left: Option<u64>) {
@@ -6752,6 +6775,9 @@ impl App {
                         Tab::unread(self.id(), saved_tab, dir.clone(), indent)
                     } else {
                         let edit = self.windows[win_idx].create_editor(self.instance);
+                        if edit.is_null() {
+                            continue;
+                        }
                         let mut tab = Tab::new(self.id(), edit);
                         tab.pinned = saved_tab.pinned;
                         tab
@@ -7658,8 +7684,7 @@ impl App {
                     .filter(|&(win, tab)| self.windows[win].tabs[tab].path.as_ref() == Some(&path));
                 if let Some((win_idx, tab_idx)) = open {
                     let hwnd = self.windows[win_idx].hwnd;
-                    self.windows[win_idx].ensure_loaded(tab_idx);
-                    self.windows[win_idx].activate(tab_idx);
+                    self.windows[win_idx].reopen_tab(tab_idx);
                     unsafe { SetForegroundWindow(hwnd) };
                 } else {
                     to_open.push(path);
@@ -7949,8 +7974,7 @@ impl App {
                                 self.find_open_path(&path, loaded.canonical())
                             {
                                 let hwnd = self.windows[win_idx].hwnd;
-                                self.windows[win_idx].ensure_loaded(tab_idx);
-                                self.windows[win_idx].activate(tab_idx);
+                                self.windows[win_idx].reopen_tab(tab_idx);
                                 unsafe { SetForegroundWindow(hwnd) };
                                 self.windows[index].layout();
                                 continue;
@@ -9252,8 +9276,10 @@ impl App {
         }
         self.windows[from].save_active_search_ui();
         self.windows[to].save_active_search_ui();
-        // Even if the text can't be read, this makes the editor that moves.
-        self.windows[from].ensure_loaded(tab_index);
+        // A tab that was not read yet is read once it is shown in the other window.
+        if !self.windows[from].ensure_editor(tab_index) {
+            return;
+        }
         let edit = self.windows[from].tabs[tab_index].edit;
         unsafe { ShowWindow(edit, SW_HIDE) };
         if unsafe { SetParent(edit, self.windows[to].hwnd) }.is_null() {
@@ -10141,7 +10167,11 @@ impl App {
         let mut unavailable = 0usize;
 
         for pos in 0..window.tabs.len() {
-            if !window.ensure_loaded(pos) {
+            // A tab that could not be read is tried again when it is shown, not on each search.
+            let failed = window.tabs[pos]
+                .unloaded()
+                .is_some_and(|held| held.error.is_some());
+            if failed || !window.ensure_loaded(pos) {
                 unavailable += 1;
                 continue;
             }
@@ -16465,6 +16495,38 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn bl051_a_file_that_cannot_be_read_is_tried_once_per_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        saved_session(&session_dir, &[(&a, "a\n"), (&b, "b\n")]);
+        fs::remove_file(&a).unwrap();
+        let mut app = restart(&session_dir);
+        assert_eq!(app.windows[0].active, 1);
+        // On a dead share each try can block for seconds.
+        let tries = |app: &mut App, request: &dyn Fn(&mut App)| {
+            LOAD_ATTEMPTS.with(|count| count.set(0));
+            request(app);
+            LOAD_ATTEMPTS.with(|count| count.get())
+        };
+        assert_eq!(
+            tries(&mut app, &|app| app.open_paths(0, vec![a.clone()])),
+            1
+        );
+        assert_eq!(app.windows[0].active, 0);
+        assert_eq!(
+            tries(&mut app, &|app| app.open_paths(0, vec![a.clone()])),
+            1
+        );
+        app.windows[0].activate(1);
+        let second = app.new_window(false, None).unwrap();
+        assert!(tries(&mut app, &|app| app.move_tab(0, 0, second, None)) <= 1);
+        unsafe { SetWindowTextW(app.windows[second].controls.query, w!("needle")) };
+        assert_eq!(tries(&mut app, &|app| app.find_all_tabs(second)), 0);
+        cleanup_app(app);
     }
 
     #[test]
