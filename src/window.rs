@@ -19401,6 +19401,110 @@ mod tests {
     }
 
     #[test]
+    fn bl049_time_to_apply_new_colours() {
+        let body =
+            "    fn item(x: u32) -> Option<u32> { let y = \"abc\"; None } // note\n".repeat(1_500);
+        let (mut app, win, edit) = app_with(&body, Language::Rust);
+        let middle = editor::length(edit) / 2;
+        editor::select(edit, middle, middle, true);
+        let mut times = Vec::new();
+        for _ in 0..9 {
+            message(edit, WM_CHAR, 'x' as usize, 1);
+            app.on_editor_changed(win, edit);
+            app.run_validation_for_active(win);
+            // Time only the turn that applies the result.
+            let mut last = Duration::ZERO;
+            while app.windows[win].tabs[0].needs_validation {
+                thread::sleep(Duration::from_millis(5));
+                let start = Instant::now();
+                app.finish_jobs();
+                last = start.elapsed();
+            }
+            times.push(last);
+        }
+        times.sort();
+        println!(
+            "colours applied in {:?} (median), {:?} (worst)",
+            times[4], times[8]
+        );
+        // Far above the usual time, as other programs can slow this down.
+        assert!(times[4] < Duration::from_millis(500));
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl049_both_panes_keep_their_colours_through_edits() {
+        let line = "let a = \"b\"; // é😀\n";
+        let (mut app, win, edit) = app_with(&line.repeat(4_000), Language::Rust);
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        let check = |app: &App, place: &str| {
+            let window = &app.windows[win];
+            let spans =
+                highlight::tokenize(window.tabs[0].language, &editor::text(edit), window.dark);
+            for pane in [edit, clone] {
+                editor::settle_colours(pane);
+                let (shown, wrong) =
+                    editor::check_colours(pane, &spans, highlight::default_color(window.dark));
+                assert!(shown > 0, "nothing shown: {place}");
+                assert_eq!(wrong, [], "{place}, clone={}", pane == clone);
+            }
+        };
+        let validate = |app: &mut App| {
+            app.run_validation_for_active(win);
+            wait_until(app, |app| !app.windows[win].tabs[0].needs_validation);
+        };
+        app.windows[win].tabs[0].needs_validation = true;
+        validate(&mut app);
+        check(&app, "opened");
+        let middle = editor::length(edit) / 2;
+        editor::select(clone, middle, middle, true);
+        check(&app, "panes apart");
+
+        // The clone shows text below the edits.
+        APP.with(|slot| slot.replace(Some(app)));
+        editor::select(edit, 0, 0, true);
+        for unit in "let new = 1;".encode_utf16() {
+            message(edit, WM_CHAR, unit as usize, 1);
+        }
+        for _ in 0..70 {
+            message(edit, WM_KEYDOWN, VK_RETURN as usize, 1);
+            message(edit, WM_CHAR, 13, 1);
+        }
+        // Text that was not on screen before is coloured without waiting for the new spans.
+        let end = editor::length(clone);
+        editor::select(clone, end, end, true);
+        editor::settle_colours(clone);
+        let mut app = APP.with(|slot| slot.borrow_mut().take()).unwrap();
+        assert!(app.windows[win].tabs[0].needs_validation);
+        editor::select(edit, 40 * 90, 40 * 90, true);
+        check(&app, "typed");
+        validate(&mut app);
+        check(&app, "typed, new spans");
+
+        editor::select(edit, 0, 0, true);
+        editor::replace(edit, "/* ");
+        app.on_editor_changed(win, edit);
+        validate(&mut app);
+        check(&app, "all a comment");
+        app.action(win, Action::Undo);
+        validate(&mut app);
+        check(&app, "undone");
+        app.set_theme_mode(ThemeMode::Dark);
+        check(&app, "dark");
+        app.windows[win].tabs[0].language = Language::Python;
+        validate(&mut app);
+        check(&app, "language");
+        app.action(win, Action::ToggleSyntax);
+        let ink = Some(highlight::default_color(true));
+        for pane in [edit, clone] {
+            editor::settle_colours(pane);
+            assert_eq!(editor::ink(pane, 0, editor::length(pane)), ink);
+        }
+        cleanup_app(app);
+    }
+
+    #[test]
     fn bl043_joined_characters_reach_both_panes_unchanged() {
         let mut bad = Vec::new();
         for (name, first, then) in [

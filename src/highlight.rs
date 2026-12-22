@@ -3,7 +3,6 @@ use crate::{chrome::rgb, document::Language, format::catch_panic};
 /// Skip highlighting documents larger than 512 KiB to keep UI rendering instant.
 /// Large-file viewer pages (~256 KiB, ~350 KiB when pretty-printed) still fit comfortably.
 pub const MAX_HIGHLIGHT_BYTES: usize = 512 * 1024;
-const MAX_SPANS: usize = 12_000;
 
 pub const COLOR_DEFAULT: u32 = crate::chrome::INK;
 pub const COLOR_DEFAULT_DARK: u32 = rgb(228, 232, 226);
@@ -84,7 +83,7 @@ fn lex(language: Language, text: &str, dark: bool) -> Vec<HighlightSpan> {
     }
 
     // Merge contiguous spans with the same color and convert byte ranges to UTF-16 in one O(N) pass.
-    let mut merged: Vec<ByteSpan> = Vec::with_capacity(raw.len().min(MAX_SPANS));
+    let mut merged: Vec<ByteSpan> = Vec::with_capacity(raw.len());
     for span in raw {
         if span.start >= span.end || span.color == COLOR_DEFAULT {
             continue;
@@ -94,9 +93,6 @@ fn lex(language: Language, text: &str, dark: bool) -> Vec<HighlightSpan> {
                 last.end = span.end;
                 continue;
             }
-        }
-        if merged.len() >= MAX_SPANS {
-            break;
         }
         merged.push(span);
     }
@@ -130,7 +126,7 @@ fn lex(language: Language, text: &str, dark: bool) -> Vec<HighlightSpan> {
 }
 
 fn push(out: &mut Vec<ByteSpan>, start: usize, end: usize, color: u32) {
-    if end > start && out.len() < MAX_SPANS * 2 {
+    if end > start {
         out.push(ByteSpan { start, end, color });
     }
 }
@@ -1166,6 +1162,15 @@ mod tests {
             assert!(w[0].end_u16 <= w[1].start_u16);
             assert!(w[1].end_u16 <= total_u16);
         }
+    }
+
+    #[test]
+    fn bl049_the_end_of_a_long_document_has_spans() {
+        let text = "[1, true],\n".repeat(8_000);
+        let spans = tokenize(Language::Json, &text, false);
+        assert!(spans.len() > 30_000);
+        let last = spans.last().unwrap();
+        assert_eq!(last.end_u16 as usize, text.len() - 1);
     }
 
     #[test]
