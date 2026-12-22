@@ -1384,9 +1384,8 @@ fn set_range(control: HWND, start: i32, end: i32, units: &[u16]) -> bool {
     if (sel.start, sel.end) != (start, end) {
         return false;
     }
-    // A stream turns half a surrogate pair into a space.
-    if units.is_empty() || char::decode_utf16(units.iter().copied()).any(|unit| unit.is_err()) {
-        replace_selection(control, units.to_vec());
+    if units.is_empty() {
+        replace_selection(control, Vec::new());
     } else {
         // Much faster than `EM_REPLACESEL` or TOM on text that needs font fallback.
         stream_plain(control, units, SFF_SELECTION);
