@@ -208,6 +208,7 @@ pub enum Banner<'a> {
     #[allow(dead_code)]
     ExternalChanged {
         message: &'a str,
+        can_keep: bool,
     },
     #[allow(dead_code)]
     RecoveryFailed {
@@ -705,13 +706,14 @@ impl Chrome {
         (reload, save_copy, keep)
     }
 
-    fn external_changed_buttons(&self, width: i32) -> (RECT, RECT) {
+    /// There is nothing to keep while the tab has no text.
+    fn external_changed_buttons(&self, width: i32, can_keep: bool) -> (RECT, Option<RECT>) {
         let s = |v| self.scale(v);
         let top = self.top() + s(5);
         let bottom = self.top() + self.banner_height() - s(5);
         let mut right = (width - s(12)).max(0);
 
-        let keep = self.banner_button_right(&mut right, s(96), top, bottom);
+        let keep = can_keep.then(|| self.banner_button_right(&mut right, s(96), top, bottom));
         let reload = self.banner_button_right(&mut right, s(72), top, bottom);
         (reload, keep)
     }
@@ -946,12 +948,12 @@ impl Chrome {
                         return Hit::ConflictKeep;
                     }
                 }
-                Banner::ExternalChanged { .. } => {
-                    let (reload, keep) = self.external_changed_buttons(input.width);
+                Banner::ExternalChanged { can_keep, .. } => {
+                    let (reload, keep) = self.external_changed_buttons(input.width, *can_keep);
                     if contains(&reload, input.x, input.y) {
                         return Hit::ExternalReload;
                     }
-                    if contains(&keep, input.x, input.y) {
+                    if keep.is_some_and(|r| contains(&r, input.x, input.y)) {
                         return Hit::ExternalKeep;
                     }
                 }
@@ -1762,8 +1764,8 @@ impl Chrome {
                             p,
                         );
                     }
-                    Banner::ExternalChanged { message } => {
-                        let (reload_r, keep_r) = self.external_changed_buttons(width);
+                    Banner::ExternalChanged { message, can_keep } => {
+                        let (reload_r, keep_r) = self.external_changed_buttons(width, can_keep);
                         text(
                             dc,
                             message,
@@ -1784,14 +1786,16 @@ impl Chrome {
                             BannerBtnStyle::Primary,
                             p,
                         );
-                        self.draw_banner_button(
-                            dc,
-                            keep_r,
-                            "Keep Current",
-                            view.hover == Hit::ExternalKeep,
-                            BannerBtnStyle::Neutral,
-                            p,
-                        );
+                        if let Some(keep_r) = keep_r {
+                            self.draw_banner_button(
+                                dc,
+                                keep_r,
+                                "Keep Current",
+                                view.hover == Hit::ExternalKeep,
+                                BannerBtnStyle::Neutral,
+                                p,
+                            );
+                        }
                     }
                     Banner::RecoveryFailed { message, can_open } => {
                         let (open_r, discard_r, dismiss_r) =
@@ -2439,8 +2443,10 @@ mod tests {
 
             let ext = Banner::ExternalChanged {
                 message: "File changed on disk",
+                can_keep: true,
             };
-            let (ext_reload, ext_keep) = chrome.external_changed_buttons(width);
+            let (ext_reload, ext_keep) = chrome.external_changed_buttons(width, true);
+            let ext_keep = ext_keep.unwrap();
             assert!(ext_reload.right < ext_keep.left);
             assert_eq!(
                 chrome.hit(

@@ -96,6 +96,11 @@ const NOTIFY_WINDOW_TITLE: *const u16 = w!("Lightpad.SingleInstance");
 const TOAST_CLASS_NAME: *const u16 = w!("Lightpad.Toast");
 const IPC_ACTIVATE_MAGIC: usize = 0x4C50_4143; // "LPAC"
 
+#[cfg(test)]
+thread_local! {
+    static LOAD_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct SingleInstanceGuard(HANDLE);
 
 impl SingleInstanceGuard {
@@ -583,6 +588,17 @@ enum Mode {
         search_hits: Arc<AtomicU64>,
         cancelled: Arc<AtomicBool>,
     },
+    Unloaded(Box<Unloaded>),
+}
+
+/// A tab of the last session that has not been read yet, or could not be. Its editor is null until
+/// the first attempt, then empty and read-only; see `Window::ensure_loaded`.
+struct Unloaded {
+    saved: SavedTab,
+    session_dir: PathBuf,
+    indent: Indent,
+    /// Why the last attempt failed.
+    error: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -678,6 +694,7 @@ enum ValidationState {
 
 struct Tab {
     id: u64,
+    /// Null only while `Mode::Unloaded` has not been tried.
     edit: HWND,
     path: Option<PathBuf>,
     /// `path` as resolved when it was last read or written, to compare without the disk.
@@ -710,10 +727,61 @@ struct Tab {
 type TextRev = (u64, u64, bool);
 
 impl Tab {
+    fn new(id: u64, edit: HWND) -> Self {
+        Self {
+            id,
+            edit,
+            path: None,
+            canonical: None,
+            label: "Untitled".into(),
+            format: FileFormat::default(),
+            disk_encoding: None,
+            language: Language::Plain,
+            language_locked: false,
+            mode: Mode::Edit { stamp: None },
+            edit_seq: 0,
+            reload_token: 0,
+            formatting: false,
+            validation_seq: 0,
+            validation: ValidationState::Idle,
+            needs_validation: false,
+            has_highlights: false,
+            draft_id: None,
+            draft_seq: 0,
+            saved_draft_seq: 0,
+            disk_conflict: false,
+            external_changed: false,
+            warned_stamp: None,
+            pinned: false,
+            search: TabSearchState::default(),
+        }
+    }
+
+    /// A tab that stands for a saved one without reading it.
+    fn unread(id: u64, saved: SavedTab, session_dir: PathBuf, indent: Indent) -> Self {
+        let mut tab = Self::new(id, null_mut());
+        tab.path = saved.path.as_ref().map(PathBuf::from);
+        tab.canonical = saved.canonical.as_ref().map(PathBuf::from);
+        tab.label = saved.label.clone();
+        tab.format = saved.format;
+        tab.disk_encoding = saved.disk_encoding;
+        tab.language = saved.language;
+        tab.language_locked = saved.language_locked;
+        tab.draft_id = saved.draft_id.clone();
+        tab.pinned = saved.pinned;
+        tab.mode = Mode::Unloaded(Box::new(Unloaded {
+            saved,
+            session_dir,
+            indent,
+            error: None,
+        }));
+        tab
+    }
+
     fn text_rev(&self) -> TextRev {
         match self.mode {
             Mode::View { start, pretty, .. } => (self.edit_seq, start, pretty),
-            Mode::Edit { .. } => (self.edit_seq, 0, false),
+            Mode::Edit { .. } | Mode::Unloaded(_) => (self.edit_seq, 0, false),
         }
     }
 
@@ -782,11 +850,54 @@ impl Tab {
         self.check_disk();
     }
 
+    /// Whether the editor holds no editable document: a page of a large file, or nothing yet.
     fn viewing(&self) -> bool {
-        matches!(self.mode, Mode::View { .. })
+        !matches!(self.mode, Mode::Edit { .. })
+    }
+
+    fn unloaded(&self) -> Option<&Unloaded> {
+        match &self.mode {
+            Mode::Unloaded(unloaded) => Some(unloaded),
+            _ => None,
+        }
+    }
+
+    /// Reads what an unloaded tab stands for. An error leaves the tab as it was. Returns whether
+    /// the text needs word wrap.
+    fn load(&mut self, syntax_highlight: bool, dark: bool) -> io::Result<bool> {
+        let Mode::Unloaded(unloaded) = &self.mode else {
+            return Ok(false);
+        };
+        let indent = unloaded.indent;
+        let mut saved = unloaded.saved.clone();
+        saved.language = self.language;
+        saved.language_locked = self.language_locked;
+        if let Some(id) = &saved.draft_id {
+            let text = session::read_draft(&unloaded.session_dir, id)?;
+            fill_draft_tab(self, saved, &text, syntax_highlight, dark);
+            return Ok(false);
+        }
+        let path = self.path.clone().ok_or(io::ErrorKind::NotFound)?;
+        let preferred = saved.disk_encoding.or(Some(saved.format.encoding()));
+        let loaded = load_with_preferred_encoding(&path, preferred)?;
+        let auto_wrap = fill_tab(self, path, loaded, indent);
+        if saved.language_locked {
+            self.language = saved.language;
+            self.language_locked = true;
+        }
+        if let (Mode::View { pretty, .. }, Some(offset)) = (&mut self.mode, saved.large_offset) {
+            *pretty = saved.large_pretty;
+            let _ = show_page(self, offset, PageMove::Jump, indent, syntax_highlight, dark);
+        } else if !self.viewing() {
+            restore_caret(self.edit, &saved);
+        }
+        Ok(auto_wrap)
     }
 
     fn dirty(&self) -> bool {
+        if self.unloaded().is_some() {
+            return self.draft_id.is_some();
+        }
         if self.viewing() {
             return false;
         }
@@ -796,6 +907,8 @@ impl Tab {
         editor::dirty(self.edit)
     }
 
+    /// Whether the editor holds text that only a draft would bring back. The draft of an unloaded
+    /// tab is already on the disk.
     fn needs_recovery(&self) -> bool {
         !self.viewing() && (self.dirty() || (self.path.is_none() && editor::length(self.edit) > 0))
     }
@@ -812,7 +925,7 @@ impl Tab {
         // RichEdit stores text internally as UTF-16 (2 bytes per code unit).
         let edit_utf16_bytes = (editor::length(self.edit).max(0) as u64) * 2;
         let mode_bytes = match &self.mode {
-            Mode::Edit { .. } => 0,
+            Mode::Edit { .. } | Mode::Unloaded(_) => 0,
             Mode::View { raw_text, back, .. } => {
                 raw_text.capacity() as u64 + (back.capacity() * size_of::<u64>()) as u64
             }
@@ -1220,11 +1333,24 @@ impl Window {
         self.tabs.get(self.active)
     }
 
+    fn create_editor(&self, instance: HINSTANCE) -> HWND {
+        let edit = editor::create(self.hwnd, instance, self.edit_font);
+        if !edit.is_null() {
+            let palette = Palette::for_theme(self.dark);
+            editor::set_background(edit, palette.paper, self.dark);
+            editor::set_visual_aids(edit, self.visual_aids);
+            editor::apply_highlights(edit, &[], highlight::default_color(self.dark));
+            editor::set_view(edit, self.wrap, self.zoom);
+        }
+        edit
+    }
+
     /// Every control that shows document text.
     fn editors(&self) -> impl Iterator<Item = HWND> + '_ {
         self.tabs
             .iter()
             .map(|tab| tab.edit)
+            .filter(|edit| !edit.is_null())
             .chain([self.split_clone])
     }
 
@@ -1626,7 +1752,16 @@ impl Window {
             }
             if tab.external_changed {
                 let label = format!("{} changed on disk", tab.label);
-                return (Some(label), BannerKind::ExternalChanged);
+                return (Some(label), BannerKind::ExternalChanged { can_keep: true });
+            }
+            if let Some(error) = tab.unloaded().and_then(|held| held.error.as_ref()) {
+                let what = if tab.draft_id.is_some() {
+                    "The unsaved draft of "
+                } else {
+                    ""
+                };
+                let label = format!("{what}{} can't be read; tab kept · {error}", tab.label);
+                return (Some(label), BannerKind::ExternalChanged { can_keep: false });
             }
             if let Mode::View {
                 file,
@@ -1794,7 +1929,7 @@ impl Window {
         for control in self.controls.mono_handles() {
             editor::set_control_dark_theme(control, dark);
         }
-        for tab in &mut self.tabs {
+        for tab in self.tabs.iter_mut().filter(|tab| !tab.edit.is_null()) {
             editor::set_background(tab.edit, p.paper, dark);
             highlight_tab_now(tab, self.syntax_highlight, dark);
         }
@@ -2127,7 +2262,70 @@ impl Window {
         self.activate(self.active);
     }
 
+    /// Makes the editor of a restored tab that has none yet.
+    fn ensure_editor(&mut self, index: usize) -> bool {
+        if self.tabs[index].edit.is_null() {
+            let edit = self.create_editor(unsafe { GetModuleHandleW(null()) });
+            if edit.is_null() {
+                return false;
+            }
+            message(edit, EM_SETREADONLY, 1, 0);
+            self.tabs[index].edit = edit;
+        }
+        true
+    }
+
+    /// Reads a restored tab if that has not happened yet, or failed before. Anything that needs the
+    /// text of a tab the user may not have looked at calls this first; false means there is none.
+    fn ensure_loaded(&mut self, index: usize) -> bool {
+        let (syntax_highlight, dark) = (self.syntax_highlight, self.dark);
+        match self.tabs.get(index) {
+            None => return false,
+            Some(tab) if tab.unloaded().is_none() => return true,
+            Some(_) => {}
+        }
+        if !self.ensure_editor(index) {
+            return false;
+        }
+        #[cfg(test)]
+        LOAD_ATTEMPTS.with(|count| count.set(count.get() + 1));
+        let tab = &mut self.tabs[index];
+        let loaded = tab.load(syntax_highlight, dark);
+        match (loaded, &mut tab.mode) {
+            (Ok(auto_wrap), _) => {
+                tab.needs_validation = true;
+                if auto_wrap && !self.wrap {
+                    self.wrap = true;
+                    for edit in self.editors() {
+                        editor::set_view(edit, self.wrap, self.zoom);
+                    }
+                }
+                true
+            }
+            (Err(error), Mode::Unloaded(unloaded)) => {
+                unloaded.error = Some(error.to_string());
+                false
+            }
+            (Err(_), _) => false,
+        }
+    }
+
+    /// Shows the tab of a file the user opened again, which also retries one that can't be read.
+    fn reopen_tab(&mut self, index: usize) {
+        if index == self.active {
+            self.ensure_loaded(index);
+        }
+        self.activate(index);
+    }
+
     fn show_tab(&mut self, index: usize, left: Option<u64>) {
+        // A failure is not repeated while the tab just stays active: a dead share takes seconds.
+        let tried = self.tabs[index]
+            .unloaded()
+            .is_some_and(|held| held.error.is_some());
+        if index != self.active || !tried {
+            self.ensure_loaded(index);
+        }
         self.cancel_live_search();
         self.save_active_search_ui();
         self.clone_focused &= self.active == index;
@@ -2219,13 +2417,27 @@ impl Window {
         })
     }
 
-    fn set_split(&mut self, mode: SplitMode) {
-        self.split_mode = mode;
+    /// Returns false, changing nothing, if one of the two tabs can't be read.
+    fn set_split(&mut self, mode: SplitMode) -> bool {
+        let before = std::mem::replace(&mut self.split_mode, mode);
+        if let Some(right) = self.right_tab_id() {
+            let right = self.tabs.iter().position(|tab| tab.id == right);
+            for index in [Some(self.active), right].into_iter().flatten() {
+                if !self.ensure_loaded(index) {
+                    self.split_mode = before;
+                    self.notice = format!("{} can't be read", self.tabs[index].label);
+                    self.layout();
+                    return false;
+                }
+            }
+        }
         self.split_left = None;
         self.clone_focused = false;
         self.layout();
         self.update_preview(false);
+        self.schedule_stale_pane();
         self.focus_editor();
+        true
     }
 
     /// Ends a split whose tabs are gone, or that would show one tab twice without being a
@@ -2517,6 +2729,7 @@ impl Window {
                             base
                         }
                     }
+                    Mode::Unloaded(_) => "Not available · F5 to try again".into(),
                     Mode::View { file: None, .. } => "Searching file…".into(),
                     Mode::View {
                         start, end, total, ..
@@ -2593,7 +2806,9 @@ impl Window {
                 wrap,
             },
             (Some(label), BannerKind::Conflict) => Banner::Conflict { label },
-            (Some(message), BannerKind::ExternalChanged) => Banner::ExternalChanged { message },
+            (Some(message), BannerKind::ExternalChanged { can_keep }) => {
+                Banner::ExternalChanged { message, can_keep }
+            }
             (Some(message), BannerKind::RecoveryFailed { can_open }) => {
                 Banner::RecoveryFailed { message, can_open }
             }
@@ -2733,7 +2948,9 @@ enum BannerKind {
     None,
     Progress(Option<f64>),
     Conflict,
-    ExternalChanged,
+    ExternalChanged {
+        can_keep: bool,
+    },
     RecoveryFailed {
         can_open: bool,
     },
@@ -6051,6 +6268,7 @@ impl App {
             let mut saved = details.remove(&id).unwrap_or_else(|| SavedTab {
                 draft_id: None,
                 path: None,
+                canonical: None,
                 label: "Untitled".into(),
                 language: Language::Plain,
                 language_locked: false,
@@ -6303,7 +6521,16 @@ impl App {
                     active_out = tabs_out.len();
                 }
                 let path_str = tab.path.as_ref().map(|p| p.to_string_lossy().into_owned());
+                let canonical = tab.canonical.as_ref();
+                let canonical = canonical.and_then(|p| p.to_str()).map(str::to_owned);
                 match &tab.mode {
+                    // The entry it came from still says all there is to know.
+                    Mode::Unloaded(unloaded) => tabs_out.push(SavedTab {
+                        language: tab.language,
+                        language_locked: tab.language_locked,
+                        pinned: tab.pinned,
+                        ..unloaded.saved.clone()
+                    }),
                     Mode::View { start, pretty, .. } => {
                         if tab.draft_id.is_some() {
                             marks.cleared.push(tab.id);
@@ -6312,6 +6539,7 @@ impl App {
                             tabs_out.push(SavedTab {
                                 draft_id: None,
                                 path: path_str,
+                                canonical,
                                 label: tab.label.clone(),
                                 language: tab.language,
                                 language_locked: tab.language_locked,
@@ -6355,6 +6583,7 @@ impl App {
                         tabs_out.push(SavedTab {
                             draft_id: next_draft_id,
                             path: path_str,
+                            canonical,
                             label: tab.label.clone(),
                             language: tab.language,
                             language_locked: tab.language_locked,
@@ -6457,44 +6686,7 @@ impl App {
         let Some(tab) = self.windows[index].selected_mut() else {
             return false;
         };
-        tab.label = saved.label;
-        tab.language = saved.language;
-        tab.language_locked = saved.language_locked;
-        tab.format = saved.format;
-        tab.draft_id = saved.draft_id;
-        tab.draft_seq = 1;
-        tab.saved_draft_seq = 1;
-        tab.edit_seq = 1;
-        editor::load(tab.edit, text, false);
-        if let Some(path) = saved.path.map(PathBuf::from) {
-            let stamp = saved.stamp.as_ref().map(SavedStamp::to_stamp);
-            let disk = Stamp::observed(&path);
-            tab.disk_conflict = match &stamp {
-                Some(saved) => saved != &disk,
-                None => Stamp::read_path(&path).is_err(),
-            };
-            tab.warned_stamp = tab.disk_conflict.then(|| disk.clone());
-            // An unreachable file is compared by name; resolving it could stall a second time.
-            tab.canonical = (disk.to_parts().1.is_some())
-                .then(|| std::fs::canonicalize(&path).ok())
-                .flatten();
-            tab.path = Some(path);
-            tab.disk_encoding = saved.disk_encoding.or(Some(saved.format.encoding()));
-            tab.mode = Mode::Edit { stamp };
-        } else {
-            tab.refresh_untitled_label();
-        }
-        if tab.path.is_some() || saved.dirty || !text.is_empty() {
-            message(tab.edit, EM_SETMODIFY, 1, 0);
-        }
-        highlight_tab_now(tab, syntax_highlight, dark);
-        let max = editor::length(tab.edit);
-        editor::select(
-            tab.edit,
-            saved.caret_start.clamp(0, max),
-            saved.caret_end.clamp(0, max),
-            true,
-        );
+        fill_draft_tab(tab, saved, text, syntax_highlight, dark);
         true
     }
 
@@ -6540,9 +6732,6 @@ impl App {
         };
         let mut restored_tabs = 0usize;
         let mut restored_drafts = 0usize;
-        let mut missing_files = 0usize;
-        let mut decode_failed_files = 0usize;
-        let mut unreadable_files = 0usize;
         let mut missing_drafts = 0usize;
 
         let mut saved_draft_ids = Vec::new();
@@ -6563,169 +6752,41 @@ impl App {
                     continue;
                 };
                 let mut active_target = 0usize;
-                let indent = self.format_options.indent;
-                let syntax_highlight = self.windows[win_idx].syntax_highlight;
-                let dark = self.windows[win_idx].dark;
-
-                for (saved_i, saved_tab) in saved_win.tabs.into_iter().enumerate() {
-                    let was_active = saved_i == saved_win.active;
-                    let pinned = saved_tab.pinned;
-                    let added = match saved_tab.path.as_deref() {
-                        None => {
-                            if let Some(ref draft_id) = saved_tab.draft_id {
-                                let draft_res = base_dir
-                                    .as_deref()
-                                    .map(|dir| session::read_draft(dir, draft_id));
-                                match draft_res {
-                                    Some(Ok(text)) => {
-                                        let ok = self.restore_draft_tab(win_idx, saved_tab, &text);
-                                        restored_tabs += usize::from(ok);
-                                        restored_drafts += usize::from(ok);
-                                        ok
-                                    }
-                                    Some(Err(_)) | None => {
-                                        missing_drafts += 1;
-                                        false
-                                    }
-                                }
-                            } else if !saved_tab.dirty {
-                                self.new_tab(win_idx, None)
-                            } else {
-                                missing_drafts += 1;
-                                false
-                            }
+                for (saved_i, mut saved_tab) in saved_win.tabs.into_iter().enumerate() {
+                    let id = saved_tab.draft_id.as_deref();
+                    let gone = id.is_some_and(|id| {
+                        base_dir
+                            .as_deref()
+                            .is_none_or(|dir| session::draft_is_gone(dir, id))
+                    });
+                    if gone || (saved_tab.dirty && id.is_none()) {
+                        missing_drafts += 1;
+                        saved_tab.draft_id = None;
+                        if saved_tab.path.is_none() {
+                            continue;
                         }
-                        Some(path_str) if saved_tab.large_offset.is_some() => {
-                            let path = PathBuf::from(path_str);
-                            let preferred = saved_tab
-                                .disk_encoding
-                                .or(Some(saved_tab.format.encoding()));
-                            match load_with_preferred_encoding(&path, preferred) {
-                                Ok(loaded) => {
-                                    let ok = self.new_tab(win_idx, Some((path, loaded)));
-                                    if ok {
-                                        if let Some(tab) = self.windows[win_idx].selected_mut() {
-                                            if saved_tab.language_locked {
-                                                tab.language = saved_tab.language;
-                                                tab.language_locked = true;
-                                            }
-                                            if let Mode::View { pretty, .. } = &mut tab.mode {
-                                                *pretty = saved_tab.large_pretty;
-                                            }
-                                            let _ = show_page(
-                                                tab,
-                                                saved_tab.large_offset.unwrap_or(0),
-                                                PageMove::Jump,
-                                                indent,
-                                                syntax_highlight,
-                                                dark,
-                                            );
-                                        }
-                                        restored_tabs += 1;
-                                    }
-                                    ok
-                                }
-                                Err(err) => {
-                                    if err.kind() == io::ErrorKind::NotFound {
-                                        missing_files += 1;
-                                    } else if err.kind() == io::ErrorKind::InvalidData {
-                                        decode_failed_files += 1;
-                                    } else {
-                                        unreadable_files += 1;
-                                    }
-                                    false
-                                }
-                            }
+                        saved_tab.dirty = false;
+                    }
+                    let unread = saved_tab.path.is_some() || saved_tab.draft_id.is_some();
+                    let tab = if let (true, Some(dir)) = (unread, &base_dir) {
+                        restored_tabs += 1;
+                        restored_drafts += usize::from(saved_tab.draft_id.is_some());
+                        let indent = self.format_options.indent;
+                        Tab::unread(self.id(), saved_tab, dir.clone(), indent)
+                    } else {
+                        let edit = self.windows[win_idx].create_editor(self.instance);
+                        if edit.is_null() {
+                            continue;
                         }
-                        Some(path_str) if saved_tab.dirty && saved_tab.draft_id.is_some() => {
-                            let path = PathBuf::from(path_str);
-                            let draft_id = saved_tab.draft_id.as_deref().unwrap();
-                            let draft_res = base_dir
-                                .as_deref()
-                                .map(|dir| session::read_draft(dir, draft_id));
-                            if let Some(Ok(text)) = draft_res {
-                                let ok = self.restore_draft_tab(win_idx, saved_tab, &text);
-                                restored_tabs += usize::from(ok);
-                                restored_drafts += usize::from(ok);
-                                ok
-                            } else {
-                                missing_drafts += 1;
-                                let preferred = saved_tab
-                                    .disk_encoding
-                                    .or(Some(saved_tab.format.encoding()));
-                                match load_with_preferred_encoding(&path, preferred) {
-                                    Ok(loaded) => {
-                                        let ok = self.new_tab(win_idx, Some((path, loaded)));
-                                        if ok {
-                                            if let Some(tab) = self.windows[win_idx].selected_mut()
-                                            {
-                                                if saved_tab.language_locked {
-                                                    tab.language = saved_tab.language;
-                                                    tab.language_locked = true;
-                                                }
-                                            }
-                                            restored_tabs += 1;
-                                        }
-                                        ok
-                                    }
-                                    Err(err) => {
-                                        if err.kind() == io::ErrorKind::NotFound {
-                                            missing_files += 1;
-                                        } else if err.kind() == io::ErrorKind::InvalidData {
-                                            decode_failed_files += 1;
-                                        } else {
-                                            unreadable_files += 1;
-                                        }
-                                        false
-                                    }
-                                }
-                            }
-                        }
-                        Some(path_str) => {
-                            let path = PathBuf::from(path_str);
-                            let preferred = saved_tab
-                                .disk_encoding
-                                .or(Some(saved_tab.format.encoding()));
-                            match load_with_preferred_encoding(&path, preferred) {
-                                Ok(loaded) => {
-                                    let ok = self.new_tab(win_idx, Some((path, loaded)));
-                                    if ok {
-                                        if let Some(tab) = self.windows[win_idx].selected_mut() {
-                                            if saved_tab.language_locked {
-                                                tab.language = saved_tab.language;
-                                                tab.language_locked = true;
-                                            }
-                                            let max = editor::length(tab.edit);
-                                            editor::select(
-                                                tab.edit,
-                                                saved_tab.caret_start.clamp(0, max),
-                                                saved_tab.caret_end.clamp(0, max),
-                                                true,
-                                            );
-                                        }
-                                        restored_tabs += 1;
-                                    }
-                                    ok
-                                }
-                                Err(err) => {
-                                    if err.kind() == io::ErrorKind::NotFound {
-                                        missing_files += 1;
-                                    } else if err.kind() == io::ErrorKind::InvalidData {
-                                        decode_failed_files += 1;
-                                    } else {
-                                        unreadable_files += 1;
-                                    }
-                                    false
-                                }
-                            }
-                        }
+                        let mut tab = Tab::new(self.id(), edit);
+                        tab.pinned = saved_tab.pinned;
+                        tab
                     };
-                    if let (true, Some(tab)) = (added, self.windows[win_idx].selected_mut()) {
-                        tab.pinned = pinned;
+                    let window = &mut self.windows[win_idx];
+                    if saved_i == saved_win.active {
+                        active_target = window.tabs.len();
                     }
-                    if added && was_active && !self.windows[win_idx].tabs.is_empty() {
-                        active_target = self.windows[win_idx].tabs.len() - 1;
-                    }
+                    window.tabs.push(tab);
                 }
 
                 if self.windows[win_idx].tabs.is_empty() {
@@ -6776,12 +6837,7 @@ impl App {
         }
         self.sync_recovery_banner();
 
-        if restored_tabs > 0
-            || missing_files > 0
-            || decode_failed_files > 0
-            || unreadable_files > 0
-            || missing_drafts > 0
-        {
+        if restored_tabs > 0 || missing_drafts > 0 {
             let mut parts = Vec::new();
             if restored_tabs > 0 {
                 let tab_word = if restored_tabs == 1 { "tab" } else { "tabs" };
@@ -6797,28 +6853,6 @@ impl App {
                 } else {
                     parts.push(format!("Restored {restored_tabs} {tab_word}"));
                 }
-            }
-            if missing_files > 0 {
-                let file_word = if missing_files == 1 { "file" } else { "files" };
-                parts.push(format!("{missing_files} missing {file_word} skipped"));
-            }
-            if decode_failed_files > 0 {
-                let file_word = if decode_failed_files == 1 {
-                    "file"
-                } else {
-                    "files"
-                };
-                parts.push(format!(
-                    "{decode_failed_files} {file_word} couldn't be decoded"
-                ));
-            }
-            if unreadable_files > 0 {
-                let file_word = if unreadable_files == 1 {
-                    "file"
-                } else {
-                    "files"
-                };
-                parts.push(format!("{unreadable_files} unreadable {file_word} skipped"));
             }
             if missing_drafts > 0 {
                 let draft_word = if missing_drafts == 1 {
@@ -7495,44 +7529,13 @@ impl App {
     fn new_tab(&mut self, index: usize, loaded: Option<(PathBuf, Loaded)>) -> bool {
         let id = self.id();
         let window = &mut self.windows[index];
-        let edit = editor::create(window.hwnd, self.instance, window.edit_font);
+        let edit = window.create_editor(self.instance);
         if edit.is_null() {
             let hwnd = window.hwnd;
             self.push_alert(hwnd, "Lightpad couldn't create a text buffer.");
             return false;
         }
-        let dark = window.dark;
-        let palette = Palette::for_theme(dark);
-        editor::set_background(edit, palette.paper, dark);
-        editor::set_visual_aids(edit, window.visual_aids);
-        editor::apply_highlights(edit, &[], highlight::default_color(dark));
-        let mut tab = Tab {
-            id,
-            edit,
-            path: None,
-            canonical: None,
-            label: "Untitled".into(),
-            format: FileFormat::default(),
-            disk_encoding: None,
-            language: Language::Plain,
-            language_locked: false,
-            mode: Mode::Edit { stamp: None },
-            edit_seq: 0,
-            reload_token: 0,
-            formatting: false,
-            validation_seq: 0,
-            validation: ValidationState::Idle,
-            needs_validation: false,
-            has_highlights: false,
-            draft_id: None,
-            draft_seq: 0,
-            saved_draft_seq: 0,
-            disk_conflict: false,
-            external_changed: false,
-            warned_stamp: None,
-            pinned: false,
-            search: TabSearchState::default(),
-        };
+        let mut tab = Tab::new(id, edit);
         let opened_path = loaded.as_ref().map(|(p, _)| p.clone());
         let has_loaded = loaded.is_some();
         let mut auto_wrap = false;
@@ -7542,11 +7545,10 @@ impl App {
         }
         if auto_wrap && !window.wrap {
             window.wrap = true;
-            for edit in window.editors() {
+            for edit in window.editors().chain([edit]) {
                 editor::set_view(edit, window.wrap, window.zoom);
             }
         }
-        editor::set_view(edit, window.wrap, window.zoom);
         window.tabs.push(tab);
         window.activate(window.tabs.len() - 1);
         if let Some(path) = opened_path {
@@ -7682,7 +7684,7 @@ impl App {
                     .filter(|&(win, tab)| self.windows[win].tabs[tab].path.as_ref() == Some(&path));
                 if let Some((win_idx, tab_idx)) = open {
                     let hwnd = self.windows[win_idx].hwnd;
-                    self.windows[win_idx].activate(tab_idx);
+                    self.windows[win_idx].reopen_tab(tab_idx);
                     unsafe { SetForegroundWindow(hwnd) };
                 } else {
                     to_open.push(path);
@@ -7972,7 +7974,7 @@ impl App {
                                 self.find_open_path(&path, loaded.canonical())
                             {
                                 let hwnd = self.windows[win_idx].hwnd;
-                                self.windows[win_idx].activate(tab_idx);
+                                self.windows[win_idx].reopen_tab(tab_idx);
                                 unsafe { SetForegroundWindow(hwnd) };
                                 self.windows[index].layout();
                                 continue;
@@ -9274,6 +9276,10 @@ impl App {
         }
         self.windows[from].save_active_search_ui();
         self.windows[to].save_active_search_ui();
+        // A tab that was not read yet is read once it is shown in the other window.
+        if !self.windows[from].ensure_editor(tab_index) {
+            return;
+        }
         let edit = self.windows[from].tabs[tab_index].edit;
         unsafe { ShowWindow(edit, SW_HIDE) };
         if unsafe { SetParent(edit, self.windows[to].hwnd) }.is_null() {
@@ -9376,7 +9382,9 @@ impl App {
                 wrap,
             },
             (Some(label), BannerKind::Conflict) => Banner::Conflict { label },
-            (Some(message), BannerKind::ExternalChanged) => Banner::ExternalChanged { message },
+            (Some(message), BannerKind::ExternalChanged { can_keep }) => {
+                Banner::ExternalChanged { message, can_keep }
+            }
             (Some(message), BannerKind::RecoveryFailed { can_open }) => {
                 Banner::RecoveryFailed { message, can_open }
             }
@@ -10156,8 +10164,18 @@ impl App {
         let mut total = 0usize;
         let mut tabs_with_hits = 0usize;
         let mut skipped_large = 0usize;
+        let mut unavailable = 0usize;
 
-        for tab in &window.tabs {
+        for pos in 0..window.tabs.len() {
+            // A tab that could not be read is tried again when it is shown, not on each search.
+            let failed = window.tabs[pos]
+                .unloaded()
+                .is_some_and(|held| held.error.is_some());
+            if failed || !window.ensure_loaded(pos) {
+                unavailable += 1;
+                continue;
+            }
+            let tab = &window.tabs[pos];
             if tab.viewing() {
                 skipped_large += 1;
                 continue;
@@ -10184,6 +10202,11 @@ impl App {
             }
         }
 
+        let unavailable = match unavailable {
+            0 => String::new(),
+            1 => " · 1 unavailable tab skipped".into(),
+            n => format!(" · {n} unavailable tabs skipped"),
+        };
         let query_preview = search::compact_preview(&query, 50);
         if total == 0 {
             window.set_cross_tab_results(None);
@@ -10192,6 +10215,7 @@ impl App {
             } else {
                 format!("No matches for \"{query_preview}\" across open tabs")
             };
+            window.notice.push_str(&unavailable);
             refresh(window.hwnd);
             return;
         }
@@ -10210,7 +10234,7 @@ impl App {
             )
         };
         window.notice = format!(
-            "Found {total} match{} across {tabs_with_hits} tab{}",
+            "Found {total} match{} across {tabs_with_hits} tab{}{unavailable}",
             if total == 1 { "" } else { "es" },
             if tabs_with_hits == 1 { "" } else { "s" },
         );
@@ -10506,6 +10530,7 @@ impl App {
                     ))
                 }
             }
+            Mode::Unloaded(_) => None,
             Mode::View {
                 start,
                 end,
@@ -10582,6 +10607,7 @@ impl App {
                     )
                 }
             }
+            Mode::Unloaded(_) => "Not loaded".into(),
             Mode::View {
                 start,
                 end,
@@ -11002,11 +11028,13 @@ impl App {
     }
 
     fn start_compare_with_tab(&mut self, index: usize, right_tab_id: u64) {
-        self.windows[index].set_split(SplitMode::Compare {
+        let mode = SplitMode::Compare {
             right_tab_id,
             hunk_index: 0,
-        });
-        self.step_diff(index, true, true);
+        };
+        if self.windows[index].set_split(mode) {
+            self.step_diff(index, true, true);
+        }
     }
 
     fn step_diff(&mut self, index: usize, forward: bool, initial: bool) {
@@ -11388,6 +11416,54 @@ fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Indent) -> boo
             very_long
         }
     }
+}
+
+fn restore_caret(edit: HWND, saved: &SavedTab) {
+    let max = editor::length(edit);
+    editor::select(
+        edit,
+        saved.caret_start.clamp(0, max),
+        saved.caret_end.clamp(0, max),
+        true,
+    );
+}
+
+/// Puts a draft and what the session says about it into `tab`.
+fn fill_draft_tab(tab: &mut Tab, saved: SavedTab, text: &str, syntax_highlight: bool, dark: bool) {
+    tab.label = saved.label.clone();
+    tab.language = saved.language;
+    tab.language_locked = saved.language_locked;
+    tab.format = saved.format;
+    tab.draft_id = saved.draft_id.clone();
+    tab.draft_seq = 1;
+    tab.saved_draft_seq = 1;
+    tab.edit_seq = 1;
+    editor::load(tab.edit, text, false);
+    if let Some(path) = saved.path.as_ref().map(PathBuf::from) {
+        let stamp = saved.stamp.as_ref().map(SavedStamp::to_stamp);
+        let disk = Stamp::observed(&path);
+        tab.disk_conflict = match &stamp {
+            Some(saved) => saved != &disk,
+            None => Stamp::read_path(&path).is_err(),
+        };
+        tab.warned_stamp = tab.disk_conflict.then(|| disk.clone());
+        // An unreachable file is compared by name; resolving it could stall a second time.
+        tab.canonical = (disk.to_parts().1.is_some())
+            .then(|| std::fs::canonicalize(&path).ok())
+            .flatten()
+            .or_else(|| saved.canonical.as_ref().map(PathBuf::from));
+        tab.path = Some(path);
+        tab.disk_encoding = saved.disk_encoding.or(Some(saved.format.encoding()));
+        tab.mode = Mode::Edit { stamp };
+    } else {
+        tab.mode = Mode::Edit { stamp: None };
+        tab.refresh_untitled_label();
+    }
+    if tab.path.is_some() || saved.dirty || !text.is_empty() {
+        message(tab.edit, EM_SETMODIFY, 1, 0);
+    }
+    highlight_tab_now(tab, syntax_highlight, dark);
+    restore_caret(tab.edit, &saved);
 }
 
 fn highlight_tab_now(tab: &mut Tab, enabled: bool, dark: bool) {
@@ -12653,11 +12729,26 @@ impl App {
                     };
                 } else {
                     self.settle_autosave();
+                    // Drafts not read so far would go with the session.
+                    let mut keep = self.preserved_draft_ids.clone();
+                    for win in &mut self.windows {
+                        for pos in 0..win.tabs.len() {
+                            let Some(id) = win.tabs[pos].draft_id.clone() else {
+                                continue;
+                            };
+                            if !win.ensure_loaded(pos) {
+                                keep.insert(id);
+                            }
+                        }
+                    }
                     if let Some(dir) = &self.session_dir {
-                        session::clear_session(dir, &self.preserved_draft_ids);
+                        session::clear_session(dir, &keep);
                     }
                     for win in &mut self.windows {
                         for tab in &mut win.tabs {
+                            if tab.unloaded().is_some() {
+                                continue;
+                            }
                             tab.draft_id = None;
                             tab.disk_conflict = false;
                         }
@@ -12778,10 +12869,11 @@ impl App {
                     win.set_split(SplitMode::None);
                     win.notice = "Split view closed".into();
                 } else {
-                    win.set_split(SplitMode::SplitEditor {
+                    if win.set_split(SplitMode::SplitEditor {
                         right_tab_id: active_id,
-                    });
-                    win.notice = "Split view enabled (shared buffer & undo)".into();
+                    }) {
+                        win.notice = "Split view enabled (shared buffer & undo)".into();
+                    }
                 }
                 refresh(win.hwnd);
             }
@@ -13183,6 +13275,15 @@ impl App {
                 let forward = matches!(action, FindNextFromSelection);
                 self.find_from_selection(index, forward);
             }
+            Reload | ExternalReload
+                if self.windows[index]
+                    .selected()
+                    .is_some_and(|tab| tab.unloaded().is_some()) =>
+            {
+                let window = &mut self.windows[index];
+                window.ensure_loaded(window.active);
+                window.show_tab(window.active, window.split_left);
+            }
             Reload => {
                 let hwnd = self.windows[index].hwnd;
                 let window_id = self.windows[index].id;
@@ -13565,7 +13666,7 @@ impl App {
                         window.syntax_highlight = !window.syntax_highlight;
                         let enabled = window.syntax_highlight;
                         let dark = window.dark;
-                        for tab in &mut window.tabs {
+                        for tab in window.tabs.iter_mut().filter(|tab| !tab.edit.is_null()) {
                             highlight_tab_now(tab, enabled, dark);
                         }
                         window.highlight_clone();
@@ -15046,10 +15147,12 @@ mod tests {
             let mut app2 = App::new().unwrap();
             app2.session_dir = Some(session_dir.clone());
             let win = app2.restore_session(Vec::new()).unwrap();
+            assert_eq!(app2.windows[win].active, 2);
+            for index in [0, 1, 3, 2] {
+                app2.windows[win].activate(index);
+            }
             let restored = &app2.windows[win];
-
             assert_eq!(restored.tabs.len(), 4);
-            assert_eq!(restored.active, 2);
 
             // Tab 0: Untitled draft restored & dirty
             assert!(restored.tabs[0].path.is_none());
@@ -15874,6 +15977,7 @@ mod tests {
         let tab = |id: &str| SavedTab {
             draft_id: Some(id.into()),
             path: Some(file.to_string_lossy().into_owned()),
+            canonical: None,
             label: "notes.md".into(),
             language: Language::Markdown,
             language_locked: true,
@@ -15934,6 +16038,9 @@ mod tests {
         let mut app = App::new().unwrap();
         app.session_dir = Some(session_dir.clone());
         app.restore_session(Vec::new()).unwrap();
+        for index in 0..app.windows[0].tabs.len() {
+            app.windows[0].activate(index);
+        }
         check(&app);
         assert!(app.recovery_alert.is_none());
         let loose = app.windows[0].tabs.iter();
@@ -15955,12 +16062,12 @@ mod tests {
         let (mut app, win) = preserved_draft_launch(&session_dir);
         let id = app.windows[win].tabs[0].draft_id.clone().unwrap();
         cleanup_app(app);
-        // A draft that can't be read this time stays, with its tab details.
+        // A draft that no tab owns and that can't be read this time stays.
+        fs::remove_file(session_dir.join("session.json")).unwrap();
         let owned = session_dir.join("drafts").join(format!("{id}.txt"));
         fs::write(&owned, b"\xff\xfe").unwrap();
         (app, _) = preserved_draft_launch(&session_dir);
         assert!(owned.exists());
-        assert!(session::backup_tabs(&session_dir).contains_key(&id));
         app.open_preserved_drafts(0);
         assert!(app.preserved_draft_ids.contains(&id));
         assert!(app.recovery_alert.is_some());
@@ -16170,6 +16277,384 @@ mod tests {
         app.session_dir = Some(session_dir);
         let win = app.restore_session(Vec::new()).unwrap();
         assert!(app.windows[win].tabs[0].pinned);
+        cleanup_app(app);
+    }
+
+    fn restart(session_dir: &Path) -> App {
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.to_path_buf());
+        app.restore_session(Vec::new()).unwrap();
+        app
+    }
+
+    /// Writes `files` and a session with one tab for each, then closes it. The last is active.
+    fn saved_session(session_dir: &Path, files: &[(&Path, &str)]) {
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.to_path_buf());
+        let win = app.new_window(false, None).unwrap();
+        for (path, text) in files {
+            fs::write(path, text).unwrap();
+            assert!(app.new_tab(win, Some((path.to_path_buf(), load(path).unwrap()))));
+        }
+        app.queue_close_window(win);
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl051_unshown_tabs_survive_launches_unchanged_and_load_when_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let file = |name: &str| dir.path().join(name);
+        let (plain, legacy, edited) = (file("plain.txt"), file("legacy.txt"), file("edited.txt"));
+        let (big, shown) = (file("big.txt"), file("shown.txt"));
+        let lines = "line\n".repeat(3000);
+        fs::write(&plain, &lines).unwrap();
+        fs::write(&legacy, b"caf\xe9\n").unwrap();
+        fs::write(&edited, "on disk\n").unwrap();
+        fs::write(&big, vec![b'x'; document::LARGE_FILE_BYTES as usize + 1]).unwrap();
+        fs::write(&shown, "shown\n").unwrap();
+
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        let win = app.new_window(true, None).unwrap();
+        let note = app.windows[win].tabs[0].edit;
+        editor::replace(note, "a note");
+        app.on_editor_changed(win, note);
+        for path in [&plain, &legacy, &edited, &big, &shown] {
+            let loaded = if *path == legacy {
+                load_with_preferred_encoding(path, Some(Encoding::Windows1252)).unwrap()
+            } else {
+                load(path).unwrap()
+            };
+            assert!(app.new_tab(win, Some((path.clone(), loaded))));
+        }
+        let tabs = &mut app.windows[win].tabs;
+        editor::select(tabs[1].edit, 10_000, 10_002, true);
+        tabs[1].pinned = true;
+        tabs[2].language = Language::Markdown;
+        tabs[2].language_locked = true;
+        let edit = tabs[3].edit;
+        editor::replace(edit, "mine, not ");
+        app.on_editor_changed(win, edit);
+        show_page(
+            &mut app.windows[win].tabs[4],
+            PAGE_BYTES,
+            PageMove::Jump,
+            Indent::Spaces2,
+            true,
+            false,
+        )
+        .unwrap();
+        app.queue_close_window(win);
+        cleanup_app(app);
+        let saved = session::load_session(&session_dir).unwrap();
+        let drafts = session::list_draft_ids(&session_dir);
+        assert_eq!((saved.windows[0].tabs.len(), drafts.len()), (6, 2));
+
+        // Only the active tab is read, so nothing else can be lost or altered on the way.
+        let away = dir.path().join("away.txt");
+        for launch in 0..3 {
+            let missing = launch == 1;
+            if missing {
+                fs::rename(&plain, &away).unwrap();
+            }
+            let mut app = restart(&session_dir);
+            let lengths: Vec<i32> = app.windows[0]
+                .tabs
+                .iter()
+                .map(|tab| editor::length(tab.edit))
+                .collect();
+            assert_eq!(lengths, [0, 0, 0, 0, 0, 6]);
+            let dirty: Vec<bool> = app.windows[0].tabs.iter().map(Tab::dirty).collect();
+            assert_eq!(dirty, [true, false, false, true, false, false]);
+            assert_eq!(app.windows[0].tabs[0].label, "a note");
+            app.autosave(0);
+            app.settle_autosave();
+            assert_eq!(session::load_session(&session_dir).unwrap(), saved);
+            app.queue_close_window(0);
+            assert!(app.windows.is_empty() && app.deferred.is_empty());
+            cleanup_app(app);
+            assert_eq!(session::load_session(&session_dir).unwrap(), saved);
+            assert_eq!(session::list_draft_ids(&session_dir), drafts);
+            if missing {
+                fs::rename(&away, &plain).unwrap();
+            }
+        }
+
+        let mut app = restart(&session_dir);
+        // Read in the background of another tab, it still shows its caret once it is opened.
+        assert!(app.windows[0].ensure_loaded(1));
+        for index in 0..6 {
+            app.windows[0].activate(index);
+            let tab = &app.windows[0].tabs[index];
+            assert_eq!(tab.dirty(), index == 0 || index == 3);
+            assert!(!editor::can_undo(tab.edit));
+            assert!(!tab.disk_conflict);
+        }
+        let tabs = &app.windows[0].tabs;
+        assert_eq!(editor::text(tabs[0].edit), "a note");
+        assert_eq!(editor::text(tabs[1].edit), lines);
+        assert!(tabs[1].pinned);
+        let first = message(tabs[1].edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+        assert!((1900..=2000).contains(&first), "{first}");
+        assert_eq!(editor::text(tabs[2].edit), "caf\u{e9}\n");
+        assert_eq!(tabs[2].format.encoding(), Encoding::Windows1252);
+        assert_eq!(editor::text(tabs[3].edit), "mine, not on disk\n");
+        assert!(matches!(tabs[4].mode, Mode::View { start, .. } if start == PAGE_BYTES));
+        app.windows[0].activate(5);
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+        assert_eq!(session::load_session(&session_dir).unwrap(), saved);
+
+        // From here on they are ordinary tabs: edits stay and are backed up.
+        for index in [0, 1, 3] {
+            app.windows[0].activate(index);
+            let edit = app.windows[0].tabs[index].edit;
+            editor::select(edit, 0, 0, false);
+            editor::replace(edit, "more ");
+            app.on_editor_changed(0, edit);
+            app.windows[0].activate(5);
+            app.windows[0].activate(index);
+            assert!(editor::text(edit).starts_with("more "));
+            assert!(app.has_pending_draft_writes());
+            assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+            let id = app.windows[0].tabs[index].draft_id.as_ref().unwrap();
+            let draft = session::read_draft(&session_dir, id).unwrap();
+            assert_eq!(draft, editor::text(edit));
+        }
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl051_a_tab_whose_file_is_missing_stays_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let (a, b) = (dir.path().join("a.json"), dir.path().join("b.txt"));
+        saved_session(&session_dir, &[(&a, "{\"a\":1}\n"), (&b, "b\n")]);
+        let saved = session::load_session(&session_dir).unwrap();
+        fs::remove_file(&b).unwrap();
+        for _ in 0..2 {
+            let mut app = restart(&session_dir);
+            app.queue_close_window(0);
+            cleanup_app(app);
+            assert_eq!(session::load_session(&session_dir).unwrap(), saved);
+        }
+
+        let mut app = restart(&session_dir);
+        assert_eq!(app.windows[0].tabs.len(), 2);
+        assert_eq!(app.windows[0].active, 1);
+        let (label, kind) = app.windows[0].banner_data();
+        assert!(matches!(kind, BannerKind::ExternalChanged { .. }));
+        assert!(label.unwrap().contains("b.txt"));
+        // Nothing can write the empty editor over the file or into a draft.
+        let edit = app.windows[0].tabs[1].edit;
+        for action in [
+            Action::Format,
+            Action::InsertDateTime,
+            Action::DuplicateLine,
+            Action::Save,
+            Action::WordCount,
+            Action::DocumentInfo,
+            Action::ExternalKeep,
+        ] {
+            app.action(0, action);
+        }
+        app.deferred.clear();
+        assert_eq!(editor::length(edit), 0);
+        assert!(!app.windows[0].tabs[1].dirty() && !b.exists());
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+        assert_eq!(session::load_session(&session_dir).unwrap(), saved);
+
+        // Back again: found by coming back to the tab, by Reload, or by opening the file.
+        for way in 0..3 {
+            fs::write(&b, "back\n").unwrap();
+            match way {
+                0 => {
+                    app.windows[0].activate(0);
+                    app.windows[0].activate(1);
+                }
+                1 => app.action(0, Action::ExternalReload),
+                _ => app.open_paths(0, vec![b.clone()]),
+            }
+            assert_eq!(editor::text(app.windows[0].tabs[1].edit), "back\n");
+            assert!(matches!(app.windows[0].banner_data().1, BannerKind::None));
+            assert_eq!(app.windows[0].tabs.len(), 2);
+            cleanup_app(app);
+            fs::remove_file(&b).unwrap();
+            app = restart(&session_dir);
+        }
+
+        // Closing it is the user's choice, and asks nothing as there is nothing unsaved.
+        app.queue_close_tab(0, 1);
+        assert!(app.deferred.is_empty());
+        assert_eq!(app.windows[0].tabs.len(), 1);
+        app.queue_close_window(0);
+        cleanup_app(app);
+        assert_eq!(
+            session::load_session(&session_dir).unwrap().windows[0]
+                .tabs
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn bl051_a_file_that_cannot_be_read_is_tried_once_per_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        saved_session(&session_dir, &[(&a, "a\n"), (&b, "b\n")]);
+        fs::remove_file(&a).unwrap();
+        let mut app = restart(&session_dir);
+        assert_eq!(app.windows[0].active, 1);
+        // On a dead share each try can block for seconds.
+        let tries = |app: &mut App, request: &dyn Fn(&mut App)| {
+            LOAD_ATTEMPTS.with(|count| count.set(0));
+            request(app);
+            LOAD_ATTEMPTS.with(|count| count.get())
+        };
+        assert_eq!(
+            tries(&mut app, &|app| app.open_paths(0, vec![a.clone()])),
+            1
+        );
+        assert_eq!(app.windows[0].active, 0);
+        assert_eq!(
+            tries(&mut app, &|app| app.open_paths(0, vec![a.clone()])),
+            1
+        );
+        app.windows[0].activate(1);
+        let second = app.new_window(false, None).unwrap();
+        assert!(tries(&mut app, &|app| app.move_tab(0, 0, second, None)) <= 1);
+        unsafe { SetWindowTextW(app.windows[second].controls.query, w!("needle")) };
+        assert_eq!(tries(&mut app, &|app| app.find_all_tabs(second)), 0);
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl051_drafts_that_cannot_be_read_are_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        saved_session(&session_dir, &[(&a, "a\n"), (&b, "b\n")]);
+        let mut app = restart(&session_dir);
+        app.windows[0].activate(0);
+        let edit = app.windows[0].tabs[0].edit;
+        editor::replace(edit, "unsaved ");
+        app.on_editor_changed(0, edit);
+        app.windows[0].activate(1);
+        app.queue_close_window(0);
+        cleanup_app(app);
+        let saved = session::load_session(&session_dir).unwrap();
+        let id = saved.windows[0].tabs[0].draft_id.clone().unwrap();
+        let draft = session_dir.join("drafts").join(format!("{id}.txt"));
+
+        // Neither the file nor the draft can be read.
+        fs::remove_file(&a).unwrap();
+        fs::write(&draft, b"\xff\xfe").unwrap();
+        let mut app = restart(&session_dir);
+        let (window_id, tab_id) = (app.windows[0].id, app.windows[0].tabs[0].id);
+        app.windows[0].activate(0);
+        assert!(app.windows[0].tabs[0].dirty());
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+        app.test_hooks.save_prompts.push_back(IDYES);
+        app.deferred
+            .push_back(ModalTask::CloseTabFlow { window_id, tab_id });
+        app.drain_deferred_for_test();
+        assert!(app.test_hooks.save_prompts.is_empty());
+        assert_eq!(app.windows[0].tabs.len(), 2);
+        assert!(!a.exists());
+        app.windows[0].activate(1);
+        app.queue_close_window(0);
+        cleanup_app(app);
+        assert_eq!(session::load_session(&session_dir).unwrap(), saved);
+        assert_eq!(fs::read(&draft).unwrap(), b"\xff\xfe");
+
+        // Turning session restore off reads the drafts first, and keeps the ones it can't read.
+        for readable in [false, true] {
+            if readable {
+                fs::write(&draft, "unsaved a\n").unwrap();
+            }
+            let mut app = restart(&session_dir);
+            app.action(0, Action::ToggleRestoreSession);
+            assert_eq!(draft.exists(), !readable);
+            let tab = &app.windows[0].tabs[0];
+            assert!(tab.dirty());
+            assert_eq!(
+                editor::text(tab.edit),
+                if readable { "unsaved a\n" } else { "" }
+            );
+            app.action(0, Action::ToggleRestoreSession);
+            cleanup_app(app);
+            assert_eq!(session::list_draft_ids(&session_dir).len(), 1);
+        }
+        let mut app = restart(&session_dir);
+        app.windows[0].activate(0);
+        let tab = &app.windows[0].tabs[0];
+        assert_eq!(editor::text(tab.edit), "unsaved a\n");
+        assert!(tab.dirty() && tab.disk_conflict);
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl051_commands_that_need_an_unshown_tab_load_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let file = |name: &str| dir.path().join(name);
+        let (a, b, c) = (file("a.txt"), file("b.txt"), file("c.txt"));
+        let saved = || {
+            saved_session(
+                &session_dir,
+                &[(&a, "needle a\n"), (&b, "needle b\n"), (&c, "c\n")],
+            )
+        };
+        saved();
+
+        // Find in all tabs covers unread tabs and names the ones it could not read.
+        fs::remove_file(&b).unwrap();
+        let mut app = restart(&session_dir);
+        unsafe { SetWindowTextW(app.windows[0].controls.query, w!("needle")) };
+        app.find_all_tabs(0);
+        let results = app.windows[0].active_results().unwrap();
+        assert_eq!(results.hits.len(), 1);
+        let hit = &results.hits[0];
+        assert_eq!(hit.doc_revision, app.windows[0].tabs[0].edit_seq);
+        assert!(app.windows[0].notice.contains("1 unavailable tab"));
+        message(app.windows[0].controls.results_list, LB_SETCURSEL, 0, 0);
+        app.jump_to_result(0);
+        assert_eq!(app.windows[0].active, 0);
+        assert_eq!(editor::selected_text(app.windows[0].tabs[0].edit), "needle");
+
+        // A missing file has nothing to compare, so the view stays as it is.
+        let missing = app.windows[0].tabs[1].id;
+        app.start_compare_with_tab(0, missing);
+        assert!(app.windows[0].split_mode == SplitMode::None);
+        assert!(app.windows[0].notice.contains("b.txt"));
+        cleanup_app(app);
+
+        saved();
+        let mut app = restart(&session_dir);
+        let right = app.windows[0].tabs[0].id;
+        app.start_compare_with_tab(0, right);
+        assert!(
+            app.windows[0].notice.starts_with("Diff 1 of"),
+            "{}",
+            app.windows[0].notice
+        );
+        app.windows[0].set_split(SplitMode::None);
+
+        // Opened again under another spelling: the same tab, now read.
+        fs::create_dir_all(dir.path().join("sub")).unwrap();
+        app.open_paths(0, vec![dir.path().join("sub").join("..").join("B.TXT")]);
+        wait_for_autosave(&mut app, |app| app.windows[0].active_requests.is_empty());
+        assert_eq!((app.windows[0].tabs.len(), app.windows[0].active), (3, 1));
+        assert_eq!(editor::text(app.windows[0].tabs[1].edit), "needle b\n");
+        cleanup_app(app);
+
+        saved();
+        let mut app = restart(&session_dir);
+        let to = app.new_window(false, None).unwrap();
+        app.move_tab(0, 0, to, None);
+        assert_eq!(editor::text(app.windows[1].tabs[0].edit), "needle a\n");
+        assert_eq!(app.windows[0].tabs.len(), 2);
         cleanup_app(app);
     }
 
@@ -18698,6 +19183,7 @@ mod tests {
         sess.windows[0].tabs.push(SavedTab {
             draft_id: None,
             path: Some(missing_path.display().to_string()),
+            canonical: None,
             label: "gone.txt".into(),
             language: Language::Plain,
             language_locked: false,
@@ -18714,6 +19200,7 @@ mod tests {
         sess.windows[0].tabs.push(SavedTab {
             draft_id: None,
             path: Some(corrupt_path.display().to_string()),
+            canonical: None,
             label: "corrupt.txt".into(),
             language: Language::Plain,
             language_locked: false,
@@ -18730,12 +19217,12 @@ mod tests {
         session::save_session(&sess_dir, &sess).unwrap();
         cleanup_app(app);
 
-        // Restart and restore session: quotes.txt restores as Windows-1252; missing and decode errors are reported separately.
+        // Restart and restore session: quotes.txt restores as Windows-1252; the others stay and say why they are empty.
         let mut app2 = App::new().unwrap();
         app2.session_dir = Some(sess_dir);
         app2.settings.restore_session = true;
         let win2 = app2.restore_session(Vec::new()).unwrap();
-        assert_eq!(app2.windows[win2].tabs.len(), 1);
+        assert_eq!(app2.windows[win2].tabs.len(), 3);
         assert_eq!(
             app2.windows[win2].tabs[0].format.encoding(),
             Encoding::Windows1252
@@ -18744,18 +19231,15 @@ mod tests {
             editor::text(app2.windows[win2].tabs[0].edit),
             "\u{201C}Hello\u{201D} \u{00A9}"
         );
-        assert!(
-            app2.windows[win2].notice.contains("1 missing file skipped"),
-            "notice: {}",
-            app2.windows[win2].notice
-        );
-        assert!(
-            app2.windows[win2]
-                .notice
-                .contains("1 file couldn't be decoded"),
-            "notice: {}",
-            app2.windows[win2].notice
-        );
+        for (index, name) in [(1, "gone.txt"), (2, "corrupt.txt")] {
+            app2.windows[win2].activate(index);
+            let (label, kind) = app2.windows[win2].banner_data();
+            assert!(label.unwrap().contains(name));
+            assert!(matches!(
+                kind,
+                BannerKind::ExternalChanged { can_keep: false }
+            ));
+        }
         cleanup_app(app2);
     }
 
