@@ -12118,7 +12118,7 @@ impl App {
             MenuKind::Zoom => {
                 menu.action(ZoomIn, 0);
                 menu.action(ZoomOut, 0);
-                menu.action(ZoomReset, 0);
+                menu.labelled(ZoomReset, "Reset zoom (100%)", 0);
                 return Some(menu);
             }
             MenuKind::TabsOverflow => {
@@ -21718,6 +21718,35 @@ mod tests {
                 if !used || ran != [command.action] {
                     bad.push(format!("{:?} ran {ran:?}", command.action));
                 }
+            }
+        }
+
+        // The search box edits its own text with these.
+        app.windows[win].activate(0);
+        app.windows[win].show_panel(Panel::Find);
+        let query = app.windows[win].controls.query;
+        let ctrl = &[VK_CONTROL][..];
+        let shift = &[VK_SHIFT][..];
+        for (modifiers, key) in [
+            (ctrl, VK_C),
+            (ctrl, VK_V),
+            (ctrl, VK_X),
+            (ctrl, VK_Z),
+            (ctrl, VK_Y),
+            (ctrl, VK_A),
+            (ctrl, VK_D),
+            (ctrl, VK_L),
+            (ctrl, VK_INSERT),
+            (shift, VK_INSERT),
+            (&[], VK_DELETE),
+            (&[], VK_TAB),
+            (shift, VK_TAB),
+        ] {
+            app.test_hooks.actions = Some(Vec::new());
+            press(&mut app, query, modifiers, key);
+            let ran = app.test_hooks.actions.take().unwrap();
+            if !ran.is_empty() {
+                bad.push(format!("{modifiers:?} {key} in the search box ran {ran:?}"));
             }
         }
         cleanup_app(app);
