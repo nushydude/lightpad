@@ -696,6 +696,9 @@ struct Follow {
     jump: bool,
     /// The page last shown because it was the end of the file, which may have grown since.
     tail_page: Option<u64>,
+    /// The pane that was last scrolled to the end, and its view then. A pane that has become too
+    /// short to show the end still follows it until the user scrolls up.
+    rested: Option<(HWND, editor::ViewPlace)>,
     /// Why nothing new appears.
     problem: Option<&'static str>,
 }
@@ -1262,7 +1265,7 @@ struct Window {
     /// Another thread is comparing two texts.
     comparing: bool,
     /// A step that waits for that thread.
-    pending_step: Option<DiffStep>,
+    pending_step: Option<(DiffStep, ComparedText)>,
     follow_timer: bool,
 }
 
@@ -1858,12 +1861,14 @@ impl Window {
         for control in self.controls.mono_handles() {
             editor::set_control_dark_theme(control, dark);
         }
+        let followed = self.follows_end();
         for tab in &mut self.tabs {
             editor::set_background(tab.edit, p.paper, dark);
             highlight_tab_now(tab, self.syntax_highlight, dark);
         }
         editor::set_background(self.split_clone, p.paper, dark);
         self.highlight_clone();
+        self.keep_following(followed);
         editor::set_background(self.preview, p.paper, dark);
         self.update_preview(true);
         if self.toast_text.is_some() && !self.toast.is_null() {
@@ -1893,6 +1898,7 @@ impl Window {
 
     fn layout(&mut self) {
         self.settle_split();
+        let followed = self.follows_end();
         let client = client(self.hwnd);
         let s = |value| self.chrome.scale(value);
         let panel_kind = self.panel();
@@ -2121,6 +2127,7 @@ impl Window {
             self.sync_comparison();
         }
         self.sync_follow_timer();
+        self.keep_following(followed);
         self.layout_toast();
         refresh(self.hwnd);
     }
@@ -2352,9 +2359,34 @@ impl Window {
         else {
             return false;
         };
+        let edit = self.active_edit();
+        let rested = || {
+            follow
+                .rested
+                .is_some_and(|(pane, (old_width, old_height, old_top))| {
+                    let (width, height, top) = editor::view_place(edit);
+                    pane == edit
+                        && (width, height) == (old_width, old_height)
+                        && top >= old_top
+                        && !editor::has_selection(edit)
+                })
+        };
         follow.jump
             || ((end == total || follow.tail_page == Some(*start))
-                && editor::rests_at_end(self.active_edit()))
+                && (editor::rests_at_end(edit) || rested()))
+    }
+
+    /// Goes back to the end after something other than the user moved the view. `followed` tells
+    /// whether it was at the end before.
+    fn keep_following(&mut self, followed: bool) {
+        let edit = self.active_edit();
+        if let Some(follow) = self.selected_mut().and_then(|tab| tab.follow.as_mut()) {
+            let followed = followed && !follow.jump;
+            if followed {
+                editor::scroll_to_end(edit);
+            }
+            follow.rested = followed.then(|| (edit, editor::view_place(edit)));
+        }
     }
 
     /// Shows what `document::follow` found in the active tab's file.
@@ -2421,11 +2453,6 @@ impl Window {
                 *end = page.end;
                 *raw_text = page.text;
                 editor::append(tab.edit, &added);
-                if syntax_highlight && tab.language != Language::Plain {
-                    let view = editor::view_state(tab.edit);
-                    highlight_tab_now(tab, true, dark);
-                    editor::restore_view(tab.edit, &view, None);
-                }
             } else {
                 let view = editor::view_state(tab.edit);
                 put_page(tab, page, indent, syntax_highlight, dark);
@@ -2449,6 +2476,7 @@ impl Window {
         for (edit, _) in panes.into_iter().filter(|&(_, at_end)| at_end) {
             editor::scroll_to_end(edit);
         }
+        self.keep_following(to_end);
     }
 
     /// What the panes of a comparison show, or `None` when nothing is being compared.
@@ -2484,6 +2512,10 @@ impl Window {
             self.pending_step = None;
             return;
         };
+        // The user has gone on to edit, so the caret must stay.
+        if self.pending_step.take_if(|(_, of)| *of != text).is_some() {
+            self.notice.clear();
+        }
         if self.comparison.as_ref().is_some_and(|c| c.text == text) {
             return;
         }
@@ -2571,7 +2603,8 @@ impl Window {
 
     /// Recolours the clone for the current language and theme.
     fn highlight_clone(&self) {
-        let language = self.clone_tab().map_or(Language::Plain, |tab| tab.language);
+        let coloured = self.clone_tab().filter(|tab| tab.follow.is_none());
+        let language = coloured.map_or(Language::Plain, |tab| tab.language);
         highlight_edit_now(self.split_clone, language, self.syntax_highlight, self.dark);
     }
 
@@ -8447,7 +8480,7 @@ impl App {
                         // The text has changed since, so compare it again after a pause.
                         _ => win.sync_comparison(),
                     }
-                    if let Some(step) = win.pending_step.take() {
+                    if let Some((step, _)) = win.pending_step.take() {
                         self.step_diff(index, step);
                     }
                 }
@@ -11357,6 +11390,11 @@ impl App {
         window.notice.clear();
         window.sync_follow_timer();
         refresh(window.hwnd);
+        // Followed text has no syntax colours: colouring the page for every new line is too slow.
+        self.run_validation_for_active(index);
+        if following {
+            editor::scroll_to_end(self.windows[index].active_edit());
+        }
         self.poll_followed(index);
     }
 
@@ -11420,6 +11458,15 @@ impl App {
         let Some(follow) = &mut tab.follow else {
             return;
         };
+        // The view may reach the end of this page after the file has outgrown it.
+        if let Mode::View {
+            start, end, total, ..
+        } = &tab.mode
+        {
+            if end == total {
+                follow.tail_page = Some(*start);
+            }
+        }
         let mut restarted_file = false;
         match result {
             Err(_) => follow.problem = Some("the file can't be read right now"),
@@ -11430,6 +11477,7 @@ impl App {
                 follow.problem = None;
                 if std::mem::take(&mut follow.jump) {
                     editor::collapse_to_end(window.active_edit());
+                    window.keep_following(true);
                 }
             }
             Ok(Followed::Grown {
@@ -11498,14 +11546,14 @@ impl App {
             refresh(win.hwnd);
             return;
         }
-        if win.compared_text().is_none() {
+        let Some((text, _)) = win.compared_text() else {
             win.split_mode = SplitMode::None;
             win.layout();
             return;
-        }
+        };
         let ready = self.update_comparison(index);
         let win = &mut self.windows[index];
-        win.pending_step = (!ready).then_some(step);
+        win.pending_step = (!ready).then_some((step, text));
         let (
             SplitMode::Compare {
                 right_tab_id,
@@ -11882,6 +11930,7 @@ fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Indent) -> boo
 }
 
 fn highlight_tab_now(tab: &mut Tab, enabled: bool, dark: bool) {
+    let enabled = enabled && tab.follow.is_none();
     tab.has_highlights = highlight_edit_now(tab.edit, tab.language, enabled, dark);
 }
 
@@ -11966,7 +12015,7 @@ fn put_page(tab: &mut Tab, page: Page, indent: Indent, syntax_highlight: bool, d
     *raw_text = page.text;
     editor::load(tab.edit, &display, true);
     let default_ink = highlight::default_color(dark);
-    if syntax_highlight && language != Language::Plain {
+    if syntax_highlight && language != Language::Plain && tab.follow.is_none() {
         let spans = highlight::tokenize(language, &display, dark);
         editor::apply_highlights(tab.edit, &spans, default_ink);
     } else {
@@ -13983,6 +14032,7 @@ impl App {
                     Replace if !viewing => window.show_panel(Panel::Replace),
                     GoTo => window.show_panel(Panel::GoTo),
                     Wrap | ZoomIn | ZoomOut | ZoomReset => {
+                        let followed = window.follows_end();
                         match action {
                             Wrap => window.wrap = !window.wrap,
                             ZoomIn => window.zoom = (window.zoom + 10).min(250),
@@ -13993,6 +14043,7 @@ impl App {
                         for edit in window.editors() {
                             editor::set_view(edit, window.wrap, window.zoom);
                         }
+                        window.keep_following(followed);
                         editor::set_view(window.preview, true, window.zoom);
                         window.update_preview(false);
                         let hwnd = window.hwnd;
@@ -14071,6 +14122,7 @@ impl App {
                         refresh(hwnd);
                     }
                     ToggleSyntax => {
+                        let followed = window.follows_end();
                         window.syntax_highlight = !window.syntax_highlight;
                         let enabled = window.syntax_highlight;
                         let dark = window.dark;
@@ -14078,6 +14130,7 @@ impl App {
                             highlight_tab_now(tab, enabled, dark);
                         }
                         window.highlight_clone();
+                        window.keep_following(followed);
                         window.notice = if enabled {
                             "Syntax highlighting enabled".into()
                         } else {
@@ -20330,9 +20383,23 @@ mod tests {
         app.on_editor_changed(win, right);
         app.action(win, Action::NextDiff);
         assert_eq!(app.windows[win].notice, "Comparing…");
-        // The text changes before the result arrives.
+        // The text changes before the result arrives, so the step must not move the caret.
         editor::select(left, 0, 0, false);
         editor::replace(left, "x");
+        app.on_editor_changed(win, left);
+        wait_for(&mut app, "the outdated comparison", |app| {
+            !app.windows[win].comparing
+        });
+        app.window_message(win, WM_TIMER, COMPARE_TIMER, 0);
+        wait_for(&mut app, "the comparison", |app| {
+            !app.windows[win].comparing
+        });
+        assert_eq!((bands(left), bands(right)), (2, 2));
+        assert_eq!(editor::selection(left).start, 1);
+        assert!(!app.windows[win].notice.contains("Diff"));
+
+        // A step asked for after the edit still waits for its result.
+        editor::replace(left, "y");
         app.on_editor_changed(win, left);
         app.action(win, Action::NextDiff);
         wait_for(&mut app, "the comparison", |app| {
@@ -20492,6 +20559,127 @@ mod tests {
         assert!(editor::rests_at_end(edit));
         app.action(win, Action::FollowFile);
         assert!(app.windows[win].tabs[1].follow.is_none() && !app.windows[win].follow_timer);
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl067_followed_text_is_not_coloured() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.json");
+        let line = format!("\"{}\"\n", "x".repeat(200));
+        fs::write(&path, line.repeat(42_000)).unwrap();
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        let edit = app.windows[win].tabs[1].edit;
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        let plain = Some(highlight::default_color(app.windows[win].dark));
+        let inks = || [edit, clone].map(|edit| editor::ink(edit, 0, editor::length(edit)));
+        assert!(app.windows[win].tabs[1].has_highlights);
+        assert_ne!(inks(), [plain; 2]);
+
+        app.action(win, Action::FollowFile);
+        poll_once(&mut app, win);
+        assert_eq!(inks(), [plain; 2]);
+        append_to(&path, &line);
+        poll_once(&mut app, win);
+        assert_eq!(inks(), [plain; 2]);
+        assert!(!app.windows[win].tabs[1].has_highlights);
+
+        app.action(win, Action::FollowFile);
+        assert!(app.windows[win].tabs[1].follow.is_none());
+        assert!(app.windows[win].tabs[1].has_highlights);
+        assert_ne!(inks(), [plain; 2]);
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl067_follow_goes_on_when_the_pane_gets_shorter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        let mut app = App::new().unwrap();
+        let (win, edit) = paged_log(&mut app, &path);
+        let hwnd = app.windows[win].hwnd;
+        app.action(win, Action::FollowFile);
+        poll_once(&mut app, win);
+        let arrives = |app: &mut App, text: &str| {
+            append_to(&path, text);
+            poll_once(app, win);
+            assert!(editor::text(edit).ends_with(text));
+            assert!(app.windows[win].follows_end(), "after {text}");
+        };
+
+        app.windows[win].show_panel(Panel::Find);
+        arrives(&mut app, "find\n");
+        assert!(editor::rests_at_end(edit));
+        app.windows[win].show_panel(Panel::Hidden);
+        arrives(&mut app, "no find\n");
+
+        unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+        assert_eq!(client(hwnd).bottom, 0);
+        app.windows[win].layout();
+        arrives(&mut app, "minimised\n");
+        arrives(&mut app, "still minimised\n");
+        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        app.windows[win].layout();
+        assert!(app.windows[win].follows_end() && editor::rests_at_end(edit));
+        arrives(&mut app, "restored\n");
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                700,
+                400,
+                SWP_NOMOVE | SWP_NOACTIVATE,
+            )
+        };
+        app.windows[win].layout();
+        arrives(&mut app, "smaller\n");
+        app.action(win, Action::Wrap);
+        app.action(win, Action::ZoomIn);
+        arrives(&mut app, "zoomed\n");
+
+        // A real scroll still pauses, and a later layout does not undo that.
+        message(edit, WM_VSCROLL, SB_LINEUP as usize, 0);
+        message(edit, WM_VSCROLL, SB_PAGEUP as usize, 0);
+        assert!(!app.windows[win].follows_end());
+        app.windows[win].show_panel(Panel::Find);
+        app.windows[win].show_panel(Panel::Hidden);
+        assert!(!app.windows[win].follows_end());
+        // So does a selection.
+        editor::scroll_to_end(edit);
+        assert!(app.windows[win].follows_end());
+        editor::select(edit, 0, 3, false);
+        app.windows[win].show_panel(Panel::Find);
+        assert!(!app.windows[win].follows_end());
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl067_follow_resumes_from_the_end_of_an_outgrown_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        let mut app = App::new().unwrap();
+        let (win, edit) = paged_log(&mut app, &path);
+        let len = fs::metadata(&path).unwrap().len();
+        let tab = &mut app.windows[win].tabs[1];
+        let from = len - PAGE_BYTES / 2;
+        show_page(tab, from, PageMove::Jump, Indent::Spaces2, false, false).unwrap();
+        // Already on the last page, so there is nothing new to show.
+        app.action(win, Action::FollowFile);
+        poll_once(&mut app, win);
+        message(edit, WM_VSCROLL, SB_TOP as usize, 0);
+        append_to(&path, &"filler line\n".repeat(60_000));
+        poll_once(&mut app, win);
+        assert!(!app.windows[win].follows_end());
+        editor::scroll_to_end(edit);
+        poll_once(&mut app, win);
+        append_to(&path, "last\n");
+        poll_once(&mut app, win);
+        assert!(editor::text(edit).ends_with("last\n"));
         cleanup_app(app);
     }
 

@@ -1096,6 +1096,15 @@ pub fn append(control: HWND, text: &str) {
     unsafe { InvalidateRect(control, null(), 0) };
 }
 
+/// The width and height of a control and the first character in view.
+pub type ViewPlace = (i32, i32, i32);
+
+pub fn view_place(control: HWND) -> ViewPlace {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(control, &mut client) };
+    (client.right, client.bottom, view_state(control).top)
+}
+
 /// Whether the end of the text is in view and nothing is selected.
 pub fn rests_at_end(control: HWND) -> bool {
     let mut client = RECT::default();

@@ -4598,7 +4598,8 @@ mod tests {
             };
             let path = dir.path().join("app.log");
             let mut all = bom.to_vec();
-            all.extend(bytes("log line €\r\n").repeat(800_000));
+            let line = bytes("log line €\r\n");
+            all.extend(line.repeat(LARGE_FILE_BYTES as usize / line.len() + 1));
             fs::write(&path, &all).unwrap();
             let append = |more: &[u8]| {
                 let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
@@ -4652,7 +4653,7 @@ mod tests {
             assert!(page.start > next.start && page.end == file.len());
 
             // Another file in its place, even a longer one, starts over.
-            for text in ["fresh é\n", &"another log\n".repeat(1_500_000)] {
+            for text in ["fresh é\n", &"another log\n".repeat(750_000)] {
                 let paused = file.follow_from(page.start, page.end, false);
                 let from = file.follow_from(page.start, page.end, true);
                 fs::rename(&path, dir.path().join("app.1.log")).unwrap();
