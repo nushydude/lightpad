@@ -6,7 +6,10 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{
+        HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SysAllocStringLen, SysFreeString,
+        WPARAM,
+    },
     Graphics::Gdi::{
         AlphaBlend, BLENDFUNCTION, COLOR_HIGHLIGHT, CreateCompatibleBitmap, CreateCompatibleDC,
         CreatePen, CreateRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, FillRect, GetDC,
@@ -260,6 +263,9 @@ struct EditSubclassState {
     line_index: Option<LineIndex>,
     line_index_dirty: bool,
     line_index_builds: u64,
+    /// Selection and length before the typing message being handled, for `typed_change`.
+    typing: Option<(Selection, i32)>,
+    is_mirror: bool,
     box_anchor: Option<(usize, usize)>,
     box_active: Option<(usize, usize)>,
     box_dragging: bool,
@@ -506,7 +512,18 @@ unsafe extern "system" fn edit_subclass_proc(
         _ => {}
     }
 
+    // Handling a key sends other messages through here, which must leave `typing` alone.
+    let typing = is_typing_message(msg, w);
+    if typing {
+        let before = (selection(hwnd), length(hwnd));
+        unsafe { (*raw_ptr).typing = Some(before) };
+    }
     let result = unsafe { CallWindowProcW(orig_proc, hwnd, msg, w, l) };
+    if typing {
+        if let Some(state) = subclass_state(hwnd) {
+            state.typing = None;
+        }
+    }
     if mutates_text {
         invalidate_line_index(hwnd);
     }
@@ -881,6 +898,8 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
             line_index: None,
             line_index_dirty: true,
             line_index_builds: 0,
+            typing: None,
+            is_mirror: false,
             box_anchor: None,
             box_active: None,
             box_dragging: false,
@@ -1189,6 +1208,215 @@ pub fn replace(control: HWND, text: &str) {
     invalidate_line_index(control);
 }
 
+/// One replaced span in UTF-16 units: `start..old_end` became `start..new_end`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub start: i32,
+    pub old_end: i32,
+    pub new_end: i32,
+}
+
+impl Change {
+    /// Where a position in the old text is in the new one.
+    pub fn map(self, pos: i32) -> i32 {
+        if pos <= self.start {
+            pos
+        } else if pos >= self.old_end {
+            pos + self.new_end - self.old_end
+        } else {
+            pos.min(self.new_end)
+        }
+    }
+}
+
+/// The smallest span that turns `old` into `new` without cutting a surrogate pair.
+fn changed_span(old: &[u16], new: &[u16]) -> Option<Change> {
+    if old == new {
+        return None;
+    }
+    let inside_pair = |units: &[u16], at: usize| {
+        at > 0
+            && units
+                .get(at)
+                .is_some_and(|unit| (0xDC00..0xE000).contains(unit))
+            && (0xD800..0xDC00).contains(&units[at - 1])
+    };
+    let mut start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    if inside_pair(old, start) || inside_pair(new, start) {
+        start -= 1;
+    }
+    let mut tail = old[start..]
+        .iter()
+        .rev()
+        .zip(new[start..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if inside_pair(old, old.len() - tail) || inside_pair(new, new.len() - tail) {
+        tail -= 1;
+    }
+    Some(Change {
+        start: start as i32,
+        old_end: (old.len() - tail) as i32,
+        new_end: (new.len() - tail) as i32,
+    })
+}
+
+/// The edit made by the typing message being handled, known without reading the document.
+fn typed_change(control: HWND) -> Option<Change> {
+    let (before, old_len) = subclass_state(control)?.typing.take()?;
+    let after = selection(control);
+    let new_len = length(control);
+    let start = before.start.min(after.start);
+    // A selection can include the final paragraph mark, which the length does not count.
+    let tail = (old_len - before.end).min(new_len - after.end).max(0);
+    let change = Change {
+        start,
+        old_end: old_len - tail,
+        new_end: new_len - tail,
+    };
+    (change.old_end >= start && change.new_end >= start).then_some(change)
+}
+
+/// Replaces a range as plain text (even if it starts with `{\rtf`) without moving the selection.
+fn set_range(control: HWND, start: i32, end: i32, units: &[u16]) {
+    type SetText = unsafe extern "system" fn(*mut *const usize, *const u16) -> i32;
+    type Range =
+        unsafe extern "system" fn(*mut *const usize, i32, i32, *mut *mut *const usize) -> i32;
+    type Release = unsafe extern "system" fn(*mut *const usize) -> u32;
+    let mut done = false;
+    // A BSTR edit stops at the first NUL.
+    if !units.contains(&0) {
+        if let Some(doc) = text_document(control) {
+            unsafe {
+                let get_range: Range = std::mem::transmute(*(*doc).add(24));
+                let mut range: *mut *const usize = null_mut();
+                if get_range(doc, start, end, &mut range) >= 0 && !range.is_null() {
+                    let set_text: SetText = std::mem::transmute(*(*range).add(8));
+                    let text = SysAllocStringLen(units.as_ptr(), units.len() as u32);
+                    done = !text.is_null() && set_text(range, text) >= 0;
+                    SysFreeString(text);
+                    let release: Release = std::mem::transmute(*(*range).add(2));
+                    release(range);
+                }
+                let release: Release = std::mem::transmute(*(*doc).add(2));
+                release(doc);
+            }
+        }
+    }
+    if !done {
+        select(control, start, end, false);
+        stream_plain(control, units, SFF_SELECTION);
+    }
+}
+
+/// Selection and first visible character, so an edit can leave a view where it was.
+pub struct ViewState {
+    selection: Selection,
+    top: i32,
+}
+
+pub fn view_state(control: HWND) -> ViewState {
+    let line = message(control, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize;
+    ViewState {
+        selection: selection(control),
+        top: message(control, EM_LINEINDEX, line, 0).max(0) as i32,
+    }
+}
+
+pub fn restore_view(control: HWND, view: &ViewState, change: Option<Change>) {
+    let map = |pos| change.map_or(pos, |change| change.map(pos));
+    select(
+        control,
+        map(view.selection.start),
+        map(view.selection.end),
+        false,
+    );
+    let line = message(control, EX_LINE_FROM_CHAR, 0, map(view.top) as isize);
+    let current = message(control, EM_GETFIRSTVISIBLELINE, 0, 0);
+    if line != current {
+        message(control, EM_LINESCROLL, 0, line - current);
+    }
+}
+
+/// Applies `change` as one undo step, keeping the selection and the view on the same text.
+/// Undo and redo put the caret at `undo_caret`; `None` is for a control that keeps no history.
+fn apply_change(control: HWND, change: Change, units: &[u16], undo_caret: Option<i32>) {
+    clear_cursors(control);
+    invalidate_line_index(control);
+    let view = view_state(control);
+    let mask = message(control, GET_EVENT_MASK, 0, 0);
+    message(control, WM_SETREDRAW, 0, 0);
+    message(control, SET_EVENT_MASK, 0, 0);
+    message(control, STOP_GROUP_TYPING, 0, 0);
+    {
+        let _group = EditCollection::begin(control);
+        if let Some(caret) = undo_caret {
+            // Undo restores the caret of a selection edit but not of a range edit, so the step
+            // starts with a selection edit that cancels itself out.
+            let len = length(control);
+            select(control, caret, caret, false);
+            message(control, EM_REPLACESEL, 1, windows_sys::w!("x") as isize);
+            if length(control) > len {
+                set_range(control, caret, caret + 1, &[]);
+            }
+        }
+        set_range(control, change.start, change.old_end, units);
+    }
+    message(control, STOP_GROUP_TYPING, 0, 0);
+    restore_view(control, &view, Some(change));
+    message(control, SET_EVENT_MASK, 0, mask);
+    message(control, WM_SETREDRAW, 1, 0);
+    invalidate_line_index(control);
+    unsafe { InvalidateRect(control, null(), 0) };
+}
+
+/// Repeats in `target` what changed in `source`. `one_edit` promises that both held the same text
+/// until the current edit, so typing does not have to compare the documents.
+/// Returns the change, or `None` when the texts already agree.
+pub fn mirror(source: HWND, target: HWND, one_edit: bool) -> Option<Change> {
+    let undoable = |change: Change| (!is_mirror(target)).then_some(change.old_end);
+    if let Some(change) = typed_change(source).filter(|_| one_edit) {
+        if length(target) - change.old_end == length(source) - change.new_end {
+            if change.old_end == change.start && change.new_end == change.start {
+                return None;
+            }
+            let units = range_units(source, change.start, change.new_end);
+            apply_change(target, change, &units, undoable(change));
+            return Some(change);
+        }
+    }
+    let new = raw_utf16(source);
+    let change = changed_span(&raw_utf16(target), &new)?;
+    let units = &new[change.start as usize..change.new_end as usize];
+    apply_change(target, change, units, undoable(change));
+    Some(change)
+}
+
+/// Marks a control that shows another control's text: it keeps no undo history of its own.
+pub fn make_mirror(control: HWND) {
+    message(control, SET_UNDO_LIMIT, 0, 0);
+    if let Some(state) = subclass_state(control) {
+        state.is_mirror = true;
+    }
+}
+
+fn is_mirror(control: HWND) -> bool {
+    subclass_state(control).is_some_and(|state| state.is_mirror)
+}
+
+fn range_units(control: HWND, start: i32, end: i32) -> Vec<u16> {
+    let mut buffer = vec![0u16; (end - start).max(0) as usize + 1];
+    let mut range = TextRange {
+        range: Selection { start, end },
+        text: buffer.as_mut_ptr(),
+    };
+    if end > start {
+        message(control, GET_TEXT_RANGE, 0, &mut range as *mut _ as isize);
+    }
+    buffer.pop();
+    buffer
+}
+
 // Multi-cursor (VS Code style Ctrl+D) glue. RichEdit keeps the primary selection; the extra
 // selections live in the subclass state, are painted as an overlay, and every edit is applied
 // to all of them inside one TOM edit collection so a single Ctrl+Z reverts it.
@@ -1268,6 +1496,15 @@ fn is_mutating_message(msg: u32, w: WPARAM) -> bool {
     ) || (msg == WM_CHAR && (w >= 0x20 || matches!(w as u16, 0x08 | 0x09 | 0x0D)))
         || (msg == WM_KEYDOWN && is_mutating_keydown(w))
         || (msg == WM_SYSKEYDOWN && w as u16 == VK_BACK)
+}
+
+/// Keys whose edit always lies between the selection before and after them.
+fn is_typing_message(msg: u32, w: WPARAM) -> bool {
+    match msg {
+        WM_CHAR => (w >= 0x20 && !(0xD800..0xE000).contains(&w)) || matches!(w, 0x08 | 0x09 | 0x0D),
+        WM_KEYDOWN => matches!(w as u16, VK_BACK | VK_DELETE),
+        _ => false,
+    }
 }
 
 fn cursors_match_control(control: HWND, cursors: &Cursors, expected_len: i32) -> bool {
