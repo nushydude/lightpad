@@ -3662,6 +3662,9 @@ fn execute_modal_task(task: ModalTask, app_access: &mut impl AppAccess, ui: &mut
             app_access.access(|app| {
                 if let Some(index) = app.index_by_id(window_id) {
                     app.windows[index].open_menu = None;
+                    if matches!(app.windows[index].hover, Hit::Menu(_)) {
+                        app.windows[index].hover = Hit::None;
+                    }
                     refresh(app.windows[index].hwnd);
                     if result != 0 {
                         app.apply_menu_result(index, result);
@@ -13719,6 +13722,12 @@ impl App {
         let at = window
             .banner_focus
             .and_then(|hit| hits.iter().position(|&h| h == hit));
+        if window.banner_focus.is_some() && at.is_none() && matches!(key, VK_RETURN | VK_SPACE) {
+            // The button went away just before it was pressed; the text must not get the key.
+            window.banner_focus = None;
+            window.banner_key = Some(key);
+            return true;
+        }
         let count = hits.len();
         let next = match (at, key) {
             (None, VK_F6) if count > 0 => Some(if shift { count - 1 } else { 0 }),
@@ -20378,6 +20387,13 @@ mod tests {
         assert!(app.shortcut(&held));
         assert!(!press(&mut app, edit, &[], VK_RETURN));
         assert!(!app.shortcut(&held));
+
+        // Nor does an Enter meant for a button that went away just before.
+        app.windows[win].recovery_banner = Some(("Drafts were kept".into(), true));
+        assert!(press(&mut app, edit, &[], VK_F6));
+        app.windows[win].recovery_banner = None;
+        assert!(press(&mut app, edit, &[], VK_RETURN));
+        assert!(!press(&mut app, edit, &[], VK_RETURN));
 
         // Shift+Tab goes round to the last button, and Space presses it.
         app.windows[win].selected_mut().unwrap().disk_conflict = true;

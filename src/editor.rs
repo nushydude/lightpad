@@ -2603,7 +2603,8 @@ unsafe fn draw_visual_overlays(
             let vis_count = (client.bottom / line_h.max(1)) as usize + 2;
             let total_lines = message(control, EM_GETLINECOUNT, 0, 0).max(0) as usize;
             let end_line = (first_vis + vis_count).min(total_lines);
-            let marker_color = if dark { 0x0066_6666 } else { 0x00B0_B0B0 };
+            let faint = if dark { 0x0066_6666 } else { 0x00B0_B0B0 };
+            let marker_color = crate::chrome::contrast().map_or(faint, |palette| palette.ink);
             let brush = CreateSolidBrush(marker_color);
             let pen = CreatePen(PS_SOLID, 1, marker_color);
             let old_pen = SelectObject(dc, pen as _);
