@@ -50,6 +50,7 @@ use crate::{
         self, Banner, Chrome, ChromeOptions, Gutter, Hit, HitInput, Palette, ParseState,
         StatusSegments, TopMenu,
     },
+    commands::{self, Action, COMMANDS, Key, Scope},
     diff::{self, DiffSummary},
     document::{
         self, Encoding, Eol, FileFormat, Followed, Language, LargeFile, OpenEncodingHint, Opened,
@@ -325,261 +326,6 @@ const LANGUAGES: &[Language] = &[
     Language::Shell,
     Language::Sql,
 ];
-
-#[repr(u32)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Action {
-    New = 101,
-    Open,
-    Save,
-    SaveAs,
-    CloseTab,
-    CloseOtherTabs,
-    CloseTabsRight,
-    ReopenClosedTab,
-    ToggleRestoreSession,
-    CopyPath,
-    RevealInExplorer,
-    Exit,
-    NewWindow,
-    Detach,
-    Undo,
-    Redo,
-    Cut,
-    Copy,
-    Paste,
-    Delete,
-    SelectAll,
-    PreviewCopy,
-    PreviewSelectAll,
-    DuplicateLine,
-    DeleteLine,
-    InsertLineBelow,
-    InsertLineAbove,
-    SelectLine,
-    IndentLines,
-    OutdentLines,
-    MoveLineUp,
-    MoveLineDown,
-    ToggleComment,
-    SortLinesAsc,
-    SortLinesDesc,
-    SortLinesNaturalAsc,
-    SortLinesNaturalDesc,
-    ReverseLines,
-    RemoveEmptyLines,
-    DeduplicateLines,
-    TrimTrailingWhitespace,
-    ToUppercase,
-    ToLowercase,
-    Find,
-    FindAll,
-    FindAllTabs,
-    Replace,
-    NextMatch,
-    PrevMatch,
-    FindNextFromSelection,
-    FindPrevFromSelection,
-    ToggleRegex,
-    ToggleWholeWord,
-    ToggleInSelection,
-    ToggleMultiline,
-    GoTo,
-    DocumentOutline,
-    NavigateBack,
-    NavigateForward,
-    GoToLastEdit,
-    TogglePinTab,
-    CommandPalette,
-    QuickSwitchTab,
-    Format,
-    MinifyJson,
-    IndentSpaces2,
-    IndentSpaces4,
-    IndentTabs,
-    FormatOnSave,
-    Wrap,
-    ToggleLineNumbers,
-    ToggleSyntax,
-    ToggleWhitespace,
-    ToggleHighlightCurrentLine,
-    ToggleDistractionFree,
-    JumpMatchingBracket,
-    ToggleAlwaysOnTop,
-    ThemeSystem,
-    ThemeLight,
-    ThemeDark,
-    ZoomIn,
-    ZoomOut,
-    ZoomReset,
-    NextPage,
-    PrevPage,
-    FollowFile,
-    CheckUpdates,
-    InstallUpdate,
-    ChannelStable,
-    ChannelPreview,
-    About,
-    Reload,
-    ConflictReload,
-    ConflictSaveCopy,
-    ConflictKeep,
-    RegisterFileTypes,
-    OpenDefaultApps,
-    ToggleContextMenu,
-    UnregisterFileTypes,
-    AddNextOccurrence,
-    AddCursorAbove,
-    AddCursorBelow,
-    SkipOccurrence,
-    SelectAllOccurrences,
-    RemoveLastCursor,
-    ToggleMarkdownPreview,
-    SplitEditor,
-    SplitWithTab,
-    CompareWithTab,
-    NextDiff,
-    PrevDiff,
-    CloseSplit,
-    ValidateDocument,
-    ToggleLiveDiagnostics,
-    DocumentInfo,
-    WordCount,
-    InsertDateTime,
-    ExternalReload,
-    ExternalKeep,
-}
-
-impl Action {
-    const ALL: &[Self] = &[
-        Self::New,
-        Self::Open,
-        Self::Save,
-        Self::SaveAs,
-        Self::CloseTab,
-        Self::CloseOtherTabs,
-        Self::CloseTabsRight,
-        Self::ReopenClosedTab,
-        Self::ToggleRestoreSession,
-        Self::CopyPath,
-        Self::RevealInExplorer,
-        Self::Exit,
-        Self::NewWindow,
-        Self::Detach,
-        Self::Undo,
-        Self::Redo,
-        Self::Cut,
-        Self::Copy,
-        Self::Paste,
-        Self::Delete,
-        Self::SelectAll,
-        Self::PreviewCopy,
-        Self::PreviewSelectAll,
-        Self::DuplicateLine,
-        Self::DeleteLine,
-        Self::InsertLineBelow,
-        Self::InsertLineAbove,
-        Self::SelectLine,
-        Self::IndentLines,
-        Self::OutdentLines,
-        Self::MoveLineUp,
-        Self::MoveLineDown,
-        Self::ToggleComment,
-        Self::SortLinesAsc,
-        Self::SortLinesDesc,
-        Self::SortLinesNaturalAsc,
-        Self::SortLinesNaturalDesc,
-        Self::ReverseLines,
-        Self::RemoveEmptyLines,
-        Self::DeduplicateLines,
-        Self::TrimTrailingWhitespace,
-        Self::ToUppercase,
-        Self::ToLowercase,
-        Self::Find,
-        Self::FindAll,
-        Self::FindAllTabs,
-        Self::Replace,
-        Self::NextMatch,
-        Self::PrevMatch,
-        Self::FindNextFromSelection,
-        Self::FindPrevFromSelection,
-        Self::ToggleRegex,
-        Self::ToggleWholeWord,
-        Self::ToggleInSelection,
-        Self::ToggleMultiline,
-        Self::GoTo,
-        Self::DocumentOutline,
-        Self::NavigateBack,
-        Self::NavigateForward,
-        Self::GoToLastEdit,
-        Self::TogglePinTab,
-        Self::CommandPalette,
-        Self::QuickSwitchTab,
-        Self::Format,
-        Self::MinifyJson,
-        Self::IndentSpaces2,
-        Self::IndentSpaces4,
-        Self::IndentTabs,
-        Self::FormatOnSave,
-        Self::Wrap,
-        Self::ToggleLineNumbers,
-        Self::ToggleSyntax,
-        Self::ToggleWhitespace,
-        Self::ToggleHighlightCurrentLine,
-        Self::ToggleDistractionFree,
-        Self::JumpMatchingBracket,
-        Self::ToggleAlwaysOnTop,
-        Self::ThemeSystem,
-        Self::ThemeLight,
-        Self::ThemeDark,
-        Self::ZoomIn,
-        Self::ZoomOut,
-        Self::ZoomReset,
-        Self::NextPage,
-        Self::PrevPage,
-        Self::FollowFile,
-        Self::CheckUpdates,
-        Self::InstallUpdate,
-        Self::ChannelStable,
-        Self::ChannelPreview,
-        Self::About,
-        Self::Reload,
-        Self::ConflictReload,
-        Self::ConflictSaveCopy,
-        Self::ConflictKeep,
-        Self::RegisterFileTypes,
-        Self::OpenDefaultApps,
-        Self::ToggleContextMenu,
-        Self::UnregisterFileTypes,
-        Self::AddNextOccurrence,
-        Self::AddCursorAbove,
-        Self::AddCursorBelow,
-        Self::SkipOccurrence,
-        Self::SelectAllOccurrences,
-        Self::RemoveLastCursor,
-        Self::ToggleMarkdownPreview,
-        Self::SplitEditor,
-        Self::SplitWithTab,
-        Self::CompareWithTab,
-        Self::NextDiff,
-        Self::PrevDiff,
-        Self::CloseSplit,
-        Self::ValidateDocument,
-        Self::ToggleLiveDiagnostics,
-        Self::DocumentInfo,
-        Self::WordCount,
-        Self::InsertDateTime,
-        Self::ExternalReload,
-        Self::ExternalKeep,
-    ];
-
-    fn from_id(id: u32) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|action| *action as u32 == id)
-    }
-}
 
 enum Mode {
     Edit {
@@ -3544,6 +3290,8 @@ struct TestHooks {
     picker_choices: VecDeque<Option<usize>>,
     relaunch_results: VecDeque<Result<(), String>>,
     relaunch_calls: Vec<PathBuf>,
+    /// Collects the commands instead of running them.
+    actions: Option<Vec<Action>>,
     alerts: Vec<String>,
     infos: Vec<(String, String)>,
 }
@@ -11087,299 +10835,76 @@ impl App {
             return (Vec::new(), Vec::new());
         };
         let editable = !tab.viewing();
-        let has_path = tab.path.is_some();
-        let can_format = editable && tab.language.can_format();
-        let can_validate = editable && tab.language.can_validate();
-        let is_md = editable && tab.language == Language::Markdown;
-        let multi = editable && editor::cursor_count(window.active_edit()) > 1;
-
-        let catalog: &[(&str, &str, Action, bool)] = &[
-            ("File: New Tab", "Ctrl+N", New, true),
-            ("File: New Window", "Ctrl+Shift+N", NewWindow, true),
-            ("File: Open…", "Ctrl+O", Open, true),
-            ("File: Save", "Ctrl+S", Save, editable),
-            ("File: Save As…", "Ctrl+Shift+S", SaveAs, editable),
-            ("File: Reload from Disk", "F5", Reload, has_path),
-            ("File: Close Tab", "Ctrl+W", CloseTab, true),
-            (
-                "File: Reopen Closed Tab",
-                "Ctrl+Shift+T",
-                ReopenClosedTab,
-                !window.closed_tabs.is_empty(),
-            ),
-            ("File: Copy Path", "", CopyPath, has_path),
-            ("File: Reveal in Explorer", "", RevealInExplorer, has_path),
-            ("File: Document Info…", "", DocumentInfo, true),
-            (
-                "Edit: Undo",
-                "Ctrl+Z",
-                Undo,
-                editable && editor::can_undo(tab.edit),
-            ),
-            (
-                "Edit: Redo",
-                "Ctrl+Y",
-                Redo,
-                editable && editor::can_redo(tab.edit),
-            ),
-            ("Edit: Cut", "Ctrl+X", Cut, editable),
-            ("Edit: Copy", "Ctrl+C", Copy, true),
-            ("Edit: Paste", "Ctrl+V", Paste, editable),
-            ("Edit: Select All", "Ctrl+A", SelectAll, true),
-            (
-                "Edit: Duplicate Line / Selection",
-                "Shift+Alt+Down",
-                DuplicateLine,
-                editable,
-            ),
-            ("Edit: Delete Line", "Ctrl+Shift+K", DeleteLine, editable),
-            (
-                "Edit: Insert Line Below",
-                "Ctrl+Enter",
-                InsertLineBelow,
-                editable,
-            ),
-            (
-                "Edit: Insert Line Above",
-                "Ctrl+Shift+Enter",
-                InsertLineAbove,
-                editable,
-            ),
-            ("Edit: Select / Expand Line", "Ctrl+L", SelectLine, editable),
-            ("Edit: Indent Lines", "Tab", IndentLines, editable),
-            ("Edit: Outdent Lines", "Shift+Tab", OutdentLines, editable),
-            ("Edit: Move Line Up", "Alt+Up", MoveLineUp, editable),
-            ("Edit: Move Line Down", "Alt+Down", MoveLineDown, editable),
-            ("Edit: Toggle Comment", "Ctrl+/", ToggleComment, editable),
-            ("Edit: Sort Lines (A → Z)", "", SortLinesAsc, editable),
-            ("Edit: Sort Lines (Z → A)", "", SortLinesDesc, editable),
-            (
-                "Edit: Sort Lines Naturally (1 → 10)",
-                "",
-                SortLinesNaturalAsc,
-                editable,
-            ),
-            (
-                "Edit: Sort Lines Naturally (10 → 1)",
-                "",
-                SortLinesNaturalDesc,
-                editable,
-            ),
-            ("Edit: Reverse Line Order", "", ReverseLines, editable),
-            ("Edit: Remove Empty Lines", "", RemoveEmptyLines, editable),
-            (
-                "Edit: Remove Duplicate Lines",
-                "",
-                DeduplicateLines,
-                editable,
-            ),
-            (
-                "Edit: Trim Trailing Whitespace",
-                "",
-                TrimTrailingWhitespace,
-                editable,
-            ),
-            ("Edit: UPPERCASE", "", ToUppercase, editable),
-            ("Edit: lowercase", "", ToLowercase, editable),
-            (
-                "Edit: Add Next Occurrence",
-                "Ctrl+D",
-                AddNextOccurrence,
-                editable,
-            ),
-            (
-                "Edit: Add Cursor Above",
-                "Ctrl+Alt+Up",
-                AddCursorAbove,
-                editable,
-            ),
-            (
-                "Edit: Add Cursor Below",
-                "Ctrl+Alt+Down",
-                AddCursorBelow,
-                editable,
-            ),
-            (
-                "Edit: Select All Occurrences",
-                "Ctrl+Shift+L",
-                SelectAllOccurrences,
-                editable,
-            ),
-            (
-                "Edit: Remove Last Cursor",
-                "Ctrl+U",
-                RemoveLastCursor,
-                multi,
-            ),
-            (
-                "Edit: Insert Date/Time",
-                "Ctrl+Shift+D",
-                InsertDateTime,
-                editable,
-            ),
-            ("Edit: Word Count…", "", WordCount, true),
-            ("Search: Find…", "Ctrl+F", Find, true),
-            ("Search: Find All…", "Ctrl+Shift+F", FindAll, true),
-            (
-                "Search: Find in All Open Tabs…",
-                "Ctrl+Alt+F",
-                FindAllTabs,
-                true,
-            ),
-            ("Search: Replace…", "Ctrl+H", Replace, editable),
-            (
-                "Search: Find Next from Selection",
-                "Ctrl+F3",
-                FindNextFromSelection,
-                true,
-            ),
-            ("Search: Toggle Whole Word (\\b)", "", ToggleWholeWord, true),
-            (
-                "Search: Toggle Find in Selection",
-                "Alt+L",
-                ToggleInSelection,
-                editable,
-            ),
-            ("Search: Toggle Regular Expression", "", ToggleRegex, true),
-            ("Search: Go to Line / Column…", "Ctrl+G", GoTo, true),
-            (
-                "Search: Document Outline…",
-                "Ctrl+Shift+O",
-                DocumentOutline,
+        let available = |action| match action {
+            Save
+            | SaveAs
+            | Cut
+            | Paste
+            | DuplicateLine
+            | DeleteLine
+            | InsertLineBelow
+            | InsertLineAbove
+            | SelectLine
+            | IndentLines
+            | OutdentLines
+            | MoveLineUp
+            | MoveLineDown
+            | ToggleComment
+            | SortLinesAsc
+            | SortLinesDesc
+            | SortLinesNaturalAsc
+            | SortLinesNaturalDesc
+            | ReverseLines
+            | RemoveEmptyLines
+            | DeduplicateLines
+            | TrimTrailingWhitespace
+            | ToUppercase
+            | ToLowercase
+            | AddNextOccurrence
+            | AddCursorAbove
+            | AddCursorBelow
+            | SelectAllOccurrences
+            | InsertDateTime
+            | Replace
+            | ToggleInSelection
+            | NavigateBack
+            | NavigateForward => editable,
+            Reload | CopyPath | RevealInExplorer => tab.path.is_some(),
+            ReopenClosedTab => !window.closed_tabs.is_empty(),
+            Undo => editable && editor::can_undo(tab.edit),
+            Redo => editable && editor::can_redo(tab.edit),
+            RemoveLastCursor => editable && editor::cursor_count(window.active_edit()) > 1,
+            DocumentOutline => {
                 editable
                     && matches!(
                         tab.language,
                         Language::Markdown | Language::Json | Language::Jsonc
-                    ),
-            ),
-            ("Search: Navigate Back", "Alt+Left", NavigateBack, editable),
-            (
-                "Search: Navigate Forward",
-                "Alt+Right",
-                NavigateForward,
-                editable,
-            ),
-            (
-                "Search: Go to Last Edit",
-                "Ctrl+Shift+Backspace",
-                GoToLastEdit,
-                true,
-            ),
-            (
-                "Search: Jump to Matching Bracket",
-                "Ctrl+Shift+\\",
-                JumpMatchingBracket,
-                true,
-            ),
-            ("Format: Format Document", "Alt+Shift+F", Format, can_format),
-            (
-                "Format: Minify JSON",
-                "",
-                MinifyJson,
-                editable && tab.language == Language::Json,
-            ),
-            (
-                "Format: Validate Syntax",
-                "",
-                ValidateDocument,
-                can_validate,
-            ),
-            ("View: Toggle Word Wrap", "", Wrap, true),
-            ("View: Toggle Line Numbers", "", ToggleLineNumbers, true),
-            ("View: Toggle Syntax Highlighting", "", ToggleSyntax, true),
-            (
-                "View: Toggle Whitespace Markers",
-                "",
-                ToggleWhitespace,
-                true,
-            ),
-            (
-                "View: Toggle Highlight Current Line",
-                "",
-                ToggleHighlightCurrentLine,
-                true,
-            ),
-            (
-                "View: Toggle Distraction-Free Mode",
-                "F11",
-                ToggleDistractionFree,
-                true,
-            ),
-            (
-                "View: Toggle Markdown Preview",
-                "Ctrl+K V",
-                ToggleMarkdownPreview,
-                is_md,
-            ),
-            (
-                "View: Split Editor (Same Document)",
-                "Ctrl+\\",
-                SplitEditor,
-                true,
-            ),
-            (
-                "View: Split Editor With Tab…",
-                "",
-                SplitWithTab,
-                window.tabs.len() > 1,
-            ),
-            (
-                "View: Compare Two Open Tabs…",
-                "",
-                CompareWithTab,
-                window.tabs.len() > 1,
-            ),
-            (
-                "View: Next Difference",
-                "F7",
-                NextDiff,
-                matches!(window.split_mode, SplitMode::Compare { .. }),
-            ),
-            (
-                "View: Previous Difference",
-                "Shift+F7",
-                PrevDiff,
-                matches!(window.split_mode, SplitMode::Compare { .. }),
-            ),
-            (
-                "View: Close Split / Compare View",
-                "",
-                CloseSplit,
-                window.split_pane_active(),
-            ),
-            (
-                "View: Follow End of File",
-                "",
-                FollowFile,
-                window.selected().is_some_and(Tab::viewing),
-            ),
-            ("View: Toggle Always on Top", "", ToggleAlwaysOnTop, true),
-            ("View: Zoom In", "Ctrl++", ZoomIn, true),
-            ("View: Zoom Out", "Ctrl+-", ZoomOut, true),
-            ("View: Reset Zoom", "Ctrl+0", ZoomReset, true),
-            ("Tabs: Quick Switch Tab…", "Ctrl+P", QuickSwitchTab, true),
-            ("Tabs: Pin / Unpin Tab", "", TogglePinTab, true),
-            ("Tabs: Detach Tab", "", Detach, true),
-            ("Help: Check for Updates…", "", CheckUpdates, true),
-            ("Help: About Lightpad", "", About, true),
-        ];
-
-        let mut items = Vec::new();
-        let mut actions = Vec::new();
-        for &(title, shortcut, act, available) in catalog {
-            if !available {
-                continue;
+                    )
             }
-            let id = actions.len();
-            actions.push(act);
-            items.push(PickerItem {
-                id,
-                title: title.to_owned(),
-                detail: String::new(),
-                shortcut: shortcut.to_owned(),
-            });
-        }
-        (items, actions)
+            Format => editable && tab.language.can_format(),
+            MinifyJson => editable && tab.language == Language::Json,
+            ValidateDocument => editable && tab.language.can_validate(),
+            ToggleMarkdownPreview => editable && tab.language == Language::Markdown,
+            SplitWithTab | CompareWithTab => window.tabs.len() > 1,
+            NextDiff | PrevDiff => matches!(window.split_mode, SplitMode::Compare { .. }),
+            CloseSplit => window.split_pane_active(),
+            FollowFile => tab.viewing(),
+            _ => true,
+        };
+        COMMANDS
+            .iter()
+            .filter(|command| !command.palette.is_empty() && available(command.action))
+            .enumerate()
+            .map(|(id, command)| {
+                let item = PickerItem {
+                    id,
+                    title: command.palette.to_owned(),
+                    detail: String::new(),
+                    shortcut: command.shortcut.to_owned(),
+                };
+                (item, command.action)
+            })
+            .unzip()
     }
 
     fn tab_picker_entries(&self, index: usize) -> (Vec<PickerItem>, Vec<(u64, u64)>) {
@@ -12431,6 +11956,10 @@ fn take_hovered_next_menu() -> Option<TopMenu> {
 
 struct Popup(HMENU);
 
+fn checked(on: bool) -> u32 {
+    if on { MF_CHECKED } else { 0 }
+}
+
 impl Popup {
     fn new() -> Self {
         Self(unsafe { CreatePopupMenu() })
@@ -12440,8 +11969,14 @@ impl Popup {
         unsafe { AppendMenuW(self.0, MF_STRING | flags, id as usize, wide(label).as_ptr()) };
     }
 
-    fn action(&self, action: Action, label: &str, flags: u32) {
-        self.item(action as u32, label, flags);
+    fn action(&self, action: Action, flags: u32) {
+        self.labelled(action, action.command().menu, flags);
+    }
+
+    /// For a command whose label depends on the state.
+    fn labelled(&self, action: Action, label: &str, flags: u32) {
+        let text = action.command().menu_text(label);
+        self.item(action as u32, &text, flags);
     }
 
     fn separator(&self) {
@@ -12581,9 +12116,9 @@ impl App {
             }
             MenuKind::Eol => return Some(self.build_eol_submenu(tab)),
             MenuKind::Zoom => {
-                menu.action(ZoomIn, "Zoom in\tCtrl++", 0);
-                menu.action(ZoomOut, "Zoom out\tCtrl+-", 0);
-                menu.action(ZoomReset, "Reset zoom (100%)\tCtrl+0", 0);
+                menu.action(ZoomIn, 0);
+                menu.action(ZoomOut, 0);
+                menu.labelled(ZoomReset, "Reset zoom (100%)", 0);
                 return Some(menu);
             }
             MenuKind::TabsOverflow => {
@@ -12600,22 +12135,26 @@ impl App {
                             tab.label.replace('&', "&&"),
                             byte_size(tab.memory_bytes())
                         ),
-                        if window.active == i { MF_CHECKED } else { 0 },
+                        checked(window.active == i),
                     );
                 }
                 return Some(menu);
             }
             MenuKind::TabContext => {
                 let has_path = if tab.path.is_some() { 0 } else { MF_GRAYED };
-                menu.action(CopyPath, "Copy file path", has_path);
-                menu.action(RevealInExplorer, "Reveal in Explorer", has_path);
+                menu.action(CopyPath, has_path);
+                menu.action(RevealInExplorer, has_path);
                 menu.separator();
-                menu.action(
+                menu.labelled(
                     TogglePinTab,
-                    if tab.pinned { "Unpin tab" } else { "Pin tab" },
+                    if tab.pinned {
+                        "Unpin tab"
+                    } else {
+                        TogglePinTab.command().menu
+                    },
                     0,
                 );
-                menu.action(Detach, "Detach tab", 0);
+                menu.action(Detach, 0);
                 if self.windows.len() > 1 {
                     let move_to = Popup::new();
                     for (target, window) in self.windows.iter().enumerate() {
@@ -12634,15 +12173,13 @@ impl App {
                     menu.submenu("Move tab to window", move_to);
                 }
                 menu.separator();
-                menu.action(CloseTab, "Close tab\tCtrl+W", 0);
+                menu.action(CloseTab, 0);
                 menu.action(
                     CloseOtherTabs,
-                    "Close other tabs",
                     if window.tabs.len() > 1 { 0 } else { MF_GRAYED },
                 );
                 menu.action(
                     CloseTabsRight,
-                    "Close tabs to the right",
                     if window.active + 1 < window.tabs.len() {
                         0
                     } else {
@@ -12651,7 +12188,6 @@ impl App {
                 );
                 menu.action(
                     ReopenClosedTab,
-                    "Reopen closed tab\tCtrl+Shift+T",
                     if window.closed_tabs.is_empty() {
                         MF_GRAYED
                     } else {
@@ -12685,19 +12221,19 @@ impl App {
                     MF_GRAYED
                 };
                 let select_all_flags = if has_text { 0 } else { MF_GRAYED };
-                menu.action(Undo, "Undo\tCtrl+Z", undo_flags);
-                menu.action(Redo, "Redo\tCtrl+Y", redo_flags);
+                menu.action(Undo, undo_flags);
+                menu.action(Redo, redo_flags);
                 menu.separator();
-                menu.action(Cut, "Cut\tCtrl+X", cut_del_flags);
-                menu.action(Copy, "Copy\tCtrl+C", copy_flags);
-                menu.action(Paste, "Paste\tCtrl+V", paste_flags);
-                menu.action(Delete, "Delete\tDel", cut_del_flags);
+                menu.action(Cut, cut_del_flags);
+                menu.action(Copy, copy_flags);
+                menu.action(Paste, paste_flags);
+                menu.action(Delete, cut_del_flags);
                 menu.separator();
-                menu.action(SelectAll, "Select all\tCtrl+A", select_all_flags);
+                menu.action(SelectAll, select_all_flags);
                 menu.separator();
-                menu.action(Find, "Find…\tCtrl+F", 0);
-                menu.action(Replace, "Replace…\tCtrl+H", editable);
-                menu.action(Wrap, "Word wrap", if window.wrap { MF_CHECKED } else { 0 });
+                menu.action(Find, 0);
+                menu.action(Replace, editable);
+                menu.action(Wrap, checked(window.wrap));
                 return Some(menu);
             }
             MenuKind::PreviewContext => {
@@ -12711,14 +12247,14 @@ impl App {
                 } else {
                     MF_GRAYED
                 };
-                menu.action(PreviewCopy, "Copy\tCtrl+C", copy_flags);
-                menu.action(PreviewSelectAll, "Select all\tCtrl+A", select_all_flags);
+                menu.action(PreviewCopy, copy_flags);
+                menu.action(PreviewSelectAll, select_all_flags);
                 return Some(menu);
             }
             MenuKind::Top(TopMenu::File) => {
-                menu.action(New, "New tab\tCtrl+N", 0);
-                menu.action(NewWindow, "New window\tCtrl+Shift+N", 0);
-                menu.action(Open, "Open…\tCtrl+O", 0);
+                menu.action(New, 0);
+                menu.action(NewWindow, 0);
+                menu.action(Open, 0);
                 if !self.settings.recent_files.is_empty() {
                     let recent = Popup::new();
                     for (idx, path) in self.settings.recent_files.iter().enumerate() {
@@ -12730,46 +12266,33 @@ impl App {
                 }
                 menu.action(
                     ReopenClosedTab,
-                    "Reopen closed tab\tCtrl+Shift+T",
                     if window.closed_tabs.is_empty() {
                         MF_GRAYED
                     } else {
                         0
                     },
                 );
-                menu.action(
-                    ToggleRestoreSession,
-                    "Remember session && drafts",
-                    if self.settings.restore_session {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
-                );
+                menu.action(ToggleRestoreSession, checked(self.settings.restore_session));
                 menu.separator();
-                menu.action(Save, "Save\tCtrl+S", editable);
-                menu.action(SaveAs, "Save as…\tCtrl+Shift+S", editable);
-                menu.action(
-                    Reload,
-                    "Reload from disk\tF5",
-                    if tab.path.is_none() { MF_GRAYED } else { 0 },
-                );
+                menu.action(Save, editable);
+                menu.action(SaveAs, editable);
+                menu.action(Reload, if tab.path.is_none() { MF_GRAYED } else { 0 });
                 menu.submenu(
                     "Reopen with Encoding",
                     self.build_reopen_encoding_submenu(tab),
                 );
                 menu.submenu("Save with Encoding", self.build_save_encoding_submenu(tab));
                 menu.submenu("Line Endings", self.build_eol_submenu(tab));
-                menu.action(DocumentInfo, "Document info…", 0);
+                menu.action(DocumentInfo, 0);
                 if tab.disk_conflict {
                     menu.separator();
-                    menu.action(ConflictReload, "Conflict: &Reload from disk", 0);
-                    menu.action(ConflictSaveCopy, "Conflict: &Save a Copy…", 0);
-                    menu.action(ConflictKeep, "Conflict: &Keep Editing", 0);
+                    menu.action(ConflictReload, 0);
+                    menu.action(ConflictSaveCopy, 0);
+                    menu.action(ConflictKeep, 0);
                 } else if tab.external_changed {
                     menu.separator();
-                    menu.action(ExternalReload, "External change: &Reload", 0);
-                    menu.action(ExternalKeep, "External change: &Keep Current", 0);
+                    menu.action(ExternalReload, 0);
+                    menu.action(ExternalKeep, 0);
                 }
                 menu.separator();
                 let win_int = Popup::new();
@@ -12779,31 +12302,21 @@ impl App {
                     .unwrap_or(RegistrationState::Unregistered);
                 let reg_label = match reg_state {
                     RegistrationState::RegisteredElsewhere(_) => "Update file type registration",
-                    _ => "Register supported file types",
+                    _ => RegisterFileTypes.command().menu,
                 };
-                win_int.action(
+                win_int.labelled(
                     RegisterFileTypes,
                     reg_label,
-                    if matches!(reg_state, RegistrationState::RegisteredCurrent) {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
+                    checked(matches!(reg_state, RegistrationState::RegisteredCurrent)),
                 );
-                win_int.action(OpenDefaultApps, "Open Windows Default Apps…", 0);
+                win_int.action(OpenDefaultApps, 0);
                 win_int.action(
                     ToggleContextMenu,
-                    "Add \"Open with Lightpad\" to right-click menu",
-                    if shell_assoc::is_context_menu_enabled() {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
+                    checked(shell_assoc::is_context_menu_enabled()),
                 );
                 win_int.separator();
                 win_int.action(
                     UnregisterFileTypes,
-                    "Remove file type registration",
                     if matches!(reg_state, RegistrationState::Unregistered) {
                         MF_GRAYED
                     } else {
@@ -12812,75 +12325,50 @@ impl App {
                 );
                 menu.submenu("Windows integration", win_int);
                 menu.separator();
-                menu.action(CloseTab, "Close tab\tCtrl+W", 0);
-                menu.action(Exit, "Exit\tAlt+F4", 0);
+                menu.action(CloseTab, 0);
+                menu.action(Exit, 0);
             }
             MenuKind::Top(TopMenu::Edit) => {
-                menu.action(Undo, "Undo\tCtrl+Z", editable);
-                menu.action(Redo, "Redo\tCtrl+Y", editable);
+                menu.action(Undo, editable);
+                menu.action(Redo, editable);
                 menu.separator();
-                menu.action(Cut, "Cut\tCtrl+X", editable);
-                menu.action(Copy, "Copy\tCtrl+C", 0);
-                menu.action(Paste, "Paste\tCtrl+V", editable);
-                menu.action(Delete, "Delete\tDel", editable);
+                menu.action(Cut, editable);
+                menu.action(Copy, 0);
+                menu.action(Paste, editable);
+                menu.action(Delete, editable);
                 menu.separator();
                 let lines = Popup::new();
-                lines.action(
-                    DuplicateLine,
-                    "Duplicate line / selection\tShift+Alt+Down",
-                    editable,
-                );
-                lines.action(DeleteLine, "Delete line\tCtrl+Shift+K", editable);
-                lines.action(InsertLineBelow, "Insert line below\tCtrl+Enter", editable);
-                lines.action(
-                    InsertLineAbove,
-                    "Insert line above\tCtrl+Shift+Enter",
-                    editable,
-                );
-                lines.action(SelectLine, "Select / expand line\tCtrl+L", editable);
-                lines.action(IndentLines, "Indent lines\tTab", editable);
-                lines.action(OutdentLines, "Outdent lines\tShift+Tab", editable);
-                lines.action(MoveLineUp, "Move line up\tAlt+Up", editable);
-                lines.action(MoveLineDown, "Move line down\tAlt+Down", editable);
-                lines.action(ToggleComment, "Toggle comment\tCtrl+/", editable);
+                lines.action(DuplicateLine, editable);
+                lines.action(DeleteLine, editable);
+                lines.action(InsertLineBelow, editable);
+                lines.action(InsertLineAbove, editable);
+                lines.action(SelectLine, editable);
+                lines.action(IndentLines, editable);
+                lines.action(OutdentLines, editable);
+                lines.action(MoveLineUp, editable);
+                lines.action(MoveLineDown, editable);
+                lines.action(ToggleComment, editable);
                 lines.separator();
-                lines.action(SortLinesAsc, "Sort lines (A → Z)", editable);
-                lines.action(SortLinesDesc, "Sort lines (Z → A)", editable);
-                lines.action(
-                    SortLinesNaturalAsc,
-                    "Sort lines naturally (1 → 10)",
-                    editable,
-                );
-                lines.action(
-                    SortLinesNaturalDesc,
-                    "Sort lines naturally (10 → 1)",
-                    editable,
-                );
-                lines.action(ReverseLines, "Reverse line order", editable);
-                lines.action(RemoveEmptyLines, "Remove empty lines", editable);
-                lines.action(DeduplicateLines, "Remove duplicate lines", editable);
-                lines.action(TrimTrailingWhitespace, "Trim trailing whitespace", editable);
+                lines.action(SortLinesAsc, editable);
+                lines.action(SortLinesDesc, editable);
+                lines.action(SortLinesNaturalAsc, editable);
+                lines.action(SortLinesNaturalDesc, editable);
+                lines.action(ReverseLines, editable);
+                lines.action(RemoveEmptyLines, editable);
+                lines.action(DeduplicateLines, editable);
+                lines.action(TrimTrailingWhitespace, editable);
                 lines.separator();
-                lines.action(ToUppercase, "UPPERCASE", editable);
-                lines.action(ToLowercase, "lowercase", editable);
+                lines.action(ToUppercase, editable);
+                lines.action(ToLowercase, editable);
                 menu.submenu("Lines & Text", lines);
                 let cursors = Popup::new();
-                cursors.action(AddNextOccurrence, "Add next occurrence\tCtrl+D", editable);
-                cursors.action(AddCursorAbove, "Add cursor above\tCtrl+Alt+Up", editable);
-                cursors.action(AddCursorBelow, "Add cursor below\tCtrl+Alt+Down", editable);
-                cursors.action(
-                    SelectAllOccurrences,
-                    "Select all occurrences\tCtrl+Shift+L",
-                    editable,
-                );
-                cursors.action(
-                    SkipOccurrence,
-                    "Skip to next occurrence\tCtrl+K Ctrl+D",
-                    editable,
-                );
+                cursors.action(AddNextOccurrence, editable);
+                cursors.action(AddCursorAbove, editable);
+                cursors.action(AddCursorBelow, editable);
+                cursors.action(SelectAllOccurrences, editable);
+                cursors.action(SkipOccurrence, editable);
                 cursors.action(
                     RemoveLastCursor,
-                    "Remove last cursor\tCtrl+U",
                     if !tab.viewing() && editor::cursor_count(window.active_edit()) > 1 {
                         0
                     } else {
@@ -12889,65 +12377,40 @@ impl App {
                 );
                 menu.submenu("Multiple cursors", cursors);
                 menu.separator();
-                menu.action(InsertDateTime, "Insert date/time\tCtrl+Shift+D", editable);
-                menu.action(WordCount, "Word count…", 0);
+                menu.action(InsertDateTime, editable);
+                menu.action(WordCount, 0);
                 menu.separator();
-                menu.action(SelectAll, "Select all\tCtrl+A", 0);
+                menu.action(SelectAll, 0);
             }
             MenuKind::Top(TopMenu::Search) => {
-                menu.action(Find, "Find…\tCtrl+F", 0);
-                menu.action(FindAll, "Find all…\tCtrl+Shift+F", 0);
-                menu.action(FindAllTabs, "Find in all open tabs…\tCtrl+Alt+F", 0);
-                menu.action(Replace, "Replace…\tCtrl+H", editable);
+                menu.action(Find, 0);
+                menu.action(FindAll, 0);
+                menu.action(FindAllTabs, 0);
+                menu.action(Replace, editable);
                 menu.separator();
-                menu.action(NextMatch, "Find next\tF3", 0);
-                menu.action(PrevMatch, "Find previous\tShift+F3", editable);
-                menu.action(
-                    FindNextFromSelection,
-                    "Find next from selection\tCtrl+F3",
-                    0,
-                );
-                menu.action(
-                    FindPrevFromSelection,
-                    "Find previous from selection\tCtrl+Shift+F3",
-                    editable,
-                );
+                menu.action(NextMatch, 0);
+                menu.action(PrevMatch, editable);
+                menu.action(FindNextFromSelection, 0);
+                menu.action(FindPrevFromSelection, editable);
                 menu.separator();
-                menu.action(
-                    ToggleWholeWord,
-                    "Match whole word (\\b)",
-                    if window.whole_word() { MF_CHECKED } else { 0 },
-                );
+                menu.action(ToggleWholeWord, checked(window.whole_word()));
                 menu.action(
                     ToggleInSelection,
-                    "Find in selection\tAlt+L",
                     if tab.search.in_selection.is_some() {
                         MF_CHECKED
                     } else {
                         editable
                     },
                 );
-                menu.action(
-                    ToggleRegex,
-                    "Use regular expression (.*)",
-                    if window.use_regex() { MF_CHECKED } else { 0 },
-                );
-                menu.action(
-                    ToggleMultiline,
-                    "Multi-line / Block search",
-                    if window.multiline_search() {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
-                );
+                menu.action(ToggleRegex, checked(window.use_regex()));
+                menu.action(ToggleMultiline, checked(window.multiline_search()));
                 menu.separator();
-                menu.action(
+                menu.labelled(
                     GoTo,
                     if tab.viewing() {
-                        "Jump to offset / %…\tCtrl+G"
+                        "Jump to offset / %…"
                     } else {
-                        "Go to line…\tCtrl+G"
+                        GoTo.command().menu
                     },
                     0,
                 );
@@ -12968,192 +12431,101 @@ impl App {
                 } else {
                     0
                 };
-                menu.action(Format, "Format document\tAlt+Shift+F", format_flags);
-                menu.action(MinifyJson, "Minify JSON", minify_flags);
-                menu.action(ValidateDocument, "Validate syntax", validate_flags);
+                menu.action(Format, format_flags);
+                menu.action(MinifyJson, minify_flags);
+                menu.action(ValidateDocument, validate_flags);
                 menu.action(
                     ToggleLiveDiagnostics,
-                    "Live syntax diagnostics",
-                    if self.settings.live_diagnostics {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
+                    checked(self.settings.live_diagnostics),
                 );
                 menu.separator();
                 menu.action(
                     IndentSpaces2,
-                    "Indent: 2 spaces",
-                    if self.format_options.indent == Indent::Spaces2 {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
+                    checked(self.format_options.indent == Indent::Spaces2),
                 );
                 menu.action(
                     IndentSpaces4,
-                    "Indent: 4 spaces",
-                    if self.format_options.indent == Indent::Spaces4 {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
+                    checked(self.format_options.indent == Indent::Spaces4),
                 );
                 menu.action(
                     IndentTabs,
-                    "Indent: Tabs",
-                    if self.format_options.indent == Indent::Tabs {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
+                    checked(self.format_options.indent == Indent::Tabs),
                 );
                 menu.separator();
-                menu.action(
-                    FormatOnSave,
-                    "Format on save",
-                    if self.format_on_save { MF_CHECKED } else { 0 },
-                );
+                menu.action(FormatOnSave, checked(self.format_on_save));
                 menu.separator();
                 menu.submenu("Language", self.build_language_submenu(tab));
             }
             MenuKind::Top(TopMenu::View) => {
-                menu.action(Wrap, "Word wrap", if window.wrap { MF_CHECKED } else { 0 });
-                menu.action(
-                    ToggleLineNumbers,
-                    "Line numbers",
-                    if window.line_numbers { MF_CHECKED } else { 0 },
-                );
-                menu.action(
-                    ToggleSyntax,
-                    "Syntax highlighting",
-                    if window.syntax_highlight {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
-                );
+                menu.action(Wrap, checked(window.wrap));
+                menu.action(ToggleLineNumbers, checked(window.line_numbers));
+                menu.action(ToggleSyntax, checked(window.syntax_highlight));
                 menu.action(
                     ToggleWhitespace,
-                    "Show whitespace",
-                    if window.visual_aids.show_whitespace {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
+                    checked(window.visual_aids.show_whitespace),
                 );
                 menu.action(
                     ToggleHighlightCurrentLine,
-                    "Highlight current line",
-                    if window.visual_aids.highlight_current_line {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
+                    checked(window.visual_aids.highlight_current_line),
                 );
                 menu.action(
                     ToggleDistractionFree,
-                    "Distraction-free mode\tF11",
-                    if window.chrome.is_distraction_free() {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
+                    checked(window.chrome.is_distraction_free()),
                 );
-                menu.action(
-                    ToggleAlwaysOnTop,
-                    "Always on top",
-                    if window.always_on_top { MF_CHECKED } else { 0 },
-                );
-                menu.action(
-                    ToggleMarkdownPreview,
-                    "Markdown preview (side by side)\tCtrl+K V",
-                    if window.markdown_preview {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
-                );
+                menu.action(ToggleAlwaysOnTop, checked(window.always_on_top));
+                menu.action(ToggleMarkdownPreview, checked(window.markdown_preview));
                 menu.action(
                     SplitEditor,
-                    "Split editor\tCtrl+\\",
-                    if matches!(window.split_mode, SplitMode::SplitEditor { .. }) {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
+                    checked(matches!(window.split_mode, SplitMode::SplitEditor { .. })),
                 );
                 menu.action(
                     SplitWithTab,
-                    "Split with tab…",
                     if window.tabs.len() > 1 { 0 } else { MF_GRAYED },
                 );
                 menu.action(
                     CompareWithTab,
-                    "Compare two tabs…",
                     if window.tabs.len() > 1 { 0 } else { MF_GRAYED },
                 );
                 if matches!(window.split_mode, SplitMode::Compare { .. }) {
-                    menu.action(NextDiff, "Next difference\tF7", 0);
-                    menu.action(PrevDiff, "Previous difference\tShift+F7", 0);
+                    menu.action(NextDiff, 0);
+                    menu.action(PrevDiff, 0);
                 }
                 if window.split_pane_active() {
-                    menu.action(CloseSplit, "Close split / compare view", 0);
+                    menu.action(CloseSplit, 0);
                 }
                 let theme_menu = Popup::new();
                 theme_menu.action(
                     ThemeSystem,
-                    "Follow Windows theme",
-                    if self.settings.theme == ThemeMode::System {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
+                    checked(self.settings.theme == ThemeMode::System),
                 );
-                theme_menu.action(
-                    ThemeLight,
-                    "Light (Warm Paper)",
-                    if self.settings.theme == ThemeMode::Light {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
-                );
-                theme_menu.action(
-                    ThemeDark,
-                    "Dark (Charcoal)",
-                    if self.settings.theme == ThemeMode::Dark {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
-                );
+                theme_menu.action(ThemeLight, checked(self.settings.theme == ThemeMode::Light));
+                theme_menu.action(ThemeDark, checked(self.settings.theme == ThemeMode::Dark));
                 menu.submenu("Theme", theme_menu);
                 menu.separator();
-                menu.action(ZoomIn, "Zoom in\tCtrl++", 0);
-                menu.action(ZoomOut, "Zoom out\tCtrl+-", 0);
-                menu.action(ZoomReset, "Reset zoom\tCtrl+0", 0);
+                menu.action(ZoomIn, 0);
+                menu.action(ZoomOut, 0);
+                menu.action(ZoomReset, 0);
                 if tab.viewing() {
                     menu.separator();
-                    menu.action(PrevPage, "Previous page\tAlt+Left", 0);
-                    menu.action(NextPage, "Next page\tAlt+Right", 0);
-                    menu.action(
-                        FollowFile,
-                        "Follow end of file",
-                        if window.follows_end() { MF_CHECKED } else { 0 },
-                    );
+                    menu.action(PrevPage, 0);
+                    menu.action(NextPage, 0);
+                    menu.action(FollowFile, checked(window.follows_end()));
                 }
             }
             MenuKind::Top(TopMenu::Tabs) => {
-                menu.action(QuickSwitchTab, "Quick switch tab…\tCtrl+P", 0);
-                menu.action(CommandPalette, "Command palette…\tCtrl+Shift+P", 0);
-                menu.action(
+                menu.action(QuickSwitchTab, 0);
+                menu.action(CommandPalette, 0);
+                menu.labelled(
                     TogglePinTab,
-                    if tab.pinned { "Unpin tab" } else { "Pin tab" },
+                    if tab.pinned {
+                        "Unpin tab"
+                    } else {
+                        TogglePinTab.command().menu
+                    },
                     0,
                 );
                 menu.separator();
-                menu.action(Detach, "Detach tab", 0);
+                menu.action(Detach, 0);
                 if self.windows.len() > 1 {
                     let move_to = Popup::new();
                     for (target, window) in self.windows.iter().enumerate() {
@@ -13185,15 +12557,15 @@ impl App {
                             tab.label.replace('&', "&&"),
                             byte_size(tab.memory_bytes())
                         ),
-                        if window.active == i { MF_CHECKED } else { 0 },
+                        checked(window.active == i),
                     );
                 }
                 menu.separator();
-                menu.action(CloseTab, "Close tab\tCtrl+W", 0);
+                menu.action(CloseTab, 0);
             }
             MenuKind::Top(TopMenu::Help) => {
                 if let Some(info) = &self.available_update {
-                    menu.action(
+                    menu.labelled(
                         InstallUpdate,
                         &format!("Install update v{}…", info.version),
                         if self.installing_update { MF_GRAYED } else { 0 },
@@ -13202,7 +12574,6 @@ impl App {
                 }
                 menu.action(
                     CheckUpdates,
-                    "Check for updates…",
                     if self.checking_update || self.installing_update {
                         MF_GRAYED
                     } else {
@@ -13212,24 +12583,14 @@ impl App {
                 menu.separator();
                 menu.action(
                     ChannelStable,
-                    "Update channel: Stable",
-                    if self.update_channel == UpdateChannel::Stable {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
+                    checked(self.update_channel == UpdateChannel::Stable),
                 );
                 menu.action(
                     ChannelPreview,
-                    "Update channel: Preview",
-                    if self.update_channel == UpdateChannel::Preview {
-                        MF_CHECKED
-                    } else {
-                        0
-                    },
+                    checked(self.update_channel == UpdateChannel::Preview),
                 );
                 menu.separator();
-                menu.action(About, "About Lightpad", 0);
+                menu.action(About, 0);
             }
         }
         Some(menu)
@@ -13323,6 +12684,11 @@ impl App {
     }
 
     fn action(&mut self, index: usize, action: Action) {
+        #[cfg(test)]
+        if let Some(actions) = &mut self.test_hooks.actions {
+            actions.push(action);
+            return;
+        }
         use Action::*;
         let active = self.windows[index].active;
         match action {
@@ -14513,6 +13879,13 @@ impl App {
         let shift = down(VK_SHIFT);
         let alt = down(VK_MENU);
         let key = msg.wParam as u16;
+        let mut pressed = Key {
+            chord: false,
+            ctrl: control,
+            shift,
+            alt,
+            vk: key,
+        };
         self.keyboard_used = true;
         let window = &mut self.windows[index];
         let held = msg.lParam & (1 << 30) != 0;
@@ -14540,12 +13913,8 @@ impl App {
             }
             window.chord_pending = false;
             window.notice.clear();
-            let chord = match (control, shift, alt, key) {
-                (true, false, false, VK_D) => Some(Action::SkipOccurrence),
-                (_, false, false, VK_V) => Some(Action::ToggleMarkdownPreview),
-                _ => None,
-            };
-            match chord {
+            pressed.chord = true;
+            match commands::for_key(pressed, |scope| scope == Scope::Anywhere) {
                 Some(action) => self.action(index, action),
                 None => refresh(window.hwnd),
             }
@@ -14568,9 +13937,7 @@ impl App {
         let window = &mut self.windows[index];
         if control && !shift && !alt && key == VK_K && !in_panel_input {
             window.chord_pending = true;
-            window.notice =
-                "Ctrl+K … waiting for the next key (Ctrl+D: skip occurrence · V: Markdown preview)"
-                    .into();
+            window.notice = commands::CHORD_HINT.into();
             refresh(window.hwnd);
             return true;
         }
@@ -14807,31 +14174,6 @@ impl App {
                 return true;
             }
         }
-        if control && !shift && !alt && matches!(key, VK_C | VK_INSERT) {
-            if window.preview_shown && msg.hwnd == window.preview {
-                self.action(index, Action::PreviewCopy);
-                return true;
-            } else if !in_panel_input {
-                self.action(index, Action::Copy);
-                return true;
-            }
-        }
-        if !in_panel && !control && !alt && key == VK_TAB {
-            let edit = window.active_edit();
-            if let Some(tab) = window.selected() {
-                if !tab.viewing() && editor::cursor_count(edit) <= 1 {
-                    if shift {
-                        self.action(index, Action::OutdentLines);
-                        return true;
-                    }
-                    let sel = editor::selection(edit);
-                    if sel.end > sel.start && editor::selected_text(edit).contains('\n') {
-                        self.action(index, Action::IndentLines);
-                        return true;
-                    }
-                }
-            }
-        }
         if !in_panel
             && !control
             && shift
@@ -14851,93 +14193,33 @@ impl App {
                 }
             }
         }
-        use Action::*;
-        let action = match (control, shift, alt, key) {
-            (true, false, false, VK_N) => New,
-            (true, true, false, VK_N) => NewWindow,
-            (true, false, false, VK_O) => Open,
-            (true, false, false, VK_S) => Save,
-            (true, true, false, VK_S) => SaveAs,
-            (true, false, false, VK_W) => CloseTab,
-            (true, true, false, VK_T) => ReopenClosedTab,
-            (true, false, false, VK_D) if !in_panel_input => AddNextOccurrence,
-            (true, false, true, VK_UP) if !in_panel_input => AddCursorAbove,
-            (true, false, true, VK_DOWN) if !in_panel_input => AddCursorBelow,
-            (true, true, false, VK_L) if !in_panel_input => SelectAllOccurrences,
-            (true, false, false, VK_L) if !in_panel_input => SelectLine,
-            (true, true, false, VK_K) if !in_panel_input => DeleteLine,
-            (true, false, false, VK_RETURN) if !in_panel => InsertLineBelow,
-            (true, true, false, VK_RETURN) if !in_panel => InsertLineAbove,
-            (true, false, false, VK_U) if !in_panel_input => RemoveLastCursor,
-            (false, true, true, VK_DOWN) if !in_panel_input => DuplicateLine,
-            (true, true, false, VK_D) if !in_panel_input => InsertDateTime,
-            (true, false, false, VK_OEM_2) if !in_panel_input => ToggleComment,
-            (false, false, true, VK_UP) if !in_panel_input => MoveLineUp,
-            (false, false, true, VK_DOWN) if !in_panel_input => MoveLineDown,
-            (true, false, false, VK_F) => Find,
-            (true, true, false, VK_F) => FindAll,
-            (true, false, true, VK_F) => FindAllTabs,
-            (true, false, false, VK_H) => Replace,
-            (true, false, false, VK_G) => GoTo,
-            (true, true, false, VK_P) => CommandPalette,
-            (true, false, false, VK_P) => QuickSwitchTab,
-            (true, true, false, VK_O) => DocumentOutline,
-            (true, true, false, VK_BACK) if !in_panel_input => GoToLastEdit,
-            (false, false, true, VK_L) => ToggleInSelection,
-            (false, false, true, VK_BACK) if !in_panel_input => Undo,
-            (true, _, false, VK_Z) if !in_panel_input => {
-                if shift {
-                    Redo
-                } else {
-                    Undo
-                }
+        if key == VK_F10 && !control && !shift && !alt {
+            let anchor = window.chrome.menu_anchor(TopMenu::File);
+            self.queue_menu(index, anchor, MenuKind::Top(TopMenu::File));
+            return true;
+        }
+        let viewing = window.selected().is_some_and(Tab::viewing);
+        let one_cursor = || {
+            !in_panel
+                && !viewing
+                && !window.tabs.is_empty()
+                && editor::cursor_count(window.active_edit()) <= 1
+        };
+        let action = commands::for_key(pressed, |scope| match scope {
+            Scope::Anywhere => true,
+            Scope::OutsideInputs => !in_panel_input,
+            Scope::OutsidePanel => !in_panel,
+            Scope::Preview => window.preview_shown && msg.hwnd == window.preview,
+            Scope::Paged => viewing,
+            Scope::NotPaged => !viewing,
+            Scope::OneCursor => one_cursor(),
+            Scope::SelectedLines => {
+                one_cursor() && editor::selected_text(window.active_edit()).contains('\n')
             }
-            (true, false, false, VK_Y) if !in_panel_input => Redo,
-            (true, false, false, VK_V) if !in_panel_input => Paste,
-            (false, true, true, VK_F) => Format,
-            (false, _, false, VK_F3) => {
-                if shift {
-                    PrevMatch
-                } else {
-                    NextMatch
-                }
-            }
-            (true, _, false, VK_F3) => {
-                if shift {
-                    FindPrevFromSelection
-                } else {
-                    FindNextFromSelection
-                }
-            }
-            (false, false, false, VK_F5) => Reload,
-            (false, false, false, VK_F7) => NextDiff,
-            (false, true, false, VK_F7) => PrevDiff,
-            (false, false, false, VK_F11) => ToggleDistractionFree,
-            (true, false, false, VK_OEM_5) if !in_panel_input => SplitEditor,
-            (true, true, false, VK_OEM_5) if !in_panel_input => JumpMatchingBracket,
-            (true, _, false, VK_OEM_PLUS | VK_ADD) => ZoomIn,
-            (true, _, false, VK_OEM_MINUS | VK_SUBTRACT) => ZoomOut,
-            (true, _, false, VK_0 | VK_NUMPAD0) => ZoomReset,
-            (false, false, true, VK_LEFT) => {
-                if window.selected().is_some_and(Tab::viewing) {
-                    PrevPage
-                } else {
-                    NavigateBack
-                }
-            }
-            (false, false, true, VK_RIGHT) => {
-                if window.selected().is_some_and(Tab::viewing) {
-                    NextPage
-                } else {
-                    NavigateForward
-                }
-            }
-            (false, false, false, VK_F10) => {
-                let anchor = window.chrome.menu_anchor(TopMenu::File);
-                self.queue_menu(index, anchor, MenuKind::Top(TopMenu::File));
-                return true;
-            }
-            _ => return false,
+            Scope::Native => false,
+        });
+        let Some(action) = action else {
+            return false;
         };
         self.action(index, action);
         true
@@ -22487,5 +21769,146 @@ mod tests {
         assert_eq!(got[..4], [(14, 14), (11, 11), (14, 14), (11, 11)]);
         // Undo in the second pane goes to the undone edit.
         assert_eq!(got[4..6], [(14, 14), (11, 11)]);
+    }
+
+    #[test]
+    fn bl076_menus_and_keys_match_the_command_table() {
+        fn collect(menu: HMENU, ids: &mut HashSet<u32>) {
+            for pos in 0..unsafe { GetMenuItemCount(menu) } {
+                let submenu = unsafe { GetSubMenu(menu, pos) };
+                if submenu.is_null() {
+                    ids.insert(unsafe { GetMenuItemID(menu, pos) });
+                } else {
+                    collect(submenu, ids);
+                }
+            }
+        }
+        let mut shown = HashSet::new();
+        let mut see = |app: &App, win: usize| {
+            let tops = [
+                TopMenu::File,
+                TopMenu::Edit,
+                TopMenu::Search,
+                TopMenu::Format,
+                TopMenu::View,
+                TopMenu::Tabs,
+                TopMenu::Help,
+            ];
+            let contexts = [
+                MenuKind::TabContext,
+                MenuKind::EditorContext,
+                MenuKind::PreviewContext,
+            ];
+            for kind in tops.map(MenuKind::Top).into_iter().chain(contexts) {
+                collect(app.build_menu(win, kind).unwrap().0, &mut shown);
+            }
+        };
+
+        let (mut app, win, edit) = app_with("# one\n\ntwo", Language::Markdown);
+        app.windows[win].tabs[0].disk_conflict = true;
+        app.available_update = Some(UpdateInfo {
+            version: "9.9.9".into(),
+            notes: String::new(),
+            changelog: String::new(),
+            compare_url: String::new(),
+            url: String::new(),
+            sha256: String::new(),
+            channel: UpdateChannel::Stable,
+        });
+        see(&app, win);
+        app.windows[win].tabs[0].disk_conflict = false;
+        app.windows[win].tabs[0].external_changed = true;
+        assert!(app.new_tab(win, None));
+        app.windows[win].activate(0);
+        app.action(win, Action::CompareWithTab);
+        see(&app, win);
+        app.action(win, Action::CloseSplit);
+        app.windows[win].tabs[0].external_changed = false;
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.txt");
+        fs::write(&big, "line\n".repeat(2_000_000)).unwrap();
+        assert!(app.new_tab(win, Some((big.clone(), load(&big).unwrap()))));
+        let paged = app.windows[win].active;
+        see(&app, win);
+
+        app.windows[win].activate(0);
+        app.windows[win].markdown_preview = true;
+        app.windows[win].update_preview(true);
+        let mut bad = Vec::new();
+        for command in &COMMANDS {
+            if shown.contains(&(command.action as u32)) == command.menu.is_empty() {
+                bad.push(format!("{:?} in the menus", command.action));
+            }
+            if command.scope == Scope::Native {
+                continue;
+            }
+            for key in command.keys() {
+                let tab = if command.scope == Scope::Paged {
+                    paged
+                } else {
+                    0
+                };
+                let window = &mut app.windows[win];
+                window.activate(tab);
+                window.chord_pending = key.chord;
+                let hwnd = match command.scope {
+                    Scope::Preview => window.preview,
+                    _ => window.active_edit(),
+                };
+                let end = if command.scope == Scope::SelectedLines {
+                    6
+                } else {
+                    0
+                };
+                editor::select(edit, 0, end, false);
+                let mut modifiers = Vec::new();
+                for (held, modifier) in [
+                    (key.ctrl, VK_CONTROL),
+                    (key.shift, VK_SHIFT),
+                    (key.alt, VK_MENU),
+                ] {
+                    if held {
+                        modifiers.push(modifier);
+                    }
+                }
+                app.test_hooks.actions = Some(Vec::new());
+                let used = press(&mut app, hwnd, &modifiers, key.vk);
+                let ran = app.test_hooks.actions.take().unwrap();
+                if !used || ran != [command.action] {
+                    bad.push(format!("{:?} ran {ran:?}", command.action));
+                }
+            }
+        }
+
+        // The search box edits its own text with these.
+        app.windows[win].activate(0);
+        app.windows[win].show_panel(Panel::Find);
+        let query = app.windows[win].controls.query;
+        let ctrl = &[VK_CONTROL][..];
+        let shift = &[VK_SHIFT][..];
+        for (modifiers, key) in [
+            (ctrl, VK_C),
+            (ctrl, VK_V),
+            (ctrl, VK_X),
+            (ctrl, VK_Z),
+            (ctrl, VK_Y),
+            (ctrl, VK_A),
+            (ctrl, VK_D),
+            (ctrl, VK_L),
+            (ctrl, VK_INSERT),
+            (shift, VK_INSERT),
+            (&[], VK_DELETE),
+            (&[], VK_TAB),
+            (shift, VK_TAB),
+        ] {
+            app.test_hooks.actions = Some(Vec::new());
+            press(&mut app, query, modifiers, key);
+            let ran = app.test_hooks.actions.take().unwrap();
+            if !ran.is_empty() {
+                bad.push(format!("{modifiers:?} {key} in the search box ran {ran:?}"));
+            }
+        }
+        cleanup_app(app);
+        assert!(bad.is_empty(), "{bad:?}");
     }
 }
