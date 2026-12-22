@@ -3080,17 +3080,19 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let folder = dir.path().join("folder");
             fs::create_dir(&folder).unwrap();
-            let path = folder.join("x.txt");
-            fs::write(&path, "old").unwrap();
+            let [path, other] = ["x.txt", "other.txt"].map(|name| folder.join(name));
             let _reset = ResetAcl(folder.clone());
-            icacls(
-                &path,
-                &[
-                    "/inheritance:r",
-                    "/grant:r",
-                    &format!("{user}:{file_rights}"),
-                ],
-            );
+            for file in [&path, &other] {
+                fs::write(file, "old").unwrap();
+                icacls(
+                    file,
+                    &[
+                        "/inheritance:r",
+                        "/grant:r",
+                        &format!("{user}:{file_rights}"),
+                    ],
+                );
+            }
             icacls(
                 &folder,
                 &[
@@ -3100,12 +3102,21 @@ mod tests {
                     "*S-1-3-0:(OI)(CI)(IO)F",
                 ],
             );
+            // An administrator with the restore privilege, as on GitHub's runners, may replace the
+            // file whatever its permissions say. Then saving is right to succeed.
+            let new = folder.join("new.tmp");
+            fs::write(&new, "new").unwrap();
+            if fs::rename(&new, &other).is_ok() {
+                eprintln!("skipped: this account can replace a file it may not delete");
+                return;
+            }
+            fs::remove_file(&new).unwrap();
             let stamp = Stamp::read(&path).unwrap();
             let stale = Stamp::MISSING;
             for expected in [&stamp, &stale] {
                 assert!(save(&path, "new", FileFormat::default(), Some(expected)).is_err());
                 assert_eq!(fs::read_to_string(&path).unwrap(), "old");
-                assert_eq!(fs::read_dir(&folder).unwrap().count(), 1, "{file_rights}");
+                assert_eq!(fs::read_dir(&folder).unwrap().count(), 2, "{file_rights}");
             }
         }
     }
