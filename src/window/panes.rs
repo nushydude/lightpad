@@ -7,7 +7,7 @@ use super::*;
 pub(super) struct Follow {
     /// Go to the end, wherever the view is.
     pub(super) jump: bool,
-    /// The page, pane and view when the jump began to wait. It is dropped if the user moves on.
+    /// The page, pane and view at the last look, while the jump waits. It is dropped if the user moves on.
     pub(super) jump_from: Option<(u64, HWND, editor::ViewPlace)>,
     /// The page last shown because it was the end of the file, which may have grown since.
     tail_page: Option<u64>,
@@ -219,6 +219,9 @@ impl Window {
     pub(super) fn keep_following(&mut self, followed: bool) {
         let edit = self.active_edit();
         if let Some(follow) = self.selected_mut().and_then(|tab| tab.follow.as_mut()) {
+            if followed {
+                follow.jump_from = None;
+            }
             let followed = followed && !follow.jump;
             if followed {
                 editor::scroll_to_end(edit);
@@ -551,10 +554,10 @@ impl App {
         };
         if let (Some(follow), Mode::View { start, .. }) = (&mut tab.follow, &tab.mode) {
             follow.jump &= to_end;
-            if follow.jump {
-                let place = || (*start, edit, editor::view_place(edit));
-                follow.jump_from.get_or_insert_with(place);
-            }
+            // Taken anew each time, as the pane and its size may have changed.
+            follow.jump_from = follow
+                .jump
+                .then(|| (*start, edit, editor::view_place(edit)));
         }
         let (Some(_), false, Some(path)) = (&tab.follow, tab.polling, &tab.path) else {
             return;

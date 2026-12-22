@@ -605,6 +605,11 @@ unsafe extern "system" fn edit_subclass_proc(
     if typing {
         end_typing(hwnd);
     }
+    if matches!(msg, EM_UNDO | WM_UNDO | REDO) && has_huge_row(hwnd) {
+        // It can leave the whole text selected, for the next key to replace.
+        let start = selection(hwnd).start;
+        select(hwnd, start, start, true);
+    }
     if mutates_text {
         invalidate_line_index(hwnd);
     }
@@ -1727,6 +1732,8 @@ pub fn text_edited(control: HWND) {
         }
     }
     if let Some(state) = subclass_state(control) {
+        // What was typed or pasted may be gone before the index is built again.
+        state.joined |= change.is_none();
         state.typed = change;
     }
 }
@@ -4654,8 +4661,10 @@ mod tests {
                 let edited = text(edit) == new;
                 message(edit, EM_UNDO, 0, 0);
                 let undone = text(edit) == old;
-                if !(edited && undone) {
-                    wrong.push((new.len(), at, edited, undone));
+                let sel = selection(edit);
+                let caret = sel.start == sel.end;
+                if !(edited && undone && caret) {
+                    wrong.push((new.len(), at, edited, undone, caret));
                 }
                 unsafe { DestroyWindow(edit) };
             }

@@ -5866,6 +5866,35 @@ fn bl067_moving_on_while_the_file_cannot_be_read_cancels_the_jump_to_its_end() {
 }
 
 #[test]
+fn bl067_a_waiting_jump_survives_a_resize_and_ends_when_the_user_scrolls() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, away) = (dir.path().join("app.log"), dir.path().join("away.log"));
+    let mut app = App::new().unwrap();
+    let (win, edit) = paged_log(&mut app, &path);
+    let page = |app: &App| app.windows[win].tabs[1].text_rev().1;
+    fs::rename(&path, &away).unwrap();
+    app.action(win, Action::FollowFile);
+    poll_once(&mut app, win);
+    assert!(app.windows[win].follows_end());
+
+    unsafe { MoveWindow(app.windows[win].hwnd, 0, 0, 700, 420, 0) };
+    app.windows[win].layout();
+    poll_once(&mut app, win);
+    assert!(app.windows[win].follows_end());
+
+    message(edit, EM_LINESCROLL, 0, 100);
+    let top = message(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+    assert!(top > 0);
+    assert!(!app.windows[win].follows_end());
+    fs::rename(&away, &path).unwrap();
+    poll_once(&mut app, win);
+    poll_once(&mut app, win);
+    assert_eq!(page(&app), 0);
+    assert_eq!(message(edit, EM_GETFIRSTVISIBLELINE, 0, 0), top);
+    cleanup_app(app);
+}
+
+#[test]
 fn bl067_the_second_pane_gets_followed_text_without_a_reload() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("app.log");
