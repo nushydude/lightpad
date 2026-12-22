@@ -1,8 +1,8 @@
 //! File decoding, newline preservation, and bounded read-only access to large files.
 //!
 //! Editable files are limited to 8 MiB. Large-file offsets refer to bytes in the
-//! original file (including any BOM); pages contain at most 64 KiB of source data.
-//! Only UTF-8 and BOM-marked UTF-16 are supported. Search is case-sensitive.
+//! original file (including any BOM); pages contain at most 256 KiB of source data.
+//! Every encoding that can be edited can also be paged.
 use std::{
     ffi::OsString,
     fs::{self, File},
