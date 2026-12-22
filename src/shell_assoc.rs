@@ -227,6 +227,15 @@ pub fn reveal_in_explorer(path: PathBuf) {
 fn shell_item(path: &Path) -> *mut ITEMIDLIST {
     // The shell does not accept forward slashes.
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    // Nor the `\\?\` form of a path.
+    let text = path.to_string_lossy();
+    let path = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    };
     unsafe { ILCreateFromPathW(wide(path).as_ptr()) }
 }
 
@@ -845,7 +854,7 @@ mod tests {
             std::fs::write(&path, "").unwrap();
             let slashes = PathBuf::from(path.to_string_lossy().replace('\\', "/"));
             let real = std::fs::canonicalize(&path).unwrap();
-            for given in [&path, &slashes] {
+            for given in [&path, &slashes, &real] {
                 let found = resolve(given);
                 let same = found
                     .as_ref()

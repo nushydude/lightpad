@@ -5940,14 +5940,20 @@ impl App {
         }
     }
 
+    /// Takes over what changed in one window since the last time. The next save writes it.
+    fn take_view_prefs(&mut self, index: usize) {
+        let win = &mut self.windows[index];
+        let new = win.view_prefs();
+        let old = std::mem::replace(&mut win.saved_prefs, new);
+        old.merge_changes(new, &mut self.settings);
+    }
+
     fn save_settings(&mut self) {
         self.settings.indent = self.format_options.indent.into();
         self.settings.format_on_save = self.format_on_save;
         self.settings.update_channel = self.update_channel.into();
-        for win in &mut self.windows {
-            let new = win.view_prefs();
-            let old = std::mem::replace(&mut win.saved_prefs, new);
-            old.merge_changes(new, &mut self.settings);
+        for index in 0..self.windows.len() {
+            self.take_view_prefs(index);
         }
         if let Some(win) = self.windows.first() {
             let mut rc: RECT = unsafe { zeroed() };
@@ -14171,6 +14177,8 @@ impl App {
                 let update_label = self.update_label();
                 let updating = self.installing_update;
                 self.windows[index].paint(update_label.as_deref(), updating);
+                // Ctrl+wheel zooms inside RichEdit and is noticed while painting.
+                self.take_view_prefs(index);
             }
             WM_ERASEBKGND => return Some(1),
             WM_SETTINGCHANGE => {
@@ -20105,6 +20113,24 @@ mod tests {
         cleanup_app(app);
         assert_eq!(kept, expected);
         assert_eq!(after_close, expected);
+    }
+
+    #[test]
+    fn bl065_the_latest_zoom_is_the_one_saved() {
+        let mut app = App::new().unwrap();
+        let first = app.new_window(true, None).unwrap();
+        let second = app.new_window(true, None).unwrap();
+        let before = app.settings.zoom;
+        // What Ctrl+wheel does.
+        let edit = app.windows[second].selected().unwrap().edit;
+        editor::set_view(edit, app.windows[second].wrap, before + 50);
+        let hwnd = app.windows[second].hwnd;
+        app.window_message(second, WM_PAINT, 0, 0);
+        unsafe { ValidateRect(hwnd, null()) };
+        app.action(first, Action::ZoomIn);
+        let saved = app.settings.zoom;
+        cleanup_app(app);
+        assert_eq!(saved, before + 10);
     }
 
     #[test]
