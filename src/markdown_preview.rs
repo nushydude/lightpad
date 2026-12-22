@@ -172,8 +172,29 @@ impl PreviewPalette {
         paper: Rgb(26, 29, 27),
     };
 
-    const fn for_theme(dark: bool) -> Self {
-        if dark { Self::DARK } else { Self::LIGHT }
+    fn for_theme(dark: bool) -> Self {
+        let Some(p) = crate::chrome::contrast() else {
+            return if dark { Self::DARK } else { Self::LIGHT };
+        };
+        let rgb = |color: u32| {
+            let [r, g, b, _] = color.to_le_bytes();
+            Rgb(r, g, b)
+        };
+        Self {
+            ink: rgb(p.ink),
+            muted: rgb(p.muted),
+            link: rgb(p.green),
+            border: rgb(p.line),
+            header_border: rgb(p.line),
+            table_header_bg: rgb(p.paper),
+            table_stripe_bg: rgb(p.paper),
+            code_bg: rgb(p.paper),
+            inline_code_bg: rgb(p.paper),
+            code_ink: rgb(p.ink),
+            quote_bg: rgb(p.paper),
+            accent: rgb(p.green),
+            paper: rgb(p.paper),
+        }
     }
 
     fn write_colortbl(&self, out: &mut String) {

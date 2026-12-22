@@ -104,6 +104,11 @@ const NOTIFY_WINDOW_TITLE: *const u16 = w!("Lightpad.SingleInstance");
 const TOAST_CLASS_NAME: *const u16 = w!("Lightpad.Toast");
 const IPC_ACTIVATE_MAGIC: usize = 0x4C50_4143; // "LPAC"
 
+#[cfg(test)]
+thread_local! {
+    static LOAD_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct SingleInstanceGuard(HANDLE);
 
 impl SingleInstanceGuard {
@@ -272,6 +277,7 @@ fn acquire_or_handoff(launch: &LaunchArgs) -> Option<SingleInstanceGuard> {
 }
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_CAPTION_COLOR: u32 = 35;
+const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
 const APP_ICON_ID: usize = shell_assoc::APP_ICON_ID as usize;
 const CF_UNICODETEXT_CLIP: u32 = 13;
 const FIND_BUTTON: u32 = 701;
@@ -593,6 +599,17 @@ enum Mode {
         search_hits: Arc<AtomicU64>,
         cancelled: Arc<AtomicBool>,
     },
+    Unloaded(Box<Unloaded>),
+}
+
+/// A tab of the last session that has not been read yet, or could not be. Its editor is null until
+/// the first attempt, then empty and read-only; see `Window::ensure_loaded`.
+struct Unloaded {
+    saved: SavedTab,
+    session_dir: PathBuf,
+    indent: Indent,
+    /// Why the last attempt failed.
+    error: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -705,6 +722,7 @@ struct Follow {
 
 struct Tab {
     id: u64,
+    /// Null only while `Mode::Unloaded` has not been tried.
     edit: HWND,
     path: Option<PathBuf>,
     /// `path` as resolved when it was last read or written, to compare without the disk.
@@ -743,12 +761,65 @@ type TextRev = (u64, u64, u64, bool);
 type ComparedText = [(u64, TextRev); 2];
 
 impl Tab {
+    fn new(id: u64, edit: HWND) -> Self {
+        Self {
+            id,
+            edit,
+            path: None,
+            canonical: None,
+            label: "Untitled".into(),
+            format: FileFormat::default(),
+            disk_encoding: None,
+            language: Language::Plain,
+            language_locked: false,
+            mode: Mode::Edit { stamp: None },
+            edit_seq: 0,
+            reload_token: 0,
+            formatting: false,
+            validation_seq: 0,
+            validation: ValidationState::Idle,
+            needs_validation: false,
+            has_highlights: false,
+            draft_id: None,
+            draft_seq: 0,
+            saved_draft_seq: 0,
+            disk_conflict: false,
+            external_changed: false,
+            warned_stamp: None,
+            pinned: false,
+            follow: None,
+            polling: false,
+            search: TabSearchState::default(),
+        }
+    }
+
+    /// A tab that stands for a saved one without reading it.
+    fn unread(id: u64, saved: SavedTab, session_dir: PathBuf, indent: Indent) -> Self {
+        let mut tab = Self::new(id, null_mut());
+        tab.path = saved.path.as_ref().map(PathBuf::from);
+        tab.canonical = saved.canonical.as_ref().map(PathBuf::from);
+        tab.label = saved.label.clone();
+        tab.format = saved.format;
+        tab.disk_encoding = saved.disk_encoding;
+        tab.language = saved.language;
+        tab.language_locked = saved.language_locked;
+        tab.draft_id = saved.draft_id.clone();
+        tab.pinned = saved.pinned;
+        tab.mode = Mode::Unloaded(Box::new(Unloaded {
+            saved,
+            session_dir,
+            indent,
+            error: None,
+        }));
+        tab
+    }
+
     fn text_rev(&self) -> TextRev {
         match self.mode {
             Mode::View {
                 start, end, pretty, ..
             } => (self.edit_seq, start, end, pretty),
-            Mode::Edit { .. } => (self.edit_seq, 0, 0, false),
+            Mode::Edit { .. } | Mode::Unloaded(_) => (self.edit_seq, 0, 0, false),
         }
     }
 
@@ -817,11 +888,54 @@ impl Tab {
         self.check_disk();
     }
 
+    /// Whether the editor holds no editable document: a page of a large file, or nothing yet.
     fn viewing(&self) -> bool {
-        matches!(self.mode, Mode::View { .. })
+        !matches!(self.mode, Mode::Edit { .. })
+    }
+
+    fn unloaded(&self) -> Option<&Unloaded> {
+        match &self.mode {
+            Mode::Unloaded(unloaded) => Some(unloaded),
+            _ => None,
+        }
+    }
+
+    /// Reads what an unloaded tab stands for. An error leaves the tab as it was. Returns whether
+    /// the text needs word wrap.
+    fn load(&mut self, syntax_highlight: bool, dark: bool) -> io::Result<bool> {
+        let Mode::Unloaded(unloaded) = &self.mode else {
+            return Ok(false);
+        };
+        let indent = unloaded.indent;
+        let mut saved = unloaded.saved.clone();
+        saved.language = self.language;
+        saved.language_locked = self.language_locked;
+        if let Some(id) = &saved.draft_id {
+            let text = session::read_draft(&unloaded.session_dir, id)?;
+            fill_draft_tab(self, saved, &text, syntax_highlight, dark);
+            return Ok(false);
+        }
+        let path = self.path.clone().ok_or(io::ErrorKind::NotFound)?;
+        let preferred = saved.disk_encoding.or(Some(saved.format.encoding()));
+        let loaded = load_with_preferred_encoding(&path, preferred)?;
+        let auto_wrap = fill_tab(self, path, loaded, indent);
+        if saved.language_locked {
+            self.language = saved.language;
+            self.language_locked = true;
+        }
+        if let (Mode::View { pretty, .. }, Some(offset)) = (&mut self.mode, saved.large_offset) {
+            *pretty = saved.large_pretty;
+            let _ = show_page(self, offset, PageMove::Jump, indent, syntax_highlight, dark);
+        } else if !self.viewing() {
+            restore_caret(self.edit, &saved);
+        }
+        Ok(auto_wrap)
     }
 
     fn dirty(&self) -> bool {
+        if self.unloaded().is_some() {
+            return self.draft_id.is_some();
+        }
         if self.viewing() {
             return false;
         }
@@ -831,6 +945,8 @@ impl Tab {
         editor::dirty(self.edit)
     }
 
+    /// Whether the editor holds text that only a draft would bring back. The draft of an unloaded
+    /// tab is already on the disk.
     fn needs_recovery(&self) -> bool {
         !self.viewing() && (self.dirty() || (self.path.is_none() && editor::length(self.edit) > 0))
     }
@@ -847,7 +963,7 @@ impl Tab {
         // RichEdit stores text internally as UTF-16 (2 bytes per code unit).
         let edit_utf16_bytes = (editor::length(self.edit).max(0) as u64) * 2;
         let mode_bytes = match &self.mode {
-            Mode::Edit { .. } => 0,
+            Mode::Edit { .. } | Mode::Unloaded(_) => 0,
             Mode::View { raw_text, back, .. } => {
                 raw_text.capacity() as u64 + (back.capacity() * size_of::<u64>()) as u64
             }
@@ -1122,6 +1238,7 @@ impl Controls {
                 self.query,
                 self.clear_query,
                 self.match_case,
+                self.whole_word,
                 self.regex,
                 self.multiline,
                 self.find,
@@ -1132,6 +1249,7 @@ impl Controls {
                 self.query,
                 self.clear_query,
                 self.match_case,
+                self.whole_word,
                 self.regex,
                 self.multiline,
                 self.find,
@@ -1198,6 +1316,50 @@ enum DiffStep {
     Previous,
 }
 
+/// The settings each window has its own copy of.
+#[derive(Clone, Copy)]
+struct ViewPrefs {
+    wrap: bool,
+    zoom: usize,
+    line_numbers: bool,
+    syntax_highlight: bool,
+    always_on_top: bool,
+    markdown_preview: bool,
+}
+
+impl ViewPrefs {
+    /// Takes over only what changed, so a window cannot undo what another one saved.
+    fn merge_changes(self, new: Self, settings: &mut Settings) {
+        fn merge<T: PartialEq>(old: T, new: T, setting: &mut T) {
+            if old != new {
+                *setting = new;
+            }
+        }
+        merge(self.wrap, new.wrap, &mut settings.wrap);
+        merge(self.zoom, new.zoom, &mut settings.zoom);
+        merge(
+            self.line_numbers,
+            new.line_numbers,
+            &mut settings.line_numbers,
+        );
+        merge(
+            self.syntax_highlight,
+            new.syntax_highlight,
+            &mut settings.syntax_highlight,
+        );
+        merge(
+            self.always_on_top,
+            new.always_on_top,
+            &mut settings.always_on_top,
+        );
+        merge(
+            self.markdown_preview,
+            new.markdown_preview,
+            &mut settings.markdown_preview,
+        );
+    }
+}
+
 struct Window {
     id: u64,
     hwnd: HWND,
@@ -1210,6 +1372,8 @@ struct Window {
     dark: bool,
     tabs: Vec<Tab>,
     active: usize,
+    /// The leftmost tab in the strip, which scrolls only to reveal the active tab.
+    first_tab: usize,
     closed_tabs: Vec<ClosedTab>,
     controls: Controls,
     cross_tab_results: Option<SearchResults>,
@@ -1227,6 +1391,10 @@ struct Window {
     gutter_width: i32,
     zoom: usize,
     hover: Hit,
+    /// The banner button that keys go to instead of the editor (F6), while it is there.
+    banner_focus: Option<Hit>,
+    /// The key that pressed a banner button and may still be held down.
+    banner_key: Option<u16>,
     open_menu: Option<TopMenu>,
     tracking_mouse: bool,
     drag: Option<(usize, POINT)>,
@@ -1260,6 +1428,7 @@ struct Window {
     toast: HWND,
     toast_text: Option<String>,
     visual_aids: editor::VisualAids,
+    /// The line-number setting while distraction-free mode hides them.
     distraction_free_backup: Option<bool>,
     comparison: Option<Comparison>,
     /// Another thread is comparing two texts.
@@ -1267,6 +1436,8 @@ struct Window {
     /// A step that waits for that thread.
     pending_step: Option<(DiffStep, ComparedText)>,
     follow_timer: bool,
+    /// What this window last contributed to the settings.
+    saved_prefs: ViewPrefs,
 }
 
 impl Drop for Window {
@@ -1287,11 +1458,24 @@ impl Window {
         self.tabs.get(self.active)
     }
 
+    fn create_editor(&self, instance: HINSTANCE) -> HWND {
+        let edit = editor::create(self.hwnd, instance, self.edit_font);
+        if !edit.is_null() {
+            let palette = Palette::for_theme(self.dark);
+            editor::set_background(edit, palette.paper, self.dark);
+            editor::set_visual_aids(edit, self.visual_aids);
+            editor::apply_highlights(edit, &[], highlight::default_color(self.dark));
+            editor::set_view(edit, self.wrap, self.zoom);
+        }
+        edit
+    }
+
     /// Every control that shows document text.
     fn editors(&self) -> impl Iterator<Item = HWND> + '_ {
         self.tabs
             .iter()
             .map(|tab| tab.edit)
+            .filter(|edit| !edit.is_null())
             .chain([self.split_clone])
     }
 
@@ -1497,6 +1681,17 @@ impl Window {
         })
     }
 
+    fn view_prefs(&self) -> ViewPrefs {
+        ViewPrefs {
+            wrap: self.wrap,
+            zoom: self.zoom,
+            line_numbers: self.distraction_free_backup.unwrap_or(self.line_numbers),
+            syntax_highlight: self.syntax_highlight,
+            always_on_top: self.always_on_top,
+            markdown_preview: self.markdown_preview,
+        }
+    }
+
     fn has_banner(&self) -> bool {
         self.pending > 0
             || self.recovery_banner.is_some()
@@ -1693,7 +1888,16 @@ impl Window {
             }
             if tab.external_changed {
                 let label = format!("{} changed on disk", tab.label);
-                return (Some(label), BannerKind::ExternalChanged);
+                return (Some(label), BannerKind::ExternalChanged { can_keep: true });
+            }
+            if let Some(error) = tab.unloaded().and_then(|held| held.error.as_ref()) {
+                let what = if tab.draft_id.is_some() {
+                    "The unsaved draft of "
+                } else {
+                    ""
+                };
+                let label = format!("{what}{} can't be read; tab kept · {error}", tab.label);
+                return (Some(label), BannerKind::ExternalChanged { can_keep: false });
             }
             if let Mode::View {
                 file,
@@ -1840,20 +2044,7 @@ impl Window {
         unsafe {
             DeleteObject(std::mem::replace(&mut self.paper_brush, new_paper));
             DeleteObject(std::mem::replace(&mut self.input_brush, new_input));
-            let dark_flag: u32 = u32::from(dark);
-            DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &dark_flag as *const _ as _,
-                size_of::<u32>() as u32,
-            );
-            let caption = p.bar;
-            DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_CAPTION_COLOR,
-                &caption as *const _ as _,
-                size_of::<u32>() as u32,
-            );
+            theme_title_bar(self.hwnd, dark);
         }
         for control in self.controls.ui_handles() {
             editor::set_control_dark_theme(control, dark);
@@ -1862,7 +2053,7 @@ impl Window {
             editor::set_control_dark_theme(control, dark);
         }
         let followed = self.follows_end();
-        for tab in &mut self.tabs {
+        for tab in self.tabs.iter_mut().filter(|tab| !tab.edit.is_null()) {
             editor::set_background(tab.edit, p.paper, dark);
             highlight_tab_now(tab, self.syntax_highlight, dark);
         }
@@ -1900,6 +2091,12 @@ impl Window {
         self.settle_split();
         let followed = self.follows_end();
         let client = client(self.hwnd);
+        // A minimised window has no width, and must not lose its place.
+        if client.right > 0 {
+            self.first_tab =
+                self.chrome
+                    .first_tab(client.right, self.tabs.len(), self.active, self.first_tab);
+        }
         let s = |value| self.chrome.scale(value);
         let panel_kind = self.panel();
         let panel = panel_kind != Panel::Hidden;
@@ -2200,7 +2397,70 @@ impl Window {
         self.activate(self.active);
     }
 
+    /// Makes the editor of a restored tab that has none yet.
+    fn ensure_editor(&mut self, index: usize) -> bool {
+        if self.tabs[index].edit.is_null() {
+            let edit = self.create_editor(unsafe { GetModuleHandleW(null()) });
+            if edit.is_null() {
+                return false;
+            }
+            message(edit, EM_SETREADONLY, 1, 0);
+            self.tabs[index].edit = edit;
+        }
+        true
+    }
+
+    /// Reads a restored tab if that has not happened yet, or failed before. Anything that needs the
+    /// text of a tab the user may not have looked at calls this first; false means there is none.
+    fn ensure_loaded(&mut self, index: usize) -> bool {
+        let (syntax_highlight, dark) = (self.syntax_highlight, self.dark);
+        match self.tabs.get(index) {
+            None => return false,
+            Some(tab) if tab.unloaded().is_none() => return true,
+            Some(_) => {}
+        }
+        if !self.ensure_editor(index) {
+            return false;
+        }
+        #[cfg(test)]
+        LOAD_ATTEMPTS.with(|count| count.set(count.get() + 1));
+        let tab = &mut self.tabs[index];
+        let loaded = tab.load(syntax_highlight, dark);
+        match (loaded, &mut tab.mode) {
+            (Ok(auto_wrap), _) => {
+                tab.needs_validation = true;
+                if auto_wrap && !self.wrap {
+                    self.wrap = true;
+                    for edit in self.editors() {
+                        editor::set_view(edit, self.wrap, self.zoom);
+                    }
+                }
+                true
+            }
+            (Err(error), Mode::Unloaded(unloaded)) => {
+                unloaded.error = Some(error.to_string());
+                false
+            }
+            (Err(_), _) => false,
+        }
+    }
+
+    /// Shows the tab of a file the user opened again, which also retries one that can't be read.
+    fn reopen_tab(&mut self, index: usize) {
+        if index == self.active {
+            self.ensure_loaded(index);
+        }
+        self.activate(index);
+    }
+
     fn show_tab(&mut self, index: usize, left: Option<u64>) {
+        // A failure is not repeated while the tab just stays active: a dead share takes seconds.
+        let tried = self.tabs[index]
+            .unloaded()
+            .is_some_and(|held| held.error.is_some());
+        if index != self.active || !tried {
+            self.ensure_loaded(index);
+        }
         self.cancel_live_search();
         self.save_active_search_ui();
         self.clone_focused &= self.active == index;
@@ -2259,6 +2519,26 @@ impl Window {
         }
     }
 
+    /// What Tab goes round: the open panel, then the results below the editor.
+    fn tab_order(&self) -> Vec<HWND> {
+        let c = &self.controls;
+        let mut order = c.tab_order(self.panel());
+        if self.results_height() > 0 {
+            order.extend([c.results_refresh, c.results_close, c.results_list]);
+        }
+        order
+    }
+
+    /// The banner buttons the keyboard can reach.
+    fn banner_hits(&self) -> Vec<Hit> {
+        let (label, kind) = self.banner_data();
+        self.chrome
+            .banner_buttons(client(self.hwnd).right, &kind.banner(label.as_deref()))
+            .into_iter()
+            .map(|(hit, _)| hit)
+            .collect()
+    }
+
     fn focus_editor(&self) {
         if self.selected().is_some() {
             unsafe { SetFocus(self.active_edit()) };
@@ -2292,13 +2572,27 @@ impl Window {
         })
     }
 
-    fn set_split(&mut self, mode: SplitMode) {
-        self.split_mode = mode;
+    /// Returns false, changing nothing, if one of the two tabs can't be read.
+    fn set_split(&mut self, mode: SplitMode) -> bool {
+        let before = std::mem::replace(&mut self.split_mode, mode);
+        if let Some(right) = self.right_tab_id() {
+            let right = self.tabs.iter().position(|tab| tab.id == right);
+            for index in [Some(self.active), right].into_iter().flatten() {
+                if !self.ensure_loaded(index) {
+                    self.split_mode = before;
+                    self.notice = format!("{} can't be read", self.tabs[index].label);
+                    self.layout();
+                    return false;
+                }
+            }
+        }
         self.split_left = None;
         self.clone_focused = false;
         self.layout();
         self.update_preview(false);
+        self.schedule_stale_pane();
         self.focus_editor();
+        true
     }
 
     /// Ends a split whose tabs are gone, or that would show one tab twice without being a
@@ -2805,6 +3099,7 @@ impl Window {
                             base
                         }
                     }
+                    Mode::Unloaded(_) => "Not available · F5 to try again".into(),
                     Mode::View { file: None, .. } => "Searching file…".into(),
                     Mode::View {
                         start, end, total, ..
@@ -2879,32 +3174,7 @@ impl Window {
             })
             .collect();
         let snap = self.chrome_snapshot(updating);
-        let banner = match (&snap.banner_label, snap.banner_kind) {
-            (Some(label), BannerKind::Progress(fraction)) => Banner::Progress { label, fraction },
-            (
-                Some(label),
-                BannerKind::LargeFile {
-                    can_prev,
-                    can_next,
-                    can_pretty,
-                    pretty,
-                    wrap,
-                },
-            ) => Banner::LargeFile {
-                label,
-                can_prev,
-                can_next,
-                can_pretty,
-                pretty,
-                wrap,
-            },
-            (Some(label), BannerKind::Conflict) => Banner::Conflict { label },
-            (Some(message), BannerKind::ExternalChanged) => Banner::ExternalChanged { message },
-            (Some(message), BannerKind::RecoveryFailed { can_open }) => {
-                Banner::RecoveryFailed { message, can_open }
-            }
-            _ => Banner::None,
-        };
+        let banner = snap.banner_kind.banner(snap.banner_label.as_deref());
         let parse_state = match (snap.parse_text.as_deref(), snap.parse_is_err) {
             (Some(msg), true) => ParseState::Error(msg),
             (Some(msg), false) => ParseState::Valid(msg),
@@ -2947,7 +3217,9 @@ impl Window {
             &crate::chrome::View {
                 tabs: &tabs,
                 active: self.active,
+                first_tab: self.first_tab,
                 hover: self.hover,
+                focus: self.banner_focus,
                 open_menu: self.open_menu,
                 status: &snap.status,
                 status_is_error: snap.status_is_error,
@@ -3039,7 +3311,9 @@ enum BannerKind {
     None,
     Progress(Option<f64>),
     Conflict,
-    ExternalChanged,
+    ExternalChanged {
+        can_keep: bool,
+    },
     RecoveryFailed {
         can_open: bool,
     },
@@ -3050,6 +3324,41 @@ enum BannerKind {
         pretty: bool,
         wrap: bool,
     },
+}
+
+impl BannerKind {
+    fn banner(self, label: Option<&str>) -> Banner<'_> {
+        let Some(label) = label else {
+            return Banner::None;
+        };
+        match self {
+            Self::None => Banner::None,
+            Self::Progress(fraction) => Banner::Progress { label, fraction },
+            Self::Conflict => Banner::Conflict { label },
+            Self::ExternalChanged { can_keep } => Banner::ExternalChanged {
+                message: label,
+                can_keep,
+            },
+            Self::RecoveryFailed { can_open } => Banner::RecoveryFailed {
+                message: label,
+                can_open,
+            },
+            Self::LargeFile {
+                can_prev,
+                can_next,
+                can_pretty,
+                pretty,
+                wrap,
+            } => Banner::LargeFile {
+                label,
+                can_prev,
+                can_next,
+                can_pretty,
+                pretty,
+                wrap,
+            },
+        }
+    }
 }
 
 struct WindowChromeSnapshot {
@@ -3222,6 +3531,7 @@ enum AfterSave {
 #[cfg(test)]
 #[derive(Default)]
 struct TestHooks {
+    contrast: Option<Palette>,
     save_prompts: VecDeque<i32>,
     save_paths: VecDeque<Option<PathBuf>>,
     recovery_choices: VecDeque<Option<RecoveryCloseChoice>>,
@@ -3452,6 +3762,8 @@ impl NavHistory {
 struct App {
     instance: HINSTANCE,
     notify_hwnd: HWND,
+    /// The last input was a key, not a click.
+    keyboard_used: bool,
     instance_guard: Option<SingleInstanceGuard>,
     last_active_window: Option<u64>,
     windows: Vec<Window>,
@@ -3898,7 +4210,8 @@ fn execute_modal_task(task: ModalTask, app_access: &mut impl AppAccess, ui: &mut
                             app.windows[idx].chrome.top_menu_rects()
                         })
                         .flatten();
-                    let _hook = rects.map(|rects| MenuHoverHook::install(hwnd, active_top, rects));
+                    let _hook =
+                        rects.map(|rects| MenuHoverHook::install(hwnd, &menu, active_top, rects));
                     let chosen = menu.show(hwnd, point);
                     drop(_hook);
                     (chosen, take_hovered_next_menu())
@@ -3933,6 +4246,9 @@ fn execute_modal_task(task: ModalTask, app_access: &mut impl AppAccess, ui: &mut
             app_access.access(|app| {
                 if let Some(index) = app.index_by_id(window_id) {
                     app.windows[index].open_menu = None;
+                    if matches!(app.windows[index].hover, Hit::Menu(_)) {
+                        app.windows[index].hover = Hit::None;
+                    }
                     refresh(app.windows[index].hwnd);
                     if result != 0 {
                         app.apply_menu_result(index, result);
@@ -4516,6 +4832,26 @@ enum SavePrep {
     Prompt { hwnd: HWND, initial: String },
 }
 
+fn theme_title_bar(hwnd: HWND, dark: bool) {
+    let (dark, caption) = match chrome::contrast() {
+        Some(_) => (0, DWMWA_COLOR_DEFAULT),
+        None => (u32::from(dark), Palette::for_theme(dark).bar),
+    };
+    for (attribute, value) in [
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, dark),
+        (DWMWA_CAPTION_COLOR, caption),
+    ] {
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute,
+                &value as *const u32 as _,
+                size_of::<u32>() as u32,
+            )
+        };
+    }
+}
+
 fn client(hwnd: HWND) -> RECT {
     let mut rect = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rect) };
@@ -4819,22 +5155,7 @@ fn show_update_dialog(owner: HWND, info: &UpdateInfo, dark: bool) -> bool {
     let title_font = create_dialog_font(w!("Segoe UI"), s(18), FW_SEMIBOLD as i32);
     let body_font = create_dialog_font(w!("Segoe UI"), s(13), FW_NORMAL as i32);
 
-    unsafe {
-        let dark_flag = u32::from(dark);
-        DwmSetWindowAttribute(
-            dlg,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark_flag as *const _ as _,
-            size_of::<u32>() as u32,
-        );
-        let caption = palette.bar;
-        DwmSetWindowAttribute(
-            dlg,
-            DWMWA_CAPTION_COLOR,
-            &caption as *const _ as _,
-            size_of::<u32>() as u32,
-        );
-    }
+    theme_title_bar(dlg, dark);
 
     let mut client = RECT::default();
     unsafe { GetClientRect(dlg, &mut client) };
@@ -5256,22 +5577,7 @@ fn show_picker_dialog(owner: HWND, title: &str, items: &[PickerItem], dark: bool
         unsafe { DeleteObject(bg_brush as _) };
         return None;
     }
-    unsafe {
-        let dark_flag = u32::from(dark);
-        DwmSetWindowAttribute(
-            dlg,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark_flag as *const _ as _,
-            size_of::<u32>() as u32,
-        );
-        let caption = pal.bar;
-        DwmSetWindowAttribute(
-            dlg,
-            DWMWA_CAPTION_COLOR,
-            &caption as *const _ as _,
-            size_of::<u32>() as u32,
-        );
-    }
+    theme_title_bar(dlg, dark);
 
     let mut rc: RECT = unsafe { zeroed() };
     unsafe { GetClientRect(dlg, &mut rc) };
@@ -5486,22 +5792,7 @@ fn show_recovery_close_dialog(
     let title_font = create_dialog_font(w!("Segoe UI"), s(16), FW_SEMIBOLD as i32);
     let body_font = create_dialog_font(w!("Segoe UI"), s(13), FW_NORMAL as i32);
 
-    unsafe {
-        let dark_flag = u32::from(dark);
-        DwmSetWindowAttribute(
-            dlg,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark_flag as *const _ as _,
-            size_of::<u32>() as u32,
-        );
-        let caption = palette.bar;
-        DwmSetWindowAttribute(
-            dlg,
-            DWMWA_CAPTION_COLOR,
-            &caption as *const _ as _,
-            size_of::<u32>() as u32,
-        );
-    }
+    theme_title_bar(dlg, dark);
 
     let mut client = RECT::default();
     unsafe { GetClientRect(dlg, &mut client) };
@@ -6131,9 +6422,12 @@ impl App {
         let session_dir = None;
         #[cfg(not(test))]
         let session_dir = crate::settings::data_dir();
+        #[cfg(not(test))]
+        chrome::set_contrast(chrome::system_contrast());
         Ok(Self {
             instance,
             notify_hwnd,
+            keyboard_used: false,
             instance_guard: None,
             last_active_window: None,
             windows: Vec::new(),
@@ -6193,17 +6487,22 @@ impl App {
         }
     }
 
+    /// Takes over what changed in one window since the last time. The next save writes it.
+    fn take_view_prefs(&mut self, index: usize) {
+        let win = &mut self.windows[index];
+        let new = win.view_prefs();
+        let old = std::mem::replace(&mut win.saved_prefs, new);
+        old.merge_changes(new, &mut self.settings);
+    }
+
     fn save_settings(&mut self) {
         self.settings.indent = self.format_options.indent.into();
         self.settings.format_on_save = self.format_on_save;
         self.settings.update_channel = self.update_channel.into();
+        for index in 0..self.windows.len() {
+            self.take_view_prefs(index);
+        }
         if let Some(win) = self.windows.first() {
-            self.settings.wrap = win.wrap;
-            self.settings.zoom = win.zoom;
-            self.settings.line_numbers = win.line_numbers;
-            self.settings.syntax_highlight = win.syntax_highlight;
-            self.settings.always_on_top = win.always_on_top;
-            self.settings.markdown_preview = win.markdown_preview;
             let mut rc: RECT = unsafe { zeroed() };
             if unsafe { IsIconic(win.hwnd) == 0 && GetWindowRect(win.hwnd, &mut rc) != 0 } {
                 let maximized = unsafe { IsZoomed(win.hwnd) != 0 };
@@ -6221,9 +6520,22 @@ impl App {
         self.settings.save();
     }
 
+    /// The user's theme, or in high contrast whether Windows' own colours are dark.
+    fn is_dark(&self) -> bool {
+        chrome::contrast().map_or_else(|| self.settings.theme.is_dark(), |p| p.is_dark())
+    }
+
+    /// Reads the high-contrast setting. Tests inject it instead.
+    fn system_contrast(&self) -> Option<Palette> {
+        #[cfg(test)]
+        return self.test_hooks.contrast;
+        #[cfg(not(test))]
+        chrome::system_contrast()
+    }
+
     fn set_theme_mode(&mut self, mode: ThemeMode) {
         self.settings.theme = mode;
-        let dark = mode.is_dark();
+        let dark = self.is_dark();
         for win in &mut self.windows {
             if win.dark != dark {
                 win.apply_theme(dark);
@@ -6233,12 +6545,13 @@ impl App {
     }
 
     fn refresh_system_theme(&mut self) {
-        if self.settings.theme != ThemeMode::System {
+        let changed = chrome::set_contrast(self.system_contrast());
+        if !changed && self.settings.theme != ThemeMode::System {
             return;
         }
-        let dark = ThemeMode::System.is_dark();
+        let dark = self.is_dark();
         for win in &mut self.windows {
-            if win.dark != dark {
+            if changed || win.dark != dark {
                 win.apply_theme(dark);
             }
         }
@@ -6362,6 +6675,7 @@ impl App {
             let mut saved = details.remove(&id).unwrap_or_else(|| SavedTab {
                 draft_id: None,
                 path: None,
+                canonical: None,
                 label: "Untitled".into(),
                 language: Language::Plain,
                 language_locked: false,
@@ -6517,6 +6831,7 @@ impl App {
     fn text_changed(&mut self, index: usize, edit: HWND) -> Option<editor::Change> {
         let live_diagnostics = self.settings.live_diagnostics;
         let window = self.windows.get_mut(index)?;
+        let pane = edit;
         let edit = if edit == window.split_clone {
             window.take_clone_edit()?
         } else {
@@ -6535,12 +6850,7 @@ impl App {
         tab.refresh_untitled_label();
         let tab_id = tab.id;
         let change = window.sync_clone();
-        let caret_edit = if pos == window.active {
-            window.active_edit()
-        } else {
-            edit
-        };
-        let offset = editor::selection(caret_edit).start;
+        let offset = editor::selection(pane).start;
         if window.active_gutter_width() != window.gutter_width {
             window.layout();
         }
@@ -6614,7 +6924,16 @@ impl App {
                     active_out = tabs_out.len();
                 }
                 let path_str = tab.path.as_ref().map(|p| p.to_string_lossy().into_owned());
+                let canonical = tab.canonical.as_ref();
+                let canonical = canonical.and_then(|p| p.to_str()).map(str::to_owned);
                 match &tab.mode {
+                    // The entry it came from still says all there is to know.
+                    Mode::Unloaded(unloaded) => tabs_out.push(SavedTab {
+                        language: tab.language,
+                        language_locked: tab.language_locked,
+                        pinned: tab.pinned,
+                        ..unloaded.saved.clone()
+                    }),
                     Mode::View { start, pretty, .. } => {
                         if tab.draft_id.is_some() {
                             marks.cleared.push(tab.id);
@@ -6623,6 +6942,7 @@ impl App {
                             tabs_out.push(SavedTab {
                                 draft_id: None,
                                 path: path_str,
+                                canonical,
                                 label: tab.label.clone(),
                                 language: tab.language,
                                 language_locked: tab.language_locked,
@@ -6666,6 +6986,7 @@ impl App {
                         tabs_out.push(SavedTab {
                             draft_id: next_draft_id,
                             path: path_str,
+                            canonical,
                             label: tab.label.clone(),
                             language: tab.language,
                             language_locked: tab.language_locked,
@@ -6768,44 +7089,7 @@ impl App {
         let Some(tab) = self.windows[index].selected_mut() else {
             return false;
         };
-        tab.label = saved.label;
-        tab.language = saved.language;
-        tab.language_locked = saved.language_locked;
-        tab.format = saved.format;
-        tab.draft_id = saved.draft_id;
-        tab.draft_seq = 1;
-        tab.saved_draft_seq = 1;
-        tab.edit_seq = 1;
-        editor::load(tab.edit, text, false);
-        if let Some(path) = saved.path.map(PathBuf::from) {
-            let stamp = saved.stamp.as_ref().map(SavedStamp::to_stamp);
-            let disk = Stamp::observed(&path);
-            tab.disk_conflict = match &stamp {
-                Some(saved) => saved != &disk,
-                None => Stamp::read_path(&path).is_err(),
-            };
-            tab.warned_stamp = tab.disk_conflict.then(|| disk.clone());
-            // An unreachable file is compared by name; resolving it could stall a second time.
-            tab.canonical = (disk.to_parts().1.is_some())
-                .then(|| std::fs::canonicalize(&path).ok())
-                .flatten();
-            tab.path = Some(path);
-            tab.disk_encoding = saved.disk_encoding.or(Some(saved.format.encoding()));
-            tab.mode = Mode::Edit { stamp };
-        } else {
-            tab.refresh_untitled_label();
-        }
-        if tab.path.is_some() || saved.dirty || !text.is_empty() {
-            message(tab.edit, EM_SETMODIFY, 1, 0);
-        }
-        highlight_tab_now(tab, syntax_highlight, dark);
-        let max = editor::length(tab.edit);
-        editor::select(
-            tab.edit,
-            saved.caret_start.clamp(0, max),
-            saved.caret_end.clamp(0, max),
-            true,
-        );
+        fill_draft_tab(tab, saved, text, syntax_highlight, dark);
         true
     }
 
@@ -6851,9 +7135,6 @@ impl App {
         };
         let mut restored_tabs = 0usize;
         let mut restored_drafts = 0usize;
-        let mut missing_files = 0usize;
-        let mut decode_failed_files = 0usize;
-        let mut unreadable_files = 0usize;
         let mut missing_drafts = 0usize;
 
         let mut saved_draft_ids = Vec::new();
@@ -6874,169 +7155,41 @@ impl App {
                     continue;
                 };
                 let mut active_target = 0usize;
-                let indent = self.format_options.indent;
-                let syntax_highlight = self.windows[win_idx].syntax_highlight;
-                let dark = self.windows[win_idx].dark;
-
-                for (saved_i, saved_tab) in saved_win.tabs.into_iter().enumerate() {
-                    let was_active = saved_i == saved_win.active;
-                    let pinned = saved_tab.pinned;
-                    let added = match saved_tab.path.as_deref() {
-                        None => {
-                            if let Some(ref draft_id) = saved_tab.draft_id {
-                                let draft_res = base_dir
-                                    .as_deref()
-                                    .map(|dir| session::read_draft(dir, draft_id));
-                                match draft_res {
-                                    Some(Ok(text)) => {
-                                        let ok = self.restore_draft_tab(win_idx, saved_tab, &text);
-                                        restored_tabs += usize::from(ok);
-                                        restored_drafts += usize::from(ok);
-                                        ok
-                                    }
-                                    Some(Err(_)) | None => {
-                                        missing_drafts += 1;
-                                        false
-                                    }
-                                }
-                            } else if !saved_tab.dirty {
-                                self.new_tab(win_idx, None)
-                            } else {
-                                missing_drafts += 1;
-                                false
-                            }
+                for (saved_i, mut saved_tab) in saved_win.tabs.into_iter().enumerate() {
+                    let id = saved_tab.draft_id.as_deref();
+                    let gone = id.is_some_and(|id| {
+                        base_dir
+                            .as_deref()
+                            .is_none_or(|dir| session::draft_is_gone(dir, id))
+                    });
+                    if gone || (saved_tab.dirty && id.is_none()) {
+                        missing_drafts += 1;
+                        saved_tab.draft_id = None;
+                        if saved_tab.path.is_none() {
+                            continue;
                         }
-                        Some(path_str) if saved_tab.large_offset.is_some() => {
-                            let path = PathBuf::from(path_str);
-                            let preferred = saved_tab
-                                .disk_encoding
-                                .or(Some(saved_tab.format.encoding()));
-                            match load_with_preferred_encoding(&path, preferred) {
-                                Ok(loaded) => {
-                                    let ok = self.new_tab(win_idx, Some((path, loaded)));
-                                    if ok {
-                                        if let Some(tab) = self.windows[win_idx].selected_mut() {
-                                            if saved_tab.language_locked {
-                                                tab.language = saved_tab.language;
-                                                tab.language_locked = true;
-                                            }
-                                            if let Mode::View { pretty, .. } = &mut tab.mode {
-                                                *pretty = saved_tab.large_pretty;
-                                            }
-                                            let _ = show_page(
-                                                tab,
-                                                saved_tab.large_offset.unwrap_or(0),
-                                                PageMove::Jump,
-                                                indent,
-                                                syntax_highlight,
-                                                dark,
-                                            );
-                                        }
-                                        restored_tabs += 1;
-                                    }
-                                    ok
-                                }
-                                Err(err) => {
-                                    if err.kind() == io::ErrorKind::NotFound {
-                                        missing_files += 1;
-                                    } else if err.kind() == io::ErrorKind::InvalidData {
-                                        decode_failed_files += 1;
-                                    } else {
-                                        unreadable_files += 1;
-                                    }
-                                    false
-                                }
-                            }
+                        saved_tab.dirty = false;
+                    }
+                    let unread = saved_tab.path.is_some() || saved_tab.draft_id.is_some();
+                    let tab = if let (true, Some(dir)) = (unread, &base_dir) {
+                        restored_tabs += 1;
+                        restored_drafts += usize::from(saved_tab.draft_id.is_some());
+                        let indent = self.format_options.indent;
+                        Tab::unread(self.id(), saved_tab, dir.clone(), indent)
+                    } else {
+                        let edit = self.windows[win_idx].create_editor(self.instance);
+                        if edit.is_null() {
+                            continue;
                         }
-                        Some(path_str) if saved_tab.dirty && saved_tab.draft_id.is_some() => {
-                            let path = PathBuf::from(path_str);
-                            let draft_id = saved_tab.draft_id.as_deref().unwrap();
-                            let draft_res = base_dir
-                                .as_deref()
-                                .map(|dir| session::read_draft(dir, draft_id));
-                            if let Some(Ok(text)) = draft_res {
-                                let ok = self.restore_draft_tab(win_idx, saved_tab, &text);
-                                restored_tabs += usize::from(ok);
-                                restored_drafts += usize::from(ok);
-                                ok
-                            } else {
-                                missing_drafts += 1;
-                                let preferred = saved_tab
-                                    .disk_encoding
-                                    .or(Some(saved_tab.format.encoding()));
-                                match load_with_preferred_encoding(&path, preferred) {
-                                    Ok(loaded) => {
-                                        let ok = self.new_tab(win_idx, Some((path, loaded)));
-                                        if ok {
-                                            if let Some(tab) = self.windows[win_idx].selected_mut()
-                                            {
-                                                if saved_tab.language_locked {
-                                                    tab.language = saved_tab.language;
-                                                    tab.language_locked = true;
-                                                }
-                                            }
-                                            restored_tabs += 1;
-                                        }
-                                        ok
-                                    }
-                                    Err(err) => {
-                                        if err.kind() == io::ErrorKind::NotFound {
-                                            missing_files += 1;
-                                        } else if err.kind() == io::ErrorKind::InvalidData {
-                                            decode_failed_files += 1;
-                                        } else {
-                                            unreadable_files += 1;
-                                        }
-                                        false
-                                    }
-                                }
-                            }
-                        }
-                        Some(path_str) => {
-                            let path = PathBuf::from(path_str);
-                            let preferred = saved_tab
-                                .disk_encoding
-                                .or(Some(saved_tab.format.encoding()));
-                            match load_with_preferred_encoding(&path, preferred) {
-                                Ok(loaded) => {
-                                    let ok = self.new_tab(win_idx, Some((path, loaded)));
-                                    if ok {
-                                        if let Some(tab) = self.windows[win_idx].selected_mut() {
-                                            if saved_tab.language_locked {
-                                                tab.language = saved_tab.language;
-                                                tab.language_locked = true;
-                                            }
-                                            let max = editor::length(tab.edit);
-                                            editor::select(
-                                                tab.edit,
-                                                saved_tab.caret_start.clamp(0, max),
-                                                saved_tab.caret_end.clamp(0, max),
-                                                true,
-                                            );
-                                        }
-                                        restored_tabs += 1;
-                                    }
-                                    ok
-                                }
-                                Err(err) => {
-                                    if err.kind() == io::ErrorKind::NotFound {
-                                        missing_files += 1;
-                                    } else if err.kind() == io::ErrorKind::InvalidData {
-                                        decode_failed_files += 1;
-                                    } else {
-                                        unreadable_files += 1;
-                                    }
-                                    false
-                                }
-                            }
-                        }
+                        let mut tab = Tab::new(self.id(), edit);
+                        tab.pinned = saved_tab.pinned;
+                        tab
                     };
-                    if let (true, Some(tab)) = (added, self.windows[win_idx].selected_mut()) {
-                        tab.pinned = pinned;
+                    let window = &mut self.windows[win_idx];
+                    if saved_i == saved_win.active {
+                        active_target = window.tabs.len();
                     }
-                    if added && was_active && !self.windows[win_idx].tabs.is_empty() {
-                        active_target = self.windows[win_idx].tabs.len() - 1;
-                    }
+                    window.tabs.push(tab);
                 }
 
                 if self.windows[win_idx].tabs.is_empty() {
@@ -7087,12 +7240,7 @@ impl App {
         }
         self.sync_recovery_banner();
 
-        if restored_tabs > 0
-            || missing_files > 0
-            || decode_failed_files > 0
-            || unreadable_files > 0
-            || missing_drafts > 0
-        {
+        if restored_tabs > 0 || missing_drafts > 0 {
             let mut parts = Vec::new();
             if restored_tabs > 0 {
                 let tab_word = if restored_tabs == 1 { "tab" } else { "tabs" };
@@ -7108,28 +7256,6 @@ impl App {
                 } else {
                     parts.push(format!("Restored {restored_tabs} {tab_word}"));
                 }
-            }
-            if missing_files > 0 {
-                let file_word = if missing_files == 1 { "file" } else { "files" };
-                parts.push(format!("{missing_files} missing {file_word} skipped"));
-            }
-            if decode_failed_files > 0 {
-                let file_word = if decode_failed_files == 1 {
-                    "file"
-                } else {
-                    "files"
-                };
-                parts.push(format!(
-                    "{decode_failed_files} {file_word} couldn't be decoded"
-                ));
-            }
-            if unreadable_files > 0 {
-                let file_word = if unreadable_files == 1 {
-                    "file"
-                } else {
-                    "files"
-                };
-                parts.push(format!("{unreadable_files} unreadable {file_word} skipped"));
             }
             if missing_drafts > 0 {
                 let draft_word = if missing_drafts == 1 {
@@ -7668,7 +7794,7 @@ impl App {
                 );
             }
         }
-        let dark = self.settings.theme.is_dark();
+        let dark = self.is_dark();
         let palette = Palette::for_theme(dark);
         let edit_font = font(&chrome, w!("Consolas"), 16);
         let ui_font = font(&chrome, w!("Segoe UI"), 14);
@@ -7703,20 +7829,7 @@ impl App {
         };
         unsafe {
             DragAcceptFiles(hwnd, 1);
-            let dark_flag = u32::from(dark);
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &dark_flag as *const _ as _,
-                size_of::<u32>() as u32,
-            );
-            let caption = palette.bar;
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_CAPTION_COLOR,
-                &caption as *const _ as _,
-                size_of::<u32>() as u32,
-            );
+            theme_title_bar(hwnd, dark);
         }
         for control in controls.ui_handles() {
             message(control, WM_SETFONT, ui_font as usize, 1);
@@ -7740,6 +7853,7 @@ impl App {
             dark,
             tabs: Vec::new(),
             active: 0,
+            first_tab: 0,
             closed_tabs: Vec::new(),
             controls,
             cross_tab_results: None,
@@ -7757,6 +7871,8 @@ impl App {
             gutter_width: 0,
             zoom: self.settings.zoom,
             hover: Hit::None,
+            banner_focus: None,
+            banner_key: None,
             open_menu: None,
             tracking_mouse: false,
             drag: None,
@@ -7786,6 +7902,14 @@ impl App {
             comparing: false,
             pending_step: None,
             follow_timer: false,
+            saved_prefs: ViewPrefs {
+                wrap: self.settings.wrap,
+                zoom: self.settings.zoom,
+                line_numbers: self.settings.line_numbers,
+                syntax_highlight: self.settings.syntax_highlight,
+                always_on_top: self.settings.always_on_top,
+                markdown_preview: self.settings.markdown_preview,
+            },
         });
         if self.settings.always_on_top {
             self.windows[index].apply_always_on_top();
@@ -7815,46 +7939,13 @@ impl App {
     fn new_tab(&mut self, index: usize, loaded: Option<(PathBuf, Loaded)>) -> bool {
         let id = self.id();
         let window = &mut self.windows[index];
-        let edit = editor::create(window.hwnd, self.instance, window.edit_font);
+        let edit = window.create_editor(self.instance);
         if edit.is_null() {
             let hwnd = window.hwnd;
             self.push_alert(hwnd, "Lightpad couldn't create a text buffer.");
             return false;
         }
-        let dark = window.dark;
-        let palette = Palette::for_theme(dark);
-        editor::set_background(edit, palette.paper, dark);
-        editor::set_visual_aids(edit, window.visual_aids);
-        editor::apply_highlights(edit, &[], highlight::default_color(dark));
-        let mut tab = Tab {
-            id,
-            edit,
-            path: None,
-            canonical: None,
-            label: "Untitled".into(),
-            format: FileFormat::default(),
-            disk_encoding: None,
-            language: Language::Plain,
-            language_locked: false,
-            mode: Mode::Edit { stamp: None },
-            edit_seq: 0,
-            reload_token: 0,
-            formatting: false,
-            validation_seq: 0,
-            validation: ValidationState::Idle,
-            needs_validation: false,
-            has_highlights: false,
-            draft_id: None,
-            draft_seq: 0,
-            saved_draft_seq: 0,
-            disk_conflict: false,
-            external_changed: false,
-            warned_stamp: None,
-            pinned: false,
-            follow: None,
-            polling: false,
-            search: TabSearchState::default(),
-        };
+        let mut tab = Tab::new(id, edit);
         let opened_path = loaded.as_ref().map(|(p, _)| p.clone());
         let has_loaded = loaded.is_some();
         let mut auto_wrap = false;
@@ -7864,11 +7955,10 @@ impl App {
         }
         if auto_wrap && !window.wrap {
             window.wrap = true;
-            for edit in window.editors() {
+            for edit in window.editors().chain([edit]) {
                 editor::set_view(edit, window.wrap, window.zoom);
             }
         }
-        editor::set_view(edit, window.wrap, window.zoom);
         window.tabs.push(tab);
         window.activate(window.tabs.len() - 1);
         if let Some(path) = opened_path {
@@ -8004,7 +8094,7 @@ impl App {
                     .filter(|&(win, tab)| self.windows[win].tabs[tab].path.as_ref() == Some(&path));
                 if let Some((win_idx, tab_idx)) = open {
                     let hwnd = self.windows[win_idx].hwnd;
-                    self.windows[win_idx].activate(tab_idx);
+                    self.windows[win_idx].reopen_tab(tab_idx);
                     unsafe { SetForegroundWindow(hwnd) };
                 } else {
                     to_open.push(path);
@@ -8306,7 +8396,7 @@ impl App {
                                 self.find_open_path(&path, loaded.canonical())
                             {
                                 let hwnd = self.windows[win_idx].hwnd;
-                                self.windows[win_idx].activate(tab_idx);
+                                self.windows[win_idx].reopen_tab(tab_idx);
                                 unsafe { SetForegroundWindow(hwnd) };
                                 self.windows[index].layout();
                                 continue;
@@ -9635,6 +9725,10 @@ impl App {
         }
         self.windows[from].save_active_search_ui();
         self.windows[to].save_active_search_ui();
+        // A tab that was not read yet is read once it is shown in the other window.
+        if !self.windows[from].ensure_editor(tab_index) {
+            return;
+        }
         let edit = self.windows[from].tabs[tab_index].edit;
         unsafe { ShowWindow(edit, SW_HIDE) };
         if unsafe { SetParent(edit, self.windows[to].hwnd) }.is_null() {
@@ -9717,32 +9811,7 @@ impl App {
         }
         let client_rect = client(window.hwnd);
         let snap = window.chrome_snapshot(self.installing_update);
-        let banner = match (&snap.banner_label, snap.banner_kind) {
-            (Some(label), BannerKind::Progress(fraction)) => Banner::Progress { label, fraction },
-            (
-                Some(label),
-                BannerKind::LargeFile {
-                    can_prev,
-                    can_next,
-                    can_pretty,
-                    pretty,
-                    wrap,
-                },
-            ) => Banner::LargeFile {
-                label,
-                can_prev,
-                can_next,
-                can_pretty,
-                pretty,
-                wrap,
-            },
-            (Some(label), BannerKind::Conflict) => Banner::Conflict { label },
-            (Some(message), BannerKind::ExternalChanged) => Banner::ExternalChanged { message },
-            (Some(message), BannerKind::RecoveryFailed { can_open }) => {
-                Banner::RecoveryFailed { message, can_open }
-            }
-            _ => Banner::None,
-        };
+        let banner = snap.banner_kind.banner(snap.banner_label.as_deref());
         let status_segments = window.selected().map(|tab| StatusSegments {
             encoding: tab.format.label(),
             eol: tab.format.eol_label(),
@@ -9755,6 +9824,7 @@ impl App {
             y,
             tab_count: window.tabs.len(),
             active: window.active,
+            first_tab: window.first_tab,
             can_format: snap.can_format,
             has_parse: snap.has_parse,
             has_update: self.available_update.is_some(),
@@ -9779,10 +9849,16 @@ impl App {
         let mut point = POINT { x, y };
         unsafe { ClientToScreen(window.hwnd, &mut point) };
         let hovered = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
-        if let Some(target) = self.index(hovered) {
+        // Another program's window over this strip does not turn the drop into a detach.
+        let own = &self.windows[index];
+        let over_bar =
+            (0..client(own.hwnd).right).contains(&x) && (0..own.chrome.top()).contains(&y);
+        if let Some(target) = self.index(hovered).or(over_bar.then_some(index)) {
             let mut local = point;
-            unsafe { ScreenToClient(hovered, &mut local) };
-            let hit = self.hit_window(target, local.x, local.y);
+            unsafe { ScreenToClient(self.windows[target].hwnd, &mut local) };
+            // Above the strip, the drop still goes to the tab below the pointer.
+            let hit_y = local.y.max(self.windows[target].chrome.menu_bar_height());
+            let hit = self.hit_window(target, local.x, hit_y);
             let before = match hit {
                 Hit::Tab(tab) | Hit::Close(tab) => Some(tab),
                 _ => None,
@@ -10517,8 +10593,18 @@ impl App {
         let mut total = 0usize;
         let mut tabs_with_hits = 0usize;
         let mut skipped_large = 0usize;
+        let mut unavailable = 0usize;
 
-        for tab in &window.tabs {
+        for pos in 0..window.tabs.len() {
+            // A tab that could not be read is tried again when it is shown, not on each search.
+            let failed = window.tabs[pos]
+                .unloaded()
+                .is_some_and(|held| held.error.is_some());
+            if failed || !window.ensure_loaded(pos) {
+                unavailable += 1;
+                continue;
+            }
+            let tab = &window.tabs[pos];
             if tab.viewing() {
                 skipped_large += 1;
                 continue;
@@ -10545,6 +10631,11 @@ impl App {
             }
         }
 
+        let unavailable = match unavailable {
+            0 => String::new(),
+            1 => " · 1 unavailable tab skipped".into(),
+            n => format!(" · {n} unavailable tabs skipped"),
+        };
         let query_preview = search::compact_preview(&query, 50);
         if total == 0 {
             window.set_cross_tab_results(None);
@@ -10553,6 +10644,7 @@ impl App {
             } else {
                 format!("No matches for \"{query_preview}\" across open tabs")
             };
+            window.notice.push_str(&unavailable);
             refresh(window.hwnd);
             return;
         }
@@ -10571,7 +10663,7 @@ impl App {
             )
         };
         window.notice = format!(
-            "Found {total} match{} across {tabs_with_hits} tab{}",
+            "Found {total} match{} across {tabs_with_hits} tab{}{unavailable}",
             if total == 1 { "" } else { "es" },
             if tabs_with_hits == 1 { "" } else { "s" },
         );
@@ -10867,6 +10959,7 @@ impl App {
                     ))
                 }
             }
+            Mode::Unloaded(_) => None,
             Mode::View {
                 start,
                 end,
@@ -10943,6 +11036,7 @@ impl App {
                     )
                 }
             }
+            Mode::Unloaded(_) => "Not loaded".into(),
             Mode::View {
                 start,
                 end,
@@ -11369,11 +11463,13 @@ impl App {
     }
 
     fn start_compare_with_tab(&mut self, index: usize, right_tab_id: u64) {
-        self.windows[index].set_split(SplitMode::Compare {
+        let mode = SplitMode::Compare {
             right_tab_id,
             hunk_index: 0,
-        });
-        self.step_diff(index, DiffStep::First);
+        };
+        if self.windows[index].set_split(mode) {
+            self.step_diff(index, DiffStep::First);
+        }
     }
 
     /// Starts following the file in the active tab, resumes at its end, or stops if it is there.
@@ -11902,7 +11998,7 @@ fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Indent) -> boo
             // Reloading keeps the choice made for this file.
             let pretty = match tab.mode {
                 Mode::View { pretty, .. } => pretty,
-                Mode::Edit { .. } => very_long,
+                Mode::Edit { .. } | Mode::Unloaded(_) => very_long,
             } && format::can_pretty_slice(tab.language);
             let display = if pretty {
                 format::pretty_slice(tab.language, &page.text, indent)
@@ -11927,6 +12023,54 @@ fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Indent) -> boo
             very_long
         }
     }
+}
+
+fn restore_caret(edit: HWND, saved: &SavedTab) {
+    let max = editor::length(edit);
+    editor::select(
+        edit,
+        saved.caret_start.clamp(0, max),
+        saved.caret_end.clamp(0, max),
+        true,
+    );
+}
+
+/// Puts a draft and what the session says about it into `tab`.
+fn fill_draft_tab(tab: &mut Tab, saved: SavedTab, text: &str, syntax_highlight: bool, dark: bool) {
+    tab.label = saved.label.clone();
+    tab.language = saved.language;
+    tab.language_locked = saved.language_locked;
+    tab.format = saved.format;
+    tab.draft_id = saved.draft_id.clone();
+    tab.draft_seq = 1;
+    tab.saved_draft_seq = 1;
+    tab.edit_seq = 1;
+    editor::load(tab.edit, text, false);
+    if let Some(path) = saved.path.as_ref().map(PathBuf::from) {
+        let stamp = saved.stamp.as_ref().map(SavedStamp::to_stamp);
+        let disk = Stamp::observed(&path);
+        tab.disk_conflict = match &stamp {
+            Some(saved) => saved != &disk,
+            None => Stamp::read_path(&path).is_err(),
+        };
+        tab.warned_stamp = tab.disk_conflict.then(|| disk.clone());
+        // An unreachable file is compared by name; resolving it could stall a second time.
+        tab.canonical = (disk.to_parts().1.is_some())
+            .then(|| std::fs::canonicalize(&path).ok())
+            .flatten()
+            .or_else(|| saved.canonical.as_ref().map(PathBuf::from));
+        tab.path = Some(path);
+        tab.disk_encoding = saved.disk_encoding.or(Some(saved.format.encoding()));
+        tab.mode = Mode::Edit { stamp };
+    } else {
+        tab.mode = Mode::Edit { stamp: None };
+        tab.refresh_untitled_label();
+    }
+    if tab.path.is_some() || saved.dirty || !text.is_empty() {
+        message(tab.edit, EM_SETMODIFY, 1, 0);
+    }
+    highlight_tab_now(tab, syntax_highlight, dark);
+    restore_caret(tab.edit, &saved);
 }
 
 fn highlight_tab_now(tab: &mut Tab, enabled: bool, dark: bool) {
@@ -12138,6 +12282,7 @@ fn jump_and_highlight_large(
 
 struct MenuHoverState {
     hwnd: HWND,
+    menu: HMENU,
     active: TopMenu,
     rects: [(TopMenu, RECT); 7],
     last_screen_pt: Option<(i32, i32)>,
@@ -12163,6 +12308,36 @@ fn hovered_other_top_menu(
     None
 }
 
+/// The menu beside the open one that Left or Right leads to, unless the key is needed to open or
+/// close a submenu.
+fn top_menu_beside(menu: HMENU, active: TopMenu, key: u16) -> Option<TopMenu> {
+    let highlighted = |menu| {
+        (0..unsafe { GetMenuItemCount(menu) })
+            .find(|&at| unsafe { GetMenuState(menu, at as u32, MF_BYPOSITION) } & MF_HILITE != 0)
+    };
+    let mut open = menu;
+    while let Some(at) = highlighted(open) {
+        let submenu = unsafe { GetSubMenu(open, at) };
+        if submenu.is_null() {
+            break;
+        }
+        if highlighted(submenu).is_none() {
+            if key == VK_RIGHT {
+                return None;
+            }
+            break;
+        }
+        open = submenu;
+    }
+    let count = TopMenu::ALL.len();
+    let at = TopMenu::ALL.iter().position(|&top| top == active)?;
+    match key {
+        VK_RIGHT => Some(TopMenu::ALL[(at + 1) % count]),
+        VK_LEFT if open == menu => Some(TopMenu::ALL[(at + count - 1) % count]),
+        _ => None,
+    }
+}
+
 unsafe extern "system" fn menu_msg_filter_proc(
     code: i32,
     wparam: WPARAM,
@@ -12170,6 +12345,19 @@ unsafe extern "system" fn menu_msg_filter_proc(
 ) -> LRESULT {
     if code == MSGF_MENU as i32 && lparam != 0 {
         let msg = unsafe { &*(lparam as *const MSG) };
+        if msg.message == WM_KEYDOWN {
+            let switched = MENU_HOVER_STATE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let state = guard.as_mut()?;
+                let target = top_menu_beside(state.menu, state.active, msg.wParam as u16)?;
+                state.next_menu = Some(target);
+                Some(target)
+            });
+            if switched.is_some() {
+                unsafe { EndMenu() };
+                return 1;
+            }
+        }
         if msg.message == WM_MOUSEMOVE {
             let switch_to = MENU_HOVER_STATE.with(|slot| {
                 let mut guard = slot.borrow_mut();
@@ -12197,7 +12385,7 @@ unsafe extern "system" fn menu_msg_filter_proc(
 struct MenuHoverHook(HHOOK);
 
 impl MenuHoverHook {
-    fn install(hwnd: HWND, active: TopMenu, rects: [(TopMenu, RECT); 7]) -> Self {
+    fn install(hwnd: HWND, menu: &Popup, active: TopMenu, rects: [(TopMenu, RECT); 7]) -> Self {
         let mut cursor = POINT::default();
         let initial_pt = if unsafe { GetCursorPos(&mut cursor) } != 0 {
             Some((cursor.x, cursor.y))
@@ -12208,6 +12396,7 @@ impl MenuHoverHook {
         MENU_HOVER_STATE.with(|slot| {
             *slot.borrow_mut() = Some(MenuHoverState {
                 hwnd,
+                menu: menu.0,
                 active,
                 rects,
                 last_screen_pt: initial_pt,
@@ -13187,8 +13376,7 @@ impl App {
                     .and_then(|t| t.path.as_ref())
                     .cloned()
                 {
-                    let arg = format!("/select,\"{}\"", path.display());
-                    let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+                    shell_assoc::reveal_in_explorer(path);
                 }
             }
             Exit => {
@@ -13210,11 +13398,26 @@ impl App {
                     };
                 } else {
                     self.settle_autosave();
+                    // Drafts not read so far would go with the session.
+                    let mut keep = self.preserved_draft_ids.clone();
+                    for win in &mut self.windows {
+                        for pos in 0..win.tabs.len() {
+                            let Some(id) = win.tabs[pos].draft_id.clone() else {
+                                continue;
+                            };
+                            if !win.ensure_loaded(pos) {
+                                keep.insert(id);
+                            }
+                        }
+                    }
                     if let Some(dir) = &self.session_dir {
-                        session::clear_session(dir, &self.preserved_draft_ids);
+                        session::clear_session(dir, &keep);
                     }
                     for win in &mut self.windows {
                         for tab in &mut win.tabs {
+                            if tab.unloaded().is_some() {
+                                continue;
+                            }
                             tab.draft_id = None;
                             tab.disk_conflict = false;
                         }
@@ -13335,10 +13538,11 @@ impl App {
                     win.set_split(SplitMode::None);
                     win.notice = "Split view closed".into();
                 } else {
-                    win.set_split(SplitMode::SplitEditor {
+                    if win.set_split(SplitMode::SplitEditor {
                         right_tab_id: active_id,
-                    });
-                    win.notice = "Split view enabled (shared buffer & undo)".into();
+                    }) {
+                        win.notice = "Split view enabled (shared buffer & undo)".into();
+                    }
                 }
                 refresh(win.hwnd);
             }
@@ -13741,6 +13945,15 @@ impl App {
                 let forward = matches!(action, FindNextFromSelection);
                 self.find_from_selection(index, forward);
             }
+            Reload | ExternalReload
+                if self.windows[index]
+                    .selected()
+                    .is_some_and(|tab| tab.unloaded().is_some()) =>
+            {
+                let window = &mut self.windows[index];
+                window.ensure_loaded(window.active);
+                window.show_tab(window.active, window.split_left);
+            }
             Reload => {
                 let hwnd = self.windows[index].hwnd;
                 let window_id = self.windows[index].id;
@@ -14052,6 +14265,9 @@ impl App {
                     }
                     ToggleLineNumbers => {
                         window.line_numbers = !window.line_numbers;
+                        if let Some(setting) = &mut window.distraction_free_backup {
+                            *setting = window.line_numbers;
+                        }
                         window.notice = if window.line_numbers {
                             "Line numbers enabled".into()
                         } else {
@@ -14126,7 +14342,7 @@ impl App {
                         window.syntax_highlight = !window.syntax_highlight;
                         let enabled = window.syntax_highlight;
                         let dark = window.dark;
-                        for tab in &mut window.tabs {
+                        for tab in window.tabs.iter_mut().filter(|tab| !tab.edit.is_null()) {
                             highlight_tab_now(tab, enabled, dark);
                         }
                         window.highlight_clone();
@@ -14206,7 +14422,85 @@ impl App {
         }
     }
 
+    fn press_banner_button(&mut self, index: usize, hit: Hit) -> bool {
+        match hit {
+            Hit::CancelOp => self.cancel_active_operation(index),
+            Hit::ViewPrev => self.action(index, Action::PrevPage),
+            Hit::ViewNext => self.action(index, Action::NextPage),
+            Hit::ViewJump => self.action(index, Action::GoTo),
+            Hit::ViewPretty => self.toggle_view_pretty(index),
+            Hit::ViewWrap => self.action(index, Action::Wrap),
+            Hit::ConflictReload => self.action(index, Action::ConflictReload),
+            Hit::ConflictSaveCopy => self.action(index, Action::ConflictSaveCopy),
+            Hit::ConflictKeep => self.action(index, Action::ConflictKeep),
+            Hit::ExternalReload => self.action(index, Action::ExternalReload),
+            Hit::ExternalKeep => self.action(index, Action::ExternalKeep),
+            Hit::RecoveryDiscard => self.discard_preserved_recovery(index),
+            Hit::RecoveryOpen => self.open_preserved_drafts(index),
+            Hit::RecoveryDismiss => self.dismiss_recovery_banner(index),
+            _ => return false,
+        }
+        true
+    }
+
+    /// F6 moves the keys to the banner's buttons and back. Returns whether the key was used.
+    fn banner_shortcut(&mut self, index: usize, key: u16, shift: bool) -> bool {
+        let window = &mut self.windows[index];
+        if window.banner_focus.is_none() && key != VK_F6 {
+            return false;
+        }
+        let hits = window.banner_hits();
+        let at = window
+            .banner_focus
+            .and_then(|hit| hits.iter().position(|&h| h == hit));
+        if window.banner_focus.is_some() && at.is_none() && matches!(key, VK_RETURN | VK_SPACE) {
+            // The button went away just before it was pressed; the text must not get the key.
+            window.banner_focus = None;
+            window.banner_key = Some(key);
+            return true;
+        }
+        let count = hits.len();
+        let next = match (at, key) {
+            (None, VK_F6) if count > 0 => Some(if shift { count - 1 } else { 0 }),
+            (Some(at), VK_LEFT) => Some((at + count - 1) % count),
+            (Some(at), VK_TAB) if shift => Some((at + count - 1) % count),
+            (Some(at), VK_RIGHT | VK_TAB) => Some((at + 1) % count),
+            (Some(at), VK_RETURN | VK_SPACE) => {
+                let hit = hits[at];
+                // The paged viewer's switches can be pressed again. The others are done with,
+                // and what is left of a long key press must not reach the text.
+                window.banner_key = Some(key);
+                window.banner_focus = matches!(
+                    hit,
+                    Hit::ViewPrev | Hit::ViewNext | Hit::ViewPretty | Hit::ViewWrap
+                )
+                .then_some(hit);
+                self.press_banner_button(index, hit);
+                return true;
+            }
+            (Some(_), VK_SHIFT | VK_LSHIFT | VK_RSHIFT) => return false,
+            _ => None,
+        };
+        if window.banner_focus.is_none() && next.is_none() {
+            return false;
+        }
+        window.banner_focus = next.map(|next| hits[next]);
+        refresh(window.hwnd);
+        next.is_some() || (at.is_some() && matches!(key, VK_F6 | VK_ESCAPE))
+    }
+
     fn shortcut(&mut self, msg: &MSG) -> bool {
+        if matches!(
+            msg.message,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+        ) {
+            self.keyboard_used = false;
+            for window in &mut self.windows {
+                if window.banner_focus.take().is_some() {
+                    refresh(window.hwnd);
+                }
+            }
+        }
         if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
             return false;
         }
@@ -14219,7 +14513,13 @@ impl App {
         let shift = down(VK_SHIFT);
         let alt = down(VK_MENU);
         let key = msg.wParam as u16;
+        self.keyboard_used = true;
         let window = &mut self.windows[index];
+        let held = msg.lParam & (1 << 30) != 0;
+        if held && window.banner_key == Some(key) {
+            return true;
+        }
+        window.banner_key = None;
         window.focus_pane(msg.hwnd);
         let in_panel_input = window.controls.is_text_input(msg.hwnd);
         let in_panel = window.controls.contains(msg.hwnd);
@@ -14259,6 +14559,13 @@ impl App {
         ) {
             return false;
         }
+        let plain = !control && !alt;
+        if (plain || window.banner_focus.is_some())
+            && self.banner_shortcut(index, if plain { key } else { 0 }, shift)
+        {
+            return true;
+        }
+        let window = &mut self.windows[index];
         if control && !shift && !alt && key == VK_K && !in_panel_input {
             window.chord_pending = true;
             window.notice =
@@ -14293,8 +14600,17 @@ impl App {
             self.jump_to_result(index);
             return true;
         }
-        if key == VK_TAB && !control && !alt && window.panel() != Panel::Hidden && in_panel {
-            let order = window.controls.tab_order(window.panel());
+        if key == VK_RETURN && msg.hwnd == window.controls.results_refresh {
+            self.refresh_active_results(index);
+            return true;
+        }
+        if key == VK_RETURN && msg.hwnd == window.controls.results_close {
+            window.clear_active_results();
+            window.focus_editor();
+            return true;
+        }
+        if key == VK_TAB && !control && !alt {
+            let order = window.tab_order();
             if let Some(pos) = order.iter().position(|&h| h == msg.hwnd) {
                 let next = if shift {
                     (pos + order.len() - 1) % order.len()
@@ -14304,6 +14620,10 @@ impl App {
                 unsafe { SetFocus(order[next]) };
                 if window.controls.is_text_input(order[next]) {
                     message(order[next], EM_SETSEL, 0, -1);
+                } else if order[next] == window.controls.results_list
+                    && message(order[next], LB_GETCURSEL, 0, 0) < 0
+                {
+                    message(order[next], LB_SETCURSEL, 0, 0);
                 }
                 return true;
             }
@@ -14670,9 +14990,18 @@ impl App {
                 let update_label = self.update_label();
                 let updating = self.installing_update;
                 self.windows[index].paint(update_label.as_deref(), updating);
+                // Ctrl+wheel zooms inside RichEdit and is noticed while painting.
+                self.take_view_prefs(index);
             }
             WM_ERASEBKGND => return Some(1),
-            WM_SETTINGCHANGE => {
+            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+                if id == WM_SYSCOLORCHANGE {
+                    // Windows tells top-level windows only; Rich Edit needs it for selections.
+                    let window = &self.windows[index];
+                    for edit in window.editors().chain([window.preview]) {
+                        message(edit, id, 0, 0);
+                    }
+                }
                 self.refresh_system_theme();
             }
             WM_CTLCOLOREDIT => {
@@ -14844,14 +15173,24 @@ impl App {
                 unsafe { SetCursor(LoadCursorW(null_mut(), cursor)) };
                 return Some(1);
             }
-            WM_LBUTTONDBLCLK => {
-                if self.hit_window(index, x, y) == Hit::PreviewDivider {
+            WM_LBUTTONDBLCLK => match self.hit_window(index, x, y) {
+                Hit::PreviewDivider => {
                     let window = &mut self.windows[index];
                     window.preview_ratio = 0.5;
                     window.layout();
                     window.update_preview(false);
                 }
-            }
+                // Repeatable buttons take the second click of a quick pair as one more click.
+                // Menus and one-time answers do not: a double-click there is a single request.
+                Hit::New
+                | Hit::Tab(_)
+                | Hit::Close(_)
+                | Hit::ViewPrev
+                | Hit::ViewNext
+                | Hit::ViewPretty
+                | Hit::ViewWrap => return self.window_message(index, WM_LBUTTONDOWN, w, l),
+                _ => {}
+            },
             WM_LBUTTONUP => {
                 if self.windows[index].dragging_split {
                     self.windows[index].dragging_split = false;
@@ -14864,6 +15203,9 @@ impl App {
             }
             WM_LBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONUP => {
                 let hit = self.hit_window(index, x, y);
+                if id == WM_LBUTTONDOWN && self.press_banner_button(index, hit) {
+                    return Some(0);
+                }
                 match (id, hit) {
                     (WM_LBUTTONDOWN, Hit::Menu(top)) => {
                         let anchor = self.windows[index].chrome.menu_anchor(top);
@@ -14877,28 +15219,6 @@ impl App {
                     }
                     (WM_LBUTTONDOWN, Hit::FormatBtn) => self.action(index, Action::Format),
                     (WM_LBUTTONDOWN, Hit::ParseBadge) => self.jump_to_diagnostic(index),
-                    (WM_LBUTTONDOWN, Hit::CancelOp) => self.cancel_active_operation(index),
-                    (WM_LBUTTONDOWN, Hit::ViewPrev) => self.action(index, Action::PrevPage),
-                    (WM_LBUTTONDOWN, Hit::ViewNext) => self.action(index, Action::NextPage),
-                    (WM_LBUTTONDOWN, Hit::ViewJump) => self.action(index, Action::GoTo),
-                    (WM_LBUTTONDOWN, Hit::ViewPretty) => self.toggle_view_pretty(index),
-                    (WM_LBUTTONDOWN, Hit::ViewWrap) => self.action(index, Action::Wrap),
-                    (WM_LBUTTONDOWN, Hit::ConflictReload) => {
-                        self.action(index, Action::ConflictReload)
-                    }
-                    (WM_LBUTTONDOWN, Hit::ConflictSaveCopy) => {
-                        self.action(index, Action::ConflictSaveCopy)
-                    }
-                    (WM_LBUTTONDOWN, Hit::ConflictKeep) => self.action(index, Action::ConflictKeep),
-                    (WM_LBUTTONDOWN, Hit::ExternalReload) => {
-                        self.action(index, Action::ExternalReload)
-                    }
-                    (WM_LBUTTONDOWN, Hit::ExternalKeep) => self.action(index, Action::ExternalKeep),
-                    (WM_LBUTTONDOWN, Hit::RecoveryDiscard) => {
-                        self.discard_preserved_recovery(index)
-                    }
-                    (WM_LBUTTONDOWN, Hit::RecoveryOpen) => self.open_preserved_drafts(index),
-                    (WM_LBUTTONDOWN, Hit::RecoveryDismiss) => self.dismiss_recovery_banner(index),
                     (WM_LBUTTONDOWN, Hit::StatusInfo) => self.action(index, Action::DocumentInfo),
                     (WM_LBUTTONDOWN, Hit::StatusEncoding) => {
                         let y_anchor =
@@ -14994,7 +15314,10 @@ impl App {
                         self.windows[index].clear_active_results();
                         self.windows[index].focus_editor();
                     }
-                    RESULTS_LIST if code == LBN_SELCHANGE || code == LBN_DBLCLK => {
+                    // Moving through the list with the keyboard stays there until Enter.
+                    RESULTS_LIST
+                        if code == LBN_DBLCLK || (code == LBN_SELCHANGE && !self.keyboard_used) =>
+                    {
                         self.jump_to_result(index);
                     }
                     MATCH_CASE_BUTTON => {
@@ -15614,10 +15937,12 @@ mod tests {
             let mut app2 = App::new().unwrap();
             app2.session_dir = Some(session_dir.clone());
             let win = app2.restore_session(Vec::new()).unwrap();
+            assert_eq!(app2.windows[win].active, 2);
+            for index in [0, 1, 3, 2] {
+                app2.windows[win].activate(index);
+            }
             let restored = &app2.windows[win];
-
             assert_eq!(restored.tabs.len(), 4);
-            assert_eq!(restored.active, 2);
 
             // Tab 0: Untitled draft restored & dirty
             assert!(restored.tabs[0].path.is_none());
@@ -16442,6 +16767,7 @@ mod tests {
         let tab = |id: &str| SavedTab {
             draft_id: Some(id.into()),
             path: Some(file.to_string_lossy().into_owned()),
+            canonical: None,
             label: "notes.md".into(),
             language: Language::Markdown,
             language_locked: true,
@@ -16502,6 +16828,9 @@ mod tests {
         let mut app = App::new().unwrap();
         app.session_dir = Some(session_dir.clone());
         app.restore_session(Vec::new()).unwrap();
+        for index in 0..app.windows[0].tabs.len() {
+            app.windows[0].activate(index);
+        }
         check(&app);
         assert!(app.recovery_alert.is_none());
         let loose = app.windows[0].tabs.iter();
@@ -16523,12 +16852,12 @@ mod tests {
         let (mut app, win) = preserved_draft_launch(&session_dir);
         let id = app.windows[win].tabs[0].draft_id.clone().unwrap();
         cleanup_app(app);
-        // A draft that can't be read this time stays, with its tab details.
+        // A draft that no tab owns and that can't be read this time stays.
+        fs::remove_file(session_dir.join("session.json")).unwrap();
         let owned = session_dir.join("drafts").join(format!("{id}.txt"));
         fs::write(&owned, b"\xff\xfe").unwrap();
         (app, _) = preserved_draft_launch(&session_dir);
         assert!(owned.exists());
-        assert!(session::backup_tabs(&session_dir).contains_key(&id));
         app.open_preserved_drafts(0);
         assert!(app.preserved_draft_ids.contains(&id));
         assert!(app.recovery_alert.is_some());
@@ -16738,6 +17067,384 @@ mod tests {
         app.session_dir = Some(session_dir);
         let win = app.restore_session(Vec::new()).unwrap();
         assert!(app.windows[win].tabs[0].pinned);
+        cleanup_app(app);
+    }
+
+    fn restart(session_dir: &Path) -> App {
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.to_path_buf());
+        app.restore_session(Vec::new()).unwrap();
+        app
+    }
+
+    /// Writes `files` and a session with one tab for each, then closes it. The last is active.
+    fn saved_session(session_dir: &Path, files: &[(&Path, &str)]) {
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.to_path_buf());
+        let win = app.new_window(false, None).unwrap();
+        for (path, text) in files {
+            fs::write(path, text).unwrap();
+            assert!(app.new_tab(win, Some((path.to_path_buf(), load(path).unwrap()))));
+        }
+        app.queue_close_window(win);
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl051_unshown_tabs_survive_launches_unchanged_and_load_when_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let file = |name: &str| dir.path().join(name);
+        let (plain, legacy, edited) = (file("plain.txt"), file("legacy.txt"), file("edited.txt"));
+        let (big, shown) = (file("big.txt"), file("shown.txt"));
+        let lines = "line\n".repeat(3000);
+        fs::write(&plain, &lines).unwrap();
+        fs::write(&legacy, b"caf\xe9\n").unwrap();
+        fs::write(&edited, "on disk\n").unwrap();
+        fs::write(&big, vec![b'x'; document::LARGE_FILE_BYTES as usize + 1]).unwrap();
+        fs::write(&shown, "shown\n").unwrap();
+
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(session_dir.clone());
+        let win = app.new_window(true, None).unwrap();
+        let note = app.windows[win].tabs[0].edit;
+        editor::replace(note, "a note");
+        app.on_editor_changed(win, note);
+        for path in [&plain, &legacy, &edited, &big, &shown] {
+            let loaded = if *path == legacy {
+                load_with_preferred_encoding(path, Some(Encoding::Windows1252)).unwrap()
+            } else {
+                load(path).unwrap()
+            };
+            assert!(app.new_tab(win, Some((path.clone(), loaded))));
+        }
+        let tabs = &mut app.windows[win].tabs;
+        editor::select(tabs[1].edit, 10_000, 10_002, true);
+        tabs[1].pinned = true;
+        tabs[2].language = Language::Markdown;
+        tabs[2].language_locked = true;
+        let edit = tabs[3].edit;
+        editor::replace(edit, "mine, not ");
+        app.on_editor_changed(win, edit);
+        show_page(
+            &mut app.windows[win].tabs[4],
+            PAGE_BYTES,
+            PageMove::Jump,
+            Indent::Spaces2,
+            true,
+            false,
+        )
+        .unwrap();
+        app.queue_close_window(win);
+        cleanup_app(app);
+        let saved = session::load_session(&session_dir).unwrap();
+        let drafts = session::list_draft_ids(&session_dir);
+        assert_eq!((saved.windows[0].tabs.len(), drafts.len()), (6, 2));
+
+        // Only the active tab is read, so nothing else can be lost or altered on the way.
+        let away = dir.path().join("away.txt");
+        for launch in 0..3 {
+            let missing = launch == 1;
+            if missing {
+                fs::rename(&plain, &away).unwrap();
+            }
+            let mut app = restart(&session_dir);
+            let lengths: Vec<i32> = app.windows[0]
+                .tabs
+                .iter()
+                .map(|tab| editor::length(tab.edit))
+                .collect();
+            assert_eq!(lengths, [0, 0, 0, 0, 0, 6]);
+            let dirty: Vec<bool> = app.windows[0].tabs.iter().map(Tab::dirty).collect();
+            assert_eq!(dirty, [true, false, false, true, false, false]);
+            assert_eq!(app.windows[0].tabs[0].label, "a note");
+            app.autosave(0);
+            app.settle_autosave();
+            assert_eq!(session::load_session(&session_dir).unwrap(), saved);
+            app.queue_close_window(0);
+            assert!(app.windows.is_empty() && app.deferred.is_empty());
+            cleanup_app(app);
+            assert_eq!(session::load_session(&session_dir).unwrap(), saved);
+            assert_eq!(session::list_draft_ids(&session_dir), drafts);
+            if missing {
+                fs::rename(&away, &plain).unwrap();
+            }
+        }
+
+        let mut app = restart(&session_dir);
+        // Read in the background of another tab, it still shows its caret once it is opened.
+        assert!(app.windows[0].ensure_loaded(1));
+        for index in 0..6 {
+            app.windows[0].activate(index);
+            let tab = &app.windows[0].tabs[index];
+            assert_eq!(tab.dirty(), index == 0 || index == 3);
+            assert!(!editor::can_undo(tab.edit));
+            assert!(!tab.disk_conflict);
+        }
+        let tabs = &app.windows[0].tabs;
+        assert_eq!(editor::text(tabs[0].edit), "a note");
+        assert_eq!(editor::text(tabs[1].edit), lines);
+        assert!(tabs[1].pinned);
+        let first = message(tabs[1].edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+        assert!((1900..=2000).contains(&first), "{first}");
+        assert_eq!(editor::text(tabs[2].edit), "caf\u{e9}\n");
+        assert_eq!(tabs[2].format.encoding(), Encoding::Windows1252);
+        assert_eq!(editor::text(tabs[3].edit), "mine, not on disk\n");
+        assert!(matches!(tabs[4].mode, Mode::View { start, .. } if start == PAGE_BYTES));
+        app.windows[0].activate(5);
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+        assert_eq!(session::load_session(&session_dir).unwrap(), saved);
+
+        // From here on they are ordinary tabs: edits stay and are backed up.
+        for index in [0, 1, 3] {
+            app.windows[0].activate(index);
+            let edit = app.windows[0].tabs[index].edit;
+            editor::select(edit, 0, 0, false);
+            editor::replace(edit, "more ");
+            app.on_editor_changed(0, edit);
+            app.windows[0].activate(5);
+            app.windows[0].activate(index);
+            assert!(editor::text(edit).starts_with("more "));
+            assert!(app.has_pending_draft_writes());
+            assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+            let id = app.windows[0].tabs[index].draft_id.as_ref().unwrap();
+            let draft = session::read_draft(&session_dir, id).unwrap();
+            assert_eq!(draft, editor::text(edit));
+        }
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl051_a_tab_whose_file_is_missing_stays_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let (a, b) = (dir.path().join("a.json"), dir.path().join("b.txt"));
+        saved_session(&session_dir, &[(&a, "{\"a\":1}\n"), (&b, "b\n")]);
+        let saved = session::load_session(&session_dir).unwrap();
+        fs::remove_file(&b).unwrap();
+        for _ in 0..2 {
+            let mut app = restart(&session_dir);
+            app.queue_close_window(0);
+            cleanup_app(app);
+            assert_eq!(session::load_session(&session_dir).unwrap(), saved);
+        }
+
+        let mut app = restart(&session_dir);
+        assert_eq!(app.windows[0].tabs.len(), 2);
+        assert_eq!(app.windows[0].active, 1);
+        let (label, kind) = app.windows[0].banner_data();
+        assert!(matches!(kind, BannerKind::ExternalChanged { .. }));
+        assert!(label.unwrap().contains("b.txt"));
+        // Nothing can write the empty editor over the file or into a draft.
+        let edit = app.windows[0].tabs[1].edit;
+        for action in [
+            Action::Format,
+            Action::InsertDateTime,
+            Action::DuplicateLine,
+            Action::Save,
+            Action::WordCount,
+            Action::DocumentInfo,
+            Action::ExternalKeep,
+        ] {
+            app.action(0, action);
+        }
+        app.deferred.clear();
+        assert_eq!(editor::length(edit), 0);
+        assert!(!app.windows[0].tabs[1].dirty() && !b.exists());
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+        assert_eq!(session::load_session(&session_dir).unwrap(), saved);
+
+        // Back again: found by coming back to the tab, by Reload, or by opening the file.
+        for way in 0..3 {
+            fs::write(&b, "back\n").unwrap();
+            match way {
+                0 => {
+                    app.windows[0].activate(0);
+                    app.windows[0].activate(1);
+                }
+                1 => app.action(0, Action::ExternalReload),
+                _ => app.open_paths(0, vec![b.clone()]),
+            }
+            assert_eq!(editor::text(app.windows[0].tabs[1].edit), "back\n");
+            assert!(matches!(app.windows[0].banner_data().1, BannerKind::None));
+            assert_eq!(app.windows[0].tabs.len(), 2);
+            cleanup_app(app);
+            fs::remove_file(&b).unwrap();
+            app = restart(&session_dir);
+        }
+
+        // Closing it is the user's choice, and asks nothing as there is nothing unsaved.
+        app.queue_close_tab(0, 1);
+        assert!(app.deferred.is_empty());
+        assert_eq!(app.windows[0].tabs.len(), 1);
+        app.queue_close_window(0);
+        cleanup_app(app);
+        assert_eq!(
+            session::load_session(&session_dir).unwrap().windows[0]
+                .tabs
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn bl051_a_file_that_cannot_be_read_is_tried_once_per_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        saved_session(&session_dir, &[(&a, "a\n"), (&b, "b\n")]);
+        fs::remove_file(&a).unwrap();
+        let mut app = restart(&session_dir);
+        assert_eq!(app.windows[0].active, 1);
+        // On a dead share each try can block for seconds.
+        let tries = |app: &mut App, request: &dyn Fn(&mut App)| {
+            LOAD_ATTEMPTS.with(|count| count.set(0));
+            request(app);
+            LOAD_ATTEMPTS.with(|count| count.get())
+        };
+        assert_eq!(
+            tries(&mut app, &|app| app.open_paths(0, vec![a.clone()])),
+            1
+        );
+        assert_eq!(app.windows[0].active, 0);
+        assert_eq!(
+            tries(&mut app, &|app| app.open_paths(0, vec![a.clone()])),
+            1
+        );
+        app.windows[0].activate(1);
+        let second = app.new_window(false, None).unwrap();
+        assert!(tries(&mut app, &|app| app.move_tab(0, 0, second, None)) <= 1);
+        unsafe { SetWindowTextW(app.windows[second].controls.query, w!("needle")) };
+        assert_eq!(tries(&mut app, &|app| app.find_all_tabs(second)), 0);
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl051_drafts_that_cannot_be_read_are_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        saved_session(&session_dir, &[(&a, "a\n"), (&b, "b\n")]);
+        let mut app = restart(&session_dir);
+        app.windows[0].activate(0);
+        let edit = app.windows[0].tabs[0].edit;
+        editor::replace(edit, "unsaved ");
+        app.on_editor_changed(0, edit);
+        app.windows[0].activate(1);
+        app.queue_close_window(0);
+        cleanup_app(app);
+        let saved = session::load_session(&session_dir).unwrap();
+        let id = saved.windows[0].tabs[0].draft_id.clone().unwrap();
+        let draft = session_dir.join("drafts").join(format!("{id}.txt"));
+
+        // Neither the file nor the draft can be read.
+        fs::remove_file(&a).unwrap();
+        fs::write(&draft, b"\xff\xfe").unwrap();
+        let mut app = restart(&session_dir);
+        let (window_id, tab_id) = (app.windows[0].id, app.windows[0].tabs[0].id);
+        app.windows[0].activate(0);
+        assert!(app.windows[0].tabs[0].dirty());
+        assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+        app.test_hooks.save_prompts.push_back(IDYES);
+        app.deferred
+            .push_back(ModalTask::CloseTabFlow { window_id, tab_id });
+        app.drain_deferred_for_test();
+        assert!(app.test_hooks.save_prompts.is_empty());
+        assert_eq!(app.windows[0].tabs.len(), 2);
+        assert!(!a.exists());
+        app.windows[0].activate(1);
+        app.queue_close_window(0);
+        cleanup_app(app);
+        assert_eq!(session::load_session(&session_dir).unwrap(), saved);
+        assert_eq!(fs::read(&draft).unwrap(), b"\xff\xfe");
+
+        // Turning session restore off reads the drafts first, and keeps the ones it can't read.
+        for readable in [false, true] {
+            if readable {
+                fs::write(&draft, "unsaved a\n").unwrap();
+            }
+            let mut app = restart(&session_dir);
+            app.action(0, Action::ToggleRestoreSession);
+            assert_eq!(draft.exists(), !readable);
+            let tab = &app.windows[0].tabs[0];
+            assert!(tab.dirty());
+            assert_eq!(
+                editor::text(tab.edit),
+                if readable { "unsaved a\n" } else { "" }
+            );
+            app.action(0, Action::ToggleRestoreSession);
+            cleanup_app(app);
+            assert_eq!(session::list_draft_ids(&session_dir).len(), 1);
+        }
+        let mut app = restart(&session_dir);
+        app.windows[0].activate(0);
+        let tab = &app.windows[0].tabs[0];
+        assert_eq!(editor::text(tab.edit), "unsaved a\n");
+        assert!(tab.dirty() && tab.disk_conflict);
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl051_commands_that_need_an_unshown_tab_load_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("appdata");
+        let file = |name: &str| dir.path().join(name);
+        let (a, b, c) = (file("a.txt"), file("b.txt"), file("c.txt"));
+        let saved = || {
+            saved_session(
+                &session_dir,
+                &[(&a, "needle a\n"), (&b, "needle b\n"), (&c, "c\n")],
+            )
+        };
+        saved();
+
+        // Find in all tabs covers unread tabs and names the ones it could not read.
+        fs::remove_file(&b).unwrap();
+        let mut app = restart(&session_dir);
+        unsafe { SetWindowTextW(app.windows[0].controls.query, w!("needle")) };
+        app.find_all_tabs(0);
+        let results = app.windows[0].active_results().unwrap();
+        assert_eq!(results.hits.len(), 1);
+        let hit = &results.hits[0];
+        assert_eq!(hit.doc_revision, app.windows[0].tabs[0].edit_seq);
+        assert!(app.windows[0].notice.contains("1 unavailable tab"));
+        message(app.windows[0].controls.results_list, LB_SETCURSEL, 0, 0);
+        app.jump_to_result(0);
+        assert_eq!(app.windows[0].active, 0);
+        assert_eq!(editor::selected_text(app.windows[0].tabs[0].edit), "needle");
+
+        // A missing file has nothing to compare, so the view stays as it is.
+        let missing = app.windows[0].tabs[1].id;
+        app.start_compare_with_tab(0, missing);
+        assert!(app.windows[0].split_mode == SplitMode::None);
+        assert!(app.windows[0].notice.contains("b.txt"));
+        cleanup_app(app);
+
+        saved();
+        let mut app = restart(&session_dir);
+        let right = app.windows[0].tabs[0].id;
+        app.start_compare_with_tab(0, right);
+        assert!(
+            app.windows[0].notice.starts_with("Diff 1 of"),
+            "{}",
+            app.windows[0].notice
+        );
+        app.windows[0].set_split(SplitMode::None);
+
+        // Opened again under another spelling: the same tab, now read.
+        fs::create_dir_all(dir.path().join("sub")).unwrap();
+        app.open_paths(0, vec![dir.path().join("sub").join("..").join("B.TXT")]);
+        wait_for_autosave(&mut app, |app| app.windows[0].active_requests.is_empty());
+        assert_eq!((app.windows[0].tabs.len(), app.windows[0].active), (3, 1));
+        assert_eq!(editor::text(app.windows[0].tabs[1].edit), "needle b\n");
+        cleanup_app(app);
+
+        saved();
+        let mut app = restart(&session_dir);
+        let to = app.new_window(false, None).unwrap();
+        app.move_tab(0, 0, to, None);
+        assert_eq!(editor::text(app.windows[1].tabs[0].edit), "needle a\n");
+        assert_eq!(app.windows[0].tabs.len(), 2);
         cleanup_app(app);
     }
 
@@ -19266,6 +19973,7 @@ mod tests {
         sess.windows[0].tabs.push(SavedTab {
             draft_id: None,
             path: Some(missing_path.display().to_string()),
+            canonical: None,
             label: "gone.txt".into(),
             language: Language::Plain,
             language_locked: false,
@@ -19282,6 +19990,7 @@ mod tests {
         sess.windows[0].tabs.push(SavedTab {
             draft_id: None,
             path: Some(corrupt_path.display().to_string()),
+            canonical: None,
             label: "corrupt.txt".into(),
             language: Language::Plain,
             language_locked: false,
@@ -19298,12 +20007,12 @@ mod tests {
         session::save_session(&sess_dir, &sess).unwrap();
         cleanup_app(app);
 
-        // Restart and restore session: quotes.txt restores as Windows-1252; missing and decode errors are reported separately.
+        // Restart and restore session: quotes.txt restores as Windows-1252; the others stay and say why they are empty.
         let mut app2 = App::new().unwrap();
         app2.session_dir = Some(sess_dir);
         app2.settings.restore_session = true;
         let win2 = app2.restore_session(Vec::new()).unwrap();
-        assert_eq!(app2.windows[win2].tabs.len(), 1);
+        assert_eq!(app2.windows[win2].tabs.len(), 3);
         assert_eq!(
             app2.windows[win2].tabs[0].format.encoding(),
             Encoding::Windows1252
@@ -19312,18 +20021,15 @@ mod tests {
             editor::text(app2.windows[win2].tabs[0].edit),
             "\u{201C}Hello\u{201D} \u{00A9}"
         );
-        assert!(
-            app2.windows[win2].notice.contains("1 missing file skipped"),
-            "notice: {}",
-            app2.windows[win2].notice
-        );
-        assert!(
-            app2.windows[win2]
-                .notice
-                .contains("1 file couldn't be decoded"),
-            "notice: {}",
-            app2.windows[win2].notice
-        );
+        for (index, name) in [(1, "gone.txt"), (2, "corrupt.txt")] {
+            app2.windows[win2].activate(index);
+            let (label, kind) = app2.windows[win2].banner_data();
+            assert!(label.unwrap().contains(name));
+            assert!(matches!(
+                kind,
+                BannerKind::ExternalChanged { can_keep: false }
+            ));
+        }
         cleanup_app(app2);
     }
 
@@ -20993,5 +21699,634 @@ mod tests {
         // Distraction-free mode hides the top bar, so top_menu_rects returns None.
         chrome.set_distraction_free(true);
         assert!(chrome.top_menu_rects().is_none());
+    }
+
+    /// The tabs in the strip, left to right, each with the x of a point on its label.
+    fn strip(app: &App, win: usize) -> Vec<(usize, i32)> {
+        let y = strip_y(app, win);
+        let mut tabs: Vec<(usize, i32)> = Vec::new();
+        for x in (0..client(app.windows[win].hwnd).right).step_by(8) {
+            if let Hit::Tab(tab) = app.hit_window(win, x, y) {
+                if tabs.last().is_none_or(|&(last, _)| last != tab) {
+                    tabs.push((tab, x + 40));
+                }
+            }
+        }
+        tabs
+    }
+
+    fn strip_y(app: &App, win: usize) -> i32 {
+        let chrome = &app.windows[win].chrome;
+        (chrome.menu_bar_height() + chrome.top()) / 2
+    }
+
+    fn find_hit(app: &App, win: usize, y: i32, hit: Hit) -> i32 {
+        (0..client(app.windows[win].hwnd).right)
+            .step_by(8)
+            .find(|&x| app.hit_window(win, x, y) == hit)
+            .unwrap_or_else(|| panic!("{hit:?} is not at y={y}"))
+            + 4
+    }
+
+    fn mouse(app: &mut App, win: usize, id: u32, x: i32, y: i32) {
+        app.window_message(win, id, 0, ((y << 16) | (x & 0xffff)) as LPARAM);
+        app.drain_deferred_for_test();
+    }
+
+    /// What Windows sends for two quick clicks on the same spot.
+    fn fast_clicks(app: &mut App, win: usize, x: i32, y: i32) {
+        for id in [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP] {
+            mouse(app, win, id, x, y);
+        }
+    }
+
+    #[test]
+    fn bl064_a_fast_second_click_counts_on_close_plus_and_paging() {
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        for _ in 0..14 {
+            app.new_tab(win, None);
+        }
+        let y = strip_y(&app, win);
+        let ids = |app: &App| -> Vec<u64> { app.windows[win].tabs.iter().map(|t| t.id).collect() };
+
+        let plus = find_hit(&app, win, y, Hit::New);
+        fast_clicks(&mut app, win, plus, y);
+        assert_eq!(ids(&app).len(), 17);
+
+        // As with two single clicks, the second one closes the tab that slid under the pointer.
+        app.windows[win].activate(0);
+        let before = ids(&app);
+        let close = find_hit(&app, win, y, Hit::Close(1));
+        fast_clicks(&mut app, win, close, y);
+        assert_eq!(ids(&app), [&before[..1], &before[3..]].concat());
+
+        // Double-clicking the empty strip or bar still does nothing.
+        let before = ids(&app);
+        let width = client(app.windows[win].hwnd).right;
+        fast_clicks(&mut app, win, width - 3, y);
+        fast_clicks(&mut app, win, width / 2, 2);
+        assert_eq!(ids(&app), before);
+        assert_eq!(app.windows[win].active, 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.log");
+        fs::write(&big, "log line\n".repeat(1024 * 1024)).unwrap();
+        assert!(app.new_tab(win, Some((big.clone(), load(&big).unwrap()))));
+        let start = |app: &App| match app.windows[win].selected().unwrap().mode {
+            Mode::View { start, .. } => start,
+            _ => panic!("not paged"),
+        };
+        app.action(win, Action::NextPage);
+        let one = start(&app);
+        app.action(win, Action::NextPage);
+        let two = start(&app);
+        app.action(win, Action::PrevPage);
+        app.action(win, Action::PrevPage);
+        assert!(start(&app) == 0 && one > 0 && two > one);
+        let banner = app.windows[win].chrome.top() + app.windows[win].banner_height() / 2;
+        let next = find_hit(&app, win, banner, Hit::ViewNext);
+        fast_clicks(&mut app, win, next, banner);
+        assert_eq!(start(&app), two);
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl064_the_strip_scrolls_only_to_reveal_the_active_tab() {
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        for _ in 0..14 {
+            app.new_tab(win, None);
+        }
+        let shows_active = |app: &App, tabs: &[(usize, i32)]| {
+            tabs.iter().any(|&(tab, _)| tab == app.windows[win].active)
+                && tabs.last().unwrap().0 < app.windows[win].tabs.len()
+        };
+        let y = strip_y(&app, win);
+        let tabs = strip(&app, win);
+        assert!(tabs.len() > 2 && tabs.last().unwrap().0 == 14);
+
+        // Clicking a visible tab leaves the strip where it is, so letting go a little further
+        // along or above cannot drop the tab somewhere else.
+        let order: Vec<u64> = app.windows[win].tabs.iter().map(|t| t.id).collect();
+        let (first, x) = tabs[0];
+        for (up_x, up_y) in [(x, y), (x + 15, y), (x, 10)] {
+            mouse(&mut app, win, WM_LBUTTONDOWN, x, y);
+            assert_eq!(app.windows[win].active, first);
+            assert_eq!(strip(&app, win), tabs);
+            mouse(&mut app, win, WM_LBUTTONUP, up_x, up_y);
+            let now: Vec<u64> = app.windows[win].tabs.iter().map(|t| t.id).collect();
+            assert_eq!(now, order);
+        }
+
+        // One step left scrolls by one tab, and the end by as little as shows it.
+        app.windows[win].activate(first - 1);
+        assert_eq!(strip(&app, win)[0].0, first - 1);
+        app.windows[win].activate(first + 1);
+        assert_eq!(strip(&app, win)[0].0, first - 1);
+        app.windows[win].activate(14);
+        assert_eq!(strip(&app, win), tabs);
+
+        // Resizing, minimising, another DPI and closed tabs keep the strip full and in range.
+        app.windows[win].activate(first);
+        let hwnd = app.windows[win].hwnd;
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut rect) };
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        let resize = |app: &mut App, width: i32| {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    width,
+                    height,
+                    SWP_NOMOVE | SWP_NOACTIVATE,
+                )
+            };
+            app.window_message(win, WM_SIZE, 0, 0);
+        };
+        resize(&mut app, width * 3 / 4);
+        assert_eq!(strip(&app, win)[0].0, first);
+        resize(&mut app, width);
+        assert_eq!(strip(&app, win), tabs);
+        app.windows[win].activate(first + 2);
+        unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+        app.window_message(win, WM_SIZE, 0, 0);
+        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        app.window_message(win, WM_SIZE, 0, 0);
+        assert_eq!(strip(&app, win), tabs);
+        let dpi = app.windows[win].chrome.dpi();
+        for dpi in [dpi * 2, dpi] {
+            app.change_dpi(win, dpi, &rect);
+            assert!(shows_active(&app, &strip(&app, win)));
+        }
+        let full = tabs.len();
+        while app.windows[win].tabs.len() > 1 {
+            let last = app.windows[win].tabs.len() - 1;
+            app.queue_close_tab(win, last);
+            app.drain_deferred_for_test();
+            let tabs = strip(&app, win);
+            assert!(shows_active(&app, &tabs));
+            assert!(tabs.len() >= full.min(last));
+        }
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl068_search_options_and_results_are_in_the_tab_order() {
+        let (mut app, win, edit) = app_with("one two one\none", Language::Plain);
+        app.windows[win].show_panel(Panel::Find);
+        let c = &app.windows[win].controls;
+        let (query, case, word, regex) = (c.query, c.match_case, c.whole_word, c.regex);
+        let (hide, refresh, close) = (c.hide, c.results_refresh, c.results_close);
+        let list = c.results_list;
+        let walk = |app: &mut App, from: HWND, modifiers: &[u16]| {
+            let mut order = vec![from];
+            loop {
+                let at = *order.last().unwrap();
+                assert!(press(app, at, modifiers, VK_TAB));
+                let next = unsafe { GetFocus() };
+                if next == from {
+                    return order;
+                }
+                assert!(!order.contains(&next), "Tab is stuck in {order:?}");
+                order.push(next);
+            }
+        };
+        let order = walk(&mut app, query, &[]);
+        let at = order.iter().position(|&h| h == case).unwrap();
+        assert_eq!(order[at..at + 3], [case, word, regex]);
+        assert!(!order.contains(&list));
+
+        unsafe { SetWindowTextW(query, w!("one")) };
+        app.find_all(win);
+        assert_eq!(app.windows[win].active_results().unwrap().hits.len(), 3);
+        let order = walk(&mut app, query, &[]);
+        assert_eq!(order[order.len() - 4..], [hide, refresh, close, list]);
+        let mut back = walk(&mut app, query, &[VK_SHIFT]);
+        back[1..].reverse();
+        assert_eq!(back, order);
+
+        // The list keeps the focus while the arrows move through it. Enter jumps.
+        let changed = (RESULTS_LIST | (LBN_SELCHANGE << 16)) as WPARAM;
+        unsafe { SetFocus(close) };
+        assert!(press(&mut app, close, &[], VK_TAB));
+        assert_eq!(message(list, LB_GETCURSEL, 0, 0), 0);
+        assert!(!press(&mut app, list, &[], VK_DOWN));
+        message(list, LB_SETCURSEL, 1, 0);
+        app.window_message(win, WM_COMMAND, changed, list as LPARAM);
+        assert_eq!(unsafe { GetFocus() }, list);
+        assert!(press(&mut app, list, &[], VK_RETURN));
+        assert_eq!(unsafe { GetFocus() }, edit);
+        assert_eq!(editor::selection(edit).start, 8);
+
+        // A click still jumps straight away.
+        unsafe { SetFocus(list) };
+        app.shortcut(&MSG {
+            hwnd: list,
+            message: WM_LBUTTONDOWN,
+            wParam: 0,
+            lParam: 0,
+            time: 0,
+            pt: POINT { x: 0, y: 0 },
+        });
+        message(list, LB_SETCURSEL, 2, 0);
+        app.window_message(win, WM_COMMAND, changed, list as LPARAM);
+        assert_eq!(unsafe { GetFocus() }, edit);
+
+        // Without the panel the results are a ring of their own, and Enter presses their buttons.
+        app.windows[win].show_panel(Panel::Hidden);
+        assert_eq!(walk(&mut app, list, &[]), [list, refresh, close]);
+        assert!(press(&mut app, close, &[], VK_RETURN));
+        assert!(app.windows[win].active_results().is_none());
+        assert_eq!(editor::text(edit), "one two one\none");
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl068_banner_buttons_work_from_the_keyboard() {
+        let (mut app, win, edit) = app_with("text", Language::Plain);
+        assert!(!press(&mut app, edit, &[], VK_F6), "no banner to go to");
+
+        app.windows[win].recovery_banner = Some(("Drafts were kept".into(), true));
+        assert!(press(&mut app, edit, &[], VK_F6));
+        assert!(press(&mut app, edit, &[], VK_TAB));
+        assert!(press(&mut app, edit, &[], VK_RIGHT));
+        assert!(press(&mut app, edit, &[], VK_RETURN));
+        assert!(app.windows[win].recovery_banner.is_none(), "Dismiss");
+
+        // Holding Enter does not go on into the document.
+        let held = MSG {
+            hwnd: edit,
+            message: WM_KEYDOWN,
+            wParam: VK_RETURN as usize,
+            lParam: 1 << 30,
+            time: 0,
+            pt: POINT { x: 0, y: 0 },
+        };
+        assert!(app.shortcut(&held));
+        assert!(!press(&mut app, edit, &[], VK_RETURN));
+        assert!(!app.shortcut(&held));
+
+        // Nor does an Enter meant for a button that went away just before.
+        app.windows[win].recovery_banner = Some(("Drafts were kept".into(), true));
+        assert!(press(&mut app, edit, &[], VK_F6));
+        app.windows[win].recovery_banner = None;
+        assert!(press(&mut app, edit, &[], VK_RETURN));
+        assert!(!press(&mut app, edit, &[], VK_RETURN));
+
+        // Shift+Tab goes round to the last button, and Space presses it.
+        app.windows[win].selected_mut().unwrap().disk_conflict = true;
+        assert!(press(&mut app, edit, &[], VK_F6));
+        assert!(press(&mut app, edit, &[VK_SHIFT], VK_TAB));
+        assert!(press(&mut app, edit, &[], VK_SPACE));
+        assert!(!app.windows[win].selected().unwrap().disk_conflict);
+
+        // Escape, typing or a click hands the keys back to the text.
+        app.windows[win].selected_mut().unwrap().disk_conflict = true;
+        assert!(press(&mut app, edit, &[], VK_F6));
+        assert!(press(&mut app, edit, &[], VK_ESCAPE));
+        assert!(!press(&mut app, edit, &[], VK_RETURN));
+        assert!(press(&mut app, edit, &[], VK_F6));
+        assert!(!press(&mut app, edit, &[], VK_A));
+        assert!(!press(&mut app, edit, &[], VK_RETURN));
+        assert!(press(&mut app, edit, &[], VK_F6));
+        assert!(!app.shortcut(&MSG {
+            message: WM_LBUTTONDOWN,
+            ..held
+        }));
+        assert!(!press(&mut app, edit, &[], VK_RETURN));
+        assert!(app.windows[win].selected().unwrap().disk_conflict);
+
+        // The banner stays usable in distraction-free mode.
+        app.action(win, Action::ToggleDistractionFree);
+        assert!(press(&mut app, edit, &[], VK_F6));
+        assert!(press(&mut app, edit, &[VK_SHIFT], VK_TAB));
+        assert!(press(&mut app, edit, &[], VK_SPACE));
+        assert!(!app.windows[win].selected().unwrap().disk_conflict);
+        app.action(win, Action::ToggleDistractionFree);
+
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.json");
+        fs::write(&big, format!("[{}1]", "{\"a\":1},".repeat(1_200_000))).unwrap();
+        assert!(app.new_tab(win, Some((big.clone(), load(&big).unwrap()))));
+        let edit = app.windows[win].active_edit();
+        let pretty = |app: &App| {
+            matches!(
+                app.windows[win].selected().unwrap().mode,
+                Mode::View { pretty: true, .. }
+            )
+        };
+        let was = pretty(&app);
+        // Back from the first button (Next, there is no previous page): Wrap, then Pretty.
+        assert!(press(&mut app, edit, &[], VK_F6));
+        assert!(press(&mut app, edit, &[], VK_LEFT));
+        assert!(press(&mut app, edit, &[], VK_LEFT));
+        assert!(press(&mut app, edit, &[], VK_RETURN));
+        assert_eq!(pretty(&app), !was);
+        assert!(press(&mut app, edit, &[], VK_SPACE), "the focus stays");
+        assert_eq!(pretty(&app), was);
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl068_left_and_right_move_between_menus_but_not_out_of_submenus() {
+        let highlight = |menu: HMENU, at: u32| {
+            let info = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_STATE,
+                fState: MFS_HILITE,
+                ..unsafe { zeroed() }
+            };
+            assert_ne!(unsafe { SetMenuItemInfoW(menu, at, 1, &info) }, 0);
+        };
+        let menu = Popup::new();
+        menu.item(1, "Plain", 0);
+        let beside = |active, key| top_menu_beside(menu.0, active, key);
+        // Nothing chosen yet, then a plain item: both keys leave, wrapping at the ends.
+        for _ in 0..2 {
+            assert_eq!(beside(TopMenu::Edit, VK_LEFT), Some(TopMenu::File));
+            assert_eq!(beside(TopMenu::Edit, VK_RIGHT), Some(TopMenu::Search));
+            assert_eq!(beside(TopMenu::File, VK_LEFT), Some(TopMenu::Help));
+            assert_eq!(beside(TopMenu::Help, VK_RIGHT), Some(TopMenu::File));
+            assert_eq!(beside(TopMenu::Help, VK_DOWN), None);
+            highlight(menu.0, 0);
+        }
+
+        let menu = Popup::new();
+        let submenu = Popup::new();
+        submenu.item(1, "Inner", 0);
+        menu.submenu("More", submenu);
+        let beside = |key| top_menu_beside(menu.0, TopMenu::Edit, key);
+        highlight(menu.0, 0);
+        assert_eq!(beside(VK_RIGHT), None, "opens the submenu");
+        assert_eq!(beside(VK_LEFT), Some(TopMenu::File));
+        highlight(unsafe { GetSubMenu(menu.0, 0) }, 0);
+        assert_eq!(beside(VK_LEFT), None, "closes the submenu");
+        assert_eq!(beside(VK_RIGHT), Some(TopMenu::Search));
+
+        // The menu can still get another key while it closes.
+        let rects = Chrome::new(96).top_menu_rects().unwrap();
+        let hook = MenuHoverHook::install(null_mut(), &menu, TopMenu::Edit, rects);
+        for (key, used) in [(VK_RIGHT, 1), (VK_ESCAPE, 0)] {
+            let mut msg: MSG = unsafe { zeroed() };
+            msg.message = WM_KEYDOWN;
+            msg.wParam = key as usize;
+            let msg = &msg as *const MSG as LPARAM;
+            let result = unsafe { menu_msg_filter_proc(MSGF_MENU as i32, 0, msg) };
+            assert_eq!(result, used);
+        }
+        drop(hook);
+        assert_eq!(take_hovered_next_menu(), Some(TopMenu::Search));
+    }
+
+    #[test]
+    fn bl068_high_contrast_follows_windows_and_gives_the_theme_back() {
+        let white = chrome::rgb(255, 255, 255);
+        let yellow = chrome::rgb(255, 255, 0);
+        let black_theme = Palette::high_contrast(|index| match index {
+            COLOR_WINDOW => 0,
+            COLOR_WINDOWTEXT => white,
+            _ => yellow,
+        });
+        let white_theme = Palette::high_contrast(|index| match index {
+            COLOR_WINDOW => white,
+            COLOR_WINDOWTEXT => 0,
+            _ => yellow,
+        });
+        let (mut app, win, edit) = app_with("fn main() {}", Language::Rust);
+        let ink = |edit| editor::ink(edit, 0, editor::length(edit));
+        let paper = |app: &mut App| {
+            let dc = unsafe { GetDC(app.windows[win].hwnd) };
+            app.window_message(win, WM_CTLCOLORSTATIC, dc as usize, 0);
+            let colors = unsafe { (GetBkColor(dc), GetTextColor(dc)) };
+            unsafe { ReleaseDC(app.windows[win].hwnd, dc) };
+            colors
+        };
+        for (mode, id) in [
+            (ThemeMode::Light, WM_SETTINGCHANGE),
+            (ThemeMode::Dark, WM_SYSCOLORCHANGE),
+            (ThemeMode::Dark, WM_THEMECHANGED),
+        ] {
+            app.set_theme_mode(mode);
+            let dark = mode == ThemeMode::Dark;
+            let own = Palette::for_theme(dark);
+            assert_eq!(paper(&mut app), (own.paper, own.ink));
+            highlight_tab_now(&mut app.windows[win].tabs[0], true, dark);
+            assert_eq!(ink(edit), None, "syntax colours");
+
+            app.test_hooks.contrast = Some(black_theme);
+            app.window_message(win, id, 0, 0);
+            assert_eq!(paper(&mut app), (0, white));
+            assert_eq!(ink(edit), Some(white), "no syntax colours");
+            assert!(app.windows[win].dark);
+
+            // New tabs, theme changes and another contrast theme follow too.
+            assert!(app.new_tab(win, None));
+            let added = app.windows[win].active_edit();
+            editor::replace(added, "new");
+            assert_eq!(ink(added), Some(white));
+            app.set_theme_mode(ThemeMode::Light);
+            app.set_theme_mode(mode);
+            assert_eq!(paper(&mut app), (0, white));
+            app.test_hooks.contrast = Some(white_theme);
+            app.window_message(win, id, 0, 0);
+            assert_eq!(paper(&mut app), (white, 0));
+            assert_eq!((ink(edit), ink(added)), (Some(0), Some(0)));
+
+            app.test_hooks.contrast = None;
+            app.window_message(win, id, 0, 0);
+            assert_eq!(app.settings.theme, mode);
+            assert_eq!(app.windows[win].dark, dark);
+            assert_eq!(paper(&mut app), (own.paper, own.ink));
+            assert_eq!(ink(edit), None, "syntax colours are back");
+            assert_eq!(ink(added), Some(own.ink));
+            app.windows[win].activate(0);
+        }
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl065_go_to_last_edit_returns_to_typing_in_either_pane() {
+        let (mut app, win, edit) = app_with("0123456789\nabcdef", Language::Plain);
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        APP.with(|slot| slot.replace(Some(app)));
+        let app = |f: &dyn Fn(&mut App)| with_app(|app| f(app)).unwrap();
+        let mut got = Vec::new();
+        for pane in [edit, clone] {
+            app(&|app| app.windows[win].focus_pane(pane));
+            // Typed twice: the later edit wins.
+            for at in [2, 13] {
+                editor::select(pane, at, at, false);
+                message(pane, WM_CHAR, 'x' as usize, 1);
+            }
+            for other in [edit, clone] {
+                editor::select(other, 0, 0, false);
+            }
+            app(&|app| app.action(win, Action::GoToLastEdit));
+            got.push(("typed", pane == clone, editor::selection(pane).start));
+
+            for other in [edit, clone] {
+                editor::select(other, 5, 5, false);
+            }
+            app(&|app| app.action(win, Action::Undo));
+            let undone = editor::selection(pane).start;
+            editor::select(pane, 5, 5, false);
+            app(&|app| app.action(win, Action::GoToLastEdit));
+            let start = editor::selection(pane).start;
+            got.push(("undone", pane == clone, start - undone + 13));
+        }
+        cleanup_app(APP.with(|slot| slot.borrow_mut().take()).unwrap());
+        let expected = [false, true]
+            .map(|in_clone| [("typed", in_clone, 14), ("undone", in_clone, 13)])
+            .concat();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn bl065_settings_changed_in_any_window_are_kept() {
+        let mut app = App::new().unwrap();
+        let first = app.new_window(true, None).unwrap();
+        let second = app.new_window(true, None).unwrap();
+        let before = app.settings.clone();
+        for action in [
+            Action::Wrap,
+            Action::ZoomIn,
+            Action::ToggleLineNumbers,
+            Action::ToggleSyntax,
+            Action::ToggleAlwaysOnTop,
+            Action::ToggleMarkdownPreview,
+        ] {
+            app.action(second, action);
+        }
+        // Saving for another reason, or changing one thing elsewhere, keeps the rest.
+        app.action(first, Action::ToggleSyntax);
+        app.action(first, Action::ToggleSyntax);
+        app.save_settings();
+        let expected = Settings {
+            wrap: !before.wrap,
+            zoom: before.zoom + 10,
+            line_numbers: !before.line_numbers,
+            syntax_highlight: before.syntax_highlight,
+            always_on_top: !before.always_on_top,
+            markdown_preview: !before.markdown_preview,
+            window_width: app.settings.window_width,
+            window_height: app.settings.window_height,
+            ..before
+        };
+        let kept = app.settings.clone();
+        app.destroy_window(second);
+        let after_close = app.settings.clone();
+        cleanup_app(app);
+        assert_eq!(kept, expected);
+        assert_eq!(after_close, expected);
+    }
+
+    #[test]
+    fn bl065_the_latest_zoom_is_the_one_saved() {
+        let mut app = App::new().unwrap();
+        let first = app.new_window(true, None).unwrap();
+        let second = app.new_window(true, None).unwrap();
+        let before = app.settings.zoom;
+        // What Ctrl+wheel does.
+        let edit = app.windows[second].selected().unwrap().edit;
+        editor::set_view(edit, app.windows[second].wrap, before + 50);
+        let hwnd = app.windows[second].hwnd;
+        app.window_message(second, WM_PAINT, 0, 0);
+        unsafe { ValidateRect(hwnd, null()) };
+        app.action(first, Action::ZoomIn);
+        let saved = app.settings.zoom;
+        cleanup_app(app);
+        assert_eq!(saved, before + 10);
+    }
+
+    #[test]
+    fn bl065_distraction_free_mode_does_not_change_the_line_number_setting() {
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        app.action(win, Action::ToggleDistractionFree);
+        app.save_settings();
+        let saved = app.settings.line_numbers;
+        // An explicit choice made in the mode is a setting, and outlives it.
+        app.action(win, Action::ToggleLineNumbers);
+        app.action(win, Action::ToggleLineNumbers);
+        let chosen = app.settings.line_numbers;
+        app.action(win, Action::ToggleDistractionFree);
+        let shown = app.windows[win].line_numbers;
+        cleanup_app(app);
+        assert!(saved);
+        assert!(!chosen);
+        assert!(!shown);
+    }
+
+    #[test]
+    fn bl065_distraction_free_mode_shows_the_conflict_banner() {
+        let mut app = App::new().unwrap();
+        let win = app.new_window(true, None).unwrap();
+        app.windows[win].tabs[0].disk_conflict = true;
+        app.action(win, Action::ToggleDistractionFree);
+        let window = &mut app.windows[win];
+        let hwnd = window.hwnd;
+        window.layout();
+        unsafe { InvalidateRect(hwnd, null(), 0) };
+        window.paint(None, false);
+        let pixel = unsafe {
+            let dc = GetDC(hwnd);
+            let pixel = windows_sys::Win32::Graphics::Gdi::GetPixel(dc, 3, 3);
+            ReleaseDC(hwnd, dc);
+            pixel
+        };
+        let banner = Palette::for_theme(window.dark).banner_bg;
+        let y = window.chrome.banner_height() / 2;
+        let width = client(hwnd).right;
+        let mut hits = Vec::new();
+        for x in 0..width {
+            let hit = app.hit_window(win, x, y);
+            if hits.last() != Some(&hit) {
+                hits.push(hit);
+            }
+        }
+        hits.retain(|hit| *hit != Hit::None);
+        cleanup_app(app);
+        assert_eq!(
+            hits,
+            [
+                Hit::ConflictReload,
+                Hit::ConflictSaveCopy,
+                Hit::ConflictKeep
+            ]
+        );
+        assert_eq!(pixel, banner);
+    }
+
+    #[test]
+    fn bl065_toggle_comment_keeps_the_caret_on_its_text() {
+        let (mut app, win, edit) = app_with("a();\n  let x = 1;\n", Language::Rust);
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        let mut got = Vec::new();
+        for pane in [edit, clone] {
+            app.windows[win].focus_pane(pane);
+            editor::select(pane, 11, 11, false);
+            let range = || {
+                let range = editor::selection(pane);
+                (range.start, range.end)
+            };
+            app.action(win, Action::ToggleComment);
+            got.push(range());
+            app.action(win, Action::ToggleComment);
+            got.push(range());
+            app.action(win, Action::Undo);
+            got.push(range());
+            app.action(win, Action::Undo);
+            got.push(range());
+        }
+        cleanup_app(app);
+        assert_eq!(got[..4], [(14, 14), (11, 11), (14, 14), (11, 11)]);
+        // Undo in the second pane goes to the undone edit.
+        assert_eq!(got[4..6], [(14, 14), (11, 11)]);
     }
 }

@@ -47,6 +47,9 @@ impl SavedStamp {
 pub struct SavedTab {
     pub draft_id: Option<String>,
     pub path: Option<String>,
+    /// `path` as last resolved, to recognise the file before the tab has been read again.
+    #[serde(default)]
+    pub canonical: Option<String>,
     pub label: String,
     pub language: Language,
     pub language_locked: bool,
@@ -174,6 +177,13 @@ pub fn delete_draft(base_dir: &Path, draft_id: &str) {
 
 pub fn draft_exists(base_dir: &Path, draft_id: &str) -> bool {
     draft_path(base_dir, draft_id).is_some_and(|path| path.is_file())
+}
+
+/// Whether the draft does not exist, as opposed to not being readable at the moment.
+pub fn draft_is_gone(base_dir: &Path, draft_id: &str) -> bool {
+    draft_path(base_dir, draft_id).is_none_or(|path| {
+        fs::metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+    })
 }
 
 pub fn list_draft_ids(base_dir: &Path) -> HashSet<String> {
@@ -454,6 +464,7 @@ mod tests {
                     SavedTab {
                         draft_id: Some(id1.clone()),
                         path: None,
+                        canonical: None,
                         label: "Untitled".into(),
                         language: Language::Plain,
                         language_locked: false,
@@ -470,6 +481,7 @@ mod tests {
                     SavedTab {
                         draft_id: None,
                         path: Some(r"C:\Temp\clean.json".into()),
+                        canonical: None,
                         label: "clean.json".into(),
                         language: Language::Json,
                         language_locked: true,
@@ -486,6 +498,7 @@ mod tests {
                     SavedTab {
                         draft_id: Some(id2.clone()),
                         path: Some(r"C:\Temp\dirty.xml".into()),
+                        canonical: None,
                         label: "dirty.xml".into(),
                         language: Language::Xml,
                         language_locked: true,
@@ -502,6 +515,7 @@ mod tests {
                     SavedTab {
                         draft_id: None,
                         path: Some(r"C:\Temp\huge.xml".into()),
+                        canonical: None,
                         label: "huge.xml".into(),
                         language: Language::Xml,
                         language_locked: true,
@@ -619,6 +633,7 @@ mod tests {
                 tabs: vec![SavedTab {
                     draft_id: Some(active_id.clone()),
                     path: None,
+                    canonical: None,
                     label: "Untitled".into(),
                     language: Language::Plain,
                     language_locked: false,
