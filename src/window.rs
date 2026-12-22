@@ -2832,6 +2832,7 @@ struct TestHooks {
     conflict_reload_confirms: VecDeque<bool>,
     reopen_encoding_confirms: VecDeque<bool>,
     lossy_encoding_confirms: VecDeque<bool>,
+    mixed_eol_confirms: VecDeque<bool>,
     lossy_save_choices: VecDeque<LossySaveChoice>,
     picker_choices: VecDeque<Option<usize>>,
     relaunch_results: VecDeque<Result<(), String>>,
@@ -3192,6 +3193,7 @@ trait ModalUi {
     fn confirm_save(&mut self, hwnd: HWND, label: &str) -> i32;
     fn confirm_conflict_reload(&mut self, hwnd: HWND, label: &str) -> bool;
     fn confirm_reopen_encoding(&mut self, hwnd: HWND, label: &str, encoding: Encoding) -> bool;
+    fn confirm_mixed_eol(&mut self, hwnd: HWND, label: &str, eol: Eol) -> bool;
     fn confirm_lossy_encoding(
         &mut self,
         hwnd: HWND,
@@ -3247,6 +3249,19 @@ impl ModalUi for Win32ModalUi {
 
     fn confirm_conflict_reload(&mut self, hwnd: HWND, label: &str) -> bool {
         confirm_conflict_reload_prompt(hwnd, label)
+    }
+
+    fn confirm_mixed_eol(&mut self, hwnd: HWND, label: &str, eol: Eol) -> bool {
+        centered_message_box(
+            hwnd,
+            &format!(
+                "{label} has mixed line endings. Saving changes all of them to {}.\n\n\
+                 To use a different ending, cancel and choose it in File > Line Endings.",
+                eol.label()
+            ),
+            "Lightpad",
+            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDOK
     }
 
     fn confirm_reopen_encoding(&mut self, hwnd: HWND, label: &str, encoding: Encoding) -> bool {
@@ -3364,6 +3379,10 @@ impl ModalUi for TestModalUi<'_> {
             .conflict_reload_confirms
             .pop_front()
             .unwrap_or(false)
+    }
+
+    fn confirm_mixed_eol(&mut self, _hwnd: HWND, _label: &str, _eol: Eol) -> bool {
+        self.hooks.mixed_eol_confirms.pop_front().unwrap_or(false)
     }
 
     fn confirm_reopen_encoding(&mut self, _hwnd: HWND, _label: &str, _encoding: Encoding) -> bool {
@@ -3519,6 +3538,30 @@ fn execute_modal_task(task: ModalTask, app_access: &mut impl AppAccess, ui: &mut
                 }
                 Some(SavePrep::Clean) | None => None,
             };
+            let target = target.filter(|_| {
+                let mixed = app_access
+                    .access(|app| {
+                        let window = &app.windows[app.index_by_id(window_id)?];
+                        let tab = window.tabs.iter().find(|t| t.id == tab_id)?;
+                        (!tab.viewing() && tab.format.mixed_eol())
+                            .then(|| (window.hwnd, tab.label.clone(), tab.format.eol()))
+                    })
+                    .flatten();
+                let Some((hwnd, label, eol)) = mixed else {
+                    return true;
+                };
+                let confirmed = ui.confirm_mixed_eol(hwnd, &label, eol);
+                if !confirmed {
+                    app_access.access(|app| {
+                        if let Some(idx) = app.index_by_id(window_id) {
+                            app.windows[idx].notice =
+                                "Save cancelled — line endings are mixed".into();
+                            refresh(app.windows[idx].hwnd);
+                        }
+                    });
+                }
+                confirmed
+            });
             let saved = if is_clean {
                 true
             } else if let Some((path, confirmed)) = target {
@@ -8305,7 +8348,7 @@ impl App {
                         tab.language_locked = true;
                     }
                 }
-                tab.format = effective_format;
+                tab.format = effective_format.saved();
                 tab.disk_encoding = Some(effective_format.encoding());
                 let mut saved_win = None;
                 let clean = lossy_count == 0;
@@ -10098,7 +10141,7 @@ impl App {
         if tab.viewing() {
             return;
         }
-        if tab.format.eol() == eol {
+        if tab.format.eol() == eol && !tab.format.mixed_eol() {
             window.notice = format!("Line endings already {}", eol.label());
             refresh(window.hwnd);
             return;
@@ -17646,6 +17689,114 @@ mod tests {
         assert_eq!(editor::text(edit), "hello");
         assert!(editor::dirty(edit));
 
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl060_first_save_of_a_mixed_eol_file_asks_and_the_answer_survives_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let sess_dir = dir.path().join("session");
+        let path = dir.path().join("mixed.txt");
+        let disk = b"a\nb\r\nc\r\n";
+        fs::write(&path, disk).unwrap();
+        let save_flow = |app: &mut App, win: usize, then: AfterSave| {
+            let window_id = app.windows[win].id;
+            let tab_id = app.windows[win].selected().unwrap().id;
+            app.deferred.push_back(ModalTask::SaveFlow {
+                window_id,
+                tab_id,
+                save_as: false,
+                then,
+            });
+            app.drain_deferred_for_test();
+        };
+
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(sess_dir.clone());
+        app.settings.restore_session = true;
+        let win = app.new_window(false, None).unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        assert_eq!(app.windows[win].tabs[0].format.eol_label(), "CRLF (mixed)");
+
+        // Nothing to write, so nothing to ask.
+        save_flow(&mut app, win, AfterSave::None);
+        assert_eq!(fs::read(&path).unwrap(), disk);
+        assert_eq!(app.windows[win].notice, "");
+
+        // Declining writes nothing, keeps the edit and stops a close.
+        let edit = app.windows[win].tabs[0].edit;
+        editor::load(edit, "a!\nb\nc\n", false);
+        message(edit, EM_SETMODIFY, 1, 0);
+        let then = AfterSave::CloseTab {
+            window_id: app.windows[win].id,
+            tab_id: app.windows[win].tabs[0].id,
+        };
+        app.test_hooks.mixed_eol_confirms.push_back(false);
+        save_flow(&mut app, win, then);
+        assert_eq!(fs::read(&path).unwrap(), disk);
+        assert!(app.windows[win].tabs[0].dirty());
+        app.windows[win].tabs[0].draft_seq += 1;
+        assert_eq!(app.snapshot_session(true), SnapshotOutcome::Ok);
+        cleanup_app(app);
+
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(sess_dir);
+        app.settings.restore_session = true;
+        let win = app.restore_session(Vec::new()).unwrap();
+        assert_eq!(app.windows[win].tabs[0].format.eol_label(), "CRLF (mixed)");
+        app.test_hooks.mixed_eol_confirms.push_back(true);
+        save_flow(&mut app, win, AfterSave::None);
+        assert!(app.test_hooks.mixed_eol_confirms.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), b"a!\r\nb\r\nc\r\n");
+        assert_eq!(app.windows[win].tabs[0].format.eol_label(), "CRLF");
+
+        // The file is uniform now: no more questions (an unanswered one would cancel).
+        let edit = app.windows[win].tabs[0].edit;
+        editor::load(edit, "x\n", false);
+        message(edit, EM_SETMODIFY, 1, 0);
+        save_flow(&mut app, win, AfterSave::None);
+        assert_eq!(fs::read(&path).unwrap(), b"x\r\n");
+
+        // Choosing an ending, even the one shown, answers the question; a reload asks anew.
+        fs::write(&path, disk).unwrap();
+        let (window_id, tab_id) = (app.windows[win].id, app.windows[win].tabs[0].id);
+        app.schedule_reload_preserving_pos(window_id, tab_id);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.windows[win].pending > 0 && Instant::now() < deadline {
+            app.finish_jobs();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.windows[win].tabs[0].format.eol_label(), "CRLF (mixed)");
+        app.set_tab_eol(win, Eol::CrLf);
+        save_flow(&mut app, win, AfterSave::None);
+        assert_eq!(fs::read(&path).unwrap(), b"a\r\nb\r\nc\r\n");
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl060_missing_bom_survives_hot_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let sess_dir = dir.path().join("session");
+        let path = dir.path().join("utf16.txt");
+        fs::write(&path, [b'O', 0, b'K', 0]).unwrap();
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(sess_dir.clone());
+        app.settings.restore_session = true;
+        let win = app.new_window(false, None).unwrap();
+        let loaded = load_with_preferred_encoding(&path, Some(Encoding::Utf16Le)).unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), loaded))));
+        let edit = app.windows[win].tabs[0].edit;
+        editor::load(edit, "OK!", false);
+        message(edit, EM_SETMODIFY, 1, 0);
+        assert_eq!(app.snapshot_session(true), SnapshotOutcome::Ok);
+        cleanup_app(app);
+
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(sess_dir);
+        app.settings.restore_session = true;
+        let win = app.restore_session(Vec::new()).unwrap();
+        assert!(app.save(win, 0));
+        assert_eq!(fs::read(&path).unwrap(), [b'O', 0, b'K', 0, b'!', 0]);
         cleanup_app(app);
     }
 
