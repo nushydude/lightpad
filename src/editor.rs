@@ -1422,6 +1422,29 @@ pub fn restore_view(control: HWND, view: &ViewState, change: Option<Change>) {
     }
 }
 
+/// The first accent or emoji that a control joins to its neighbour loses text from the undo record
+/// of that edit, and RichEdit forgets the steps before it. This joins one where nothing is
+/// recorded, so that the edit itself can be undone; the steps before it are lost either way. It is
+/// not done for every control, as RichEdit can't select in lines of over 64K units afterwards.
+fn join_unrecorded(control: HWND, at: i32) {
+    type Undo = unsafe extern "system" fn(*mut *const usize, i32, *mut i32) -> i32;
+    type Release = unsafe extern "system" fn(*mut *const usize) -> u32;
+    let Some(doc) = text_document(control) else {
+        return;
+    };
+    unsafe {
+        let undo: Undo = std::mem::transmute(*(*doc).add(22));
+        if undo(doc, TOM_SUSPEND, null_mut()) >= 0 {
+            if set_range(control, at, at, &[b'x' as u16, 0x301]) {
+                set_range(control, at, at + 2, &[]);
+            }
+            undo(doc, TOM_RESUME, null_mut());
+        }
+        let release: Release = std::mem::transmute(*(*doc).add(2));
+        release(doc);
+    }
+}
+
 /// Replaces `span` with `units` as one undo step, keeping the selection and the view on the same
 /// text, which moved as `change` says. Undo and redo put the caret at `undo_caret`, which must
 /// be `insertable`; `None` is for a control that keeps no history.
@@ -1442,6 +1465,9 @@ fn apply_change(
     message(control, WM_SETREDRAW, 0, 0);
     message(control, SET_EVENT_MASK, 0, 0);
     message(control, STOP_GROUP_TYPING, 0, 0);
+    if let Some(caret) = undo_caret.filter(|_| !units.iter().copied().all(stands_alone)) {
+        join_unrecorded(control, caret);
+    }
     let right = {
         let _group = EditCollection::begin(control);
         let mut exact = true;
@@ -1478,8 +1504,8 @@ fn apply_diff(
 ) -> bool {
     let span = widen(change, &old, new);
     let undo_caret = undo_caret.map(|at| insertable(&old, at.max(0) as usize) as i32);
-    drop(old);
     let units = &new[span.start as usize..span.new_end as usize];
+    drop(old);
     apply_change(control, change, span, units, undo_caret, |_| {
         (raw_utf16(control) != new).then(|| new.to_vec())
     })
@@ -4141,6 +4167,39 @@ mod tests {
             assert!(!replace_text(edit, text_now));
         }
         unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn the_first_joined_character_in_an_editor_can_be_undone() {
+        let host = test_host();
+        let mut bad = Vec::new();
+        for (old, new) in [
+            ("cafe one\ncafe two\n", "cafe\u{301} one\ncafe\u{301} two\n"),
+            ("I ❤ you", "I ❤\u{fe0f} you"),
+            ("a\nb", "ae\u{301}\nb"),
+            ("ab cd", "ab ไทย cd"),
+            ("ab cd", "ab שלום cd"),
+            ("ab cd", "ab कि cd"),
+        ] {
+            // Only a control that never held such text shows the fault.
+            let edit = create(host, null_mut(), null_mut());
+            load(edit, old, false);
+            // The second round must keep the history that the first one made.
+            replace_text(edit, new);
+            replace_text(edit, old);
+            replace_text(edit, new);
+            let mut seen = vec![text(edit)];
+            for step in [EM_UNDO, EM_UNDO, EM_UNDO, REDO, REDO, REDO] {
+                message(edit, step, 0, 0);
+                seen.push(text(edit));
+            }
+            if seen != [new, old, new, old, new, old, new] {
+                bad.push((new, seen));
+            }
+            unsafe { DestroyWindow(edit) };
+        }
+        unsafe { DestroyWindow(host) };
+        assert_eq!(bad, []);
     }
 
     #[test]
