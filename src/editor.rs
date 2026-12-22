@@ -1756,10 +1756,11 @@ fn typed_change(control: HWND) -> Option<Change> {
         old_end: old_len - tail,
         new_end: new_len - tail,
     };
-    // Typing a character that joins its neighbours can also change text outside the selection.
+    // Next to characters that join, RichEdit can also change text outside the selection.
+    let around = (start - 1).max(0)..(change.new_end + 1).min(new_len);
     (change.old_end >= start
         && change.new_end >= start
-        && simple_units(control, change.start, change.new_end).is_some())
+        && simple_units(control, around.start, around.end).is_some())
     .then_some(change)
 }
 
@@ -2070,10 +2071,11 @@ fn is_mutating_message(msg: u32, w: WPARAM) -> bool {
         || (msg == WM_SYSKEYDOWN && w as u16 == VK_BACK)
 }
 
-/// Keys whose edit lies between the selection before and after them, if the new text stands alone.
+/// Keys whose edit lies between the selection before and after them, unless characters that join
+/// are next to it.
 fn is_typing_message(msg: u32, w: WPARAM) -> bool {
     match msg {
-        WM_CHAR => (w >= 0x20 && !(0xD800..0xE000).contains(&w)) || matches!(w, 0x08 | 0x09 | 0x0D),
+        WM_CHAR => (w >= 0x20 && stands_alone(w as u16)) || matches!(w, 0x08 | 0x09 | 0x0D),
         WM_KEYDOWN => matches!(w as u16, VK_BACK | VK_DELETE | VK_RETURN | VK_TAB),
         _ => false,
     }
@@ -4106,14 +4108,23 @@ mod tests {
         let spans = crate::highlight::tokenize(crate::document::Language::Rust, &body, false);
         let edit = shown_edit(host, false, &body);
         for (anchor, active, moved) in [(9, 3, (4, 9)), (3, 9, (3, 10))] {
-            message(edit, EM_SETSEL, anchor, active);
-            apply_highlights(edit, &spans, crate::highlight::COLOR_DEFAULT);
-            // Shift+Right moves the end that has the caret.
-            let mut keys = [0u8; 256];
-            keys[VK_SHIFT as usize] = 0x80;
-            unsafe { SetKeyboardState(keys.as_ptr()) };
-            message(edit, WM_KEYDOWN, VK_RIGHT as usize, 0);
-            unsafe { SetKeyboardState([0u8; 256].as_ptr()) };
+            // Real keyboard or focus activity can take the made-up Shift away; then try again.
+            let mut held = false;
+            for _ in 0..100 {
+                message(edit, EM_SETSEL, anchor, active);
+                apply_highlights(edit, &spans, crate::highlight::COLOR_DEFAULT);
+                // Shift+Right moves the end that has the caret.
+                let mut keys = [0u8; 256];
+                keys[VK_SHIFT as usize] = 0x80;
+                unsafe { SetKeyboardState(keys.as_ptr()) };
+                message(edit, WM_KEYDOWN, VK_RIGHT as usize, 0);
+                held = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+                unsafe { SetKeyboardState([0u8; 256].as_ptr()) };
+                if held {
+                    break;
+                }
+            }
+            assert!(held);
             let sel = selection(edit);
             assert_eq!((sel.start, sel.end), moved);
         }
