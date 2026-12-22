@@ -1130,6 +1130,8 @@ struct Window {
     split_mode: SplitMode,
     /// The tab in the left pane while the active tab is the one in the right pane.
     split_left: Option<u64>,
+    /// The clone, rather than the tab's own editor, is the pane that commands act on.
+    clone_focused: bool,
     /// The tab whose text the clone holds, and the revision it matches while it is shown.
     clone_tab: u64,
     clone_rev: Option<TextRev>,
@@ -1986,6 +1988,7 @@ impl Window {
             self.sync_clone();
         } else {
             self.clone_rev = None;
+            self.clone_focused = false;
         }
         self.layout_toast();
         refresh(self.hwnd);
@@ -2014,8 +2017,9 @@ impl Window {
         };
         if let (Some(anchor), Some(tab)) = (anchor, self.selected()) {
             if !tab.viewing() {
-                let pos = anchor.clamp(0, editor::length(tab.edit));
-                editor::select(tab.edit, pos, pos, false);
+                let edit = self.active_edit();
+                let pos = anchor.clamp(0, editor::length(edit));
+                editor::select(edit, pos, pos, false);
             }
         }
         self.notice.clear();
@@ -2026,32 +2030,85 @@ impl Window {
         }
     }
 
+    /// Opens a tab: in the left pane, or in the right one if it is already there.
     fn activate(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
         }
         let old = self.selected().map(|tab| tab.id);
         let new = Some(self.tabs[index].id);
-        if old != new {
-            // A tab already in the right pane becomes active there. Only a same-document split
-            // brings it back to the left, beside its second view.
-            let stays_right = self.right_tab_id() == new
-                && !matches!(self.split_mode, SplitMode::SplitEditor { .. });
-            self.split_left = old.filter(|_| stays_right);
-        }
+        let left = if old == new {
+            self.split_left
+        } else {
+            // Only a same-document split brings its tab back to the left, beside the clone.
+            let same_document = matches!(self.split_mode, SplitMode::SplitEditor { .. });
+            old.filter(|_| self.right_tab_id() == new && !same_document)
+        };
+        self.show_tab(index, left);
+        self.focus_editor();
+    }
+
+    /// Keeps the active tab after the one at `removed` is gone. If that was the active tab, the
+    /// other split pane or a neighbour takes over.
+    fn activate_after_removal(&mut self, removed: usize) {
+        let other_pane = self
+            .split_left
+            .filter(|_| removed == self.active)
+            .and_then(|id| self.tabs.iter().position(|tab| tab.id == id));
+        self.active = other_pane.unwrap_or_else(|| {
+            let shift = usize::from(removed < self.active);
+            (self.active - shift).min(self.tabs.len() - 1)
+        });
+        self.activate(self.active);
+    }
+
+    fn show_tab(&mut self, index: usize, left: Option<u64>) {
         self.cancel_live_search();
         self.save_active_search_ui();
+        self.clone_focused &= self.active == index;
+        self.split_left = left;
         self.active = index;
         self.notice.clear();
         self.sync_panel_for_mode();
         self.load_active_search_ui();
         self.layout();
         self.update_preview(false);
-        self.focus_editor();
         self.update_title();
         if self.selected().is_some_and(|tab| tab.needs_validation) {
             self.schedule_validation();
         }
+    }
+
+    /// The focused pane is the one commands act on: its tab is the active tab.
+    fn focus_pane(&mut self, edit: HWND) {
+        let left = self.left_tab().map(|tab| tab.id);
+        let on_clone = edit == self.split_clone && self.clone_tab().is_some();
+        let index = if on_clone {
+            Some(self.active)
+        } else {
+            self.tabs.iter().position(|tab| tab.edit == edit)
+        };
+        let Some(index) = index else {
+            return;
+        };
+        if index == self.active {
+            if self.clone_focused != on_clone {
+                self.clone_focused = on_clone;
+                refresh(self.hwnd);
+            }
+        } else if Some(self.tabs[index].id) == left {
+            self.show_tab(index, None);
+        } else if Some(self.tabs[index].id) == self.right_tab_id() {
+            self.show_tab(index, left);
+        }
+    }
+
+    /// The editor whose caret and selection commands use.
+    fn active_edit(&self) -> HWND {
+        if self.clone_focused && self.clone_tab().is_some() {
+            return self.split_clone;
+        }
+        self.selected().map_or(null_mut(), |tab| tab.edit)
     }
 
     fn sync_panel_for_mode(&mut self) {
@@ -2067,8 +2124,8 @@ impl Window {
     }
 
     fn focus_editor(&self) {
-        if let Some(tab) = self.selected() {
-            unsafe { SetFocus(tab.edit) };
+        if self.selected().is_some() {
+            unsafe { SetFocus(self.active_edit()) };
         }
     }
 
@@ -2102,6 +2159,7 @@ impl Window {
     fn set_split(&mut self, mode: SplitMode) {
         self.split_mode = mode;
         self.split_left = None;
+        self.clone_focused = false;
         self.layout();
         self.update_preview(false);
         self.focus_editor();
@@ -2358,8 +2416,8 @@ impl Window {
             } else if status.is_empty() {
                 status = match &tab.mode {
                     Mode::Edit { .. } => {
-                        let (line, column) = editor::caret(tab.edit, self.wrap);
-                        let range = editor::selection(tab.edit);
+                        let (line, column) = editor::caret(self.active_edit(), self.wrap);
+                        let range = editor::selection(self.active_edit());
                         let base = if range.end > range.start {
                             format!(
                                 "Ln {line}, Col {column}  ·  {} selected",
@@ -2368,7 +2426,7 @@ impl Window {
                         } else {
                             format!("Ln {line}, Col {column}")
                         };
-                        let cursors = editor::cursor_count(tab.edit);
+                        let cursors = editor::cursor_count(self.active_edit());
                         let base = if cursors > 1 {
                             format!("{base}  ·  {cursors} cursors (Esc for one)")
                         } else {
@@ -2410,11 +2468,9 @@ impl Window {
     }
 
     fn paint(&mut self, update_label: Option<&str>, updating: bool) {
-        if let Some(tab) = self.selected() {
-            if let Some(actual_zoom) = editor::zoom(tab.edit) {
-                if (25..=500).contains(&actual_zoom) {
-                    self.zoom = actual_zoom;
-                }
+        if let Some(actual_zoom) = editor::zoom(self.active_edit()) {
+            if (25..=500).contains(&actual_zoom) {
+                self.zoom = actual_zoom;
             }
         }
         let tab_labels: Vec<String> = self
@@ -2548,13 +2604,10 @@ impl Window {
         let mut prefilled_from_selection = false;
         let is_viewing = self.selected().is_some_and(Tab::viewing);
         if matches!(panel, Panel::Find | Panel::Replace) {
-            let selected_info = self.selected().map(|tab| {
-                (
-                    editor::selection(tab.edit).start,
-                    editor::selected_text(tab.edit),
-                )
-            });
-            if let (Some((sel_start, selected)), Some(tab)) = (selected_info, self.selected_mut()) {
+            let edit = self.active_edit();
+            let sel_start = editor::selection(edit).start;
+            let selected = editor::selected_text(edit);
+            if let Some(tab) = self.selected_mut() {
                 tab.search.anchor = Some(sel_start);
                 if !selected.is_empty() && selected.chars().count() <= 8_192 {
                     let has_breaks = selected.contains('\n') || selected.contains('\r');
@@ -3074,6 +3127,7 @@ pub fn run() {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            with_app(App::sync_pane_focus);
             with_app(App::finish_jobs);
             drain_deferred();
             if with_app(|app| app.windows.is_empty()).unwrap_or(true) {
@@ -3828,11 +3882,10 @@ fn execute_modal_task(task: ModalTask, app_access: &mut impl AppAccess, ui: &mut
                         PickerPayload::Outline(offsets) => {
                             if let Some(&u16_off) = offsets.get(chosen_id) {
                                 app.record_nav_jump(index);
-                                if let Some(tab) = app.windows[index].selected() {
-                                    let clamped = u16_off.clamp(0, editor::length(tab.edit));
-                                    editor::select(tab.edit, clamped, clamped, true);
-                                    unsafe { SetFocus(tab.edit) };
-                                }
+                                let edit = app.windows[index].active_edit();
+                                let clamped = u16_off.clamp(0, editor::length(edit));
+                                editor::select(edit, clamped, clamped, true);
+                                unsafe { SetFocus(edit) };
                             }
                         }
                         PickerPayload::CompareTab(ids) => {
@@ -5876,14 +5929,16 @@ impl App {
 
     /// Brings everything that depends on a tab's text up to date after `edit` changed.
     /// Every edit to an open document goes through here, whoever made it.
-    fn text_changed(&mut self, index: usize, edit: HWND) {
+    /// Returns what changed in the split clone, if it shows that tab.
+    fn text_changed(&mut self, index: usize, edit: HWND) -> Option<editor::Change> {
         let live_diagnostics = self.settings.live_diagnostics;
-        let Some(window) = self.windows.get_mut(index) else {
-            return;
+        let window = self.windows.get_mut(index)?;
+        let edit = if edit == window.split_clone {
+            window.take_clone_edit()?
+        } else {
+            edit
         };
-        let Some(pos) = window.tabs.iter().position(|tab| tab.edit == edit) else {
-            return;
-        };
+        let pos = window.tabs.iter().position(|tab| tab.edit == edit)?;
         editor::invalidate_line_index(edit);
         let tab = &mut window.tabs[pos];
         tab.edit_seq += 1;
@@ -5895,8 +5950,13 @@ impl App {
         }
         tab.refresh_untitled_label();
         let tab_id = tab.id;
-        let offset = editor::selection(edit).start;
-        window.sync_clone();
+        let change = window.sync_clone();
+        let caret_edit = if pos == window.active {
+            window.active_edit()
+        } else {
+            edit
+        };
+        let offset = editor::selection(caret_edit).start;
         if window.active_gutter_width() != window.gutter_width {
             window.layout();
         }
@@ -5907,22 +5967,27 @@ impl App {
         self.nav_history.record_edit(NavLocation { tab_id, offset });
         self.mark_search_results_stale(tab_id);
         self.schedule_autosave(index);
+        change
     }
 
-    fn on_editor_changed(&mut self, index: usize, mut edit: HWND) {
-        let Some(window) = self.windows.get_mut(index) else {
-            return;
-        };
-        if edit == window.split_clone {
-            let Some(changed) = window.take_clone_edit() else {
-                return;
-            };
-            edit = changed;
-        }
-        if window.selected().is_some_and(|tab| tab.edit == edit) {
+    fn on_editor_changed(&mut self, index: usize, edit: HWND) -> Option<editor::Change> {
+        let window = self.windows.get_mut(index)?;
+        if edit == window.active_edit() || window.selected().is_some_and(|tab| tab.edit == edit) {
             window.notice.clear();
         }
-        self.text_changed(index, edit);
+        self.text_changed(index, edit)
+    }
+
+    /// Follows the keyboard focus from one split pane to the other. Waits for the mouse button,
+    /// because the panes can move when the active tab changes.
+    fn sync_pane_focus(&mut self) {
+        let focus = unsafe { GetFocus() };
+        if focus.is_null() || unsafe { GetKeyState(VK_LBUTTON as i32) } < 0 {
+            return;
+        }
+        if let Some(index) = self.index(unsafe { GetAncestor(focus, GA_ROOT) }) {
+            self.windows[index].focus_pane(focus);
+        }
     }
 
     fn snapshot_session(&mut self, force_write_drafts: bool) -> SnapshotOutcome {
@@ -6734,7 +6799,7 @@ impl App {
         };
         let wrap = window.wrap;
         let Some(tab) = window.selected() else { return };
-        let edit = tab.edit;
+        let edit = window.active_edit();
         let detail = match &tab.validation {
             ValidationState::Error(diag) => {
                 if let Some(line) = diag.line.and_then(|l| i32::try_from(l).ok()) {
@@ -7037,6 +7102,7 @@ impl App {
             split_clone,
             split_mode: SplitMode::None,
             split_left: None,
+            clone_focused: false,
             clone_tab: 0,
             clone_rev: None,
             markdown_preview: self.settings.markdown_preview,
@@ -8369,12 +8435,7 @@ impl App {
             }
             self.destroy_window(index);
         } else {
-            let window = &mut self.windows[index];
-            let next = window
-                .active
-                .saturating_sub(usize::from(tab_index < window.active))
-                .min(window.tabs.len() - 1);
-            window.activate(next);
+            self.windows[index].activate_after_removal(tab_index);
             self.schedule_autosave(index);
         }
     }
@@ -8910,11 +8971,7 @@ impl App {
         } else if source.tabs.is_empty() {
             self.new_tab(from, None);
         } else {
-            let active = source
-                .active
-                .saturating_sub(usize::from(tab_index < source.active))
-                .min(source.tabs.len() - 1);
-            source.activate(active);
+            source.activate_after_removal(tab_index);
         }
         unsafe { SetForegroundWindow(target_handle) };
         if let Some(target) = self.index(target_handle) {
@@ -9033,6 +9090,7 @@ impl App {
         let syntax_highlight = self.windows[index].syntax_highlight;
         let dark = self.windows[index].dark;
         let query = ui_text(self.windows[index].controls.query);
+        let edit = self.windows[index].active_edit();
         let Some(tab) = self.windows[index].selected_mut() else {
             return;
         };
@@ -9072,16 +9130,14 @@ impl App {
                 return;
             }
             if let Ok(line) = i32::try_from(line_val) {
-                let Some(line_start) = editor::line_offset(tab.edit, wrap, line) else {
+                let Some(line_start) = editor::line_offset(edit, wrap, line) else {
                     self.windows[index].notice = "Line is outside the document".into();
                     refresh(hwnd);
                     return;
                 };
                 let target = if let Some(col_val) = col_val {
-                    let line_end = editor::line_offset(tab.edit, wrap, line + 1).map_or_else(
-                        || editor::length(tab.edit),
-                        |next| (next - 1).max(line_start),
-                    );
+                    let line_end = editor::line_offset(edit, wrap, line + 1)
+                        .map_or_else(|| editor::length(edit), |next| (next - 1).max(line_start));
                     let col_off = i32::try_from(col_val - 1).unwrap_or(i32::MAX);
                     line_start.saturating_add(col_off).min(line_end)
                 } else {
@@ -9089,10 +9145,10 @@ impl App {
                 };
                 let cur_loc = NavLocation {
                     tab_id: tab.id,
-                    offset: editor::selection(tab.edit).start,
+                    offset: editor::selection(edit).start,
                 };
                 self.nav_history.record_jump(cur_loc);
-                editor::select(tab.edit, target, target, true);
+                editor::select(edit, target, target, true);
             } else {
                 self.windows[index].notice = "Line is outside the document".into();
                 refresh(hwnd);
@@ -9112,8 +9168,9 @@ impl App {
             window.notice.clear();
             if let Some(tab) = window.selected() {
                 if let (Some(anchor), false) = (tab.search.anchor, tab.viewing()) {
-                    let pos = anchor.clamp(0, editor::length(tab.edit));
-                    editor::select(tab.edit, pos, pos, false);
+                    let edit = window.active_edit();
+                    let pos = anchor.clamp(0, editor::length(edit));
+                    editor::select(edit, pos, pos, false);
                 }
             }
             refresh(window.hwnd);
@@ -9133,7 +9190,7 @@ impl App {
         };
         let anchor_opt = tab.search.anchor;
         let in_selection = tab.search.in_selection;
-        let edit = tab.edit;
+        let edit = window.active_edit();
         let viewing = tab.viewing();
         let text = editor::text(edit);
         let max_u16 = editor::length(edit);
@@ -9176,10 +9233,10 @@ impl App {
         let Some(window) = self.windows.get_mut(index) else {
             return;
         };
+        let edit = window.active_edit();
         let Some(tab) = window.selected_mut() else {
             return;
         };
-        let edit = tab.edit;
         let sel = editor::selection(edit);
         let needle = if sel.end > sel.start {
             editor::selected_text(edit)
@@ -9230,6 +9287,7 @@ impl App {
                 return;
             }
         };
+        let edit = window.active_edit();
         let Some(tab) = window.selected_mut() else {
             return;
         };
@@ -9306,7 +9364,6 @@ impl App {
             return;
         }
 
-        let edit = tab.edit;
         let in_selection = tab.search.in_selection;
         let text = editor::text(edit);
         let max_u16 = editor::length(edit);
@@ -9627,16 +9684,15 @@ impl App {
         let hwnd = self.windows[target_win_idx].hwnd;
         let syntax_highlight = self.windows[target_win_idx].syntax_highlight;
         let dark = self.windows[target_win_idx].dark;
-        let tab = &mut self.windows[target_win_idx].tabs[target_tab_pos];
         match target {
             MatchTarget::Edit { start, end } => {
-                let max = editor::length(tab.edit);
-                let s = start.min(max);
-                let e = end.min(max);
-                editor::select(tab.edit, s, e, true);
-                unsafe { SetFocus(tab.edit) };
+                let edit = self.windows[target_win_idx].active_edit();
+                let max = editor::length(edit);
+                editor::select(edit, start.min(max), end.min(max), true);
+                unsafe { SetFocus(edit) };
             }
             MatchTarget::Large { offset } => {
+                let tab = &mut self.windows[target_win_idx].tabs[target_tab_pos];
                 match jump_and_highlight_large(
                     tab,
                     offset,
@@ -9836,7 +9892,7 @@ impl App {
             );
             return;
         }
-        let edit = tab.edit;
+        let edit = self.windows[index].active_edit();
         let start_u16 = search::byte_to_utf16(&new_text, new_sel_start_byte);
         let end_u16 = search::byte_to_utf16(&new_text, new_sel_end_byte);
         editor::select(edit, 0, -1, false);
@@ -9869,7 +9925,7 @@ impl App {
                 return;
             }
         };
-        let edit = tab.edit;
+        let edit = self.windows[index].active_edit();
         let in_selection = tab.search.in_selection;
         let source = editor::text(edit);
         let max_u16 = editor::length(edit);
@@ -10063,13 +10119,14 @@ impl App {
     }
 
     fn word_count_text(&self, index: usize) -> Option<String> {
-        let tab = self.windows.get(index)?.selected()?;
-        let sel = editor::selection(tab.edit);
+        let window = self.windows.get(index)?;
+        let (tab, edit) = (window.selected()?, window.active_edit());
+        let sel = editor::selection(edit);
         let has_sel = sel.end > sel.start;
         match &tab.mode {
             Mode::Edit { .. } => {
                 if has_sel {
-                    let selected = editor::selected_text(tab.edit);
+                    let selected = editor::selected_text(edit);
                     let stats = document::count_text_stats(&selected);
                     Some(format!(
                         "Selection in {}\n\nWords: {}\nCharacters: {}\nCharacters (excluding whitespace): {}\nUTF-16 units: {}\nLines: {}",
@@ -10081,7 +10138,7 @@ impl App {
                         stats.lines
                     ))
                 } else {
-                    let text = editor::text(tab.edit);
+                    let text = editor::text(edit);
                     let stats = document::count_text_stats(&text);
                     Some(format!(
                         "Document: {}\n\nWords: {}\nCharacters: {}\nCharacters (excluding whitespace): {}\nUTF-16 units: {}\nLines: {}",
@@ -10102,7 +10159,7 @@ impl App {
                 ..
             } => {
                 if has_sel {
-                    let selected = editor::selected_text(tab.edit);
+                    let selected = editor::selected_text(edit);
                     let stats = document::count_text_stats(&selected);
                     Some(format!(
                         "Selection on current page ({}–{} of {} whole-file size)\n\nWords: {}\nCharacters: {}\nCharacters (excluding whitespace): {}\nUTF-16 units: {}\nLines: {}",
@@ -10135,8 +10192,9 @@ impl App {
     }
 
     fn document_info_text(&self, index: usize) -> Option<String> {
-        let tab = self.windows.get(index)?.selected()?;
-        let sel = editor::selection(tab.edit);
+        let window = self.windows.get(index)?;
+        let (tab, edit) = (window.selected()?, window.active_edit());
+        let sel = editor::selection(edit);
         let has_sel = sel.end > sel.start;
         let path_line = tab.path.as_ref().map_or_else(
             || "Untitled (unsaved)".to_owned(),
@@ -10146,10 +10204,10 @@ impl App {
         let proc_mem = process_memory_bytes().map_or_else(|| "Unavailable".to_owned(), byte_size);
         let stats_section = match &tab.mode {
             Mode::Edit { .. } => {
-                let doc_text = editor::text(tab.edit);
+                let doc_text = editor::text(edit);
                 let doc_stats = document::count_text_stats(&doc_text);
                 if has_sel {
-                    let sel_text = editor::selected_text(tab.edit);
+                    let sel_text = editor::selected_text(edit);
                     let sel_stats = document::count_text_stats(&sel_text);
                     format!(
                         "Document: {} words · {} characters ({} UTF-16) · {} lines\nSelection: {} words · {} characters ({} UTF-16) · {} lines",
@@ -10187,7 +10245,7 @@ impl App {
                     byte_size(*total),
                 );
                 if has_sel {
-                    let sel_text = editor::selected_text(tab.edit);
+                    let sel_text = editor::selected_text(edit);
                     let sel_stats = document::count_text_stats(&sel_text);
                     s.push_str(&format!(
                         "\nSelection (current page): {} words · {} characters · {} lines",
@@ -10223,7 +10281,7 @@ impl App {
         let can_format = editable && tab.language.can_format();
         let can_validate = editable && tab.language.can_validate();
         let is_md = editable && tab.language == Language::Markdown;
-        let multi = editable && editor::cursor_count(tab.edit) > 1;
+        let multi = editable && editor::cursor_count(window.active_edit()) > 1;
 
         let catalog: &[(&str, &str, Action, bool)] = &[
             ("File: New Tab", "Ctrl+N", New, true),
@@ -10685,11 +10743,14 @@ impl App {
     }
 
     fn record_nav_jump(&mut self, index: usize) {
-        if let Some(tab) = self.windows.get(index).and_then(|w| w.selected()) {
+        let Some(window) = self.windows.get(index) else {
+            return;
+        };
+        if let Some(tab) = window.selected() {
             if !tab.viewing() {
                 self.nav_history.record_jump(NavLocation {
                     tab_id: tab.id,
-                    offset: editor::selection(tab.edit).start,
+                    offset: editor::selection(window.active_edit()).start,
                 });
             }
         }
@@ -10704,11 +10765,11 @@ impl App {
             {
                 let hwnd = self.windows[w_idx].hwnd;
                 self.windows[w_idx].activate(t_idx);
-                let tab = &self.windows[w_idx].tabs[t_idx];
-                if !tab.viewing() {
-                    let clamped = loc.offset.clamp(0, editor::length(tab.edit));
-                    editor::select(tab.edit, clamped, clamped, true);
-                    unsafe { SetFocus(tab.edit) };
+                if !self.windows[w_idx].tabs[t_idx].viewing() {
+                    let edit = self.windows[w_idx].active_edit();
+                    let clamped = loc.offset.clamp(0, editor::length(edit));
+                    editor::select(edit, clamped, clamped, true);
+                    unsafe { SetFocus(edit) };
                 }
                 unsafe { SetForegroundWindow(hwnd) };
                 return true;
@@ -10718,16 +10779,13 @@ impl App {
     }
 
     fn navigate_history(&mut self, index: usize, forward: bool) {
-        let current = self
-            .windows
-            .get(index)
-            .and_then(|w| w.selected())
-            .and_then(|t| {
-                (!t.viewing()).then(|| NavLocation {
-                    tab_id: t.id,
-                    offset: editor::selection(t.edit).start,
-                })
-            });
+        let current = self.windows.get(index).and_then(|w| {
+            let tab = w.selected().filter(|tab| !tab.viewing())?;
+            Some(NavLocation {
+                tab_id: tab.id,
+                offset: editor::selection(w.active_edit()).start,
+            })
+        });
         loop {
             let next = if forward {
                 self.nav_history.forward.pop()
@@ -10789,7 +10847,7 @@ impl App {
             return;
         }
         let stamp = format_local_datetime();
-        let edit = tab.edit;
+        let edit = window.active_edit();
         if editor::length(edit).max(0) as usize + stamp.encode_utf16().count() > editor::EDIT_LIMIT
         {
             let hwnd = window.hwnd;
@@ -11516,7 +11574,7 @@ impl App {
                 return Some(menu);
             }
             MenuKind::EditorContext => {
-                let has_sel = editor::has_selection(tab.edit);
+                let has_sel = editor::has_selection(window.active_edit());
                 let has_text = editor::length(tab.edit) > 0;
                 let undo_flags = if !tab.viewing() && editor::can_undo(tab.edit) {
                     0
@@ -11736,7 +11794,7 @@ impl App {
                 cursors.action(
                     RemoveLastCursor,
                     "Remove last cursor\tCtrl+U",
-                    if !tab.viewing() && editor::cursor_count(tab.edit) > 1 {
+                    if !tab.viewing() && editor::cursor_count(window.active_edit()) > 1 {
                         0
                     } else {
                         MF_GRAYED
@@ -12336,9 +12394,10 @@ impl App {
             NextMatch | PrevMatch => self.find(index, matches!(action, NextMatch)),
             AddNextOccurrence | SkipOccurrence | SelectAllOccurrences | RemoveLastCursor => {
                 let window = &mut self.windows[index];
-                let Some(edit) = window.selected().filter(|t| !t.viewing()).map(|t| t.edit) else {
+                if window.selected().is_none_or(Tab::viewing) {
                     return;
-                };
+                }
+                let edit = window.active_edit();
                 let (outcome, count) = match action {
                     AddNextOccurrence => editor::add_next_occurrence(edit),
                     SkipOccurrence => editor::skip_occurrence(edit),
@@ -12426,6 +12485,7 @@ impl App {
             }
             ToggleInSelection => {
                 let win = &mut self.windows[index];
+                let edit = win.active_edit();
                 if let Some(tab) = win.selected_mut() {
                     if tab.viewing() {
                         return;
@@ -12434,7 +12494,7 @@ impl App {
                         tab.search.in_selection = None;
                         win.notice = "Searching full document".into();
                     } else {
-                        let sel = editor::selection(tab.edit);
+                        let sel = editor::selection(edit);
                         if sel.end > sel.start {
                             tab.search.in_selection = Some((sel.start, sel.end));
                             win.notice = "Find/Replace limited to selection".into();
@@ -12566,7 +12626,7 @@ impl App {
                 if tab.viewing() {
                     return;
                 }
-                let count = editor::add_cursor_vertical(tab.edit, up);
+                let count = editor::add_cursor_vertical(self.windows[index].active_edit(), up);
                 self.windows[index].notice = if count > 1 {
                     format!("{count} cursors active — Esc to exit")
                 } else {
@@ -12594,12 +12654,12 @@ impl App {
             | TrimTrailingWhitespace
             | ToUppercase
             | ToLowercase => {
-                let Some((edit, lang, viewing)) = self.windows[index]
-                    .selected()
-                    .map(|t| (t.edit, t.language, t.viewing()))
+                let window = &self.windows[index];
+                let Some((lang, viewing)) = window.selected().map(|t| (t.language, t.viewing()))
                 else {
                     return;
                 };
+                let edit = window.active_edit();
                 if viewing {
                     return;
                 }
@@ -12974,7 +13034,8 @@ impl App {
             _ => {
                 let window = &mut self.windows[index];
                 let Some(tab) = window.selected() else { return };
-                let edit = tab.edit;
+                let tab_edit = tab.edit;
+                let edit = window.active_edit();
                 let viewing = tab.viewing();
                 match action {
                     Undo | Redo | Cut | Copy | Paste | Delete | SelectAll | PreviewCopy
@@ -12982,20 +13043,25 @@ impl App {
                         let preview = window.preview;
                         let mut edited = false;
                         match action {
-                            Undo if !viewing => {
+                            Undo | Redo if !viewing => {
+                                let command = if matches!(action, Undo) {
+                                    EM_UNDO
+                                } else {
+                                    editor::REDO
+                                };
+                                let view = editor::view_state(tab_edit);
                                 let (ret, seen) =
-                                    probe_en_change(edit, || message(edit, EM_UNDO, 0, 0));
-                                edited = ret != 0 || seen;
-                                if edited {
+                                    probe_en_change(tab_edit, || message(tab_edit, command, 0, 0));
+                                if ret != 0 || seen {
                                     window.restore_default_ink();
-                                }
-                            }
-                            Redo if !viewing => {
-                                let (ret, seen) =
-                                    probe_en_change(edit, || message(edit, editor::REDO, 0, 0));
-                                edited = ret != 0 || seen;
-                                if edited {
-                                    window.restore_default_ink();
+                                    let change = self.on_editor_changed(index, tab_edit);
+                                    if edit != tab_edit {
+                                        // The caret goes to the undone edit in the focused pane.
+                                        let caret = editor::selection(tab_edit);
+                                        editor::select(edit, caret.start, caret.end, true);
+                                        editor::restore_view(tab_edit, &view, change);
+                                    }
+                                    return;
                                 }
                             }
                             Cut if !viewing => {
@@ -13124,10 +13190,7 @@ impl App {
                         refresh(win.hwnd);
                     }
                     JumpMatchingBracket => {
-                        let Some(tab) = self.windows[index].selected() else {
-                            return;
-                        };
-                        if !editor::jump_matching_bracket(tab.edit) {
+                        if !editor::jump_matching_bracket(self.windows[index].active_edit()) {
                             self.windows[index].notice = "No matching bracket at cursor".into();
                             refresh(self.windows[index].hwnd);
                         }
@@ -13241,6 +13304,7 @@ impl App {
         let alt = down(VK_MENU);
         let key = msg.wParam as u16;
         let window = &mut self.windows[index];
+        window.focus_pane(msg.hwnd);
         let in_panel_input = window.controls.is_text_input(msg.hwnd);
         let in_panel = window.controls.contains(msg.hwnd);
         if window.chord_pending {
@@ -13288,11 +13352,7 @@ impl App {
             return true;
         }
         if key == VK_ESCAPE {
-            if !in_panel
-                && window
-                    .selected()
-                    .is_some_and(|t| msg.hwnd == t.edit && editor::cursor_count(t.edit) > 1)
-            {
+            if !in_panel && msg.hwnd == window.active_edit() && editor::cursor_count(msg.hwnd) > 1 {
                 return false;
             }
             if window.panel() != Panel::Hidden {
@@ -13521,14 +13581,15 @@ impl App {
             }
         }
         if !in_panel && !control && !alt && key == VK_TAB {
+            let edit = window.active_edit();
             if let Some(tab) = window.selected() {
-                if !tab.viewing() && editor::cursor_count(tab.edit) <= 1 {
+                if !tab.viewing() && editor::cursor_count(edit) <= 1 {
                     if shift {
                         self.action(index, Action::OutdentLines);
                         return true;
                     }
-                    let sel = editor::selection(tab.edit);
-                    if sel.end > sel.start && editor::selected_text(tab.edit).contains('\n') {
+                    let sel = editor::selection(edit);
+                    if sel.end > sel.start && editor::selected_text(edit).contains('\n') {
                         self.action(index, Action::IndentLines);
                         return true;
                     }
@@ -13541,9 +13602,10 @@ impl App {
             && alt
             && matches!(key, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT)
         {
+            let edit = window.active_edit();
             if let Some(tab) = window.selected() {
-                if !tab.viewing() && (key != VK_DOWN || editor::has_box_selection(tab.edit)) {
-                    let count = editor::box_select_step(tab.edit, key);
+                if !tab.viewing() && (key != VK_DOWN || editor::has_box_selection(edit)) {
+                    let count = editor::box_select_step(edit, key);
                     if count > 1 {
                         self.windows[index].notice =
                             format!("Column selection ({count} lines) — Esc to exit");
@@ -13751,8 +13813,12 @@ impl App {
             }
             WM_TIMER if w == SEL_OVERLAY_TIMER => {
                 unsafe { KillTimer(hwnd, SEL_OVERLAY_TIMER) };
-                if let Some(tab) = self.windows[index].selected() {
-                    editor::refresh_selection_overlays(tab.edit, tab.language != Language::Plain);
+                let window = &self.windows[index];
+                if let Some(tab) = window.selected() {
+                    editor::refresh_selection_overlays(
+                        window.active_edit(),
+                        tab.language != Language::Plain,
+                    );
                 }
             }
             WM_ACTIVATE if (w as u16) as u32 != WA_INACTIVE => {
@@ -13976,7 +14042,9 @@ impl App {
                                             local_y >= gl.y && local_y < gl.y + line_h.max(12)
                                         }) {
                                             editor::select_line(tab.edit, win.wrap, hit_line.line);
-                                            unsafe { SetFocus(tab.edit) };
+                                            let edit = tab.edit;
+                                            unsafe { SetFocus(edit) };
+                                            self.windows[index].focus_pane(edit);
                                             refresh(hwnd);
                                         }
                                     }
@@ -14114,8 +14182,9 @@ impl App {
             }
             WM_CONTEXTMENU => {
                 let target = w as HWND;
-                let window = &self.windows[index];
-                let kind = if window.selected().is_some_and(|t| t.edit == target) {
+                let window = &mut self.windows[index];
+                window.focus_pane(target);
+                let kind = if window.selected().is_some() && window.active_edit() == target {
                     MenuKind::EditorContext
                 } else if window.preview_shown && window.preview == target {
                     MenuKind::PreviewContext
@@ -18322,6 +18391,149 @@ mod tests {
         cleanup_app(app);
     }
 
+    /// Sends a key to `hwnd` through the shortcut handler and returns whether it was consumed.
+    fn press(app: &mut App, hwnd: HWND, modifiers: &[u16], key: u16) -> bool {
+        let mut state = [0u8; 256];
+        for &modifier in modifiers {
+            state[modifier as usize] = 0x80;
+        }
+        unsafe { SetKeyboardState(state.as_ptr()) };
+        let mut msg: MSG = unsafe { zeroed() };
+        msg.hwnd = hwnd;
+        msg.message = WM_KEYDOWN;
+        msg.wParam = key as usize;
+        let consumed = app.shortcut(&msg);
+        unsafe { SetKeyboardState([0u8; 256].as_ptr()) };
+        consumed
+    }
+
+    #[test]
+    fn bl048_commands_go_to_the_focused_pane() {
+        let mut bad = Vec::new();
+        let mut check = |name: &'static str, ok: bool| {
+            if !ok {
+                bad.push(name);
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = [VK_CONTROL];
+        let ctrl_shift = [VK_CONTROL, VK_SHIFT];
+        for compare in [false, true] {
+            let mut app = App::new().unwrap();
+            let win = app.new_window(true, None).unwrap();
+            for name in ["left.txt", "right.txt"] {
+                let path = dir.path().join(name);
+                fs::write(&path, format!("{name}\nneedle\nneedle")).unwrap();
+                assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+            }
+            app.windows[win].activate(1);
+            let [left, right] = [1, 2].map(|i| app.windows[win].tabs[i].edit);
+            let right_id = app.windows[win].tabs[2].id;
+            if compare {
+                app.start_compare_with_tab(win, right_id);
+            } else {
+                app.test_hooks.picker_choices.push_back(Some(1));
+                app.action(win, Action::SplitWithTab);
+                app.drain_deferred_for_test();
+            }
+            let visible =
+                |edit| unsafe { GetWindowLongW(edit, GWL_STYLE) } as u32 & WS_VISIBLE != 0;
+            check("both visible", visible(left) && visible(right));
+            for edit in [left, right] {
+                editor::select(edit, 0, 0, false);
+            }
+            press(&mut app, right, &ctrl_shift, VK_K);
+            check("line action", editor::text(right) == "needle\nneedle");
+            press(&mut app, right, &ctrl, VK_S);
+            app.drain_deferred_for_test();
+            let on_disk = |name: &str| fs::read_to_string(dir.path().join(name)).unwrap();
+            check("save", on_disk("right.txt") == "needle\nneedle");
+            check(
+                "left kept",
+                editor::text(left) == "left.txt\nneedle\nneedle",
+            );
+            check("still split", visible(left) && visible(right));
+            press(&mut app, right, &ctrl, VK_Z);
+            check("undo", editor::text(right) == "right.txt\nneedle\nneedle");
+            app.windows[win].update_title();
+            check(
+                "title",
+                ui_text(app.windows[win].hwnd).contains("right.txt"),
+            );
+            press(&mut app, right, &ctrl, VK_F);
+            unsafe { SetWindowTextW(app.windows[win].controls.query, wide("needle").as_ptr()) };
+            app.find(win, true);
+            check("find", editor::selected_text(right) == "needle");
+            check("find left", editor::selected_text(left).is_empty());
+            let window = &mut app.windows[win];
+            check("panel", visible(window.controls.query));
+            window.focus_editor();
+
+            // Back in the left pane.
+            press(&mut app, left, &ctrl_shift, VK_K);
+            check("left action", editor::text(left) == "needle\nneedle");
+            app.window_message(win, WM_CONTEXTMENU, right as usize, -1);
+            check("right menu", !app.deferred.is_empty());
+            app.deferred.clear();
+            app.action(win, Action::DeleteLine);
+            check("menu target", editor::text(right) == "right.txt\nneedle");
+            check("panes stay", visible(left) && visible(right));
+
+            // Closing the tab on the right leaves the left one.
+            app.remove_tab_by_id(app.windows[win].id, right_id);
+            let window = &app.windows[win];
+            check("left remains", window.selected().unwrap().edit == left);
+            check("split ended", !window.split_pane_active());
+            cleanup_app(app);
+        }
+
+        let (mut app, win, edit) = app_with("one\ntwo\nthree", Language::Plain);
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        editor::select(edit, 1, 1, false);
+        editor::select(clone, 5, 5, false);
+        press(&mut app, clone, &ctrl_shift, VK_K);
+        check("clone line action", editor::text(edit) == "one\nthree");
+        check("clone caret", editor::selection(clone).start == 4);
+        check("own caret", editor::selection(edit).start == 1);
+        press(&mut app, clone, &ctrl, VK_Z);
+        check("clone undo", editor::text(edit) == "one\ntwo\nthree");
+        check(
+            "undo caret",
+            (4..=9).contains(&editor::selection(clone).start),
+        );
+        check("own caret kept", editor::selection(edit).start == 1);
+        editor::select(clone, 4, 7, false);
+        let status = app.windows[win].chrome_snapshot(false).status;
+        check(
+            "status",
+            status.contains("Ln 2") && status.contains("3 selected"),
+        );
+        app.window_message(win, WM_CONTEXTMENU, clone as usize, -1);
+        check("clone menu", !app.deferred.is_empty());
+        app.deferred.clear();
+        app.action(win, Action::SelectAll);
+        check(
+            "select all",
+            editor::selected_text(clone) == "one\ntwo\nthree",
+        );
+        check("select all left", editor::selected_text(edit).is_empty());
+        app.action(win, Action::Delete);
+        check("delete", editor::text(edit).is_empty());
+        app.action(win, Action::Undo);
+        check("delete undone", editor::text(clone) == "one\ntwo\nthree");
+        unsafe { SetFocus(edit) };
+        app.sync_pane_focus();
+        check("focus left", app.windows[win].active_edit() == edit);
+        unsafe { SetFocus(clone) };
+        app.sync_pane_focus();
+        check("focus clone", app.windows[win].active_edit() == clone);
+        press(&mut app, edit, &ctrl_shift, VK_K);
+        check("left line action", editor::text(clone) == "two\nthree");
+        cleanup_app(app);
+        assert_eq!(bad, [""; 0]);
+    }
+
     #[test]
     fn phase4b_compare_tabs_and_split_editor_shared_undo() {
         let mut app = App::new().unwrap();
@@ -18490,20 +18702,8 @@ mod tests {
         let mut app = App::new().unwrap();
         let win = app.new_window(true, None).unwrap();
         let edit = app.windows[win].selected().unwrap().edit;
-        let press = |app: &mut App, modifiers: &[u16], key: u16| {
-            let mut state = [0u8; 256];
-            for &modifier in modifiers {
-                state[modifier as usize] = 0x80;
-            }
-            unsafe { SetKeyboardState(state.as_ptr()) };
-            let mut msg: MSG = unsafe { zeroed() };
-            msg.hwnd = edit;
-            msg.message = WM_KEYDOWN;
-            msg.wParam = key as usize;
-            let consumed = app.shortcut(&msg);
-            unsafe { SetKeyboardState([0u8; 256].as_ptr()) };
-            consumed
-        };
+        let press =
+            |app: &mut App, modifiers: &[u16], key: u16| self::press(app, edit, modifiers, key);
         let altgr = [VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU];
         let left = [VK_CONTROL, VK_LCONTROL, VK_MENU, VK_LMENU];
 
