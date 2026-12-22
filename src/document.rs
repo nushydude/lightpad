@@ -357,6 +357,9 @@ pub struct FileFormat {
     /// UTF-16 that was opened without a BOM and is saved without one.
     #[serde(default)]
     no_bom: bool,
+    /// The file has characters the editor could not load as they are, so a save changes them.
+    #[serde(default)]
+    altered_on_load: bool,
 }
 impl FileFormat {
     #[cfg_attr(not(test), allow(dead_code))]
@@ -366,6 +369,7 @@ impl FileFormat {
             eol,
             mixed_eol: false,
             no_bom: false,
+            altered_on_load: false,
         }
     }
     #[cfg_attr(not(test), allow(dead_code))]
@@ -391,11 +395,15 @@ impl FileFormat {
     pub const fn mixed_eol(self) -> bool {
         self.mixed_eol
     }
+    pub const fn altered_on_load(self) -> bool {
+        self.altered_on_load
+    }
     /// The format of a file just written in this one.
     pub const fn saved(self) -> Self {
         Self {
             mixed_eol: false,
             no_bom: self.no_bom && matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be),
+            altered_on_load: false,
             ..self
         }
     }
@@ -840,6 +848,21 @@ fn detect_eol(text: &str) -> (Eol, bool) {
     (eol, most < lf + crlf + cr)
 }
 
+/// Whether RichEdit changes `text`, whichever message loads it: U+2028 becomes a vertical tab,
+/// U+2029 a line break, and U+0007, U+FDD0..=U+FDEF and U+FFF9..=U+FFFF become spaces.
+fn is_altered_on_load(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    memchr::memchr3_iter(0x07, 0xe2, 0xef, bytes).any(|at| {
+        matches!(
+            bytes[at..],
+            [0x07, ..]
+                | [0xe2, 0x80, 0xa8 | 0xa9, ..]
+                | [0xef, 0xb7, 0x90..=0xaf, ..]
+                | [0xef, 0xbf, 0xb9..=0xbf, ..]
+        )
+    })
+}
+
 /// The format of a file opened as `encoding`, after skipping `bom` bytes.
 fn opened_format(text: &str, encoding: Encoding, bom: usize) -> FileFormat {
     let (eol, mixed_eol) = detect_eol(text);
@@ -848,6 +871,7 @@ fn opened_format(text: &str, encoding: Encoding, bom: usize) -> FileFormat {
         eol,
         mixed_eol,
         no_bom: bom == 0 && matches!(encoding, Encoding::Utf16Le | Encoding::Utf16Be),
+        altered_on_load: is_altered_on_load(text),
     }
 }
 #[cfg(test)]
@@ -2761,6 +2785,20 @@ mod tests {
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), files);
         }
     }
+    #[test]
+    fn bl078_only_characters_richedit_changes_are_detected() {
+        let altered =
+            |c: u32| matches!(c, 0x07 | 0x2028 | 0x2029 | 0xfdd0..=0xfdef | 0xfff9..=0xffff);
+        for c in (0..0x1_1000).filter_map(char::from_u32) {
+            assert_eq!(
+                is_altered_on_load(&format!("a{c}b")),
+                altered(c as u32),
+                "{:x}",
+                c as u32
+            );
+        }
+    }
+
     #[test]
     fn bl060_mixed_line_endings_are_detected_and_the_most_common_wins() {
         for (text, expected) in [

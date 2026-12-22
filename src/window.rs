@@ -2690,6 +2690,7 @@ struct TestHooks {
     reopen_encoding_confirms: VecDeque<bool>,
     lossy_encoding_confirms: VecDeque<bool>,
     mixed_eol_confirms: VecDeque<bool>,
+    altered_text_confirms: VecDeque<bool>,
     lossy_save_choices: VecDeque<LossySaveChoice>,
     picker_choices: VecDeque<Option<usize>>,
     relaunch_results: VecDeque<Result<(), String>>,
@@ -3050,6 +3051,7 @@ trait ModalUi {
     fn confirm_conflict_reload(&mut self, hwnd: HWND, label: &str) -> bool;
     fn confirm_reopen_encoding(&mut self, hwnd: HWND, label: &str, encoding: Encoding) -> bool;
     fn confirm_mixed_eol(&mut self, hwnd: HWND, label: &str, eol: Eol) -> bool;
+    fn confirm_altered_text(&mut self, hwnd: HWND, label: &str) -> bool;
     fn confirm_lossy_encoding(
         &mut self,
         hwnd: HWND,
@@ -3114,6 +3116,19 @@ impl ModalUi for Win32ModalUi {
                 "{label} has mixed line endings. Saving changes all of them to {}.\n\n\
                  To use a different ending, cancel and choose it in File > Line Endings.",
                 eol.label()
+            ),
+            "Lightpad",
+            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDOK
+    }
+
+    fn confirm_altered_text(&mut self, hwnd: HWND, label: &str) -> bool {
+        centered_message_box(
+            hwnd,
+            &format!(
+                "{label} contains special characters that Lightpad can't keep, such as U+2028 or \
+                 U+FFFD. The saved file will have spaces or line breaks in their place.\n\n\
+                 Save anyway?"
             ),
             "Lightpad",
             MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
@@ -3239,6 +3254,13 @@ impl ModalUi for TestModalUi<'_> {
 
     fn confirm_mixed_eol(&mut self, _hwnd: HWND, _label: &str, _eol: Eol) -> bool {
         self.hooks.mixed_eol_confirms.pop_front().unwrap_or(false)
+    }
+
+    fn confirm_altered_text(&mut self, _hwnd: HWND, _label: &str) -> bool {
+        self.hooks
+            .altered_text_confirms
+            .pop_front()
+            .unwrap_or(false)
     }
 
     fn confirm_reopen_encoding(&mut self, _hwnd: HWND, _label: &str, _encoding: Encoding) -> bool {
@@ -3395,28 +3417,31 @@ fn execute_modal_task(task: ModalTask, app_access: &mut impl AppAccess, ui: &mut
                 Some(SavePrep::Clean) | None => None,
             };
             let target = target.filter(|_| {
-                let mixed = app_access
+                let info = app_access
                     .access(|app| {
                         let window = &app.windows[app.index_by_id(window_id)?];
                         let tab = window.tabs.iter().find(|t| t.id == tab_id)?;
-                        (!tab.viewing() && tab.format.mixed_eol())
-                            .then(|| (window.hwnd, tab.label.clone(), tab.format.eol()))
+                        (!tab.viewing()).then(|| (window.hwnd, tab.label.clone(), tab.format))
                     })
                     .flatten();
-                let Some((hwnd, label, eol)) = mixed else {
+                let Some((hwnd, label, format)) = info else {
                     return true;
                 };
-                let confirmed = ui.confirm_mixed_eol(hwnd, &label, eol);
-                if !confirmed {
-                    app_access.access(|app| {
-                        if let Some(idx) = app.index_by_id(window_id) {
-                            app.windows[idx].notice =
-                                "Save cancelled — line endings are mixed".into();
-                            refresh(app.windows[idx].hwnd);
-                        }
-                    });
-                }
-                confirmed
+                let cancelled =
+                    if format.mixed_eol() && !ui.confirm_mixed_eol(hwnd, &label, format.eol()) {
+                        "Save cancelled — line endings are mixed"
+                    } else if format.altered_on_load() && !ui.confirm_altered_text(hwnd, &label) {
+                        "Save cancelled — special characters would be replaced"
+                    } else {
+                        return true;
+                    };
+                app_access.access(|app| {
+                    if let Some(idx) = app.index_by_id(window_id) {
+                        app.windows[idx].notice = cancelled.into();
+                        refresh(app.windows[idx].hwnd);
+                    }
+                });
+                false
             });
             let saved = if is_clean {
                 true
@@ -17670,6 +17695,71 @@ mod tests {
     }
 
     #[test]
+    fn bl063_formatter_and_lexer_panics_are_ordinary_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.json");
+        let bad = format!("{{\"a\":\"{}\"}}", format::TEST_PANIC);
+        fs::write(&path, &bad).unwrap();
+        let mut app = App::new().unwrap();
+        app.format_on_save = true;
+        let win = app.new_window(false, None).unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        let edit = app.windows[win].tabs[0].edit;
+        let wait = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done(app) {
+                assert!(Instant::now() < deadline, "a worker never answered");
+                app.finish_jobs();
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Format and Minify report an error and can run again.
+        for minify in [false, true, false] {
+            app.format(win, minify);
+            assert!(app.windows[win].tabs[0].formatting);
+            wait(&mut app, &|app| !app.windows[win].tabs[0].formatting);
+        }
+        app.drain_deferred_for_test();
+        assert_eq!(app.test_hooks.alerts.len(), 3);
+        assert_eq!(editor::text(edit), bad);
+
+        // Format on save still saves, unformatted.
+        let edited = format!("{bad} ");
+        editor::load(edit, &edited, false);
+        message(edit, EM_SETMODIFY, 1, 0);
+        assert!(app.save(win, 0));
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        assert!(app.windows[win].notice.contains("format skipped"));
+
+        // The shared validation and highlighting worker reports it and keeps serving.
+        app.settings.live_diagnostics = true;
+        app.run_validation_for_active(win);
+        wait(&mut app, &|app| {
+            matches!(
+                app.windows[win].tabs[0].validation,
+                ValidationState::Error(_)
+            )
+        });
+        assert!(!app.windows[win].tabs[0].has_highlights);
+        editor::load(edit, "{\"a\":1}", false);
+        app.run_validation_for_active(win);
+        wait(&mut app, &|app| {
+            app.windows[win].tabs[0].validation == ValidationState::Valid
+        });
+        assert!(app.windows[win].tabs[0].has_highlights);
+
+        // The preview renders on the UI thread and shows a note instead.
+        let path = dir.path().join("bad.md");
+        fs::write(&path, format!("# {}\n", format::TEST_PANIC)).unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        app.action(win, Action::ToggleMarkdownPreview);
+        assert!(editor::text(app.windows[win].preview).contains("can't be previewed"));
+
+        cleanup_app(app);
+    }
+
+    #[test]
     fn bl060_first_save_of_a_mixed_eol_file_asks_and_the_answer_survives_restore() {
         let dir = tempfile::tempdir().unwrap();
         let sess_dir = dir.path().join("session");
@@ -17747,6 +17837,71 @@ mod tests {
         app.set_tab_eol(win, Eol::CrLf);
         save_flow(&mut app, win, AfterSave::None);
         assert_eq!(fs::read(&path).unwrap(), b"a\r\nb\r\nc\r\n");
+        cleanup_app(app);
+    }
+
+    #[test]
+    fn bl078_first_save_of_characters_richedit_changes_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let sess_dir = dir.path().join("session");
+        let path = dir.path().join("special.txt");
+        let disk = "a\u{2028}b\u{2029}c\u{fffc}\u{fffd}d\u{7}e\u{b}f\u{c}g\n";
+        fs::write(&path, disk).unwrap();
+        let edit_and_save = |app: &mut App, win: usize| {
+            let window_id = app.windows[win].id;
+            let tab = app.windows[win].selected().unwrap();
+            let tab_id = tab.id;
+            editor::select(tab.edit, 0, 0, false);
+            editor::replace(tab.edit, "x");
+            app.deferred.push_back(ModalTask::SaveFlow {
+                window_id,
+                tab_id,
+                save_as: false,
+                then: AfterSave::None,
+            });
+            app.drain_deferred_for_test();
+        };
+
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(sess_dir.clone());
+        app.settings.restore_session = true;
+        let win = app.new_window(false, None).unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        app.test_hooks.altered_text_confirms.push_back(false);
+        edit_and_save(&mut app, win);
+        assert_eq!(fs::read_to_string(&path).unwrap(), disk);
+        assert!(app.windows[win].notice.contains("special characters"));
+        assert!(app.windows[win].tabs[0].dirty());
+        app.windows[win].tabs[0].draft_seq += 1;
+        assert_eq!(app.snapshot_session(true), SnapshotOutcome::Ok);
+        cleanup_app(app);
+
+        // The draft holds the changed text, so a restored tab still has to ask.
+        let mut app = App::new().unwrap();
+        app.session_dir = Some(sess_dir);
+        app.settings.restore_session = true;
+        let win = app.restore_session(Vec::new()).unwrap();
+        app.test_hooks.altered_text_confirms.push_back(true);
+        edit_and_save(&mut app, win);
+        assert!(app.test_hooks.altered_text_confirms.is_empty());
+        let saved = "xxa\u{b}b\nc  d e\u{b}f\u{c}g\n";
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+
+        // The file now holds what the editor shows, so there is nothing left to ask.
+        edit_and_save(&mut app, win);
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("x{saved}"));
+
+        // A reload looks at the file again.
+        fs::write(&path, disk).unwrap();
+        let (window_id, tab_id) = (app.windows[win].id, app.windows[win].tabs[0].id);
+        app.schedule_reload_preserving_pos(window_id, tab_id);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.windows[win].pending > 0 && Instant::now() < deadline {
+            app.finish_jobs();
+            thread::sleep(Duration::from_millis(5));
+        }
+        edit_and_save(&mut app, win);
+        assert_eq!(fs::read_to_string(&path).unwrap(), disk);
         cleanup_app(app);
     }
 

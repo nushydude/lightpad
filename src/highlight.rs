@@ -1,4 +1,4 @@
-use crate::{chrome::rgb, document::Language};
+use crate::{chrome::rgb, document::Language, format::catch_panic};
 
 /// Skip highlighting documents larger than 512 KiB to keep UI rendering instant.
 /// Large-file viewer pages (~256 KiB, ~350 KiB when pretty-printed) still fit comfortably.
@@ -59,6 +59,10 @@ pub fn tokenize(language: Language, text: &str, dark: bool) -> Vec<HighlightSpan
     if language == Language::Plain || text.is_empty() || text.len() > MAX_HIGHLIGHT_BYTES {
         return Vec::new();
     }
+    catch_panic(text, |text| lex(language, text, dark)).unwrap_or_default()
+}
+
+fn lex(language: Language, text: &str, dark: bool) -> Vec<HighlightSpan> {
     let mut raw = Vec::new();
     match language {
         Language::Plain => return Vec::new(),
