@@ -347,7 +347,8 @@ impl Cursors {
         let primary = self.primary();
         let mut found = Vec::new();
         let mut from = 0;
-        while let Some((start, end)) = self.search(text, from, &found) {
+        // Each search starts after the last match, so none can overlap an earlier one.
+        while let Some((start, end)) = self.search(text, from, &[]) {
             if start < from {
                 break;
             }

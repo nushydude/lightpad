@@ -18,6 +18,16 @@ pub(super) struct Follow {
     pub(super) problem: Option<&'static str>,
 }
 
+impl Follow {
+    /// Starts at the end of the file.
+    pub(super) fn from_end() -> Self {
+        Self {
+            jump: true,
+            ..Self::default()
+        }
+    }
+}
+
 /// Identifies the text a tab's editor holds: the edit revision and, in the paged viewer, the page.
 pub(super) type TextRev = (u64, u64, u64, bool);
 
@@ -121,7 +131,13 @@ impl Window {
             for index in [Some(self.active), right].into_iter().flatten() {
                 if !self.ensure_loaded(index) {
                     self.split_mode = before;
-                    self.notice = format!("{} can't be read", self.tabs[index].label);
+                    let tab = &self.tabs[index];
+                    let loading = tab.unloaded().is_some_and(|held| held.loading);
+                    self.notice = if loading {
+                        format!("{} is still being opened", tab.label)
+                    } else {
+                        format!("{} can't be read", tab.label)
+                    };
                     self.layout();
                     return false;
                 }
@@ -472,7 +488,7 @@ impl App {
     /// because the panes can move when the active tab changes.
     pub(super) fn sync_pane_focus(&mut self) {
         let focus = unsafe { GetFocus() };
-        if focus.is_null() || unsafe { GetKeyState(VK_LBUTTON as i32) } < 0 {
+        if focus.is_null() || editor::key_down(VK_LBUTTON) {
             return;
         }
         if let Some(index) = self.index(unsafe { GetAncestor(focus, GA_ROOT) }) {
@@ -526,13 +542,22 @@ impl App {
     pub(super) fn toggle_follow(&mut self, index: usize) {
         let window = &mut self.windows[index];
         let following = window.follows_end();
-        let Some(tab) = window.selected_mut().filter(|tab| tab.viewing()) else {
+        let window_id = window.id;
+        let Some(tab) = window.selected_mut().filter(|tab| tab.unloaded().is_none()) else {
             return;
         };
-        tab.follow = (!following).then(|| Follow {
-            jump: true,
-            ..Follow::default()
-        });
+        if !tab.viewing() || (tab.small_view && following) {
+            // A small file goes to the paged viewer and comes back when that is over.
+            let (tab_id, dirty) = (tab.id, tab.dirty());
+            if tab.path.is_none() || dirty {
+                window.notice = "Save this file before following it".into();
+                refresh(window.hwnd);
+            } else {
+                self.schedule_follow(window_id, tab_id, !following);
+            }
+            return;
+        }
+        tab.follow = (!following).then(Follow::from_end);
         window.notice.clear();
         window.sync_follow_timer();
         refresh(window.hwnd);
@@ -599,11 +624,7 @@ impl App {
         result: io::Result<Followed>,
     ) {
         let indent = self.format_options.indent;
-        let found = self.windows.iter().enumerate().find_map(|(index, window)| {
-            let pos = window.tabs.iter().position(|tab| tab.id == id)?;
-            Some((index, pos))
-        });
-        let Some((index, pos)) = found else {
+        let Some((index, pos)) = self.find_tab(id) else {
             return;
         };
         let window = &mut self.windows[index];

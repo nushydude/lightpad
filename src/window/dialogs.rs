@@ -9,6 +9,18 @@ impl Window {
         unsafe { SetTimer(self.hwnd, TOAST_TIMER, TOAST_DURATION_MS, None) };
     }
 
+    /// Without a status bar, a new notice appears as a toast.
+    pub(super) fn toast_notice(&mut self) {
+        if !self.chrome.is_distraction_free() {
+            self.toasted.clear();
+        } else if self.toasted != self.notice {
+            self.toasted.clone_from(&self.notice);
+            if !self.notice.is_empty() {
+                self.show_toast(self.notice.clone());
+            }
+        }
+    }
+
     pub(super) fn hide_toast(&mut self) {
         unsafe { KillTimer(self.hwnd, TOAST_TIMER) };
         self.toast_text = None;

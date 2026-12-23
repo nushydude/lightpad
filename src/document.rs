@@ -565,6 +565,7 @@ pub enum Followed {
         restarted: bool,
     },
 }
+#[derive(Clone)]
 pub struct Page {
     pub start: u64,
     pub end: u64,
@@ -717,6 +718,15 @@ fn decode_large_slice(bytes: &[u8], enc: Encoding) -> io::Result<(String, bool)>
             // bytes deeper in the file; replace invalid sequences honestly with U+FFFD and
             // flag `had_invalid_utf8` so the UI can surface the encoding ambiguity.
             Ok((String::from_utf8_lossy(bytes).into_owned(), true))
+        }
+        Err(_) if matches!(enc, Encoding::Utf16Le | Encoding::Utf16Be) => {
+            // Unpaired surrogates are shown in the same way. They are not flagged, as another
+            // encoding would not read the page any better.
+            let words: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|word| utf16_word(word, enc))
+                .collect();
+            Ok((String::from_utf16_lossy(&words), false))
         }
         Err(err) => Err(err),
     }
@@ -1194,6 +1204,26 @@ pub fn open_with_encoding(
     path: &Path,
     forced_encoding: Option<Encoding>,
     cancelled: impl Fn() -> bool,
+    on_progress: impl FnMut(u64, u64),
+) -> io::Result<Opened> {
+    open_as(path, forced_encoding, false, cancelled, on_progress)
+}
+
+/// Opens a file of any size in the read-only paged form.
+pub fn open_paged(
+    path: &Path,
+    encoding: Option<Encoding>,
+    cancelled: impl Fn() -> bool,
+    on_progress: impl FnMut(u64, u64),
+) -> io::Result<Opened> {
+    open_as(path, encoding, true, cancelled, on_progress)
+}
+
+fn open_as(
+    path: &Path,
+    forced_encoding: Option<Encoding>,
+    paged: bool,
+    cancelled: impl Fn() -> bool,
     mut on_progress: impl FnMut(u64, u64),
 ) -> io::Result<Opened> {
     if cancelled() {
@@ -1224,7 +1254,7 @@ pub fn open_with_encoding(
         Some(forced) => forced_encoding_and_bom(&prefix[..n], forced),
         None => encoding(&prefix[..n]),
     };
-    if stamp.len > LARGE_FILE_BYTES {
+    if paged || stamp.len > LARGE_FILE_BYTES {
         file.seek(SeekFrom::Start(bom as u64))?;
         let mut sample = vec![0; (64 * 1024).min(PAGE_BYTES as usize)];
         let n = file.read(&mut sample)?;
@@ -1256,6 +1286,10 @@ pub fn open_with_encoding(
         }
         let text = match decoded {
             Some(text) => text,
+            // The page shows an unpaired surrogate lossily, so it doesn't matter here either.
+            None if matches!(enc, Encoding::Utf16Le | Encoding::Utf16Be) => {
+                decode_large_slice(&sample[..sample.len() & !1], enc)?.0
+            }
             None => return Err(last_err.unwrap_or_else(|| invalid("File is not supported text"))),
         };
         // Pages can show stray NULs, but BOM-less UTF-16 and binaries are not text.
@@ -2121,14 +2155,15 @@ impl LargeFile {
             };
             let base = pos - carried as u64;
             let mut cursor = 0;
-            while let Some((found, pat_len)) = find_earliest(&finders, &haystack[cursor..]) {
-                let candidate = base + (cursor + found) as u64;
+            let mut earliest = EarliestMatch::new(&finders, haystack);
+            while let Some((found, pat_len)) = earliest.find(cursor) {
+                let candidate = base + found as u64;
                 if (!utf16 || (candidate - self.bom) % 2 == 0)
-                    && !self.may_split_crlf(&buffer, cursor + found + pat_len, pos + read as u64)
+                    && !self.may_split_crlf(&buffer, found + pat_len, pos + read as u64)
                 {
                     return Ok(Some((candidate, pat_len)));
                 }
-                cursor += found + 1;
+                cursor = found + 1;
             }
             pos += read as u64;
             on_progress(pos, self.len);
@@ -2224,8 +2259,8 @@ impl LargeFile {
             };
             let base = pos - carried as u64;
             let mut cursor = 0;
-            while let Some((found, pat_len)) = find_earliest(&finders, &haystack[cursor..]) {
-                let rel = cursor + found;
+            let mut earliest = EarliestMatch::new(&finders, haystack);
+            while let Some((rel, pat_len)) = earliest.find(cursor) {
                 let candidate = base + rel as u64;
                 if (!utf16 || (candidate - self.bom) % 2 == 0)
                     && candidate >= last_match_end
@@ -2380,7 +2415,9 @@ impl LargeFile {
         if utf16 && (pos - self.bom) % 2 != 0 {
             pos += 1;
         }
-        let search_origin = pos;
+        // Where the search goes on. A chunk starts with text that was searched before, and starting
+        // over inside an earlier match would pair up later ones wrongly.
+        let mut resume = pos;
         let chunk_bytes: u64 = 1024 * 1024;
         let carry_bytes: usize = 64 * 1024;
         let lookahead_bytes: usize = 4 * 1024;
@@ -2442,7 +2479,7 @@ impl LargeFile {
 
             let (norm_cow, identity) = decode_chunk_for_regex(slice, self.encoding)?;
             let mut mapper = NormToRawMapper::new(slice, self.encoding, identity);
-            let min_raw_start = search_origin.saturating_sub(base) as usize;
+            let min_raw_start = resume.saturating_sub(base) as usize;
             let mut scan_pos = if min_raw_start > 0 {
                 mapper.advance_to_raw(min_raw_start)
             } else {
@@ -2469,7 +2506,7 @@ impl LargeFile {
                     break;
                 }
                 let candidate = base + raw_start as u64;
-                if candidate >= search_origin
+                if candidate >= resume
                     && !on_event(RegexScanEvent::Match {
                         candidate,
                         raw_start,
@@ -2487,6 +2524,7 @@ impl LargeFile {
                 } else {
                     break;
                 }
+                resume = resume.max(base + mapper.advance_to_norm(scan_pos) as u64);
             }
 
             pos = next_pos;
@@ -2777,19 +2815,39 @@ impl<'a> NormToRawMapper<'a> {
     }
 }
 
-fn find_earliest(
-    finders: &[(memchr::memmem::Finder<'_>, usize)],
-    haystack: &[u8],
-) -> Option<(usize, usize)> {
-    let mut best: Option<(usize, usize)> = None;
-    for &(ref finder, pat_len) in finders {
-        if let Some(pos) = finder.find(haystack) {
-            if best.is_none_or(|(best_pos, _)| pos < best_pos) {
-                best = Some((pos, pat_len));
-            }
+/// Finds the earliest match of several patterns in one chunk. It remembers where each pattern
+/// comes next, so one that is rare or absent is not searched for again after every match.
+struct EarliestMatch<'a> {
+    finders: &'a [(memchr::memmem::Finder<'a>, usize)],
+    haystack: &'a [u8],
+    next: Vec<Option<usize>>,
+}
+
+impl<'a> EarliestMatch<'a> {
+    fn new(finders: &'a [(memchr::memmem::Finder<'a>, usize)], haystack: &'a [u8]) -> Self {
+        let next = finders.iter().map(|(f, _)| f.find(haystack)).collect();
+        Self {
+            finders,
+            haystack,
+            next,
         }
     }
-    best
+
+    /// The first match at or after `from`, which must not go back, and its length.
+    fn find(&mut self, from: usize) -> Option<(usize, usize)> {
+        let mut best: Option<(usize, usize)> = None;
+        for ((finder, pat_len), next) in self.finders.iter().zip(&mut self.next) {
+            if next.is_some_and(|at| at < from) {
+                *next = finder.find(&self.haystack[from..]).map(|at| from + at);
+            }
+            if let Some(at) = *next {
+                if best.is_none_or(|(best_at, _)| at < best_at) {
+                    best = Some((at, *pat_len));
+                }
+            }
+        }
+        best
+    }
 }
 
 fn decode_chunk_for_regex(
@@ -4687,5 +4745,63 @@ mod tests {
             let (file, page, restarted) = grown(follow(&path, &from).unwrap());
             assert!(restarted && file.len() == 0 && page.unwrap().text.is_empty());
         }
+    }
+
+    fn paged(bytes: &[u8]) -> (tempfile::TempDir, LargeFile) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paged.txt");
+        fs::write(&path, bytes).unwrap();
+        match open_paged(&path, None, || false, |_, _| {}).unwrap() {
+            Opened::Large(file) => (dir, file),
+            Opened::Text { .. } => panic!("not paged"),
+        }
+    }
+
+    #[test]
+    fn bl075_an_unpaired_surrogate_does_not_hide_the_page() {
+        let mut bytes = vec![0xFF, 0xFE];
+        for word in [b'a' as u16, 0xD800, b'b' as u16, b'\n' as u16] {
+            bytes.extend(word.to_le_bytes());
+        }
+        let (_dir, mut file) = paged(&bytes);
+        let page = file.page(0).unwrap();
+        assert_eq!(page.text, "a\u{FFFD}b\n");
+        assert!(!page.had_invalid_utf8);
+        let options = search_opts(true, false);
+        let found = file
+            .find_with_progress("b$", 0, options, || false, |_, _| {})
+            .unwrap();
+        assert_eq!(found, Some((6, 2)));
+    }
+
+    #[test]
+    fn bl110_regex_matches_are_paired_across_chunks() {
+        // An odd number of quotes in the text that a chunk repeats would pair up the wrong ones.
+        let line = "\"key\": \"some value\", 12\n";
+        let count = 2 * 1024 * 1024 / line.len() + 7;
+        let (_dir, mut file) = paged(line.repeat(count).as_bytes());
+        let all = file
+            .find_all_with_progress(
+                "\"[^\"]*\"",
+                search_opts(true, false),
+                10,
+                || false,
+                |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(all.total, 2 * count);
+    }
+
+    #[test]
+    fn bl074_the_missing_line_ending_is_looked_for_once() {
+        let text = "ab\r\n".repeat(300_000);
+        let (_dir, mut file) = paged(text.as_bytes());
+        let started = std::time::Instant::now();
+        let all = file
+            .find_all_with_progress("ab\n", search_opts(false, false), 10, || false, |_, _| {})
+            .unwrap();
+        assert_eq!(all.total, 300_000);
+        // It took minutes.
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 }

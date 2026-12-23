@@ -1356,7 +1356,7 @@ fn bl061_instance_without_the_mutex_leaves_the_session_alone() {
 
     let mut app = App::new().unwrap();
     app.session_dir = Some(session_dir.clone());
-    app.instance_guard = Some(SingleInstanceGuard(null_mut()));
+    app.instance_guard = Some(SingleInstanceGuard::unowned(null_mut()));
     let win = app.restore_session(Vec::new()).unwrap();
     // Nothing restored; the banner says edits here are not backed up.
     let edit = app.windows[win].tabs[0].edit;
@@ -1452,7 +1452,7 @@ fn bl061_update_restart_deletes_drafts_before_letting_the_new_instance_in() {
     app.open_preserved_drafts(win);
     assert!(app.windows[win].selected().unwrap().draft_id.is_some());
     let mutex = unsafe { CreateMutexW(null(), 1, name.as_ptr()) };
-    app.instance_guard = Some(SingleInstanceGuard(mutex));
+    app.instance_guard = Some(SingleInstanceGuard::owned(mutex));
     let (ready, started) = mpsc::channel();
     let folder = session_dir.clone();
     let successor = thread::spawn(move || unsafe {
@@ -2369,7 +2369,7 @@ fn aud003_update_restart_preserves_all_windows_post_download_edits_and_handoff()
         let mut app = App::new().unwrap();
         let test_mutex = unsafe { CreateMutexW(null(), 1, w!("Local\\Lightpad.Test.AUD003")) };
         assert!(!test_mutex.is_null());
-        app.instance_guard = Some(SingleInstanceGuard(test_mutex));
+        app.instance_guard = Some(SingleInstanceGuard::owned(test_mutex));
         app.settings.restore_session = false;
         let w0 = app.new_window(true, None).unwrap();
         let w1 = app.new_window(true, None).unwrap();
@@ -2942,7 +2942,7 @@ fn aud007_gutter_width_uses_logical_line_count_under_word_wrap() {
         vis_lines > 1,
         "expected wrapped line to span >1 visual lines"
     );
-    assert_eq!(editor::line_count(edit, true), 1);
+    assert_eq!(editor::line_count(edit), 1);
     assert_eq!(
         app.windows[win].active_gutter_width(),
         app.windows[win].chrome.gutter_width(1)
@@ -2952,7 +2952,7 @@ fn aud007_gutter_width_uses_logical_line_count_under_word_wrap() {
     let many_logical = "line\n".repeat(1_000);
     editor::load(edit, &many_logical, false);
     app.on_editor_changed(win, edit);
-    assert_eq!(editor::line_count(edit, true), 1_001);
+    assert_eq!(editor::line_count(edit), 1_001);
     assert_eq!(
         app.windows[win].active_gutter_width(),
         app.windows[win].chrome.gutter_width(1_001)
@@ -3181,19 +3181,15 @@ fn aud013_large_file_crlf_jump_selects_exact_first_hit() {
         win,
         Some((path, load(&dir.path().join("crlf_large.txt")).unwrap()))
     ));
-    let tab = app.windows[win].selected_mut().unwrap();
-    let note = jump_and_highlight_large(
-        tab,
-        300,
-        Some(3),
-        "hit",
-        SearchOptions::default(),
-        Indent::Spaces2,
-        false,
-        false,
-    )
-    .unwrap();
-    assert!(note.is_none());
+    let found = PageMatch {
+        offset: 300,
+        matched_bytes: Some(3),
+        query: "hit".into(),
+        options: SearchOptions::default(),
+    };
+    app.open_match(win, 0, found);
+    assert_eq!(app.windows[win].notice, "Match at byte 300");
+    let tab = app.windows[win].selected().unwrap();
     assert_eq!(
         editor::selection(tab.edit),
         editor::Selection {
@@ -3419,6 +3415,7 @@ fn bl046_keep_editing_and_confirmed_overwrite_save_only_over_the_accepted_state(
             tab_id,
             other.clone(),
             confirmed,
+            StagedSave::plain("mine 4".into()),
             SaveEncodingPolicy::Strict,
         );
         assert!(!outcome.wrote);
@@ -4444,7 +4441,10 @@ fn bl007_reload_and_clean_session_restore_retain_encoding_and_distinguish_decode
         assert!(label.unwrap().contains(name));
         assert!(matches!(
             kind,
-            BannerKind::ExternalChanged { can_keep: false }
+            BannerKind::ExternalChanged {
+                can_keep: false,
+                ..
+            }
         ));
     }
     cleanup_app(app2);
@@ -5018,6 +5018,20 @@ fn bl043_both_panes_and_the_file_agree_after_every_operation() {
     }
     assert_eq!(editor::text(edit), last);
 
+    cleanup_app(app);
+}
+
+#[test]
+fn bl043_split_panes_agree_after_a_reload_and_part_when_their_tab_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.rs");
+    fs::write(&path, "fn main() {}\n").unwrap();
+    let mut app = App::new().unwrap();
+    let win = app.new_window(true, None).unwrap();
+    assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+    app.action(win, Action::SplitEditor);
+    let edit = app.windows[win].tabs[1].edit;
+    let clone = app.windows[win].split_clone;
     // Reload, a tab moved away and a closed tab.
     fs::write(&path, "from disk").unwrap();
     let (win_id, tab_id) = (app.windows[win].id, app.windows[win].tabs[1].id);
@@ -5059,9 +5073,9 @@ fn bl050_a_key_never_reads_the_whole_document() {
                 let at = if pane == edit { 20_010 } else { 40_010 };
                 editor::select(pane, at, at, true);
                 // The index is built once, by painting or the first key, and then kept.
-                editor::line_count(edit, true);
-                editor::line_count(clone, true);
-                let lines = editor::line_count(edit, wrap);
+                editor::line_count(edit);
+                editor::line_count(clone);
+                let lines = editor::line_count(edit);
                 for (name, msg, key) in [
                     ("char", WM_CHAR, 'x' as usize),
                     ("backspace", WM_KEYDOWN, VK_BACK as usize),
@@ -5081,7 +5095,7 @@ fn bl050_a_key_never_reads_the_whole_document() {
                         read.push((name, wrap, split, pane == clone));
                     }
                 }
-                assert_eq!(editor::line_count(edit, wrap), lines + 1);
+                assert_eq!(editor::line_count(edit), lines + 1);
                 assert!(editor::line_index_is_right(edit));
                 assert!(editor::line_index_is_right(clone));
             }
@@ -5335,17 +5349,13 @@ fn bl043_half_a_character_is_the_same_in_both_panes() {
 
 /// Sends a key to `hwnd` through the shortcut handler and returns whether it was consumed.
 fn press(app: &mut App, hwnd: HWND, modifiers: &[u16], key: u16) -> bool {
-    let mut state = [0u8; 256];
-    for &modifier in modifiers {
-        state[modifier as usize] = 0x80;
-    }
-    unsafe { SetKeyboardState(state.as_ptr()) };
+    editor::hold_keys(modifiers);
     let mut msg: MSG = unsafe { zeroed() };
     msg.hwnd = hwnd;
     msg.message = WM_KEYDOWN;
     msg.wParam = key as usize;
     let consumed = app.shortcut(&msg);
-    unsafe { SetKeyboardState([0u8; 256].as_ptr()) };
+    editor::hold_keys(&[]);
     consumed
 }
 
@@ -6237,9 +6247,7 @@ fn alt_backspace_runs_the_undo_action() {
     editor::select(edit, 1, 3, false);
     editor::replace(edit, "");
     app.set_theme_mode(ThemeMode::Light);
-    let mut state = [0u8; 256];
-    state[VK_MENU as usize] = 0x80;
-    unsafe { SetKeyboardState(state.as_ptr()) };
+    editor::hold_keys(&[VK_MENU]);
     let handled = app.shortcut(&MSG {
         hwnd: edit,
         message: WM_SYSKEYDOWN,
@@ -6248,7 +6256,7 @@ fn alt_backspace_runs_the_undo_action() {
         time: 0,
         pt: POINT { x: 0, y: 0 },
     });
-    unsafe { SetKeyboardState([0u8; 256].as_ptr()) };
+    editor::hold_keys(&[]);
     assert!(handled);
     assert_eq!(editor::text(edit), "keep");
     assert_eq!(
@@ -7114,4 +7122,417 @@ fn bl076_menus_and_keys_match_the_command_table() {
     }
     cleanup_app(app);
     assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// Runs with every result of other threads coming late.
+fn late<T>(run: impl FnOnce() -> T) -> T {
+    worker::ALWAYS_LATE.set(true);
+    let result = run();
+    worker::ALWAYS_LATE.set(false);
+    result
+}
+
+#[test]
+fn bl088_a_restored_tab_that_is_slow_to_read_fills_in_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let session_dir = dir.path().join("appdata");
+    let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+    saved_session(&session_dir, &[(&a, "find me"), (&b, "find me too")]);
+    let mut app = App::new().unwrap();
+    app.session_dir = Some(session_dir);
+    LOAD_ATTEMPTS.with(|count| count.set(0));
+    let win = late(|| app.restore_session(Vec::new())).unwrap();
+    let active = app.windows[win].active;
+    let find_in_tabs = |app: &mut App| {
+        unsafe { SetWindowTextW(app.windows[win].controls.query, w!("find")) };
+        app.action(win, Action::FindAllTabs);
+    };
+    let loading = |app: &App, tab: usize| app.windows[win].tabs[tab].unloaded().is_some();
+    assert!(loading(&app, active));
+    let (label, kind) = app.windows[win].banner_data();
+    assert_eq!(label.as_deref(), Some("Opening b.txt…"));
+    assert!(matches!(kind, BannerKind::Progress(None)));
+    // Asking again does not read it twice, and there is nothing to save yet.
+    app.windows[win].ensure_loaded(active);
+    assert_eq!(LOAD_ATTEMPTS.with(|count| count.get()), 1);
+
+    late(|| find_in_tabs(&mut app));
+    let notice = &app.windows[win].notice;
+    assert!(notice.contains("2 tabs still being opened"), "{notice}");
+    wait_for(&mut app, "both tabs", |app| {
+        !loading(app, 0) && !loading(app, 1)
+    });
+    let edit = app.windows[win].active_edit();
+    assert_eq!(editor::text(edit), "find me too");
+    assert_eq!(app.windows[win].banner_data().0, None);
+    find_in_tabs(&mut app);
+    let results = app.windows[win].cross_tab_results.as_ref().unwrap();
+    assert_eq!(results.hits.len(), 2);
+    cleanup_app(app);
+}
+
+#[test]
+fn bl091_a_slow_page_is_shown_when_it_arrives() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.log");
+    let mut app = App::new().unwrap();
+    let (win, edit) = paged_log(&mut app, &path);
+    let page = |app: &App| app.windows[win].tabs[1].text_rev().1;
+    late(|| app.action(win, Action::NextPage));
+    assert_eq!(page(&app), 0);
+    let tab = &app.windows[win].tabs[1];
+    assert!(tab.paging && !tab.searching());
+    let (label, kind) = app.windows[win].banner_data();
+    assert_eq!(label.as_deref(), Some("Reading app.log…"));
+    assert!(matches!(kind, BannerKind::Progress(None)));
+    // Another turn meanwhile is ignored, without a dialog.
+    app.action(win, Action::NextPage);
+    assert!(app.deferred.is_empty());
+    wait_for(&mut app, "the page", |app| page(app) != 0);
+    assert!(!app.windows[win].tabs[1].paging);
+    assert_eq!(app.windows[win].active_edit(), edit);
+
+    // A page for a file that was reloaded meanwhile is dropped.
+    let second = page(&app);
+    late(|| app.action(win, Action::NextPage));
+    let (win_id, tab_id) = (app.windows[win].id, app.windows[win].tabs[1].id);
+    app.schedule_conflict_reload(win_id, tab_id);
+    wait_for(&mut app, "the reload", |app| page(app) == 0);
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(5));
+        app.finish_jobs();
+    }
+    assert!(second != 0 && page(&app) == 0 && !app.windows[win].tabs[1].paging);
+    app.action(win, Action::NextPage);
+    assert_eq!(page(&app), second);
+    cleanup_app(app);
+}
+
+#[test]
+fn bl083_a_slow_check_still_finds_the_change_unless_the_tab_moved_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    fs::write(&path, "one").unwrap();
+    let mut app = App::new().unwrap();
+    let win = app.new_window(false, None).unwrap();
+    assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+    let edit = app.windows[win].tabs[0].edit;
+    let settle = |app: &mut App| {
+        for _ in 0..40 {
+            thread::sleep(Duration::from_millis(5));
+            app.finish_jobs();
+        }
+    };
+
+    // Saved by Lightpad after the check looked.
+    editor::replace(edit, "mine ");
+    late(|| app.check_active_tab_external_change(win));
+    thread::sleep(Duration::from_millis(50));
+    assert!(app.save(win, 0));
+    settle(&mut app);
+    assert!(!app.windows[win].tabs[0].external_changed);
+
+    fs::write(&path, "changed outside").unwrap();
+    late(|| app.check_active_tab_external_change(win));
+    assert!(!app.windows[win].tabs[0].external_changed);
+    settle(&mut app);
+    assert!(app.windows[win].tabs[0].external_changed);
+    cleanup_app(app);
+}
+
+#[test]
+fn bl081_a_slow_format_finishes_the_save_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.json");
+    let mut app = App::new().unwrap();
+    app.format_on_save = true;
+    let win = app.new_window(true, None).unwrap();
+    let win_id = app.windows[win].id;
+    for edited in [false, true] {
+        fs::write(&path, "{}").unwrap();
+        assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+        let (tab_id, edit) = (app.windows[win].tabs[1].id, app.windows[win].tabs[1].edit);
+        editor::select(edit, 0, -1, false);
+        editor::replace(edit, "{\"a\":1}");
+        app.on_editor_changed(win, edit);
+        let save = PendingSave {
+            window_id: win_id,
+            tab_id,
+            path: path.clone(),
+            confirmed: None,
+            then: AfterSave::CloseTab {
+                window_id: win_id,
+                tab_id,
+            },
+        };
+        assert!(matches!(late(|| app.stage_save(&save)), Staging::Later));
+        // A second save waits for the first.
+        assert!(matches!(app.stage_save(&save), Staging::Impossible));
+        assert!(app.windows[win].tabs[1].saving);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+        if edited {
+            editor::select(edit, 0, 0, false);
+            editor::replace(edit, " ");
+            app.on_editor_changed(win, edit);
+        }
+        wait_for(&mut app, "the save", |app| {
+            app.drain_deferred_for_test();
+            app.windows[win].tabs.len() == 1
+        });
+        let saved = fs::read_to_string(&path).unwrap();
+        if edited {
+            assert_eq!(saved, " {\"a\":1}");
+        } else {
+            assert_ne!(saved, "{\"a\":1}");
+            assert!(saved.contains("\"a\": 1"), "{saved}");
+        }
+    }
+    cleanup_app(app);
+}
+
+#[test]
+fn bl090_a_small_file_is_followed_and_can_be_edited_afterwards() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("small.log");
+    fs::write(&path, "one\n").unwrap();
+    let mut app = App::new().unwrap();
+    let win = app.new_window(false, None).unwrap();
+    assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+    let edit = app.windows[win].tabs[0].edit;
+
+    editor::replace(edit, "unsaved ");
+    app.on_editor_changed(win, edit);
+    app.action(win, Action::FollowFile);
+    assert!(app.windows[win].notice.starts_with("Save this file"));
+    assert!(!app.windows[win].tabs[0].viewing());
+    assert!(app.save(win, 0));
+
+    app.action(win, Action::FollowFile);
+    wait_for(&mut app, "the viewer", |app| {
+        app.windows[win].tabs[0].viewing()
+    });
+    assert!(app.windows[win].follow_timer && editor::is_read_only(edit));
+    let label = app.windows[win].banner_data().0.unwrap();
+    assert!(label.starts_with("Following, read-only"), "{label}");
+    append_to(&path, "two\n");
+    poll_once(&mut app, win);
+    assert_eq!(editor::text(edit), "unsaved one\ntwo\n");
+
+    // F5 keeps following.
+    app.action(win, Action::Reload);
+    wait_for(&mut app, "the reload", |app| app.windows[win].pending == 0);
+    assert!(app.windows[win].tabs[0].viewing() && app.windows[win].follows_end());
+
+    app.action(win, Action::FollowFile);
+    wait_for(&mut app, "the editor", |app| {
+        !app.windows[win].tabs[0].viewing()
+    });
+    let window = &app.windows[win];
+    assert!(!window.follow_timer && window.tabs[0].follow.is_none());
+    assert!(!editor::is_read_only(edit) && !window.tabs[0].dirty());
+    assert_eq!(editor::text(edit), "unsaved one\ntwo\n");
+    cleanup_app(app);
+}
+
+#[test]
+fn bl089_the_file_can_be_opened_without_its_unreadable_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let session_dir = dir.path().join("appdata");
+    let path = dir.path().join("a.txt");
+    fs::write(&path, "saved text").unwrap();
+    let mut app = App::new().unwrap();
+    app.session_dir = Some(session_dir.clone());
+    let win = app.new_window(false, None).unwrap();
+    assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+    let edit = app.windows[win].tabs[0].edit;
+    editor::replace(edit, "draft ");
+    app.on_editor_changed(win, edit);
+    assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+    let id = app.windows[win].tabs[0].draft_id.clone().unwrap();
+    cleanup_app(app);
+    let draft = session_dir.join("drafts").join(format!("{id}.txt"));
+    fs::write(&draft, b"\xff\xfe\xff").unwrap();
+
+    let mut app = App::new().unwrap();
+    app.session_dir = Some(session_dir.clone());
+    let win = app.restore_session(Vec::new()).unwrap();
+    assert!(matches!(
+        app.windows[win].banner_data().1,
+        BannerKind::ExternalChanged {
+            can_keep: true,
+            opens_file: true
+        }
+    ));
+    // Saving has no text to save, and says so.
+    app.test_hooks.save_prompts.push_back(IDYES);
+    app.queue_close_tab(win, 0);
+    app.drain_deferred_for_test();
+    assert_eq!(app.windows[win].tabs.len(), 1);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "saved text");
+    assert!(
+        app.test_hooks
+            .alerts
+            .iter()
+            .any(|text| text.contains("can't be read, so it can't be saved")),
+    );
+
+    app.action(win, Action::ExternalKeep);
+    let tab = &app.windows[win].tabs[0];
+    assert_eq!(editor::text(tab.edit), "saved text");
+    assert!(!tab.dirty() && tab.draft_id.is_none());
+    assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+    assert_eq!(fs::read(&draft).unwrap(), b"\xff\xfe\xff");
+    cleanup_app(app);
+}
+
+#[test]
+fn bl082_the_session_is_taken_over_once_its_owner_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let session_dir = dir.path().join("appdata");
+    let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+    saved_session(&session_dir, &[(&a, "a"), (&b, "b")]);
+
+    let mutex = unsafe { CreateMutexW(null(), 0, null()) } as usize;
+    let (end, ended) = mpsc::channel::<()>();
+    let (held, holds) = mpsc::channel();
+    let owner = thread::spawn(move || {
+        unsafe { WaitForSingleObject(mutex as HANDLE, 0) };
+        held.send(()).unwrap();
+        let _ = ended.recv();
+    });
+    holds.recv().unwrap();
+
+    let mut app = App::new().unwrap();
+    app.session_dir = Some(session_dir.clone());
+    app.instance_guard = Some(SingleInstanceGuard::unowned(mutex as HANDLE));
+    let win = app.restore_session(Vec::new()).unwrap();
+    // This one has a file of the session open already, beside its own text.
+    assert!(app.new_tab(win, Some((a.clone(), load(&a).unwrap()))));
+    app.try_take_over_session();
+    assert!(app.session_dir.is_none() && app.windows.len() == 1);
+
+    end.send(()).unwrap();
+    owner.join().unwrap();
+    app.try_take_over_session();
+    assert_eq!(app.session_dir.as_ref(), Some(&session_dir));
+    assert!(app.autosave_alert.is_none());
+    let labels: Vec<Vec<&str>> = app
+        .windows
+        .iter()
+        .map(|win| win.tabs.iter().map(|tab| tab.label.as_str()).collect())
+        .collect();
+    assert_eq!(labels, [vec!["Untitled", "a.txt"], vec!["b.txt"]]);
+    assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+    let saved = session::load_session(&session_dir).unwrap();
+    assert_eq!(saved.windows.len(), 2);
+    cleanup_app(app);
+}
+
+#[test]
+fn bl093_notices_show_in_distraction_free_mode_once() {
+    let mut app = App::new().unwrap();
+    let win = app.new_window(true, None).unwrap();
+    app.windows[win].notice = "Before".into();
+    app.windows[win].toast_notice();
+    assert_eq!(app.windows[win].toast_text, None);
+    app.action(win, Action::ToggleDistractionFree);
+    app.windows[win].notice = "Saved".into();
+    app.windows[win].toast_notice();
+    assert_eq!(app.windows[win].toast_text.as_deref(), Some("Saved"));
+    app.windows[win].hide_toast();
+    app.windows[win].toast_notice();
+    assert_eq!(app.windows[win].toast_text, None);
+    cleanup_app(app);
+}
+
+#[test]
+fn bl094_wrap_for_one_long_line_is_not_saved() {
+    let mut app = App::new().unwrap();
+    app.settings.wrap = false;
+    let win = app.new_window(true, None).unwrap();
+    assert!(!app.windows[win].wrap);
+    app.windows[win].wrap_for(true);
+    app.take_view_prefs(win);
+    assert!(app.windows[win].wrap && !app.settings.wrap);
+    // The user's own choice is.
+    app.action(win, Action::Wrap);
+    app.action(win, Action::Wrap);
+    app.take_view_prefs(win);
+    assert!(app.windows[win].wrap && app.settings.wrap);
+    cleanup_app(app);
+}
+
+#[test]
+fn bl085_bl097_one_undo_for_a_word_typed_in_the_second_pane() {
+    let (mut app, win, edit) = app_with("one two\nthree\n", Language::Rust);
+    app.action(win, Action::SplitEditor);
+    let clone = app.windows[win].split_clone;
+    app.windows[win].focus_pane(clone);
+    // Typing is only followed exactly while its message is handled.
+    APP.with(|slot| slot.replace(Some(app)));
+    editor::select(clone, 3, 3, false);
+    for unit in "abc def".encode_utf16() {
+        message(clone, WM_CHAR, unit as usize, 1);
+    }
+    let mut app = APP.with(|slot| slot.borrow_mut().take()).unwrap();
+    assert_eq!(editor::text(edit), "oneabc def two\nthree\n");
+    for expected in ["oneabc  two\nthree\n", "one two\nthree\n"] {
+        app.action(win, Action::Undo);
+        assert_eq!(editor::text(edit), expected);
+        assert_eq!(editor::text(clone), expected);
+    }
+    app.action(win, Action::Redo);
+    app.action(win, Action::Redo);
+    assert_eq!(editor::text(edit), "oneabc def two\nthree\n");
+    app.action(win, Action::Undo);
+    app.action(win, Action::Undo);
+
+    // A command from the second pane gives the caret its old column back.
+    editor::select(clone, 5, 5, false);
+    app.action(win, Action::ToggleComment);
+    assert_eq!(editor::text(edit), "// one two\nthree\n");
+    app.action(win, Action::Undo);
+    assert_eq!(editor::text(edit), "one two\nthree\n");
+    assert_eq!(editor::selection(clone).start, 5);
+    cleanup_app(app);
+}
+
+#[test]
+fn bl092_the_painted_parts_are_described_and_can_be_pressed() {
+    let (mut app, win, edit) = app_with("text", Language::Plain);
+    editor::replace(edit, "x");
+    app.new_tab(win, None);
+    let tree = app.describe(win);
+    let key = |tree: &accessibility::Tree, name: &str| {
+        let found = tree.elements.iter().find(|part| part.name == name);
+        found.unwrap_or_else(|| panic!("no {name}")).key
+    };
+    for name in ["File", "Help", "New tab", "Open tabs", "Close Untitled"] {
+        key(&tree, name);
+    }
+    let tabs: Vec<_> = tree
+        .elements
+        .iter()
+        .filter(|part| part.role == accessibility::Role::Tab)
+        .map(|part| (part.name.as_str(), part.selected))
+        .collect();
+    assert_eq!(tabs, [("Untitled, unsaved", false), ("Untitled", true)]);
+    let mut keys: Vec<u64> = tree.elements.iter().map(|part| part.key).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(keys.len(), tree.elements.len());
+
+    app.press_element(win, key(&tree, "Untitled, unsaved"));
+    assert_eq!(app.windows[win].active, 0);
+    app.press_element(win, key(&tree, "New tab"));
+    assert_eq!(app.windows[win].tabs.len(), 3);
+
+    app.windows[win].tabs[2].external_changed = true;
+    app.windows[win].banner_focus = Some(Hit::ExternalReload);
+    let tree = app.describe(win);
+    assert_eq!(tree.news[0], "Untitled changed on disk");
+    assert_eq!(tree.focus, Some(key(&tree, "Reload")));
+    app.press_element(win, key(&tree, "Keep current"));
+    assert!(!app.windows[win].tabs[2].external_changed);
+    cleanup_app(app);
 }

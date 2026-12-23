@@ -31,6 +31,60 @@ pub(super) struct Unloaded {
     indent: Indent,
     /// Why the last attempt failed.
     pub(super) error: Option<String>,
+    /// A thread is reading it.
+    pub(super) loading: bool,
+}
+
+/// What a restored tab stands for, read from the disk.
+pub(super) enum Restored {
+    Draft {
+        text: String,
+        file: Option<DraftFile>,
+    },
+    File(Loaded),
+}
+
+/// The file that a draft belongs to.
+pub(super) struct DraftFile {
+    disk: Stamp,
+    readable: bool,
+    canonical: Option<PathBuf>,
+}
+
+impl DraftFile {
+    pub(super) fn read(path: &Path) -> Self {
+        let disk = Stamp::observed(path);
+        // An unreachable file is compared by name; resolving it could stall a second time.
+        let found = disk.to_parts().1.is_some();
+        Self {
+            readable: Stamp::read_path(path).is_ok(),
+            canonical: found.then(|| std::fs::canonicalize(path).ok()).flatten(),
+            disk,
+        }
+    }
+}
+
+/// Reads what a saved tab stands for. Blocks on the disk.
+fn read_restored(
+    saved: &SavedTab,
+    path: Option<PathBuf>,
+    session_dir: &Path,
+) -> io::Result<Restored> {
+    if let Some(id) = &saved.draft_id {
+        return Ok(Restored::Draft {
+            text: session::read_draft(session_dir, id)?,
+            file: path.as_deref().map(DraftFile::read),
+        });
+    }
+    let path = path.ok_or(io::ErrorKind::NotFound)?;
+    let preferred = saved.disk_encoding.or(Some(saved.format.encoding()));
+    let mut loaded = load_with_preferred_encoding(&path, preferred)?;
+    if let (Loaded::View { file, page, .. }, Some(offset)) = (&mut loaded, saved.large_offset) {
+        if let Ok(there) = file.page(offset.min(file.len().saturating_sub(1))) {
+            *page = there;
+        }
+    }
+    Ok(Restored::File(loaded))
 }
 
 pub(super) struct OpenBatch {
@@ -52,6 +106,10 @@ pub(super) struct ReloadSpec {
     pub(super) restore_pos: Option<(i32, i32, i32)>,
     /// The page to come back to in the paged viewer.
     restore_page: Option<u64>,
+    /// Use the paged viewer although the file may be small.
+    pub(super) paged: bool,
+    /// Follow the end of the file from now on, or no longer.
+    pub(super) follow: Option<bool>,
 }
 
 impl ReloadSpec {
@@ -64,6 +122,8 @@ impl ReloadSpec {
             preferred_encoding: None,
             restore_pos: None,
             restore_page: None,
+            paged: false,
+            follow: None,
         }
     }
 }
@@ -99,6 +159,15 @@ pub(super) struct Tab {
     pub(super) follow: Option<Follow>,
     /// A thread is looking for new text in the file. It can hang if the file is out of reach.
     pub(super) polling: bool,
+    /// A file that could be edited is in the paged viewer, to follow its end.
+    pub(super) small_view: bool,
+    /// A thread is reading a page and has the file.
+    pub(super) paging: bool,
+    page_token: u64,
+    /// A thread is looking whether the file changed.
+    checking: bool,
+    /// A thread is formatting the text to be saved.
+    pub(super) saving: bool,
     pub(super) search: TabSearchState,
 }
 
@@ -131,6 +200,11 @@ impl Tab {
             pinned: false,
             follow: None,
             polling: false,
+            small_view: false,
+            paging: false,
+            page_token: 0,
+            checking: false,
+            saving: false,
             search: TabSearchState::default(),
         }
     }
@@ -152,6 +226,7 @@ impl Tab {
             session_dir,
             indent,
             error: None,
+            loading: false,
         }));
         tab
     }
@@ -188,18 +263,30 @@ impl Tab {
         }
     }
 
-    /// Raises the banner if the file no longer matches the tab, recording the state it warns about.
-    pub(super) fn check_disk(&mut self) -> bool {
-        if self.disk_conflict || self.external_changed {
-            return false;
+    /// The file to compare with the tab and the state it had, unless a banner is up already.
+    fn disk_to_check(&self) -> Option<(&Path, &Stamp)> {
+        match (&self.path, &self.mode) {
+            (Some(path), Mode::Edit { stamp: Some(saved) })
+                if !self.disk_conflict && !self.external_changed =>
+            {
+                Some((path, saved))
+            }
+            _ => None,
         }
-        let (Some(path), Mode::Edit { stamp: Some(saved) }) = (&self.path, &self.mode) else {
-            return false;
-        };
-        let Ok(disk) = Stamp::read_path(path) else {
-            return false;
-        };
-        if &disk == saved {
+    }
+
+    /// Raises the banner if the file no longer matches the tab.
+    pub(super) fn check_disk(&mut self) -> bool {
+        let disk = self
+            .disk_to_check()
+            .and_then(|(path, _)| Stamp::read_path(path).ok());
+        disk.is_some_and(|disk| self.note_disk(disk))
+    }
+
+    /// Raises the banner if `disk` is not the state the tab came from, and records what it warns
+    /// about.
+    fn note_disk(&mut self, disk: Stamp) -> bool {
+        if self.disk_to_check().is_none_or(|(_, saved)| *saved == disk) {
             return false;
         }
         self.warned_stamp = Some(disk);
@@ -235,6 +322,19 @@ impl Tab {
         !matches!(self.mode, Mode::Edit { .. })
     }
 
+    /// Whether a search has the large file.
+    pub(super) fn searching(&self) -> bool {
+        matches!(self.mode, Mode::View { file: None, .. }) && !self.paging
+    }
+
+    /// The language the text has once it is saved to `path`.
+    pub(super) fn save_language(&self, path: &Path, same_target: bool) -> Language {
+        match Language::detect(path) {
+            detected if !same_target && detected != Language::Plain => detected,
+            _ => self.language,
+        }
+    }
+
     pub(super) fn unloaded(&self) -> Option<&Unloaded> {
         match &self.mode {
             Mode::Unloaded(unloaded) => Some(unloaded),
@@ -242,9 +342,14 @@ impl Tab {
         }
     }
 
-    /// Reads what an unloaded tab stands for. An error leaves the tab as it was. Returns whether
-    /// the text needs word wrap.
-    fn load(&mut self, syntax_highlight: bool, dark: bool) -> io::Result<bool> {
+    /// Fills an unloaded tab. An error leaves the tab as it was. Returns whether the text needs
+    /// word wrap.
+    fn load(
+        &mut self,
+        read: io::Result<Restored>,
+        syntax_highlight: bool,
+        dark: bool,
+    ) -> io::Result<bool> {
         let Mode::Unloaded(unloaded) = &self.mode else {
             return Ok(false);
         };
@@ -252,22 +357,26 @@ impl Tab {
         let mut saved = unloaded.saved.clone();
         saved.language = self.language;
         saved.language_locked = self.language_locked;
-        if let Some(id) = &saved.draft_id {
-            let text = session::read_draft(&unloaded.session_dir, id)?;
-            fill_draft_tab(self, saved, &text, syntax_highlight, dark);
-            return Ok(false);
-        }
+        let loaded = match read? {
+            Restored::Draft { text, file } => {
+                fill_draft_tab(self, saved, file, &text, syntax_highlight, dark);
+                return Ok(false);
+            }
+            Restored::File(loaded) => loaded,
+        };
         let path = self.path.clone().ok_or(io::ErrorKind::NotFound)?;
-        let preferred = saved.disk_encoding.or(Some(saved.format.encoding()));
-        let loaded = load_with_preferred_encoding(&path, preferred)?;
+        let page = match (&loaded, saved.large_offset) {
+            (Loaded::View { page, .. }, Some(_)) => Some(page.clone()),
+            _ => None,
+        };
         let auto_wrap = fill_tab(self, path, loaded, indent);
         if saved.language_locked {
             self.language = saved.language;
             self.language_locked = true;
         }
-        if let (Mode::View { pretty, .. }, Some(offset)) = (&mut self.mode, saved.large_offset) {
+        if let (Mode::View { pretty, .. }, Some(page)) = (&mut self.mode, page) {
             *pretty = saved.large_pretty;
-            let _ = show_page(self, offset, PageMove::Jump, indent, syntax_highlight, dark);
+            put_page(self, page, indent, syntax_highlight, dark);
         } else if !self.viewing() {
             restore_caret(self.edit, &saved);
         }
@@ -420,29 +529,59 @@ impl Window {
 
     /// Reads a restored tab if that has not happened yet, or failed before. Anything that needs the
     /// text of a tab the user may not have looked at calls this first; false means there is none.
+    /// A file that takes long to read is not there yet either: `Job::TabRead` follows.
     pub(super) fn ensure_loaded(&mut self, index: usize) -> bool {
-        let (syntax_highlight, dark) = (self.syntax_highlight, self.dark);
-        match self.tabs.get(index) {
-            None => return false,
-            Some(tab) if tab.unloaded().is_none() => return true,
-            Some(_) => {}
+        self.ensure_loaded_by(&[index], Instant::now() + QUICK);
+        self.tabs
+            .get(index)
+            .is_some_and(|tab| tab.unloaded().is_none())
+    }
+
+    /// `ensure_loaded` for several tabs at once, waiting until `until` for all of them.
+    pub(super) fn ensure_loaded_by(&mut self, indices: &[usize], until: Instant) {
+        let started: Vec<_> = indices
+            .iter()
+            .filter_map(|&index| Some((index, self.start_load(index)?)))
+            .collect();
+        for (index, pending) in started {
+            if let Some(read) = pending.wait(until) {
+                self.finish_load(index, read);
+            }
         }
-        if !self.ensure_editor(index) {
-            return false;
+    }
+
+    /// Starts to read a restored tab, unless it has been read or that is already going on.
+    fn start_load(&mut self, index: usize) -> Option<Pending<io::Result<Restored>>> {
+        if self.tabs.get(index)?.unloaded()?.loading || !self.ensure_editor(index) {
+            return None;
         }
         #[cfg(test)]
         LOAD_ATTEMPTS.with(|count| count.set(count.get() + 1));
         let tab = &mut self.tabs[index];
-        let loaded = tab.load(syntax_highlight, dark);
+        let (id, path) = (tab.id, tab.path.clone());
+        let Mode::Unloaded(unloaded) = &mut tab.mode else {
+            return None;
+        };
+        unloaded.loading = true;
+        let (saved, dir) = (unloaded.saved.clone(), unloaded.session_dir.clone());
+        Some(self.worker.start(
+            move || read_restored(&saved, path, &dir),
+            move |read| Job::TabRead { tab: id, read },
+        ))
+    }
+
+    /// Fills a tab with what `start_load` read. Returns whether it holds its text now.
+    pub(super) fn finish_load(&mut self, index: usize, read: io::Result<Restored>) -> bool {
+        let (syntax_highlight, dark) = (self.syntax_highlight, self.dark);
+        let tab = &mut self.tabs[index];
+        let loaded = tab.load(read, syntax_highlight, dark);
+        if let Mode::Unloaded(unloaded) = &mut tab.mode {
+            unloaded.loading = false;
+        }
         match (loaded, &mut tab.mode) {
             (Ok(auto_wrap), _) => {
                 tab.needs_validation = true;
-                if auto_wrap && !self.wrap {
-                    self.wrap = true;
-                    for edit in self.editors() {
-                        editor::set_view(edit, self.wrap, self.zoom);
-                    }
-                }
+                self.wrap_for(auto_wrap);
                 true
             }
             (Err(error), Mode::Unloaded(unloaded)) => {
@@ -577,7 +716,12 @@ impl App {
     }
 
     pub(super) fn schedule_conflict_reload(&mut self, window_id: u64, tab_id: u64) {
-        self.schedule_reload_internal(window_id, tab_id, None, false);
+        self.schedule_reload_internal(window_id, tab_id, None, false, None);
+    }
+
+    /// Brings a file that could be edited into the paged viewer to follow its end, or back.
+    pub(super) fn schedule_follow(&mut self, window_id: u64, tab_id: u64, follow: bool) {
+        self.schedule_reload_internal(window_id, tab_id, None, false, Some(follow));
     }
 
     pub(super) fn schedule_reopen_with_encoding(
@@ -586,11 +730,11 @@ impl App {
         tab_id: u64,
         encoding: Encoding,
     ) {
-        self.schedule_reload_internal(window_id, tab_id, Some(encoding), true);
+        self.schedule_reload_internal(window_id, tab_id, Some(encoding), true, None);
     }
 
     pub(super) fn schedule_reload_preserving_pos(&mut self, window_id: u64, tab_id: u64) {
-        self.schedule_reload_internal(window_id, tab_id, None, true);
+        self.schedule_reload_internal(window_id, tab_id, None, true, None);
     }
 
     fn schedule_reload_internal(
@@ -599,6 +743,7 @@ impl App {
         tab_id: u64,
         forced_encoding: Option<Encoding>,
         preserve_pos: bool,
+        follow: Option<bool>,
     ) {
         let Some(index) = self.index_by_id(window_id) else {
             return;
@@ -637,6 +782,8 @@ impl App {
                     preferred_encoding,
                     restore_pos,
                     restore_page,
+                    paged: follow.unwrap_or(tab.small_view),
+                    follow,
                     ..ReloadSpec::new(tab.id, tab.reload_token, tab.edit_seq)
                 },
             )
@@ -660,9 +807,206 @@ impl App {
         }) {
             return;
         }
-        if window.selected_mut().is_some_and(Tab::check_disk) {
+        let worker = window.worker.clone();
+        let Some(tab) = window.selected_mut().filter(|tab| !tab.checking) else {
+            return;
+        };
+        let Some((path, saved)) = tab.disk_to_check() else {
+            return;
+        };
+        let (path, saved) = (path.to_path_buf(), saved.clone());
+        tab.checking = true;
+        let check = worker.run(
+            move || DiskCheck {
+                tab: tab_id,
+                disk: Stamp::read_path(&path).ok(),
+                canonical: std::fs::canonicalize(&path).ok(),
+                path,
+                saved,
+            },
+            Job::DiskChecked,
+        );
+        if let Some(check) = check {
+            self.finish_disk_check(check);
+        }
+    }
+
+    pub(super) fn finish_disk_check(&mut self, check: DiskCheck) {
+        let Some((index, pos)) = self.find_tab(check.tab) else {
+            return;
+        };
+        let window = &mut self.windows[index];
+        let tab = &mut window.tabs[pos];
+        tab.checking = false;
+        // The tab may have been saved or reloaded since.
+        if tab.disk_to_check() != Some((&check.path, &check.saved)) {
+            return;
+        }
+        if check.canonical.is_some() {
+            tab.canonical = check.canonical;
+        }
+        if check.disk.is_some_and(|disk| tab.note_disk(disk)) {
             window.layout();
         }
+    }
+
+    /// The window and position of a tab.
+    pub(super) fn find_tab(&self, id: u64) -> Option<(usize, usize)> {
+        self.windows.iter().enumerate().find_map(|(index, window)| {
+            let pos = window.tabs.iter().position(|tab| tab.id == id)?;
+            Some((index, pos))
+        })
+    }
+
+    /// Takes over a restored tab that took long to read.
+    pub(super) fn finish_tab_read(&mut self, id: u64, read: io::Result<Restored>) {
+        let Some((index, pos)) = self.find_tab(id) else {
+            return;
+        };
+        let window = &mut self.windows[index];
+        window.finish_load(pos, read);
+        if pos == window.active {
+            window.show_tab(pos, window.split_left);
+            self.run_validation_for_active(index);
+        } else {
+            window.layout();
+        }
+    }
+
+    /// Opens the file of a tab whose draft can't be read. The draft stays on the disk, and is
+    /// offered again at the next start.
+    pub(super) fn open_file_without_draft(&mut self, index: usize) {
+        let window = &mut self.windows[index];
+        let active = window.active;
+        let Some(tab) = window.selected_mut().filter(|tab| tab.path.is_some()) else {
+            return;
+        };
+        let Mode::Unloaded(unloaded) = &mut tab.mode else {
+            return;
+        };
+        let Some(id) = unloaded.saved.draft_id.take() else {
+            return;
+        };
+        unloaded.saved.dirty = false;
+        tab.draft_id = None;
+        self.preserved_draft_ids.insert(id);
+        if let Some(dir) = &self.session_dir {
+            // The next snapshot no longer says which file the draft belongs to.
+            let _ = session::backup_manifest(dir);
+        }
+        window.ensure_loaded(active);
+        window.show_tab(active, window.split_left);
+        window.notice = "Opened the saved file; the unreadable draft is kept on disk".into();
+        self.schedule_autosave(index);
+        self.run_validation_for_active(index);
+    }
+
+    /// Reads a page of the paged viewer and does with it what `then` says.
+    pub(super) fn open_page(&mut self, index: usize, pos: usize, offset: u64, then: PageThen) {
+        let window = &mut self.windows[index];
+        let (hwnd, worker) = (window.hwnd, window.worker.clone());
+        let tab = &mut window.tabs[pos];
+        if tab.paging {
+            return;
+        }
+        tab.page_token += 1;
+        let token = tab.page_token;
+        let Mode::View { file, total, .. } = &mut tab.mode else {
+            return;
+        };
+        let offset = offset.min(total.saturating_sub(1));
+        let Some(mut source) = file.take() else {
+            self.push_alert(hwnd, "Wait for the large-file search to finish.");
+            return;
+        };
+        let id = tab.id;
+        tab.paging = true;
+        let read = worker.run(
+            move || {
+                let result = source.page(offset).and_then(|page| {
+                    let mapped = match &then {
+                        PageThen::Match(found) => source.map_raw_range_to_utf16(
+                            &page,
+                            found.offset,
+                            found.matched_bytes.unwrap_or(0),
+                        )?,
+                        PageThen::Turn(_) | PageThen::GoTo => None,
+                    };
+                    Ok((page, mapped))
+                });
+                PageRead {
+                    tab: id,
+                    token,
+                    file: source,
+                    result,
+                    then,
+                }
+            },
+            |read| Job::PageRead(Box::new(read)),
+        );
+        match read {
+            Some(read) => self.finish_page(read),
+            None => self.windows[index].layout(),
+        }
+    }
+
+    pub(super) fn finish_page(&mut self, read: PageRead) {
+        let indent = self.format_options.indent;
+        let Some((index, pos)) = self.find_tab(read.tab) else {
+            return;
+        };
+        let window = &mut self.windows[index];
+        let (hwnd, syntax_highlight, dark) = (window.hwnd, window.syntax_highlight, window.dark);
+        let tab = &mut window.tabs[pos];
+        if tab.page_token != read.token {
+            return;
+        }
+        // A reload in the meantime has its own file.
+        let Mode::View { file: slot, .. } = &mut tab.mode else {
+            return;
+        };
+        if slot.is_some() || !std::mem::take(&mut tab.paging) {
+            return;
+        }
+        *slot = Some(read.file);
+        let (page, mapped) = match read.result {
+            Ok(page) => page,
+            Err(error) => {
+                window.layout();
+                self.push_alert(hwnd, error.to_string());
+                return;
+            }
+        };
+        let invalid = page.had_invalid_utf8;
+        let direction = match &read.then {
+            PageThen::Turn(direction) => *direction,
+            PageThen::GoTo | PageThen::Match(_) => PageMove::Jump,
+        };
+        turn_page(tab, page, direction, indent, syntax_highlight, dark);
+        if let PageThen::Match(found) = read.then {
+            let note = select_match(tab, mapped, &found, syntax_highlight, dark);
+            let offset = found.offset;
+            if let (Mode::View { match_end, .. }, Some(bytes)) =
+                (&mut tab.mode, found.matched_bytes)
+            {
+                *match_end = Some((found.query, found.options, offset + bytes.max(1) as u64));
+            }
+            window.notice = note.unwrap_or_else(|| format!("Match at byte {offset}"));
+        } else {
+            window.notice.clear();
+            if invalid {
+                window.notice = "Invalid UTF-8 bytes on this page — use File → Reopen with Encoding → Windows-1252".into();
+            }
+            if matches!(read.then, PageThen::GoTo) && pos == window.active {
+                let notice = std::mem::take(&mut window.notice);
+                window.show_panel(Panel::Hidden);
+                window.notice = notice;
+            }
+        }
+        window.stop_progress_timer_if_idle();
+        window.sync_clone();
+        window.layout();
+        self.schedule_autosave(index);
     }
 
     /// Finds the tab showing `path`. Never touches the disk; see `Tab::is_file`.
@@ -700,13 +1044,8 @@ impl App {
         if let Some((path, loaded)) = loaded {
             auto_wrap = fill_tab(&mut tab, path, loaded, indent);
         }
-        if auto_wrap && !window.wrap {
-            window.wrap = true;
-            for edit in window.editors().chain([edit]) {
-                editor::set_view(edit, window.wrap, window.zoom);
-            }
-        }
         window.tabs.push(tab);
+        window.wrap_for(auto_wrap);
         window.activate(window.tabs.len() - 1);
         if let Some(path) = opened_path {
             self.settings.push_recent(&path);
@@ -841,7 +1180,11 @@ impl App {
                     done.store(d, Ordering::Relaxed);
                     total.store(t, Ordering::Relaxed);
                 };
-                let data = if forced_encoding.is_some() {
+                let data = if replace.is_some_and(|spec| spec.paged) {
+                    let encoding = forced_encoding.or(preferred_encoding);
+                    document::open_paged(&path, encoding, is_cancelled, on_progress)
+                        .and_then(|opened| finish_opened(&path, opened, is_cancelled))
+                } else if forced_encoding.is_some() {
                     load_with_encoding_progress(&path, forced_encoding, is_cancelled, on_progress)
                 } else {
                     load_with_preferred_encoding_progress(
@@ -942,7 +1285,7 @@ impl App {
         if let Some(draft_id) = &removed.draft_id {
             if !self.preserved_draft_ids.contains(draft_id) {
                 if let Some(dir) = &self.session_dir {
-                    session::delete_draft(dir, draft_id);
+                    session::retire_draft(dir, draft_id);
                 }
             }
         }
@@ -1282,6 +1625,7 @@ pub(super) fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Ind
     if let Mode::View { cancelled, .. } = &tab.mode {
         cancelled.store(true, Ordering::Relaxed);
     }
+    tab.paging = false;
     tab.label = file_label(&path);
     let detected = Language::detect(&path);
     tab.language = detected;
@@ -1359,6 +1703,7 @@ fn restore_caret(edit: HWND, saved: &SavedTab) {
 pub(super) fn fill_draft_tab(
     tab: &mut Tab,
     saved: SavedTab,
+    file: Option<DraftFile>,
     text: &str,
     syntax_highlight: bool,
     dark: bool,
@@ -1372,18 +1717,15 @@ pub(super) fn fill_draft_tab(
     tab.saved_draft_seq = 1;
     tab.edit_seq = 1;
     editor::load(tab.edit, text, false);
-    if let Some(path) = saved.path.as_ref().map(PathBuf::from) {
+    if let (Some(path), Some(file)) = (saved.path.as_ref().map(PathBuf::from), file) {
         let stamp = saved.stamp.as_ref().map(SavedStamp::to_stamp);
-        let disk = Stamp::observed(&path);
         tab.disk_conflict = match &stamp {
-            Some(saved) => saved != &disk,
-            None => Stamp::read_path(&path).is_err(),
+            Some(saved) => *saved != file.disk,
+            None => !file.readable,
         };
-        tab.warned_stamp = tab.disk_conflict.then(|| disk.clone());
-        // An unreachable file is compared by name; resolving it could stall a second time.
-        tab.canonical = (disk.to_parts().1.is_some())
-            .then(|| std::fs::canonicalize(&path).ok())
-            .flatten()
+        tab.warned_stamp = tab.disk_conflict.then_some(file.disk);
+        tab.canonical = file
+            .canonical
             .or_else(|| saved.canonical.as_ref().map(PathBuf::from));
         tab.path = Some(path);
         tab.disk_encoding = saved.disk_encoding.or(Some(saved.format.encoding()));
@@ -1399,12 +1741,47 @@ pub(super) fn fill_draft_tab(
     restore_caret(tab.edit, &saved);
 }
 
+/// What was found on the disk for a tab whose file may have changed.
+pub(super) struct DiskCheck {
+    tab: u64,
+    path: PathBuf,
+    saved: Stamp,
+    disk: Option<Stamp>,
+    canonical: Option<PathBuf>,
+}
+
+/// A page that was read, and the file it came from.
+pub(super) struct PageRead {
+    tab: u64,
+    /// The tab's `page_token` at the time.
+    token: u64,
+    file: LargeFile,
+    result: io::Result<(Page, Option<(i32, i32)>)>,
+    then: PageThen,
+}
+
+pub(super) enum PageThen {
+    Turn(PageMove),
+    GoTo,
+    Match(PageMatch),
+}
+
+/// A match in the whole file, to be selected on its page.
+pub(super) struct PageMatch {
+    pub(super) offset: u64,
+    pub(super) matched_bytes: Option<usize>,
+    pub(super) query: String,
+    pub(super) options: SearchOptions,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum PageMove {
     Next,
     Previous,
     Jump,
 }
 
+#[cfg(test)]
 pub(super) fn show_page(
     tab: &mut Tab,
     offset: u64,
@@ -1414,20 +1791,35 @@ pub(super) fn show_page(
     dark: bool,
 ) -> io::Result<bool> {
     let Mode::View {
-        file: Some(file),
+        file: Some(file), ..
+    } = &mut tab.mode
+    else {
+        return Err(io::ErrorKind::ResourceBusy.into());
+    };
+    let page = file.page(offset)?;
+    let had_invalid_utf8 = page.had_invalid_utf8;
+    turn_page(tab, page, direction, indent, syntax_highlight, dark);
+    Ok(had_invalid_utf8)
+}
+
+/// Shows another page and keeps the way back.
+fn turn_page(
+    tab: &mut Tab,
+    page: Page,
+    direction: PageMove,
+    indent: Indent,
+    syntax_highlight: bool,
+    dark: bool,
+) {
+    let Mode::View {
         start,
-        total,
         back,
         match_end,
         ..
     } = &mut tab.mode
     else {
-        return Err(io::Error::other(
-            "Wait for the large-file search to finish.",
-        ));
+        return;
     };
-    let page = file.page(offset.min(total.saturating_sub(1)))?;
-    let had_invalid_utf8 = page.had_invalid_utf8;
     match direction {
         PageMove::Next if page.start != *start => {
             if back.len() == 256 {
@@ -1443,7 +1835,6 @@ pub(super) fn show_page(
     }
     *match_end = None;
     put_page(tab, page, indent, syntax_highlight, dark);
-    Ok(had_invalid_utf8)
 }
 
 /// Shows a page that has been read.
