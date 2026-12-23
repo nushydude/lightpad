@@ -46,6 +46,7 @@ use windows_sys::Win32::{
 use windows_sys::w;
 
 use crate::{
+    accessibility,
     chrome::{
         self, Banner, Chrome, ChromeOptions, Gutter, Hit, HitInput, Palette, ParseState,
         StatusSegments, TopMenu,
@@ -73,33 +74,43 @@ use crate::{
     update::{self, UpdateChannel, UpdateInfo},
 };
 
+mod actions;
+mod describe;
 mod dialogs;
+mod flows;
+mod jobs;
 mod menus;
+mod messages;
 mod panes;
 mod search_ui;
 mod session_flow;
 mod tabs;
+mod worker;
 
 #[cfg(test)]
 use dialogs::TestModalUi;
 use dialogs::{ModalUi, Win32ModalUi, alert, format_copy_toast, toast_proc};
+use flows::*;
 use menus::{MenuHoverHook, MenuKind, Popup, take_hovered_next_menu};
 use panes::{ComparedText, Comparison, DiffStep, Follow, SplitMode, TextRev};
 use search_ui::{
     Controls, InputHistory, MatchTarget, Panel, SearchHit, SearchResults, TabSearchState,
-    jump_and_highlight_large,
+    select_match,
 };
 use session_flow::{
     Autosaving, CloseAttempt, SingleInstanceGuard, acquire_or_handoff, end_session_message,
     notify_proc, parse_launch_args,
 };
-#[cfg(test)]
-use tabs::load;
 use tabs::{
-    ClosedTab, Loaded, Mode, OpenBatch, PageMove, ReloadSpec, Tab, file_label, fill_draft_tab,
-    fill_tab, put_page, show_page,
+    ClosedTab, DiskCheck, DraftFile, Loaded, Mode, OpenBatch, PageMatch, PageMove, PageRead,
+    PageThen, ReloadSpec, Restored, Tab, file_label, fill_draft_tab, fill_tab, put_page,
 };
+#[cfg(test)]
+use tabs::{load, show_page};
+use worker::{Pending, QUICK, Worker, soon};
 
+/// A timer of the notification window.
+const TAKEOVER_TIMER: usize = 1;
 const WORK_READY: u32 = WM_APP + 1;
 const VALIDATE_TIMER: usize = 1;
 const PROGRESS_TIMER: usize = 2;
@@ -269,6 +280,81 @@ enum Job {
         text: ComparedText,
         summary: DiffSummary,
     },
+    RevealFailed {
+        window: u64,
+        path: PathBuf,
+    },
+    TabRead {
+        tab: u64,
+        read: io::Result<Restored>,
+    },
+    PageRead(Box<PageRead>),
+    DiskChecked(DiskCheck),
+    SaveFormatted {
+        save: PendingSave,
+        staged: StagedSave,
+    },
+}
+
+/// A save whose target is settled.
+#[derive(Clone)]
+struct PendingSave {
+    window_id: u64,
+    tab_id: u64,
+    path: PathBuf,
+    /// The state of the file that may be overwritten, if the user was asked.
+    confirmed: Option<Stamp>,
+    then: AfterSave,
+}
+
+/// The text of a tab on its way to the disk.
+struct StagedSave {
+    body: String,
+    /// Set if formatting changes the text.
+    formatted: Option<String>,
+    /// Why the text was not formatted although it should be.
+    skipped: Option<&'static str>,
+}
+
+impl StagedSave {
+    fn plain(body: String) -> Self {
+        Self {
+            body,
+            formatted: None,
+            skipped: None,
+        }
+    }
+
+    fn format(
+        body: String,
+        language: Language,
+        extension: Option<&str>,
+        options: FormatOptions,
+    ) -> Self {
+        let mut staged = Self::plain(body);
+        match format::format_document_for(language, extension, &staged.body, options) {
+            Ok(formatted)
+                if formatted != staged.body
+                    && formatted.encode_utf16().count() <= editor::EDIT_LIMIT =>
+            {
+                staged.formatted = Some(formatted);
+            }
+            Ok(_) => {}
+            Err(_) => staged.skipped = Some("format skipped due to syntax error"),
+        }
+        staged
+    }
+
+    fn text(&self) -> &str {
+        self.formatted.as_deref().unwrap_or(&self.body)
+    }
+}
+
+enum Staging {
+    Ready(StagedSave),
+    /// `Job::SaveFormatted` goes on with the save.
+    Later,
+    Impossible,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,11 +429,14 @@ struct Window {
     loaded_search_tab: Option<u64>,
     syncing_search_ui: bool,
     notice: String,
+    worker: Worker,
     pending: usize,
     open_batch: Option<OpenBatch>,
     active_requests: HashMap<u64, ActiveRequest>,
     recovery_banner: Option<(String, bool)>,
     wrap: bool,
+    /// Wrap was turned on for very long lines, not by the user, so it is not saved.
+    auto_wrap: bool,
     line_numbers: bool,
     syntax_highlight: bool,
     always_on_top: bool,
@@ -390,6 +479,8 @@ struct Window {
     chord_pending: bool,
     toast: HWND,
     toast_text: Option<String>,
+    /// The notice last shown as a toast, while there is no status bar.
+    toasted: String,
     visual_aids: editor::VisualAids,
     /// The line-number setting while distraction-free mode hides them.
     distraction_free_backup: Option<bool>,
@@ -430,13 +521,24 @@ impl Window {
             .chain([self.split_clone])
     }
 
+    /// Turns word wrap on if a document with very long lines needs it.
+    fn wrap_for(&mut self, very_long: bool) {
+        if very_long && !self.wrap {
+            self.wrap = true;
+            self.auto_wrap = true;
+            for edit in self.editors() {
+                editor::set_view(edit, self.wrap, self.zoom);
+            }
+        }
+    }
+
     fn selected_mut(&mut self) -> Option<&mut Tab> {
         self.tabs.get_mut(self.active)
     }
 
     fn view_prefs(&self) -> ViewPrefs {
         ViewPrefs {
-            wrap: self.wrap,
+            wrap: self.wrap && !self.auto_wrap,
             zoom: self.zoom,
             line_numbers: self.distraction_free_backup.unwrap_or(self.line_numbers),
             syntax_highlight: self.syntax_highlight,
@@ -590,7 +692,17 @@ impl Window {
             }
             if tab.external_changed {
                 let label = format!("{} changed on disk", tab.label);
-                return (Some(label), BannerKind::ExternalChanged { can_keep: true });
+                return (
+                    Some(label),
+                    BannerKind::ExternalChanged {
+                        can_keep: true,
+                        opens_file: false,
+                    },
+                );
+            }
+            if tab.unloaded().is_some_and(|held| held.loading) {
+                let label = format!("Opening {}…", tab.label);
+                return (Some(label), BannerKind::Progress(None));
             }
             if let Some(error) = tab.unloaded().and_then(|held| held.error.as_ref()) {
                 let what = if tab.draft_id.is_some() {
@@ -599,7 +711,14 @@ impl Window {
                     ""
                 };
                 let label = format!("{what}{} can't be read; tab kept · {error}", tab.label);
-                return (Some(label), BannerKind::ExternalChanged { can_keep: false });
+                let opens_file = tab.draft_id.is_some() && tab.path.is_some();
+                return (
+                    Some(label),
+                    BannerKind::ExternalChanged {
+                        can_keep: opens_file,
+                        opens_file,
+                    },
+                );
             }
             if let Mode::View {
                 file,
@@ -613,6 +732,10 @@ impl Window {
                 ..
             } = &tab.mode
             {
+                if tab.paging {
+                    let label = format!("Reading {}…", tab.label);
+                    return (Some(label), BannerKind::Progress(None));
+                }
                 if file.is_none() {
                     let pos = search_done.load(Ordering::Relaxed);
                     let hits = search_hits.load(Ordering::Relaxed);
@@ -636,8 +759,13 @@ impl Window {
                 } else {
                     0.0
                 };
+                let what = if tab.small_view {
+                    "Following, read-only"
+                } else {
+                    "Large file"
+                };
                 let label = format!(
-                    "Large file · {}  ·  {}–{} ({pct:.1}%)",
+                    "{what} · {}  ·  {}–{} ({pct:.1}%)",
                     byte_size(*total),
                     byte_size(*start),
                     byte_size(*end),
@@ -670,9 +798,7 @@ impl Window {
     }
 
     fn stop_progress_timer_if_idle(&self) {
-        let searching = self
-            .selected()
-            .is_some_and(|t| matches!(t.mode, Mode::View { file: None, .. }));
+        let searching = self.selected().is_some_and(Tab::searching);
         if self.pending == 0 && !searching {
             unsafe { KillTimer(self.hwnd, PROGRESS_TIMER) };
         }
@@ -709,8 +835,7 @@ impl Window {
         if tab.viewing() {
             return 0;
         }
-        self.chrome
-            .gutter_width(editor::line_count(tab.edit, self.wrap))
+        self.chrome.gutter_width(editor::line_count(tab.edit))
     }
 
     fn apply_theme(&mut self, dark: bool) {
@@ -1026,7 +1151,7 @@ impl Window {
     /// Highlighted tabs are recoloured by the validation pass that follows every edit.
     fn restore_default_ink(&self) {
         if let Some(tab) = self.selected().filter(|tab| !tab.has_highlights) {
-            editor::apply_highlights(tab.edit, &[], highlight::default_color(self.dark));
+            editor::restore_default_ink(tab.edit, highlight::default_color(self.dark));
         }
     }
 
@@ -1227,7 +1352,9 @@ impl Window {
                             base
                         }
                     }
+                    Mode::Unloaded(held) if held.loading => "Opening…".into(),
                     Mode::Unloaded(_) => "Not available · F5 to try again".into(),
+                    Mode::View { .. } if tab.paging => "Reading page…".into(),
                     Mode::View { file: None, .. } => "Searching file…".into(),
                     Mode::View {
                         start, end, total, ..
@@ -1275,6 +1402,7 @@ impl Window {
     }
 
     fn paint(&mut self, update_label: Option<&str>, updating: bool) {
+        self.toast_notice();
         if let Some(actual_zoom) = editor::zoom(self.active_edit()) {
             if (25..=500).contains(&actual_zoom) {
                 self.zoom = actual_zoom;
@@ -1363,7 +1491,7 @@ impl Window {
                 gutter,
                 divider: self
                     .preview_shown
-                    .then_some((self.preview_split, editor_top, editor_h)),
+                    .then_some((self.preview_divider_rect, self.preview_split)),
             },
             &options,
         );
@@ -1377,6 +1505,7 @@ enum BannerKind {
     Conflict,
     ExternalChanged {
         can_keep: bool,
+        opens_file: bool,
     },
     RecoveryFailed {
         can_open: bool,
@@ -1399,9 +1528,13 @@ impl BannerKind {
             Self::None => Banner::None,
             Self::Progress(fraction) => Banner::Progress { label, fraction },
             Self::Conflict => Banner::Conflict { label },
-            Self::ExternalChanged { can_keep } => Banner::ExternalChanged {
+            Self::ExternalChanged {
+                can_keep,
+                opens_file,
+            } => Banner::ExternalChanged {
                 message: label,
                 can_keep,
+                opens_file,
             },
             Self::RecoveryFailed { can_open } => Banner::RecoveryFailed {
                 message: label,
@@ -1502,6 +1635,11 @@ enum ModalTask {
         tab_id: u64,
         save_as: bool,
         then: AfterSave,
+    },
+    /// The rest of a save once its text is formatted.
+    FinishSave {
+        save: PendingSave,
+        staged: StagedSave,
     },
     CloseTabFlow {
         window_id: u64,
@@ -1759,6 +1897,8 @@ struct App {
     update_channel: UpdateChannel,
     settings: Settings,
     session_dir: Option<PathBuf>,
+    /// The session folder while another instance keeps the session.
+    unowned_session: Option<PathBuf>,
     preserved_draft_ids: HashSet<String>,
     recovery_alert: Option<String>,
     /// Why edits are not being backed up, until dismissed or resolved.
@@ -1842,7 +1982,10 @@ pub fn run() {
 }
 
 fn with_app<T>(action: impl FnOnce(&mut App) -> T) -> Option<T> {
-    APP.with(|slot| Some(action(slot.try_borrow_mut().ok()?.as_mut()?)))
+    // A window that outlives its thread's data gets its last messages without it.
+    APP.try_with(|slot| Some(action(slot.try_borrow_mut().ok()?.as_mut()?)))
+        .ok()
+        .flatten()
 }
 
 fn pop_deferred() -> Option<ModalTask> {
@@ -1902,568 +2045,54 @@ fn execute_modal_task(task: ModalTask, app_access: &mut impl AppAccess, ui: &mut
         ModalTask::ShowMenu {
             window_id,
             hwnd,
-            mut point,
-            mut menu,
-            mut top_menu,
-        } => {
-            let result = loop {
-                let (result, next_top) = if let Some(active_top) = top_menu {
-                    let rects = app_access
-                        .access(|app| {
-                            let idx = app.index_by_id(window_id)?;
-                            app.windows[idx].chrome.top_menu_rects()
-                        })
-                        .flatten();
-                    let _hook =
-                        rects.map(|rects| MenuHoverHook::install(hwnd, &menu, active_top, rects));
-                    let chosen = menu.show(hwnd, point);
-                    drop(_hook);
-                    (chosen, take_hovered_next_menu())
-                } else {
-                    (menu.show(hwnd, point), None)
-                };
-                drop(menu);
-                if result == 0 {
-                    if let Some(next_top) = next_top {
-                        let next_state = app_access
-                            .access(|app| {
-                                let index = app.index_by_id(window_id)?;
-                                let next_menu = app.build_menu(index, MenuKind::Top(next_top))?;
-                                let next_point = app.windows[index].chrome.menu_anchor(next_top);
-                                app.windows[index].open_menu = Some(next_top);
-                                app.windows[index].hover = Hit::Menu(next_top);
-                                refresh(app.windows[index].hwnd);
-                                unsafe { UpdateWindow(app.windows[index].hwnd) };
-                                Some((next_menu, next_point))
-                            })
-                            .flatten();
-                        if let Some((next_menu, next_point)) = next_state {
-                            menu = next_menu;
-                            point = next_point;
-                            top_menu = Some(next_top);
-                            continue;
-                        }
-                    }
-                }
-                break result;
-            };
-            app_access.access(|app| {
-                if let Some(index) = app.index_by_id(window_id) {
-                    app.windows[index].open_menu = None;
-                    if matches!(app.windows[index].hover, Hit::Menu(_)) {
-                        app.windows[index].hover = Hit::None;
-                    }
-                    refresh(app.windows[index].hwnd);
-                    if result != 0 {
-                        app.apply_menu_result(index, result);
-                    }
-                }
-            });
-        }
+            point,
+            menu,
+            top_menu,
+        } => show_menu(window_id, hwnd, point, menu, top_menu, app_access),
         ModalTask::SaveFlow {
             window_id,
             tab_id,
             save_as,
             then,
-        } => {
-            let prep = app_access
-                .access(|app| app.prepare_save(window_id, tab_id, save_as))
-                .flatten();
-            let is_clean = matches!(prep, Some(SavePrep::Clean));
-            let target = match prep {
-                Some(SavePrep::Ready { path }) => Some((path, None)),
-                Some(SavePrep::Prompt { hwnd, initial }) => {
-                    ui.save_dialog(hwnd, &initial).map(|path| {
-                        // The dialog asked before overwriting, so its answer covers this state.
-                        let confirmed = Stamp::observed(&path);
-                        (path, Some(confirmed))
-                    })
-                }
-                Some(SavePrep::Clean) | None => None,
-            };
-            let target = target.filter(|_| {
-                let info = app_access
-                    .access(|app| {
-                        let window = &app.windows[app.index_by_id(window_id)?];
-                        let tab = window.tabs.iter().find(|t| t.id == tab_id)?;
-                        (!tab.viewing()).then(|| (window.hwnd, tab.label.clone(), tab.format))
-                    })
-                    .flatten();
-                let Some((hwnd, label, format)) = info else {
-                    return true;
-                };
-                let cancelled =
-                    if format.mixed_eol() && !ui.confirm_mixed_eol(hwnd, &label, format.eol()) {
-                        "Save cancelled — line endings are mixed"
-                    } else if format.altered_on_load() && !ui.confirm_altered_text(hwnd, &label) {
-                        "Save cancelled — special characters would be replaced"
-                    } else {
-                        return true;
-                    };
-                app_access.access(|app| {
-                    if let Some(idx) = app.index_by_id(window_id) {
-                        app.windows[idx].notice = cancelled.into();
-                        refresh(app.windows[idx].hwnd);
-                    }
-                });
-                false
-            });
-            let saved = if is_clean {
-                true
-            } else if let Some((path, confirmed)) = target {
-                let lossy_info = app_access
-                    .access(|app| app.check_save_encoding(window_id, tab_id, &path))
-                    .flatten();
-                let policy = match lossy_info {
-                    Some((hwnd, label, encoding, lossy_count)) => {
-                        match ui.confirm_lossy_save(hwnd, &label, encoding, lossy_count) {
-                            LossySaveChoice::SaveAsUtf8 => Some(SaveEncodingPolicy::SwitchToUtf8),
-                            LossySaveChoice::SaveLossy => Some(SaveEncodingPolicy::AllowLossy),
-                            LossySaveChoice::Cancel => {
-                                app_access.access(|app| {
-                                    if let Some(idx) = app.index_by_id(window_id) {
-                                        app.windows[idx].notice =
-                                            "Save cancelled — encoding would lose characters"
-                                                .into();
-                                        refresh(app.windows[idx].hwnd);
-                                    }
-                                });
-                                None
-                            }
-                        }
-                    }
-                    None => Some(SaveEncodingPolicy::Strict),
-                };
-                match policy {
-                    Some(policy) => app_access
-                        .access(|app| {
-                            app.commit_save_with_policy(window_id, tab_id, path, confirmed, policy)
-                        })
-                        .is_some_and(|outcome| outcome.clean),
-                    None => false,
-                }
-            } else {
-                false
-            };
-            if saved {
-                match then {
-                    AfterSave::None => {}
-                    AfterSave::CloseTab { window_id, tab_id } => {
-                        app_access.access(|app| app.remove_tab_by_id(window_id, tab_id));
-                    }
-                    AfterSave::CloseWindow { window_id } => {
-                        app_access.access(|app| {
-                            app.deferred
-                                .push_front(ModalTask::CloseWindowFlow { window_id });
-                        });
-                    }
-                    AfterSave::CloseRecoveryRetry {
-                        window_id,
-                        for_exit,
-                    } => {
-                        app_access.access(|app| {
-                            app.finish_recovery_close_save(window_id, for_exit);
-                        });
-                    }
-                    AfterSave::RestartUpdate { window_id, exe } => {
-                        app_access.access(|app| {
-                            app.deferred
-                                .push_front(ModalTask::RestartAfterSaves { window_id, exe });
-                        });
-                    }
-                    AfterSave::RestartUpdateRecoveryRetry { window_id, exe } => {
-                        app_access.access(|app| {
-                            app.begin_update_restart(window_id, exe);
-                        });
-                    }
-                }
-            } else {
-                match then {
-                    AfterSave::CloseWindow { .. } => {
-                        app_access.access(|app| {
-                            app.close_attempt = None;
-                        });
-                    }
-                    AfterSave::RestartUpdate { .. } => {
-                        app_access.access(|app| {
-                            app.update_discarded_tabs.clear();
-                        });
-                    }
-                    AfterSave::None
-                    | AfterSave::CloseTab { .. }
-                    | AfterSave::CloseRecoveryRetry { .. }
-                    | AfterSave::RestartUpdateRecoveryRetry { .. } => {}
-                }
-            }
-        }
+        } => save_flow(window_id, tab_id, save_as, then, app_access, ui),
+        ModalTask::FinishSave { save, staged } => finish_save(save, staged, app_access, ui),
         ModalTask::CloseTabFlow { window_id, tab_id } => {
-            let prompt = app_access
-                .access(|app| {
-                    let win_idx = app.index_by_id(window_id)?;
-                    let tab_idx = app.windows[win_idx]
-                        .tabs
-                        .iter()
-                        .position(|t| t.id == tab_id)?;
-                    if !app.windows[win_idx].tabs[tab_idx].dirty() {
-                        app.remove_tab_by_id(window_id, tab_id);
-                        return None;
-                    }
-                    app.windows[win_idx].activate(tab_idx);
-                    Some((
-                        app.windows[win_idx].hwnd,
-                        app.windows[win_idx].tabs[tab_idx].label.clone(),
-                    ))
-                })
-                .flatten();
-            let Some((hwnd, label)) = prompt else { return };
-            match ui.confirm_save(hwnd, &label) {
-                IDYES => {
-                    app_access.access(|app| {
-                        app.deferred.push_front(ModalTask::SaveFlow {
-                            window_id,
-                            tab_id,
-                            save_as: false,
-                            then: AfterSave::CloseTab { window_id, tab_id },
-                        });
-                    });
-                }
-                IDNO => {
-                    app_access.access(|app| app.remove_tab_by_id(window_id, tab_id));
-                }
-                _ => {}
-            }
+            close_tab_flow(window_id, tab_id, app_access, ui)
         }
-        ModalTask::CloseWindowFlow { window_id } => {
-            let next_dirty = app_access
-                .access(|app| app.next_close_window_dirty(window_id))
-                .flatten();
-            let Some((hwnd, tab_id, label)) = next_dirty else {
-                return;
-            };
-            match ui.confirm_save(hwnd, &label) {
-                IDYES => {
-                    app_access.access(|app| {
-                        app.deferred.push_front(ModalTask::SaveFlow {
-                            window_id,
-                            tab_id,
-                            save_as: false,
-                            then: AfterSave::CloseWindow { window_id },
-                        });
-                    });
-                }
-                IDNO => {
-                    app_access.access(|app| {
-                        app.record_close_window_discard(window_id, tab_id);
-                    });
-                }
-                _ => {
-                    app_access.access(|app| {
-                        app.close_attempt = None;
-                    });
-                }
-            }
-        }
+        ModalTask::CloseWindowFlow { window_id } => close_window_flow(window_id, app_access, ui),
         ModalTask::CloseRecoveryFailed {
             window_id,
             reason,
             for_exit,
-        } => {
-            let info = app_access
-                .access(|app| {
-                    let idx = app
-                        .index_by_id(window_id)
-                        .or_else(|| (!app.windows.is_empty()).then_some(0))?;
-                    let w = &app.windows[idx];
-                    Some((w.id, w.hwnd, w.dark))
-                })
-                .flatten();
-            let Some((target_id, hwnd, dark)) = info else {
-                return;
-            };
-            let choice = ui.recovery_close_choice(hwnd, &reason, dark);
-            app_access.access(|app| {
-                app.handle_close_recovery_choice(target_id, for_exit, choice);
-            });
-        }
+        } => close_recovery_failed(window_id, reason, for_exit, app_access, ui),
         ModalTask::ConfirmConflictReload { window_id, tab_id } => {
-            let prompt = app_access
-                .access(|app| {
-                    let win_idx = app.index_by_id(window_id)?;
-                    let tab = app.windows[win_idx].tabs.iter().find(|t| t.id == tab_id)?;
-                    if !tab.dirty() {
-                        app.schedule_conflict_reload(window_id, tab_id);
-                        return None;
-                    }
-                    Some((app.windows[win_idx].hwnd, tab.label.clone()))
-                })
-                .flatten();
-            let Some((hwnd, label)) = prompt else { return };
-            if ui.confirm_conflict_reload(hwnd, &label) {
-                app_access.access(|app| {
-                    app.schedule_conflict_reload(window_id, tab_id);
-                });
-            } else {
-                app_access.access(|app| {
-                    if let Some(win_idx) = app.index_by_id(window_id) {
-                        app.windows[win_idx].notice = "Reload cancelled — keeping draft".into();
-                        refresh(app.windows[win_idx].hwnd);
-                    }
-                });
-            }
+            confirm_conflict_reload(window_id, tab_id, app_access, ui)
         }
         ModalTask::ConfirmReopenEncoding {
             window_id,
             tab_id,
             encoding,
-        } => {
-            let prompt = app_access
-                .access(|app| {
-                    let win_idx = app.index_by_id(window_id)?;
-                    let tab = app.windows[win_idx].tabs.iter().find(|t| t.id == tab_id)?;
-                    if !tab.dirty() {
-                        app.schedule_reopen_with_encoding(window_id, tab_id, encoding);
-                        return None;
-                    }
-                    Some((app.windows[win_idx].hwnd, tab.label.clone()))
-                })
-                .flatten();
-            let Some((hwnd, label)) = prompt else { return };
-            if ui.confirm_reopen_encoding(hwnd, &label, encoding) {
-                app_access.access(|app| {
-                    app.schedule_reopen_with_encoding(window_id, tab_id, encoding);
-                });
-            } else {
-                app_access.access(|app| {
-                    if let Some(win_idx) = app.index_by_id(window_id) {
-                        app.windows[win_idx].notice =
-                            "Reopen cancelled — keeping current buffer".into();
-                        refresh(app.windows[win_idx].hwnd);
-                    }
-                });
-            }
-        }
+        } => confirm_reopen_encoding(window_id, tab_id, encoding, app_access, ui),
         ModalTask::ConfirmLossyEncoding {
             window_id,
             tab_id,
             encoding,
             lossy_count,
-        } => {
-            let prompt = app_access
-                .access(|app| {
-                    let win_idx = app.index_by_id(window_id)?;
-                    let tab = app.windows[win_idx].tabs.iter().find(|t| t.id == tab_id)?;
-                    Some((app.windows[win_idx].hwnd, tab.label.clone()))
-                })
-                .flatten();
-            let Some((hwnd, label)) = prompt else { return };
-            if ui.confirm_lossy_encoding(hwnd, &label, encoding, lossy_count) {
-                app_access.access(|app| {
-                    app.apply_tab_encoding(window_id, tab_id, encoding);
-                });
-            } else {
-                app_access.access(|app| {
-                    if let Some(win_idx) = app.index_by_id(window_id) {
-                        app.windows[win_idx].notice = "Encoding unchanged".into();
-                        refresh(app.windows[win_idx].hwnd);
-                    }
-                });
-            }
-        }
-        ModalTask::ShowPicker { window_id, kind } => {
-            let prep = app_access
-                .access(|app| {
-                    let index = app.index_by_id(window_id)?;
-                    let hwnd = app.windows[index].hwnd;
-                    let dark = app.windows[index].dark;
-                    match kind {
-                        PickerKind::Commands => {
-                            let (items, actions) = app.command_palette_entries(index);
-                            Some((
-                                hwnd,
-                                dark,
-                                "Command Palette",
-                                items,
-                                PickerPayload::Commands(actions),
-                            ))
-                        }
-                        PickerKind::Tabs => {
-                            let (items, targets) = app.tab_picker_entries(index);
-                            Some((
-                                hwnd,
-                                dark,
-                                "Switch Tab",
-                                items,
-                                PickerPayload::Tabs(targets),
-                            ))
-                        }
-                        PickerKind::Outline => {
-                            let (items, offsets) = app.outline_picker_entries(index);
-                            if items.is_empty() {
-                                app.windows[index].notice =
-                                    "No outline symbols found (supported for Markdown and JSON)"
-                                        .into();
-                                refresh(hwnd);
-                                None
-                            } else {
-                                Some((
-                                    hwnd,
-                                    dark,
-                                    "Document Outline",
-                                    items,
-                                    PickerPayload::Outline(offsets),
-                                ))
-                            }
-                        }
-                        PickerKind::CompareTab | PickerKind::SplitTab => {
-                            let is_compare = matches!(kind, PickerKind::CompareTab);
-                            let (items, ids) = app.other_tab_picker_entries(index);
-                            if items.is_empty() {
-                                app.windows[index].notice = "Open another tab first".into();
-                                refresh(hwnd);
-                                None
-                            } else {
-                                let title = if is_compare {
-                                    "Compare Active Tab With…"
-                                } else {
-                                    "Split Right Pane With Tab…"
-                                };
-                                let payload = if is_compare {
-                                    PickerPayload::CompareTab(ids)
-                                } else {
-                                    PickerPayload::SplitTab(ids)
-                                };
-                                Some((hwnd, dark, title, items, payload))
-                            }
-                        }
-                    }
-                })
-                .flatten();
-            let Some((hwnd, dark, title, items, payload)) = prep else {
-                return;
-            };
-            if let Some(chosen_id) = ui.show_picker(hwnd, title, &items, dark) {
-                app_access.access(|app| {
-                    let Some(index) = app.index_by_id(window_id) else {
-                        return;
-                    };
-                    match payload {
-                        PickerPayload::Commands(actions) => {
-                            if let Some(&act) = actions.get(chosen_id) {
-                                app.action(index, act);
-                            }
-                        }
-                        PickerPayload::Tabs(targets) => {
-                            if let Some(&(target_win_id, target_tab_id)) = targets.get(chosen_id) {
-                                app.record_nav_jump(index);
-                                if let Some(w_idx) = app.index_by_id(target_win_id) {
-                                    if let Some(t_idx) = app.windows[w_idx]
-                                        .tabs
-                                        .iter()
-                                        .position(|t| t.id == target_tab_id)
-                                    {
-                                        let target_hwnd = app.windows[w_idx].hwnd;
-                                        app.windows[w_idx].activate(t_idx);
-                                        unsafe { SetForegroundWindow(target_hwnd) };
-                                    }
-                                }
-                            }
-                        }
-                        PickerPayload::Outline(offsets) => {
-                            if let Some(&u16_off) = offsets.get(chosen_id) {
-                                app.record_nav_jump(index);
-                                let edit = app.windows[index].active_edit();
-                                let clamped = u16_off.clamp(0, editor::length(edit));
-                                editor::select(edit, clamped, clamped, true);
-                                unsafe { SetFocus(edit) };
-                            }
-                        }
-                        PickerPayload::CompareTab(ids) => {
-                            if let Some(&right_id) = ids.get(chosen_id) {
-                                app.start_compare_with_tab(index, right_id);
-                            }
-                        }
-                        PickerPayload::SplitTab(ids) => {
-                            if let Some(&right_id) = ids.get(chosen_id) {
-                                app.windows[index].set_split(SplitMode::TwoTabs {
-                                    right_tab_id: right_id,
-                                });
-                            }
-                        }
-                    }
-                });
-            }
-        }
+        } => confirm_lossy_encoding(window_id, tab_id, encoding, lossy_count, app_access, ui),
+        ModalTask::ShowPicker { window_id, kind } => show_picker(window_id, kind, app_access, ui),
         ModalTask::ConfirmUpdate {
             window_id,
             hwnd,
             info,
-        } => {
-            let dark = app_access
-                .access(|app| {
-                    app.index_by_id(window_id)
-                        .is_some_and(|i| app.windows[i].dark)
-                })
-                .unwrap_or(false);
-            if ui.confirm_update(hwnd, &info, dark) {
-                app_access.access(|app| {
-                    app.start_update_install(window_id, info);
-                });
-            }
-        }
+        } => confirm_update(window_id, hwnd, info, app_access, ui),
         ModalTask::RestartAfterSaves { window_id, exe } => {
-            let next_dirty = app_access
-                .access(|app| app.next_update_restart_dirty(&exe))
-                .flatten();
-            let Some((dirty_win_id, hwnd, tab_id, label)) = next_dirty else {
-                return;
-            };
-            match ui.confirm_save(hwnd, &label) {
-                IDYES => {
-                    app_access.access(|app| {
-                        app.deferred.push_front(ModalTask::SaveFlow {
-                            window_id: dirty_win_id,
-                            tab_id,
-                            save_as: false,
-                            then: AfterSave::RestartUpdate { window_id, exe },
-                        });
-                    });
-                }
-                IDNO => {
-                    app_access.access(|app| {
-                        app.update_discarded_tabs.insert(tab_id);
-                        app.deferred
-                            .push_front(ModalTask::RestartAfterSaves { window_id, exe });
-                    });
-                }
-                _ => {
-                    app_access.access(|app| {
-                        app.update_discarded_tabs.clear();
-                    });
-                }
-            }
+            restart_after_saves(window_id, exe, app_access, ui)
         }
         ModalTask::UpdateRecoveryFailed {
             window_id,
             exe,
             reason,
-        } => {
-            let info = app_access
-                .access(|app| {
-                    let idx = app
-                        .index_by_id(window_id)
-                        .or_else(|| (!app.windows.is_empty()).then_some(0))?;
-                    let w = &app.windows[idx];
-                    Some((w.id, w.hwnd, w.dark))
-                })
-                .flatten();
-            let Some((target_id, hwnd, dark)) = info else {
-                return;
-            };
-            let choice = ui.recovery_close_choice(hwnd, &reason, dark);
-            app_access.access(|app| {
-                app.handle_update_recovery_choice(target_id, exe, choice);
-            });
-        }
+        } => update_recovery_failed(window_id, exe, reason, app_access, ui),
     }
 }
 
@@ -2714,6 +2343,8 @@ fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
 impl App {
     fn new() -> Result<Self, &'static str> {
         #[cfg(test)]
+        editor::serialize_richedit_tests();
+        #[cfg(test)]
         let settings = Settings::default();
         #[cfg(not(test))]
         let settings = Settings::load();
@@ -2831,6 +2462,7 @@ impl App {
             update_channel,
             settings,
             session_dir,
+            unowned_session: None,
             preserved_draft_ids: HashSet::new(),
             recovery_alert: None,
             autosave_alert: None,
@@ -3433,11 +3065,13 @@ impl App {
             loaded_search_tab: None,
             syncing_search_ui: false,
             notice: String::new(),
+            worker: self.worker(),
             pending: 0,
             open_batch: None,
             active_requests: HashMap::new(),
             recovery_banner: self.recovery_banner(),
             wrap: self.settings.wrap,
+            auto_wrap: false,
             line_numbers: self.settings.line_numbers,
             syntax_highlight: self.settings.syntax_highlight,
             always_on_top: self.settings.always_on_top,
@@ -3469,6 +3103,7 @@ impl App {
             chord_pending: false,
             toast,
             toast_text: None,
+            toasted: String::new(),
             visual_aids: editor::VisualAids::default(),
             distraction_free_backup: None,
             comparison: None,
@@ -3516,9 +3151,7 @@ impl App {
         let mut cancelled_any = false;
         let had_open = window.pending > 0 || window.open_batch.is_some();
         let active_tab_id = window.selected().map(|t| t.id);
-        let active_tab_searching = window
-            .selected()
-            .is_some_and(|t| matches!(t.mode, Mode::View { file: None, .. }));
+        let active_tab_searching = window.selected().is_some_and(Tab::searching);
         if had_open {
             let open_ids: Vec<u64> = window
                 .active_requests
@@ -3587,198 +3220,7 @@ impl App {
                     path,
                     data,
                     replace,
-                } => {
-                    if let Some(spec) = replace {
-                        let Some((_, req_cancelled)) = self.take_open_request(window, request_id)
-                        else {
-                            continue;
-                        };
-                        if req_cancelled {
-                            continue;
-                        }
-                        let mut reload_error: Option<(HWND, String)> = None;
-                        let mut revalidate_win: Option<usize> = None;
-                        let mut autosave_win: Option<usize> = None;
-                        let mut reloaded_tab_id: Option<u64> = None;
-                        let mut restore: Option<(HWND, (i32, i32, i32))> = None;
-                        let indent = self.format_options.indent;
-                        if data.is_ok() {
-                            self.settle_autosave();
-                        }
-                        let preserved = &self.preserved_draft_ids;
-                        let session_dir = self.session_dir.clone();
-                        for (win_idx, win) in self.windows.iter_mut().enumerate() {
-                            let Some(tab_pos) =
-                                win.tabs.iter().position(|tab| tab.id == spec.tab_id)
-                            else {
-                                continue;
-                            };
-                            let followed_end = tab_pos == win.active && win.follows_end();
-                            let tab = &mut win.tabs[tab_pos];
-                            if tab.reload_token != spec.reload_token {
-                                break;
-                            }
-                            if tab.edit_seq != spec.expected_edit_seq {
-                                win.notice =
-                                    "Reload skipped because the document was edited".into();
-                                if tab.disk_conflict {
-                                    reload_error = Some((
-                                        win.hwnd,
-                                        format!(
-                                            "{} was edited while reloading from disk; keeping your latest edits.",
-                                            tab.label
-                                        ),
-                                    ));
-                                }
-                                win.update_title();
-                                win.layout();
-                                break;
-                            }
-                            match data {
-                                Ok(loaded) => {
-                                    let old_draft = tab.draft_id.take();
-                                    if let (Some(draft_id), Some(dir)) = (old_draft, &session_dir) {
-                                        if !preserved.contains(&draft_id) {
-                                            session::delete_draft(dir, &draft_id);
-                                        }
-                                    }
-                                    let auto_wrap = fill_tab(tab, path, loaded, indent);
-                                    restore = spec.restore_pos.map(|pos| (tab.edit, pos));
-                                    if let Some(follow) = &mut tab.follow {
-                                        if followed_end {
-                                            follow.jump = true;
-                                            follow.jump_from = None;
-                                        }
-                                    }
-                                    tab.saved_draft_seq = tab.draft_seq;
-                                    reloaded_tab_id = Some(tab.id);
-                                    win.notice = format!("Reloaded {}", tab.label);
-                                    if auto_wrap && !win.wrap {
-                                        win.wrap = true;
-                                        for edit in win.editors() {
-                                            editor::set_view(edit, win.wrap, win.zoom);
-                                        }
-                                    }
-                                    if win.active == tab_pos {
-                                        win.sync_panel_for_mode();
-                                        win.layout();
-                                        revalidate_win = Some(win_idx);
-                                    }
-                                    autosave_win = Some(win_idx);
-                                }
-                                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                                    win.notice = "Reload cancelled".into();
-                                }
-                                Err(error) => {
-                                    win.notice = format!(
-                                        "Couldn't reload {} — keeping current buffer",
-                                        path.display()
-                                    );
-                                    reload_error = Some((
-                                        win.hwnd,
-                                        format!("Couldn't reload {}.\n\n{error}", path.display()),
-                                    ));
-                                }
-                            }
-                            win.update_title();
-                            win.layout();
-                            break;
-                        }
-                        if let Some(tab_id) = reloaded_tab_id {
-                            self.mark_search_results_stale(tab_id);
-                        }
-                        if let Some(win_idx) = autosave_win {
-                            self.schedule_autosave(win_idx);
-                        }
-                        if let Some(win_idx) = revalidate_win {
-                            self.run_validation_for_active(win_idx);
-                        }
-                        // Colouring a page scrolls to the caret, so this comes after it.
-                        if let Some((edit, (sel_start, sel_end, first_vis))) = restore {
-                            let max = editor::length(edit);
-                            editor::select(
-                                edit,
-                                sel_start.clamp(0, max),
-                                sel_end.clamp(0, max),
-                                false,
-                            );
-                            let current_vis =
-                                message(edit, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32;
-                            let delta = first_vis - current_vis;
-                            if delta != 0 {
-                                message(edit, EM_LINESCROLL, 0, delta as isize);
-                            }
-                        }
-                        if let Some((hwnd, msg)) = reload_error {
-                            self.push_alert(hwnd, msg);
-                        }
-                        continue;
-                    }
-                    let Some((index, req_cancelled)) = self.take_open_request(window, request_id)
-                    else {
-                        continue;
-                    };
-                    if req_cancelled {
-                        continue;
-                    }
-                    match data {
-                        Ok(loaded) => {
-                            if let Some((win_idx, tab_idx)) =
-                                self.find_open_path(&path, loaded.canonical())
-                            {
-                                let hwnd = self.windows[win_idx].hwnd;
-                                self.windows[win_idx].reopen_tab(tab_idx);
-                                unsafe { SetForegroundWindow(hwnd) };
-                                self.windows[index].layout();
-                                continue;
-                            }
-                            let reuse_blank = self.windows[index].tabs.len() == 1
-                                && self.windows[index].selected().is_some_and(|tab| {
-                                    tab.path.is_none()
-                                        && !tab.dirty()
-                                        && editor::length(tab.edit) == 0
-                                });
-                            if reuse_blank {
-                                let indent = self.format_options.indent;
-                                self.settings.push_recent(&path);
-                                let win = &mut self.windows[index];
-                                let auto_wrap = {
-                                    let tab = win.selected_mut().unwrap();
-                                    tab.search = TabSearchState::default();
-                                    fill_tab(tab, path, loaded, indent)
-                                };
-                                win.loaded_search_tab = None;
-                                if auto_wrap && !win.wrap {
-                                    win.wrap = true;
-                                    for edit in win.editors() {
-                                        editor::set_view(edit, win.wrap, win.zoom);
-                                    }
-                                }
-                                win.sync_panel_for_mode();
-                                win.load_active_search_ui();
-                                win.layout();
-                                win.update_title();
-                                win.focus_editor();
-                                self.save_settings();
-                                self.schedule_autosave(index);
-                                self.run_validation_for_active(index);
-                            } else {
-                                self.new_tab(index, Some((path, loaded)));
-                            }
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                            self.windows[index].notice = "Open cancelled".into();
-                        }
-                        Err(error) => {
-                            let hwnd = self.windows[index].hwnd;
-                            self.push_alert(
-                                hwnd,
-                                format!("Couldn't open {}.\n\n{error}", path.display()),
-                            );
-                        }
-                    }
-                    self.windows[index].layout();
-                }
+                } => self.finish_opened(window, request_id, path, data, replace),
                 Job::Searched {
                     tab: id,
                     request_id,
@@ -3786,98 +3228,12 @@ impl App {
                     result,
                     query,
                     options,
-                } => {
-                    let mut search_err: Option<(HWND, String)> = None;
-                    for window in &mut self.windows {
-                        let Some(tab) = window.tabs.iter_mut().find(|tab| tab.id == id) else {
-                            continue;
-                        };
-                        let returned_handle = if let Mode::View { file: slot, .. } = &mut tab.mode {
-                            if slot.is_none() {
-                                *slot = Some(file);
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        let req = window.active_requests.remove(&request_id);
-                        let is_cancelled = req
-                            .as_ref()
-                            .is_none_or(|r| r.cancelled.load(Ordering::Relaxed));
-                        if !returned_handle || is_cancelled {
-                            window.stop_progress_timer_if_idle();
-                            window.layout();
-                            break;
-                        }
-                        if let Mode::View { cancelled, .. } = &mut tab.mode {
-                            cancelled.store(false, Ordering::Relaxed);
-                        }
-                        let indent = self.format_options.indent;
-                        let syntax_highlight = window.syntax_highlight;
-                        let dark = window.dark;
-                        match result {
-                            Ok(Some((offset, matched_bytes))) => {
-                                match jump_and_highlight_large(
-                                    tab,
-                                    offset,
-                                    Some(matched_bytes),
-                                    &query,
-                                    options,
-                                    indent,
-                                    syntax_highlight,
-                                    dark,
-                                ) {
-                                    Ok(note) => {
-                                        if let Mode::View { match_end, .. } = &mut tab.mode {
-                                            *match_end = Some((
-                                                query,
-                                                options,
-                                                offset + matched_bytes.max(1) as u64,
-                                            ));
-                                        }
-                                        window.notice = note
-                                            .unwrap_or_else(|| format!("Match at byte {offset}"));
-                                    }
-                                    Err(error) => {
-                                        search_err = Some((window.hwnd, error.to_string()));
-                                    }
-                                }
-                            }
-                            Ok(None) => {
-                                window.notice = if !options.regex
-                                    && document::count_unrepresentable_chars(
-                                        &query,
-                                        tab.format.encoding(),
-                                    ) > 0
-                                {
-                                    format!(
-                                        "No matches — query cannot be encoded in {}",
-                                        tab.format.label()
-                                    )
-                                } else {
-                                    "No matches".into()
-                                };
-                            }
-                            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                                window.notice = "Search cancelled".into();
-                            }
-                            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
-                                window.notice = error.to_string();
-                            }
-                            Err(error) => {
-                                search_err = Some((window.hwnd, error.to_string()));
-                            }
-                        }
-                        window.stop_progress_timer_if_idle();
-                        window.layout();
-                        break;
-                    }
-                    if let Some((hwnd, msg)) = search_err {
-                        self.push_alert(hwnd, msg);
-                    }
-                }
+                } => self.finish_searched(id, request_id, file, result, query, options),
+                Job::RevealFailed { window, path } => self.finish_reveal_failed(window, path),
+                Job::TabRead { tab, read } => self.finish_tab_read(tab, read),
+                Job::PageRead(read) => self.finish_page(*read),
+                Job::DiskChecked(check) => self.finish_disk_check(check),
+                Job::SaveFormatted { save, staged } => self.finish_save_formatted(save, staged),
                 Job::Followed {
                     tab,
                     rev,
@@ -3888,23 +3244,7 @@ impl App {
                     window,
                     text,
                     summary,
-                } => {
-                    let Some(index) = self.index_by_id(window) else {
-                        continue;
-                    };
-                    let win = &mut self.windows[index];
-                    win.comparing = false;
-                    match win.compared_text() {
-                        Some((shown, edits)) if shown == text => {
-                            win.show_comparison(text, edits, summary);
-                        }
-                        // The text has changed since, so compare it again after a pause.
-                        _ => win.sync_comparison(),
-                    }
-                    if let Some((step, _)) = win.pending_step.take() {
-                        self.step_diff(index, step);
-                    }
-                }
+                } => self.finish_compared(window, text, summary),
                 Job::SearchedAll {
                     tab: id,
                     request_id,
@@ -3912,192 +3252,14 @@ impl App {
                     result,
                     query,
                     options,
-                } => {
-                    let mut search_err: Option<(HWND, String)> = None;
-                    for window in &mut self.windows {
-                        let is_active = window.selected().is_some_and(|tab| tab.id == id);
-                        let Some(tab) = window.tabs.iter_mut().find(|tab| tab.id == id) else {
-                            continue;
-                        };
-                        let returned_handle = if let Mode::View { file: slot, .. } = &mut tab.mode {
-                            if slot.is_none() {
-                                *slot = Some(file);
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        let req = window.active_requests.remove(&request_id);
-                        let is_cancelled = req
-                            .as_ref()
-                            .is_none_or(|r| r.cancelled.load(Ordering::Relaxed));
-                        if !returned_handle || is_cancelled {
-                            window.stop_progress_timer_if_idle();
-                            window.layout();
-                            break;
-                        }
-                        let doc_revision = tab.edit_seq;
-                        let Mode::View {
-                            total: file_total,
-                            cancelled,
-                            ..
-                        } = &mut tab.mode
-                        else {
-                            break;
-                        };
-                        cancelled.store(false, Ordering::Relaxed);
-                        let file_len = *file_total;
-                        let query_preview = search::compact_preview(&query, 60);
-                        let mut refresh_active_results = false;
-                        match result {
-                            Ok(all) => {
-                                if all.matches.is_empty() {
-                                    tab.search.results = None;
-                                    refresh_active_results = is_active;
-                                    window.notice = if !options.regex
-                                        && document::count_unrepresentable_chars(
-                                            &query,
-                                            tab.format.encoding(),
-                                        ) > 0
-                                    {
-                                        format!(
-                                            "No matches — query cannot be encoded in {}",
-                                            tab.format.label()
-                                        )
-                                    } else {
-                                        format!("No matches for \"{query_preview}\"")
-                                    };
-                                } else {
-                                    let mut rows = Vec::with_capacity(all.matches.len());
-                                    let mut hits = Vec::with_capacity(all.matches.len());
-                                    for m in all.matches {
-                                        let pct = if file_len > 0 {
-                                            (m.offset as f64 / file_len as f64) * 100.0
-                                        } else {
-                                            0.0
-                                        };
-                                        rows.push(format!(
-                                            "{:>5.1}%  @{}  |  {}",
-                                            pct,
-                                            byte_size(m.offset),
-                                            m.snippet
-                                        ));
-                                        hits.push(SearchHit {
-                                            tab_id: id,
-                                            doc_revision,
-                                            target: MatchTarget::Large { offset: m.offset },
-                                        });
-                                    }
-                                    let mode_tag = if options.regex { " (regex)" } else { "" };
-                                    let header = if all.truncated {
-                                        format!(
-                                            "Find all{mode_tag}: \"{query_preview}\" — {} matches (showing first {}) · click a result to jump",
-                                            all.total,
-                                            hits.len()
-                                        )
-                                    } else {
-                                        format!(
-                                            "Find all{mode_tag}: \"{query_preview}\" — {} match{} · click a result to jump",
-                                            all.total,
-                                            if all.total == 1 { "" } else { "es" }
-                                        )
-                                    };
-                                    window.notice = format!(
-                                        "Found {} match{}",
-                                        all.total,
-                                        if all.total == 1 { "" } else { "es" }
-                                    );
-                                    tab.search.results = Some(SearchResults {
-                                        query,
-                                        options,
-                                        cross_tab: false,
-                                        stale: false,
-                                        hits,
-                                        header,
-                                        rows,
-                                    });
-                                    refresh_active_results = is_active;
-                                }
-                            }
-                            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                                window.notice = "Search cancelled".into();
-                            }
-                            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
-                                tab.search.results = None;
-                                refresh_active_results = is_active;
-                                window.notice = error.to_string();
-                            }
-                            Err(error) => {
-                                search_err = Some((window.hwnd, error.to_string()));
-                            }
-                        }
-                        if refresh_active_results {
-                            window.cross_tab_results = None;
-                            window.refresh_results_controls();
-                        }
-                        window.stop_progress_timer_if_idle();
-                        window.layout();
-                        break;
-                    }
-                    if let Some((hwnd, msg)) = search_err {
-                        self.push_alert(hwnd, msg);
-                    }
-                }
+                } => self.finish_searched_all(id, request_id, file, result, query, options),
                 Job::Formatted {
                     tab: id,
                     language,
                     before,
                     label,
                     result,
-                } => {
-                    let mut format_err: Option<(HWND, String)> = None;
-                    let mut revalidate_win: Option<usize> = None;
-                    let mut formatted: Option<(usize, HWND)> = None;
-                    for (win_idx, window) in self.windows.iter_mut().enumerate() {
-                        let Some(tab_pos) = window.tabs.iter().position(|tab| tab.id == id) else {
-                            continue;
-                        };
-                        let tab = &mut window.tabs[tab_pos];
-                        tab.formatting = false;
-                        let edit = tab.edit;
-                        if tab.viewing() || tab.language != language || editor::text(edit) != before
-                        {
-                            window.notice = "The document changed while formatting".into();
-                        } else {
-                            match result {
-                                Ok(after) if before == after => {
-                                    window.notice = "Document already formatted".into();
-                                    tab.validation = ValidationState::Valid;
-                                }
-                                Ok(after) => {
-                                    editor::replace_text(edit, &after);
-                                    editor::collapse_selection(edit);
-                                    formatted = Some((win_idx, edit));
-                                    window.notice = label.into();
-                                    if window.active == tab_pos {
-                                        revalidate_win = Some(win_idx);
-                                    }
-                                }
-                                Err(error) => {
-                                    format_err = Some((window.hwnd, error));
-                                }
-                            }
-                        }
-                        window.update_title();
-                        break;
-                    }
-                    if let Some((win_idx, edit)) = formatted {
-                        self.text_changed(win_idx, edit);
-                    }
-                    if let Some(win_idx) = revalidate_win {
-                        self.run_validation_for_active(win_idx);
-                    }
-                    if let Some((hwnd, msg)) = format_err {
-                        self.push_alert(hwnd, msg);
-                    }
-                }
+                } => self.finish_formatted(id, language, before, label, result),
                 Job::Validated {
                     tab: id,
                     seq,
@@ -4105,132 +3267,39 @@ impl App {
                     result,
                     spans,
                     explicit,
-                } => {
-                    let live_diagnostics = self.settings.live_diagnostics;
-                    for window in &mut self.windows {
-                        let syntax_highlight = window.syntax_highlight;
-                        let Some(tab) = window.tabs.iter_mut().find(|tab| tab.id == id) else {
-                            continue;
-                        };
-                        if tab.validation_seq == seq && tab.language == language && !tab.viewing() {
-                            if let Some(res) = result {
-                                tab.validation = match res {
-                                    Ok(()) => ValidationState::Valid,
-                                    Err(diag) => ValidationState::Error(diag),
-                                };
-                                if explicit {
-                                    window.notice = match &tab.validation {
-                                        ValidationState::Valid => {
-                                            format!("✓ Valid {}", tab.language.label())
-                                        }
-                                        ValidationState::Error(diag) => {
-                                            format!("⚠ {}", diag.detail())
-                                        }
-                                        ValidationState::Idle => String::new(),
-                                    };
-                                }
-                            } else if live_diagnostics {
-                                tab.validation = ValidationState::Idle;
-                            }
-                            if !explicit {
-                                tab.needs_validation = false;
-                                if syntax_highlight {
-                                    window.apply_highlights(id, &spans);
-                                }
-                            }
-                            refresh(window.hwnd);
-                        }
-                        break;
-                    }
-                    for window in &self.windows {
-                        window.schedule_stale_pane();
-                    }
-                }
+                } => self.finish_validated(id, seq, language, result, spans, explicit),
                 Job::UpdateChecked {
                     window,
                     manual,
                     channel,
                     result,
-                } => {
-                    self.checking_update = false;
-                    let target = window
-                        .and_then(|id| self.index_by_id(id))
-                        .or_else(|| (!self.windows.is_empty()).then_some(0));
-                    match result {
-                        Ok(Some(info)) => {
-                            self.available_update = Some(info.clone());
-                            if let Some(idx) = target {
-                                let w = &mut self.windows[idx];
-                                w.notice = format!("Update available: v{}", info.version);
-                                if manual {
-                                    self.deferred.push_back(ModalTask::ConfirmUpdate {
-                                        window_id: w.id,
-                                        hwnd: w.hwnd,
-                                        info,
-                                    });
-                                }
-                            }
-                        }
-                        Ok(None) => {
-                            self.available_update = None;
-                            if manual {
-                                if let Some(idx) = target {
-                                    let w = &mut self.windows[idx];
-                                    w.notice.clear();
-                                    self.deferred.push_back(ModalTask::Info {
-                                        hwnd: w.hwnd,
-                                        title: "Lightpad Updates".into(),
-                                        text: format!(
-                                            "Lightpad v{} is up to date ({} channel).",
-                                            update::CURRENT_VERSION,
-                                            channel.label()
-                                        ),
-                                    });
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            if manual {
-                                if let Some(idx) = target {
-                                    let hwnd = self.windows[idx].hwnd;
-                                    self.windows[idx].notice.clear();
-                                    self.push_alert(
-                                        hwnd,
-                                        format!("Couldn't check for updates.\n\n{error}"),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    self.refresh_all();
-                }
+                } => self.finish_update_checked(window, manual, channel, result),
                 Job::UpdateInstalled { window, result } => {
-                    self.installing_update = false;
-                    let target = self
-                        .index_by_id(window)
-                        .or_else(|| (!self.windows.is_empty()).then_some(0));
-                    match result {
-                        Ok(exe) => {
-                            let target_id = target.map_or(window, |idx| self.windows[idx].id);
-                            self.begin_update_restart(target_id, exe);
-                        }
-                        Err(error) => {
-                            if let Some(idx) = target {
-                                let hwnd = self.windows[idx].hwnd;
-                                self.push_alert(hwnd, format!("Update failed.\n\n{error}"));
-                            }
-                        }
-                    }
-                    self.refresh_all();
+                    self.finish_update_installed(window, result)
                 }
             }
         }
     }
 
-    fn prepare_save(&self, window_id: u64, tab_id: u64, save_as: bool) -> Option<SavePrep> {
+    fn prepare_save(&mut self, window_id: u64, tab_id: u64, save_as: bool) -> Option<SavePrep> {
         let win_idx = self.index_by_id(window_id)?;
         let window = &self.windows[win_idx];
         let tab = window.tabs.iter().find(|t| t.id == tab_id)?;
+        if let Some(held) = tab.unloaded() {
+            if held.loading || tab.dirty() {
+                let text = if held.loading {
+                    format!("{} is still being opened.", tab.label)
+                } else {
+                    format!(
+                        "The unsaved draft of {} can't be read, so it can't be saved. It stays on disk.\n\nPress F5 to try again.",
+                        tab.label
+                    )
+                };
+                let hwnd = window.hwnd;
+                self.push_alert(hwnd, text);
+            }
+            return None;
+        }
         if tab.viewing() {
             return None;
         }
@@ -4270,11 +3339,69 @@ impl App {
         }
     }
 
+    /// Takes the text of a tab to be saved, and formats it if that is wanted.
+    fn stage_save(&mut self, save: &PendingSave) -> Staging {
+        let worker = self.worker();
+        let options = self.format_options;
+        let Some((index, pos)) = self.find_tab(save.tab_id) else {
+            return Staging::Impossible;
+        };
+        let window = &mut self.windows[index];
+        let tab = &mut window.tabs[pos];
+        if tab.viewing() {
+            return Staging::Impossible;
+        }
+        if tab.saving {
+            window.notice = format!("{} is already being saved", tab.label);
+            refresh(window.hwnd);
+            return Staging::Impossible;
+        }
+        let same_target = tab.is_file(&save.path, tab.resolve_target(&save.path).as_deref());
+        let language = tab.save_language(&save.path, same_target);
+        let body = editor::text(tab.edit);
+        if !self.format_on_save || !language.can_format() {
+            return Staging::Ready(StagedSave::plain(body));
+        }
+        let extension = save
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_owned);
+        let save = save.clone();
+        let staged = worker.run(
+            move || StagedSave::format(body, language, extension.as_deref(), options),
+            move |staged| Job::SaveFormatted { save, staged },
+        );
+        match staged {
+            Some(staged) => Staging::Ready(staged),
+            None => {
+                tab.saving = true;
+                window.notice = format!("Formatting {} to save it…", tab.label);
+                refresh(window.hwnd);
+                Staging::Later
+            }
+        }
+    }
+
+    /// Saves the latest text without formatting if it changed since it was staged.
+    fn refresh_staged(&self, window_id: u64, tab_id: u64, staged: &mut StagedSave) {
+        let tab = self
+            .index_by_id(window_id)
+            .and_then(|index| self.windows[index].tabs.iter().find(|t| t.id == tab_id));
+        if let Some(tab) = tab.filter(|tab| !tab.viewing()) {
+            let body = editor::text(tab.edit);
+            if body != staged.body {
+                *staged = StagedSave::plain(body);
+                staged.skipped = Some("not formatted, as the text changed meanwhile");
+            }
+        }
+    }
+
     fn check_save_encoding(
         &self,
         window_id: u64,
         tab_id: u64,
-        path: &Path,
+        staged: &StagedSave,
     ) -> Option<(HWND, String, Encoding, usize)> {
         let index = self.index_by_id(window_id)?;
         let window = &self.windows[index];
@@ -4286,30 +3413,7 @@ impl App {
         if !matches!(encoding, Encoding::Windows1252 | Encoding::Latin1) {
             return None;
         }
-        let same_target = tab.is_file(path, tab.resolve_target(path).as_deref());
-        let target_language = if same_target {
-            tab.language
-        } else {
-            let by_ext = Language::detect(path);
-            if by_ext != Language::Plain {
-                by_ext
-            } else {
-                tab.language
-            }
-        };
-        let target_ext = path.extension().and_then(|e| e.to_str());
-        let body = editor::text(tab.edit);
-        let staged = if self.format_on_save && target_language.can_format() {
-            format::format_document_for(target_language, target_ext, &body, self.format_options)
-                .ok()
-                .filter(|formatted| {
-                    formatted != &body && formatted.encode_utf16().count() <= editor::EDIT_LIMIT
-                })
-        } else {
-            None
-        };
-        let to_write = staged.as_deref().unwrap_or(&body);
-        let lossy_count = document::count_unrepresentable_chars(to_write, encoding);
+        let lossy_count = document::count_unrepresentable_chars(staged.text(), encoding);
         (lossy_count > 0).then(|| (window.hwnd, tab.label.clone(), encoding, lossy_count))
     }
 
@@ -4319,6 +3423,7 @@ impl App {
         tab_id: u64,
         path: PathBuf,
         confirmed: Option<Stamp>,
+        staged: StagedSave,
         policy: SaveEncodingPolicy,
     ) -> SaveOutcome {
         let Some(index) = self.index_by_id(window_id) else {
@@ -4333,12 +3438,23 @@ impl App {
                 clean: false,
             };
         };
-        self.save_to_path_with_policy(index, tab_index, path, confirmed, policy)
+        self.save_to_path_with_policy(index, tab_index, path, confirmed, staged, policy)
     }
 
     #[cfg(test)]
     fn save_to_path(&mut self, index: usize, tab_index: usize, path: PathBuf) -> bool {
-        self.save_to_path_with_policy(index, tab_index, path, None, SaveEncodingPolicy::Strict)
+        let save = PendingSave {
+            window_id: self.windows[index].id,
+            tab_id: self.windows[index].tabs[tab_index].id,
+            path: path.clone(),
+            confirmed: None,
+            then: AfterSave::None,
+        };
+        let Staging::Ready(staged) = self.stage_save(&save) else {
+            return false;
+        };
+        let strict = SaveEncodingPolicy::Strict;
+        self.save_to_path_with_policy(index, tab_index, path, None, staged, strict)
             .clean
     }
 
@@ -4348,6 +3464,7 @@ impl App {
         tab_index: usize,
         path: PathBuf,
         confirmed: Option<Stamp>,
+        staged: StagedSave,
         policy: SaveEncodingPolicy,
     ) -> SaveOutcome {
         let window = &self.windows[index];
@@ -4373,41 +3490,10 @@ impl App {
                 clean: false,
             };
         }
-        let target_language = if same_target {
-            tab.language
-        } else {
-            let by_ext = Language::detect(&path);
-            if by_ext != Language::Plain {
-                by_ext
-            } else {
-                tab.language
-            }
-        };
-        let target_ext = path.extension().and_then(|e| e.to_str()).map(str::to_owned);
         let expected = confirmed
             .as_ref()
             .or(if same_target { stamp.as_ref() } else { None });
-        let body = editor::text(tab.edit);
-        let mut staged: Option<String> = None;
-        let mut format_skipped = false;
-        if self.format_on_save && target_language.can_format() {
-            match format::format_document_for(
-                target_language,
-                target_ext.as_deref(),
-                &body,
-                self.format_options,
-            ) {
-                Ok(formatted)
-                    if formatted != body
-                        && formatted.encode_utf16().count() <= editor::EDIT_LIMIT =>
-                {
-                    staged = Some(formatted);
-                }
-                Ok(_) => {}
-                Err(_) => format_skipped = true,
-            }
-        }
-        let to_write = staged.as_deref().unwrap_or(&body);
+        let to_write = staged.text();
         let effective_format = match policy {
             SaveEncodingPolicy::SwitchToUtf8 => tab.format.with_encoding(Encoding::Utf8),
             SaveEncodingPolicy::Strict | SaveEncodingPolicy::AllowLossy => tab.format,
@@ -4431,7 +3517,7 @@ impl App {
         }
         match document::save(&path, to_write, effective_format, expected) {
             Ok(stamp) => {
-                if let Some(formatted) = staged {
+                if let Some(formatted) = staged.formatted {
                     let edit = self.windows[index].tabs[tab_index].edit;
                     editor::replace_text(edit, &formatted);
                     editor::collapse_selection(edit);
@@ -4456,7 +3542,7 @@ impl App {
                     if let Some(draft_id) = tab.draft_id.take() {
                         if !self.preserved_draft_ids.contains(&draft_id) {
                             if let Some(dir) = &self.session_dir {
-                                session::delete_draft(dir, &draft_id);
+                                session::retire_draft(dir, &draft_id);
                             }
                         }
                     }
@@ -4480,8 +3566,8 @@ impl App {
                         effective_format.label(),
                         if lossy_count == 1 { "" } else { "s" },
                     )
-                } else if format_skipped {
-                    format!("Saved {} (format skipped due to syntax error)", tab.label)
+                } else if let Some(why) = staged.skipped {
+                    format!("Saved {} ({why})", tab.label)
                 } else if policy == SaveEncodingPolicy::SwitchToUtf8 {
                     format!("Saved {} as UTF-8", tab.label)
                 } else {
@@ -4535,19 +3621,36 @@ impl App {
                 return Hit::PreviewDivider;
             }
         }
-        let client_rect = client(window.hwnd);
         let snap = window.chrome_snapshot(self.installing_update);
+        self.with_hit_input(index, &snap, |chrome, input| {
+            chrome.hit_test(&HitInput { x, y, ..input })
+        })
+    }
+
+    /// Everything that is painted and can be clicked.
+    fn hit_areas(&self, index: usize, snap: &WindowChromeSnapshot) -> Vec<(Hit, RECT)> {
+        self.with_hit_input(index, snap, |chrome, input| chrome.hit_areas(&input))
+    }
+
+    fn with_hit_input<T>(
+        &self,
+        index: usize,
+        snap: &WindowChromeSnapshot,
+        ask: impl FnOnce(&Chrome, HitInput<'_>) -> T,
+    ) -> T {
+        let window = &self.windows[index];
+        let client_rect = client(window.hwnd);
         let banner = snap.banner_kind.banner(snap.banner_label.as_deref());
         let status_segments = window.selected().map(|tab| StatusSegments {
             encoding: tab.format.label(),
             eol: tab.format.eol_label(),
             zoom: &snap.zoom_str,
         });
-        window.chrome.hit_test(&HitInput {
+        let input = HitInput {
             width: client_rect.right,
             height: client_rect.bottom,
-            x,
-            y,
+            x: 0,
+            y: 0,
             tab_count: window.tabs.len(),
             active: window.active,
             first_tab: window.first_tab,
@@ -4559,15 +3662,13 @@ impl App {
             status: &snap.status,
             status_is_error: snap.status_is_error,
             status_segments,
-        })
+        };
+        ask(&window.chrome, input)
     }
 
     fn go_to(&mut self, index: usize) {
         let wrap = self.windows[index].wrap;
         let hwnd = self.windows[index].hwnd;
-        let indent = self.format_options.indent;
-        let syntax_highlight = self.windows[index].syntax_highlight;
-        let dark = self.windows[index].dark;
         let query = ui_text(self.windows[index].controls.query);
         let edit = self.windows[index].active_edit();
         let Some(tab) = self.windows[index].selected_mut() else {
@@ -4580,18 +3681,9 @@ impl App {
                 refresh(hwnd);
                 return;
             };
-            match show_page(tab, offset, PageMove::Jump, indent, syntax_highlight, dark) {
-                Ok(true) => {
-                    self.windows[index].notice =
-                        "Invalid UTF-8 bytes on this page — use File → Reopen with Encoding → Windows-1252"
-                            .into();
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    self.push_alert(hwnd, error.to_string());
-                    return;
-                }
-            }
+            let active = self.windows[index].active;
+            self.open_page(index, active, offset, PageThen::GoTo);
+            return;
         } else {
             let Some((line_val, col_val)) = parse_line_column(&query) else {
                 self.windows[index].notice = "Enter a line number (e.g. 42 or 42:10)".into();
@@ -5048,7 +4140,7 @@ impl App {
             SplitWithTab | CompareWithTab => window.tabs.len() > 1,
             NextDiff | PrevDiff => matches!(window.split_mode, SplitMode::Compare { .. }),
             CloseSplit => window.split_pane_active(),
-            FollowFile => tab.viewing(),
+            FollowFile => tab.path.is_some() && tab.unloaded().is_none(),
             _ => true,
         };
         COMMANDS
@@ -5289,47 +4381,13 @@ impl App {
                 self.deferred
                     .push_back(ModalTask::OpenDialog { window_id, hwnd });
             }
-            Save | SaveAs => {
-                if let Some(tab) = self.windows[index].selected() {
-                    if !tab.viewing() {
-                        let window_id = self.windows[index].id;
-                        let tab_id = tab.id;
-                        self.deferred.push_back(ModalTask::SaveFlow {
-                            window_id,
-                            tab_id,
-                            save_as: matches!(action, SaveAs),
-                            then: AfterSave::None,
-                        });
-                    }
-                }
-            }
+            Save | SaveAs => self.run_save(index, action),
             CloseTab => self.queue_close_tab(index, active),
             CloseOtherTabs => self.close_other_tabs(index),
             CloseTabsRight => self.close_tabs_right(index),
             ReopenClosedTab => self.reopen_closed_tab(index),
-            CopyPath => {
-                let hwnd = self.windows[index].hwnd;
-                if let Some(path) = self.windows[index]
-                    .selected()
-                    .and_then(|t| t.path.as_ref())
-                    .map(|p| p.to_string_lossy().into_owned())
-                {
-                    if copy_to_clipboard(hwnd, &path) {
-                        self.windows[index].notice = "File path copied to clipboard".into();
-                        self.windows[index].show_toast("✓ Copied file path");
-                        refresh(hwnd);
-                    }
-                }
-            }
-            RevealInExplorer => {
-                if let Some(path) = self.windows[index]
-                    .selected()
-                    .and_then(|t| t.path.as_ref())
-                    .cloned()
-                {
-                    shell_assoc::reveal_in_explorer(path);
-                }
-            }
+            CopyPath => self.run_copy_path(index),
+            RevealInExplorer => self.run_reveal_in_explorer(index),
             Exit => {
                 if self.keeps_session() {
                     self.exit_app();
@@ -5337,120 +4395,11 @@ impl App {
                     self.queue_close_window(index);
                 }
             }
-            ToggleRestoreSession => {
-                self.settings.restore_session = !self.settings.restore_session;
-                self.save_settings();
-                if self.settings.restore_session {
-                    let _ = self.snapshot_session();
-                    self.windows[index].notice = if self.keeps_session() {
-                        "Session & draft restore enabled".into()
-                    } else {
-                        "Session & draft restore enabled for the next start".into()
-                    };
-                } else {
-                    self.settle_autosave();
-                    // Drafts not read so far would go with the session.
-                    let mut keep = self.preserved_draft_ids.clone();
-                    for win in &mut self.windows {
-                        for pos in 0..win.tabs.len() {
-                            let Some(id) = win.tabs[pos].draft_id.clone() else {
-                                continue;
-                            };
-                            if !win.ensure_loaded(pos) {
-                                keep.insert(id);
-                            }
-                        }
-                    }
-                    if let Some(dir) = &self.session_dir {
-                        session::clear_session(dir, &keep);
-                    }
-                    for win in &mut self.windows {
-                        for tab in &mut win.tabs {
-                            if tab.unloaded().is_some() {
-                                continue;
-                            }
-                            tab.draft_id = None;
-                            tab.disk_conflict = false;
-                        }
-                    }
-                    self.autosave_alert = None;
-                    self.autosave_retry = None;
-                    self.sync_recovery_banner();
-                    self.windows[index].notice = "Session & draft restore disabled".into();
-                }
-                refresh(self.windows[index].hwnd);
-            }
-            RegisterFileTypes => {
-                let hwnd = self.windows[index].hwnd;
-                match std::env::current_exe() {
-                    Ok(exe) => match shell_assoc::register_file_types(&exe) {
-                        Ok(()) => {
-                            let opened = shell_assoc::open_default_apps_settings(hwnd);
-                            self.windows[index].notice = if opened {
-                                "Registered 15 file types & icons — choose defaults in Windows Settings".into()
-                            } else {
-                                "Registered 15 file types & icons in Windows (open Settings → Default apps to set defaults)".into()
-                            };
-                            refresh(hwnd);
-                        }
-                        Err(err) => alert(hwnd, &err),
-                    },
-                    Err(err) => alert(hwnd, &format!("Couldn't locate lightpad.exe: {err}")),
-                }
-            }
-            OpenDefaultApps => {
-                let hwnd = self.windows[index].hwnd;
-                if let Ok(exe) = std::env::current_exe() {
-                    if matches!(
-                        shell_assoc::registration_state(&exe),
-                        RegistrationState::Unregistered
-                    ) {
-                        if let Err(err) = shell_assoc::register_file_types(&exe) {
-                            alert(hwnd, &err);
-                            return;
-                        }
-                    }
-                }
-                if shell_assoc::open_default_apps_settings(hwnd) {
-                    self.windows[index].notice = "Opened Windows Default Apps for Lightpad".into();
-                } else {
-                    alert(
-                        hwnd,
-                        "Couldn't open Windows Default Apps. Open Settings → Apps → Default apps manually.",
-                    );
-                }
-                refresh(hwnd);
-            }
-            ToggleContextMenu => {
-                let hwnd = self.windows[index].hwnd;
-                let enable = !shell_assoc::is_context_menu_enabled();
-                match std::env::current_exe() {
-                    Ok(exe) => match shell_assoc::set_context_menu(enable, &exe) {
-                        Ok(()) => {
-                            self.windows[index].notice = if enable {
-                                "Added \"Open with Lightpad\" to Explorer right-click menu".into()
-                            } else {
-                                "Removed \"Open with Lightpad\" from Explorer right-click menu"
-                                    .into()
-                            };
-                            refresh(hwnd);
-                        }
-                        Err(err) => alert(hwnd, &err),
-                    },
-                    Err(err) => alert(hwnd, &format!("Couldn't locate lightpad.exe: {err}")),
-                }
-            }
-            UnregisterFileTypes => {
-                let hwnd = self.windows[index].hwnd;
-                match shell_assoc::unregister_file_types() {
-                    Ok(()) => {
-                        self.windows[index].notice =
-                            "Removed Lightpad file type registrations".into();
-                        refresh(hwnd);
-                    }
-                    Err(err) => alert(hwnd, &err),
-                }
-            }
+            ToggleRestoreSession => self.run_toggle_restore_session(index),
+            RegisterFileTypes => self.run_register_file_types(index),
+            OpenDefaultApps => self.run_open_default_apps(index),
+            ToggleContextMenu => self.run_toggle_context_menu(index),
+            UnregisterFileTypes => self.run_unregister_file_types(index),
             Detach => {
                 if self.windows[index].selected().is_some() {
                     self.detach(index, active, None);
@@ -5458,45 +4407,9 @@ impl App {
             }
             NextMatch | PrevMatch => self.find(index, matches!(action, NextMatch)),
             AddNextOccurrence | SkipOccurrence | SelectAllOccurrences | RemoveLastCursor => {
-                let window = &mut self.windows[index];
-                if window.selected().is_none_or(Tab::viewing) {
-                    return;
-                }
-                let edit = window.active_edit();
-                let (outcome, count) = match action {
-                    AddNextOccurrence => editor::add_next_occurrence(edit),
-                    SkipOccurrence => editor::skip_occurrence(edit),
-                    SelectAllOccurrences => editor::select_all_occurrences(edit),
-                    _ => (Outcome::Moved, editor::remove_last_cursor(edit)),
-                };
-                window.notice = match outcome {
-                    Outcome::NoMatch if count > 1 => {
-                        format!("No more occurrences · {count} cursors")
-                    }
-                    Outcome::NoMatch => "No other occurrences".into(),
-                    Outcome::NoWord => "Put the caret on a word to select its occurrences".into(),
-                    _ => String::new(),
-                };
-                refresh(window.hwnd);
+                self.run_add_next_occurrence(index, action)
             }
-            SplitEditor => {
-                let win = &mut self.windows[index];
-                let Some(active_id) = win.selected().map(|t| t.id) else {
-                    return;
-                };
-                if matches!(win.split_mode, SplitMode::SplitEditor { right_tab_id } if right_tab_id == active_id)
-                {
-                    win.set_split(SplitMode::None);
-                    win.notice = "Split view closed".into();
-                } else {
-                    if win.set_split(SplitMode::SplitEditor {
-                        right_tab_id: active_id,
-                    }) {
-                        win.notice = "Split view enabled (shared buffer & undo)".into();
-                    }
-                }
-                refresh(win.hwnd);
-            }
+            SplitEditor => self.run_split_editor(index),
             SplitWithTab => {
                 let window_id = self.windows[index].id;
                 self.deferred.push_back(ModalTask::ShowPicker {
@@ -5504,27 +4417,7 @@ impl App {
                     kind: PickerKind::SplitTab,
                 });
             }
-            CompareWithTab => {
-                let win = &self.windows[index];
-                if win.tabs.len() < 2 {
-                    self.windows[index].notice = "Open at least two tabs to compare".into();
-                    refresh(self.windows[index].hwnd);
-                    return;
-                }
-                if win.tabs.len() == 2 {
-                    let active_id = win.selected().map(|t| t.id);
-                    if let Some(other) = win.tabs.iter().find(|t| Some(t.id) != active_id) {
-                        let right_id = other.id;
-                        self.start_compare_with_tab(index, right_id);
-                    }
-                    return;
-                }
-                let window_id = win.id;
-                self.deferred.push_back(ModalTask::ShowPicker {
-                    window_id,
-                    kind: PickerKind::CompareTab,
-                });
-            }
+            CompareWithTab => self.run_compare_with_tab(index),
             FollowFile => self.toggle_follow(index),
             NextDiff => self.step_diff(index, DiffStep::Next),
             PrevDiff => self.step_diff(index, DiffStep::Previous),
@@ -5534,47 +4427,8 @@ impl App {
                 win.notice = "Split view closed".into();
                 refresh(win.hwnd);
             }
-            ToggleMarkdownPreview => {
-                let window = &mut self.windows[index];
-                window.markdown_preview = !window.markdown_preview;
-                let markdown_tab = window
-                    .selected()
-                    .is_some_and(|t| !t.viewing() && t.language == Language::Markdown);
-                window.notice = match (window.markdown_preview, markdown_tab) {
-                    (true, true) => "Markdown preview on".into(),
-                    (true, false) => "Markdown preview on — it opens beside Markdown tabs".into(),
-                    (false, _) => "Markdown preview off".into(),
-                };
-                window.update_preview(true);
-                let hwnd = window.hwnd;
-                self.save_settings();
-                refresh(hwnd);
-            }
-            ToggleInSelection => {
-                let win = &mut self.windows[index];
-                let edit = win.active_edit();
-                if let Some(tab) = win.selected_mut() {
-                    if tab.viewing() {
-                        return;
-                    }
-                    if tab.search.in_selection.is_some() {
-                        tab.search.in_selection = None;
-                        win.notice = "Searching full document".into();
-                    } else {
-                        let sel = editor::selection(edit);
-                        if sel.end > sel.start {
-                            tab.search.in_selection = Some((sel.start, sel.end));
-                            win.notice = "Find/Replace limited to selection".into();
-                        } else {
-                            win.notice = "Select text to limit Find/Replace to selection".into();
-                            refresh(win.hwnd);
-                            return;
-                        }
-                    }
-                }
-                refresh(self.windows[index].hwnd);
-                self.live_search(index);
-            }
+            ToggleMarkdownPreview => self.run_toggle_markdown_preview(index),
+            ToggleInSelection => self.run_toggle_in_selection(index),
             DocumentOutline => {
                 let window_id = self.windows[index].id;
                 self.deferred.push_back(ModalTask::ShowPicker {
@@ -5585,28 +4439,7 @@ impl App {
             NavigateBack => self.navigate_history(index, false),
             NavigateForward => self.navigate_history(index, true),
             GoToLastEdit => self.go_to_last_edit(index),
-            TogglePinTab => {
-                let win = &mut self.windows[index];
-                let active_idx = win.active;
-                if active_idx >= win.tabs.len() {
-                    return;
-                }
-                let next_pinned = !win.tabs[active_idx].pinned;
-                win.tabs[active_idx].pinned = next_pinned;
-                let tab = win.tabs.remove(active_idx);
-                let pinned_count = win.tabs.iter().filter(|t| t.pinned).count();
-                let insert_at = pinned_count;
-                win.tabs.insert(insert_at, tab);
-                win.active = insert_at;
-                win.notice = if next_pinned {
-                    "Tab pinned".into()
-                } else {
-                    "Tab unpinned".into()
-                };
-                win.update_title();
-                refresh(win.hwnd);
-                self.schedule_autosave(index);
-            }
+            TogglePinTab => self.run_toggle_pin_tab(index),
             CommandPalette => {
                 let window_id = self.windows[index].id;
                 self.deferred.push_back(ModalTask::ShowPicker {
@@ -5621,86 +4454,12 @@ impl App {
                     kind: PickerKind::Tabs,
                 });
             }
-            ToggleWholeWord => {
-                let win = &mut self.windows[index];
-                if let Some(tab) = win.selected_mut() {
-                    tab.search.whole_word = !tab.search.whole_word;
-                    let checked = tab.search.whole_word;
-                    message(
-                        win.controls.whole_word,
-                        BM_SETCHECK,
-                        usize::from(checked),
-                        0,
-                    );
-                }
-                self.live_search(index);
-            }
-            ToggleRegex => {
-                let win = &mut self.windows[index];
-                let Some(tab) = win.selected_mut() else {
-                    return;
-                };
-                tab.search.use_regex = !tab.search.use_regex;
-                let checked = tab.search.use_regex;
-                message(win.controls.regex, BM_SETCHECK, usize::from(checked), 0);
-                win.update_panel_hint();
-                if win.panel() == Panel::Hidden {
-                    win.show_panel(Panel::Find);
-                } else {
-                    refresh(win.hwnd);
-                }
-            }
-            ToggleMultiline => {
-                let win = &mut self.windows[index];
-                let Some(tab) = win.selected_mut() else {
-                    return;
-                };
-                tab.search.multiline = !tab.search.multiline;
-                let checked = tab.search.multiline;
-                message(win.controls.multiline, BM_SETCHECK, usize::from(checked), 0);
-                win.update_panel_hint();
-                if win.panel() == Panel::Hidden {
-                    win.show_panel(Panel::Find);
-                } else {
-                    win.layout();
-                }
-            }
-            FindAll => {
-                let win = &mut self.windows[index];
-                if matches!(win.panel(), Panel::Hidden | Panel::GoTo) || win.query_text().is_empty()
-                {
-                    win.show_panel(Panel::Find);
-                }
-                if !self.windows[index].query_text().is_empty() {
-                    self.find_all(index);
-                }
-            }
-            FindAllTabs => {
-                let win = &mut self.windows[index];
-                if matches!(win.panel(), Panel::Hidden | Panel::GoTo) || win.query_text().is_empty()
-                {
-                    win.show_panel(Panel::Find);
-                }
-                if !self.windows[index].query_text().is_empty() {
-                    self.find_all_tabs(index);
-                }
-            }
-            AddCursorAbove | AddCursorBelow => {
-                let up = matches!(action, AddCursorAbove);
-                let Some(tab) = self.windows[index].selected() else {
-                    return;
-                };
-                if tab.viewing() {
-                    return;
-                }
-                let count = editor::add_cursor_vertical(self.windows[index].active_edit(), up);
-                self.windows[index].notice = if count > 1 {
-                    format!("{count} cursors active — Esc to exit")
-                } else {
-                    "Already at document boundary".into()
-                };
-                refresh(self.windows[index].hwnd);
-            }
+            ToggleWholeWord => self.run_toggle_whole_word(index),
+            ToggleRegex => self.run_toggle_regex(index),
+            ToggleMultiline => self.run_toggle_multiline(index),
+            FindAll => self.run_find_all(index),
+            FindAllTabs => self.run_find_all_tabs(index),
+            AddCursorAbove | AddCursorBelow => self.run_add_cursor_above(index, action),
             DuplicateLine
             | DeleteLine
             | InsertLineBelow
@@ -5720,178 +4479,7 @@ impl App {
             | DeduplicateLines
             | TrimTrailingWhitespace
             | ToUppercase
-            | ToLowercase => {
-                let window = &self.windows[index];
-                let Some((lang, viewing)) = window.selected().map(|t| (t.language, t.viewing()))
-                else {
-                    return;
-                };
-                let edit = window.active_edit();
-                if viewing {
-                    return;
-                }
-                let text = editor::text(edit);
-                let sel = editor::selection(edit);
-                let s = search::utf16_to_byte(&text, sel.start);
-                let e = search::utf16_to_byte(&text, sel.end);
-                match action {
-                    DuplicateLine => {
-                        let (out, ns, ne) = edit_ops::duplicate_line_or_selection(&text, s, e);
-                        self.apply_edit_transform(index, None, out, ns, ne);
-                    }
-                    DeleteLine => {
-                        let (out, ns, ne) = edit_ops::delete_lines(&text, s, e);
-                        self.apply_edit_transform(index, None, out, ns, ne);
-                    }
-                    InsertLineBelow | InsertLineAbove => {
-                        let above = matches!(action, InsertLineAbove);
-                        let (out, ns, ne) = edit_ops::insert_blank_line(
-                            &text,
-                            sel_pos_for_insert(s, e, above),
-                            above,
-                        );
-                        self.apply_edit_transform(index, None, out, ns, ne);
-                    }
-                    SelectLine => {
-                        let (ns, ne) = edit_ops::select_expand_line(&text, s, e);
-                        let u_start = search::byte_to_utf16(&text, ns);
-                        let u_end = search::byte_to_utf16(&text, ne);
-                        editor::clear_cursors(edit);
-                        editor::select(edit, u_start, u_end, true);
-                        refresh(self.windows[index].hwnd);
-                    }
-                    IndentLines | OutdentLines => {
-                        let indent_str = match self.format_options.indent {
-                            Indent::Spaces2 => "  ",
-                            Indent::Spaces4 => "    ",
-                            Indent::Tabs => "\t",
-                        };
-                        let outdent = matches!(action, OutdentLines);
-                        if let Some((out, ns, ne)) =
-                            edit_ops::indent_lines(&text, s, e, indent_str, outdent)
-                        {
-                            self.apply_edit_transform(index, None, out, ns, ne);
-                        }
-                    }
-                    MoveLineUp | MoveLineDown => {
-                        if let Some((out, ns, ne)) =
-                            edit_ops::move_lines(&text, s, e, matches!(action, MoveLineUp))
-                        {
-                            self.apply_edit_transform(index, None, out, ns, ne);
-                        }
-                    }
-                    ToggleComment => {
-                        if let Some((out, ns, ne)) = edit_ops::toggle_comment(&text, s, e, lang) {
-                            self.apply_edit_transform(index, None, out, ns, ne);
-                        } else {
-                            self.windows[index].notice =
-                                format!("Line comments are not defined for {}", lang.label());
-                            refresh(self.windows[index].hwnd);
-                        }
-                    }
-                    SortLinesAsc | SortLinesDesc => {
-                        let desc = matches!(action, SortLinesDesc);
-                        let (out, ns, ne) = edit_ops::sort_lines(&text, s, e, desc);
-                        self.apply_edit_transform(
-                            index,
-                            Some(if desc {
-                                "Sorted lines (Z → A)".into()
-                            } else {
-                                "Sorted lines (A → Z)".into()
-                            }),
-                            out,
-                            ns,
-                            ne,
-                        );
-                    }
-                    SortLinesNaturalAsc | SortLinesNaturalDesc => {
-                        let desc = matches!(action, SortLinesNaturalDesc);
-                        let (out, ns, ne) = edit_ops::sort_lines_natural(&text, s, e, desc);
-                        self.apply_edit_transform(
-                            index,
-                            Some(if desc {
-                                "Sorted lines naturally (10 → 1)".into()
-                            } else {
-                                "Sorted lines naturally (1 → 10)".into()
-                            }),
-                            out,
-                            ns,
-                            ne,
-                        );
-                    }
-                    ReverseLines => {
-                        let (out, ns, ne) = edit_ops::reverse_lines(&text, s, e);
-                        self.apply_edit_transform(
-                            index,
-                            Some("Reversed line order".into()),
-                            out,
-                            ns,
-                            ne,
-                        );
-                    }
-                    RemoveEmptyLines => {
-                        let (out, removed, ns, ne) = edit_ops::remove_empty_lines(&text, s, e);
-                        if removed == 0 {
-                            self.windows[index].notice = "No empty lines found".into();
-                            refresh(self.windows[index].hwnd);
-                        } else {
-                            self.apply_edit_transform(
-                                index,
-                                Some(format!(
-                                    "Removed {removed} empty line{}",
-                                    if removed == 1 { "" } else { "s" }
-                                )),
-                                out,
-                                ns,
-                                ne,
-                            );
-                        }
-                    }
-                    DeduplicateLines => {
-                        let (out, removed, ns, ne) = edit_ops::deduplicate_lines(&text, s, e);
-                        if removed == 0 {
-                            self.windows[index].notice = "No duplicate lines found".into();
-                            refresh(self.windows[index].hwnd);
-                        } else {
-                            self.apply_edit_transform(
-                                index,
-                                Some(format!(
-                                    "Removed {removed} duplicate line{}",
-                                    if removed == 1 { "" } else { "s" }
-                                )),
-                                out,
-                                ns,
-                                ne,
-                            );
-                        }
-                    }
-                    TrimTrailingWhitespace => {
-                        let (out, count) = edit_ops::trim_trailing_whitespace(&text);
-                        if count == 0 {
-                            self.windows[index].notice = "No trailing whitespace found".into();
-                            refresh(self.windows[index].hwnd);
-                        } else {
-                            let clamped = s.min(out.len());
-                            self.apply_edit_transform(
-                                index,
-                                Some(format!(
-                                    "Trimmed trailing whitespace on {count} line{}",
-                                    if count == 1 { "" } else { "s" }
-                                )),
-                                out,
-                                clamped,
-                                clamped,
-                            );
-                        }
-                    }
-                    ToUppercase | ToLowercase => {
-                        let upper = matches!(action, ToUppercase);
-                        let (out, ns, ne) = edit_ops::transform_case(&text, s, e, upper);
-                        self.apply_edit_transform(index, None, out, ns, ne);
-                    }
-                    _ => {}
-                }
-            }
+            | ToLowercase => self.run_to_lowercase(index, action),
             FindNextFromSelection | FindPrevFromSelection => {
                 let forward = matches!(action, FindNextFromSelection);
                 self.find_from_selection(index, forward);
@@ -5905,69 +4493,11 @@ impl App {
                 window.ensure_loaded(window.active);
                 window.show_tab(window.active, window.split_left);
             }
-            Reload => {
-                let hwnd = self.windows[index].hwnd;
-                let window_id = self.windows[index].id;
-                let (has_path, is_conflict, is_dirty, is_searching, tab_id) =
-                    match self.windows[index].selected() {
-                        Some(tab) => (
-                            tab.path.is_some(),
-                            tab.disk_conflict,
-                            tab.dirty(),
-                            matches!(tab.mode, Mode::View { file: None, .. }),
-                            tab.id,
-                        ),
-                        None => return,
-                    };
-                if !has_path {
-                    return;
-                }
-                if is_conflict {
-                    self.force_reload_active_tab(index);
-                } else if is_dirty {
-                    self.push_alert(hwnd, "Save your changes before reloading this tab.");
-                } else if !is_searching {
-                    self.schedule_reload_preserving_pos(window_id, tab_id);
-                }
-            }
-            ExternalReload => {
-                let window_id = self.windows[index].id;
-                let Some(tab) = self.windows[index].selected() else {
-                    return;
-                };
-                if tab.path.is_none() || tab.viewing() {
-                    return;
-                }
-                if tab.dirty() {
-                    self.force_reload_active_tab(index);
-                } else {
-                    self.schedule_reload_preserving_pos(window_id, tab.id);
-                }
-            }
-            ExternalKeep => {
-                if let Some(tab) = self.windows[index].selected_mut() {
-                    tab.keep_buffer();
-                }
-                self.windows[index].notice = "Keeping current buffer".into();
-                self.windows[index].update_title();
-                self.windows[index].layout();
-                self.schedule_autosave(index);
-            }
+            Reload => self.run_reload(index),
+            ExternalReload => self.run_external_reload(index),
+            ExternalKeep => self.run_external_keep(index),
             ConflictReload => self.force_reload_active_tab(index),
-            ConflictSaveCopy => {
-                if let Some(tab) = self.windows[index].selected() {
-                    if !tab.viewing() {
-                        let window_id = self.windows[index].id;
-                        let tab_id = tab.id;
-                        self.deferred.push_back(ModalTask::SaveFlow {
-                            window_id,
-                            tab_id,
-                            save_as: true,
-                            then: AfterSave::None,
-                        });
-                    }
-                }
-            }
+            ConflictSaveCopy => self.run_conflict_save_copy(index),
             ConflictKeep => {
                 if let Some(tab) = self.windows[index].selected_mut() {
                     tab.keep_buffer();
@@ -5980,44 +4510,9 @@ impl App {
             Format => self.format(index, false),
             MinifyJson => self.format(index, true),
             ValidateDocument => self.validate_active_document_explicit(index),
-            ToggleLiveDiagnostics => {
-                self.settings.live_diagnostics = !self.settings.live_diagnostics;
-                let enabled = self.settings.live_diagnostics;
-                self.save_settings();
-                if enabled {
-                    self.windows[index].notice = "Live syntax diagnostics enabled".into();
-                    self.run_validation_for_active(index);
-                } else {
-                    self.validation_worker.cancel_current();
-                    for win in &mut self.windows {
-                        for tab in &mut win.tabs {
-                            tab.validation = ValidationState::Idle;
-                        }
-                    }
-                    self.windows[index].notice = "Live syntax diagnostics disabled".into();
-                    refresh(self.windows[index].hwnd);
-                }
-            }
-            DocumentInfo => {
-                let hwnd = self.windows[index].hwnd;
-                if let Some(text) = self.document_info_text(index) {
-                    self.deferred.push_back(ModalTask::Info {
-                        hwnd,
-                        title: "Document Info".into(),
-                        text,
-                    });
-                }
-            }
-            WordCount => {
-                let hwnd = self.windows[index].hwnd;
-                if let Some(text) = self.word_count_text(index) {
-                    self.deferred.push_back(ModalTask::Info {
-                        hwnd,
-                        title: "Word Count".into(),
-                        text,
-                    });
-                }
-            }
+            ToggleLiveDiagnostics => self.run_toggle_live_diagnostics(index),
+            DocumentInfo => self.run_document_info(index),
+            WordCount => self.run_word_count(index),
             InsertDateTime => {
                 self.insert_date_time(index);
             }
@@ -6039,16 +4534,7 @@ impl App {
                 self.save_settings();
                 refresh(self.windows[index].hwnd);
             }
-            FormatOnSave => {
-                self.format_on_save = !self.format_on_save;
-                self.windows[index].notice = if self.format_on_save {
-                    "Format on save enabled".into()
-                } else {
-                    "Format on save disabled".into()
-                };
-                self.save_settings();
-                refresh(self.windows[index].hwnd);
-            }
+            FormatOnSave => self.run_format_on_save(index),
             ThemeSystem => {
                 self.set_theme_mode(ThemeMode::System);
                 self.windows[index].notice = "Theme set to Follow Windows".into();
@@ -6068,308 +4554,10 @@ impl App {
                 let id = self.windows[index].id;
                 self.check_updates(id, true);
             }
-            InstallUpdate => {
-                if let Some(info) = self.available_update.clone() {
-                    let window_id = self.windows[index].id;
-                    let hwnd = self.windows[index].hwnd;
-                    self.deferred.push_back(ModalTask::ConfirmUpdate {
-                        window_id,
-                        hwnd,
-                        info,
-                    });
-                }
-            }
-            ChannelStable | ChannelPreview => {
-                let channel = if matches!(action, ChannelPreview) {
-                    UpdateChannel::Preview
-                } else {
-                    UpdateChannel::Stable
-                };
-                if self.update_channel != channel {
-                    self.update_channel = channel;
-                    self.available_update = None;
-                    let id = self.windows[index].id;
-                    self.windows[index].notice =
-                        format!("Switched to {} update channel", channel.label());
-                    self.refresh_all();
-                    self.check_updates(id, false);
-                }
-            }
-            About => {
-                let hwnd = self.windows[index].hwnd;
-                self.deferred.push_back(ModalTask::Info {
-                    hwnd,
-                    title: "About Lightpad".into(),
-                    text: format!(
-                        "Lightpad v{}\nA native Windows text editor built with Rust.\n\nFiles above 8 MiB open in the read-only paged viewer.\nUpdates channel: {}",
-                        update::CURRENT_VERSION,
-                        self.update_channel.label()
-                    ),
-                });
-            }
-            _ => {
-                let window = &mut self.windows[index];
-                let Some(tab) = window.selected() else { return };
-                let tab_edit = tab.edit;
-                let edit = window.active_edit();
-                let viewing = tab.viewing();
-                match action {
-                    Undo | Redo | Cut | Copy | Paste | Delete | SelectAll | PreviewCopy
-                    | PreviewSelectAll => {
-                        let preview = window.preview;
-                        let mut edited = false;
-                        match action {
-                            Undo | Redo if !viewing => {
-                                let command = if matches!(action, Undo) {
-                                    EM_UNDO
-                                } else {
-                                    editor::REDO
-                                };
-                                let view = editor::view_state(tab_edit);
-                                let (ret, seen) =
-                                    probe_en_change(tab_edit, || message(tab_edit, command, 0, 0));
-                                if ret != 0 || seen {
-                                    window.restore_default_ink();
-                                    let change = self.on_editor_changed(index, tab_edit);
-                                    if edit != tab_edit {
-                                        // The caret goes to the undone edit in the focused pane.
-                                        let caret = editor::selection(tab_edit);
-                                        editor::select(edit, caret.start, caret.end, true);
-                                        editor::restore_view(tab_edit, &view, change);
-                                    }
-                                    return;
-                                }
-                            }
-                            Cut if !viewing => {
-                                let (_, seen) =
-                                    probe_en_change(edit, || message(edit, WM_CUT, 0, 0));
-                                edited = seen;
-                            }
-                            Copy => {
-                                let (selected_chars, cursor_count) =
-                                    editor::selection_copy_stats(edit);
-                                if selected_chars > 0 {
-                                    let seq_before = unsafe { GetClipboardSequenceNumber() };
-                                    message(edit, WM_COPY, 0, 0);
-                                    let seq_after = unsafe { GetClipboardSequenceNumber() };
-                                    if seq_after != seq_before {
-                                        self.windows[index].show_toast(format_copy_toast(
-                                            selected_chars,
-                                            cursor_count,
-                                        ));
-                                    }
-                                }
-                            }
-                            Paste if !viewing => {
-                                let (_, seen) =
-                                    probe_en_change(edit, || editor::paste_plain_text(edit));
-                                edited = seen;
-                            }
-                            Delete if !viewing => {
-                                let (_, seen) =
-                                    probe_en_change(edit, || message(edit, WM_CLEAR, 0, 0));
-                                edited = seen;
-                            }
-                            SelectAll => editor::select(edit, 0, -1, false),
-                            PreviewCopy => {
-                                let (selected_chars, _) = editor::selection_copy_stats(preview);
-                                if selected_chars > 0 {
-                                    let seq_before = unsafe { GetClipboardSequenceNumber() };
-                                    message(preview, WM_COPY, 0, 0);
-                                    let seq_after = unsafe { GetClipboardSequenceNumber() };
-                                    if seq_after != seq_before {
-                                        self.windows[index]
-                                            .show_toast(format_copy_toast(selected_chars, 1));
-                                    }
-                                }
-                            }
-                            PreviewSelectAll => editor::select(preview, 0, -1, false),
-                            _ => {}
-                        }
-                        if edited {
-                            self.on_editor_changed(index, edit);
-                        } else if let Some(win) = self.windows.get(index) {
-                            win.update_title();
-                        }
-                    }
-                    Find => window.show_panel(Panel::Find),
-                    Replace if !viewing => window.show_panel(Panel::Replace),
-                    GoTo => window.show_panel(Panel::GoTo),
-                    Wrap | ZoomIn | ZoomOut | ZoomReset => {
-                        let followed = window.follows_end();
-                        match action {
-                            Wrap => window.wrap = !window.wrap,
-                            ZoomIn => window.zoom = (window.zoom + 10).min(250),
-                            ZoomOut => window.zoom = (window.zoom.saturating_sub(10)).max(50),
-                            ZoomReset => window.zoom = 100,
-                            _ => {}
-                        }
-                        for edit in window.editors() {
-                            editor::set_view(edit, window.wrap, window.zoom);
-                        }
-                        window.keep_following(followed);
-                        editor::set_view(window.preview, true, window.zoom);
-                        window.update_preview(false);
-                        let hwnd = window.hwnd;
-                        self.save_settings();
-                        refresh(hwnd);
-                    }
-                    ToggleLineNumbers => {
-                        window.line_numbers = !window.line_numbers;
-                        if let Some(setting) = &mut window.distraction_free_backup {
-                            *setting = window.line_numbers;
-                        }
-                        window.notice = if window.line_numbers {
-                            "Line numbers enabled".into()
-                        } else {
-                            "Line numbers hidden".into()
-                        };
-                        window.layout();
-                        self.save_settings();
-                    }
-                    ToggleWhitespace => {
-                        let win = &mut self.windows[index];
-                        win.visual_aids.show_whitespace = !win.visual_aids.show_whitespace;
-                        let aids = win.visual_aids;
-                        for edit in win.editors() {
-                            editor::set_visual_aids(edit, aids);
-                        }
-                        win.notice = if aids.show_whitespace {
-                            "Whitespace markers shown".into()
-                        } else {
-                            "Whitespace markers hidden".into()
-                        };
-                        refresh(win.hwnd);
-                    }
-                    ToggleHighlightCurrentLine => {
-                        let win = &mut self.windows[index];
-                        win.visual_aids.highlight_current_line =
-                            !win.visual_aids.highlight_current_line;
-                        let aids = win.visual_aids;
-                        for edit in win.editors() {
-                            editor::set_visual_aids(edit, aids);
-                        }
-                        refresh(win.hwnd);
-                    }
-                    ToggleDistractionFree => {
-                        let win = &mut self.windows[index];
-                        let entering = !win.chrome.is_distraction_free();
-                        if entering {
-                            win.distraction_free_backup = Some(win.line_numbers);
-                            win.line_numbers = false;
-                            win.show_panel(Panel::Hidden);
-                            win.chrome.set_distraction_free(true);
-                            win.notice = "Distraction-free mode (press F11 to exit)".into();
-                        } else {
-                            if let Some(prev_lines) = win.distraction_free_backup.take() {
-                                win.line_numbers = prev_lines;
-                            }
-                            win.chrome.set_distraction_free(false);
-                            win.notice.clear();
-                        }
-                        win.layout();
-                        refresh(win.hwnd);
-                    }
-                    JumpMatchingBracket => {
-                        if !editor::jump_matching_bracket(self.windows[index].active_edit()) {
-                            self.windows[index].notice = "No matching bracket at cursor".into();
-                            refresh(self.windows[index].hwnd);
-                        }
-                    }
-                    ToggleAlwaysOnTop => {
-                        window.always_on_top = !window.always_on_top;
-                        window.apply_always_on_top();
-                        window.notice = if window.always_on_top {
-                            "Always on top enabled".into()
-                        } else {
-                            "Always on top disabled".into()
-                        };
-                        let hwnd = window.hwnd;
-                        self.save_settings();
-                        refresh(hwnd);
-                    }
-                    ToggleSyntax => {
-                        let followed = window.follows_end();
-                        window.syntax_highlight = !window.syntax_highlight;
-                        let enabled = window.syntax_highlight;
-                        let dark = window.dark;
-                        for tab in window.tabs.iter_mut().filter(|tab| !tab.edit.is_null()) {
-                            highlight_tab_now(tab, enabled, dark);
-                        }
-                        window.highlight_clone();
-                        window.keep_following(followed);
-                        window.notice = if enabled {
-                            "Syntax highlighting enabled".into()
-                        } else {
-                            "Syntax highlighting disabled".into()
-                        };
-                        let hwnd = window.hwnd;
-                        self.save_settings();
-                        refresh(hwnd);
-                    }
-                    NextPage | PrevPage => {
-                        let indent = self.format_options.indent;
-                        let syntax_highlight = window.syntax_highlight;
-                        let dark = window.dark;
-                        let hwnd = window.hwnd;
-                        let mut page_err = None;
-                        let tab = window.selected_mut().unwrap();
-                        if let Mode::View {
-                            file: Some(file),
-                            start,
-                            end,
-                            total,
-                            back,
-                            ..
-                        } = &mut tab.mode
-                        {
-                            let bom = file.bom();
-                            let forward = matches!(action, NextPage);
-                            let next = if forward {
-                                (*end < *total).then_some(*end)
-                            } else {
-                                back.back().copied().or_else(|| {
-                                    (*start > bom).then_some(start.saturating_sub(PAGE_BYTES))
-                                })
-                            };
-                            if let Some(next) = next {
-                                let direction = if forward {
-                                    PageMove::Next
-                                } else {
-                                    PageMove::Previous
-                                };
-                                match show_page(
-                                    tab,
-                                    next,
-                                    direction,
-                                    indent,
-                                    syntax_highlight,
-                                    dark,
-                                ) {
-                                    Ok(true) => {
-                                        window.notice =
-                                            "Invalid UTF-8 bytes on this page — use File → Reopen with Encoding → Windows-1252"
-                                                .into();
-                                    }
-                                    Ok(false) => {
-                                        window.notice.clear();
-                                    }
-                                    Err(error) => page_err = Some(error.to_string()),
-                                }
-                            }
-                        }
-                        window.sync_clone();
-                        refresh(hwnd);
-                        if page_err.is_none() {
-                            self.schedule_autosave(index);
-                        }
-                        if let Some(err) = page_err {
-                            self.push_alert(hwnd, err);
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            InstallUpdate => self.run_install_update(index),
+            ChannelStable | ChannelPreview => self.run_channel_stable(index, action),
+            About => self.run_about(index),
+            _ => self.edit_action(index, action),
         }
     }
 
@@ -6459,7 +4647,7 @@ impl App {
         let Some(index) = self.index(hwnd) else {
             return false;
         };
-        let down = |key: u16| unsafe { GetKeyState(key as i32) < 0 };
+        let down = editor::key_down;
         let control = down(VK_CONTROL);
         let shift = down(VK_SHIFT);
         let alt = down(VK_MENU);
@@ -6539,10 +4727,7 @@ impl App {
                 window.focus_editor();
                 return true;
             }
-            let busy = window.pending > 0
-                || window
-                    .selected()
-                    .is_some_and(|t| matches!(t.mode, Mode::View { file: None, .. }));
+            let busy = window.pending > 0 || window.selected().is_some_and(Tab::searching);
             if busy {
                 self.cancel_active_operation(index);
                 return true;
@@ -6859,7 +5044,9 @@ impl App {
                 self.windows[index].paint(update_label.as_deref(), updating);
                 // Ctrl+wheel zooms inside RichEdit and is noticed while painting.
                 self.take_view_prefs(index);
+                self.describe_if_wanted(index);
             }
+            accessibility::PRESSED => self.press_element(index, w as u64),
             WM_ERASEBKGND => return Some(1),
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
                 if id == WM_SYSCOLORCHANGE {
@@ -6965,35 +5152,7 @@ impl App {
                 self.windows[index].drag = None;
                 self.windows[index].dragging_split = false;
             }
-            WM_MOUSEMOVE => {
-                if !self.windows[index].tracking_mouse {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if unsafe { TrackMouseEvent(&mut tme) } != 0 {
-                        self.windows[index].tracking_mouse = true;
-                    }
-                }
-                if self.windows[index].dragging_split {
-                    let window = &mut self.windows[index];
-                    let content_w = (client(hwnd).right - window.gutter_width).max(1);
-                    let divider_w = window.chrome.scale(5);
-                    let usable_w = (content_w - divider_w).max(2);
-                    window.preview_ratio =
-                        ((x - window.gutter_width) as f32 / usable_w as f32).clamp(0.2, 0.8);
-                    window.layout();
-                    window.schedule_preview_update();
-                    return None;
-                }
-                let hit = self.hit_window(index, x, y);
-                if hit != self.windows[index].hover {
-                    self.windows[index].hover = hit;
-                    refresh(hwnd);
-                }
-            }
+            WM_MOUSEMOVE => return self.on_mouse_move(index, hwnd, x, y),
             WM_MOUSELEAVE => {
                 let window = &mut self.windows[index];
                 window.tracking_mouse = false;
@@ -7002,44 +5161,7 @@ impl App {
                     refresh(hwnd);
                 }
             }
-            WM_SETCURSOR if (l as u16 as u32) == HTCLIENT => {
-                let cursor = if self.windows[index].dragging_split
-                    || self.windows[index].hover == Hit::PreviewDivider
-                {
-                    IDC_SIZEWE
-                } else {
-                    let clickable = matches!(
-                        self.windows[index].hover,
-                        Hit::Update
-                            | Hit::FormatBtn
-                            | Hit::LanguageBtn
-                            | Hit::ParseBadge
-                            | Hit::New
-                            | Hit::TabsOverflow
-                            | Hit::CancelOp
-                            | Hit::ViewPrev
-                            | Hit::ViewNext
-                            | Hit::ViewJump
-                            | Hit::ViewPretty
-                            | Hit::ViewWrap
-                            | Hit::ConflictReload
-                            | Hit::ConflictSaveCopy
-                            | Hit::ConflictKeep
-                            | Hit::ExternalReload
-                            | Hit::ExternalKeep
-                            | Hit::RecoveryDiscard
-                            | Hit::RecoveryOpen
-                            | Hit::RecoveryDismiss
-                            | Hit::StatusInfo
-                            | Hit::StatusEncoding
-                            | Hit::StatusEol
-                            | Hit::StatusZoom
-                    );
-                    if clickable { IDC_HAND } else { IDC_ARROW }
-                };
-                unsafe { SetCursor(LoadCursorW(null_mut(), cursor)) };
-                return Some(1);
-            }
+            WM_SETCURSOR if (l as u16 as u32) == HTCLIENT => return self.on_set_cursor(index),
             WM_LBUTTONDBLCLK => match self.hit_window(index, x, y) {
                 Hit::PreviewDivider => {
                     let window = &mut self.windows[index];
@@ -7069,280 +5191,12 @@ impl App {
                 }
             }
             WM_LBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONUP => {
-                let hit = self.hit_window(index, x, y);
-                if id == WM_LBUTTONDOWN && self.press_banner_button(index, hit) {
-                    return Some(0);
-                }
-                match (id, hit) {
-                    (WM_LBUTTONDOWN, Hit::Menu(top)) => {
-                        let anchor = self.windows[index].chrome.menu_anchor(top);
-                        self.queue_menu(index, anchor, MenuKind::Top(top));
-                    }
-                    (WM_LBUTTONDOWN, Hit::LanguageBtn) => {
-                        let anchor = self.windows[index]
-                            .chrome
-                            .language_anchor(client(hwnd).right);
-                        self.queue_menu(index, anchor, MenuKind::Language);
-                    }
-                    (WM_LBUTTONDOWN, Hit::FormatBtn) => self.action(index, Action::Format),
-                    (WM_LBUTTONDOWN, Hit::ParseBadge) => self.jump_to_diagnostic(index),
-                    (WM_LBUTTONDOWN, Hit::StatusInfo) => self.action(index, Action::DocumentInfo),
-                    (WM_LBUTTONDOWN, Hit::StatusEncoding) => {
-                        let y_anchor =
-                            (client(hwnd).bottom - self.windows[index].chrome.bottom()).max(0);
-                        self.queue_menu(index, POINT { x, y: y_anchor }, MenuKind::Encoding);
-                    }
-                    (WM_LBUTTONDOWN, Hit::StatusEol) => {
-                        let y_anchor =
-                            (client(hwnd).bottom - self.windows[index].chrome.bottom()).max(0);
-                        self.queue_menu(index, POINT { x, y: y_anchor }, MenuKind::Eol);
-                    }
-                    (WM_LBUTTONDOWN, Hit::StatusZoom) => {
-                        let y_anchor =
-                            (client(hwnd).bottom - self.windows[index].chrome.bottom()).max(0);
-                        self.queue_menu(index, POINT { x, y: y_anchor }, MenuKind::Zoom);
-                    }
-                    (WM_LBUTTONDOWN, Hit::Update) => self.action(index, Action::InstallUpdate),
-                    (WM_LBUTTONDOWN, Hit::New) => self.action(index, Action::New),
-                    (WM_LBUTTONDOWN, Hit::TabsOverflow) => {
-                        let window = &self.windows[index];
-                        self.queue_menu(
-                            index,
-                            POINT {
-                                x: client(hwnd).right - window.chrome.scale(48),
-                                y: window.chrome.top(),
-                            },
-                            MenuKind::TabsOverflow,
-                        );
-                    }
-                    (WM_LBUTTONDOWN, Hit::Close(tab))
-                    | (WM_MBUTTONUP, Hit::Tab(tab) | Hit::Close(tab)) => {
-                        self.queue_close_tab(index, tab)
-                    }
-                    (WM_LBUTTONDOWN, Hit::Tab(tab)) => {
-                        self.windows[index].activate(tab);
-                        self.windows[index].drag = Some((tab, POINT { x, y }));
-                        unsafe { SetCapture(hwnd) };
-                    }
-                    (WM_RBUTTONUP, Hit::Tab(tab) | Hit::Close(tab)) => {
-                        self.windows[index].activate(tab);
-                        self.queue_menu(index, POINT { x, y }, MenuKind::TabContext);
-                    }
-                    (WM_LBUTTONDOWN, Hit::PreviewDivider) => {
-                        self.windows[index].dragging_split = true;
-                        unsafe { SetCapture(hwnd) };
-                    }
-                    (WM_LBUTTONDOWN, Hit::None) => {
-                        let win = &self.windows[index];
-                        if win.gutter_width > 0 && x < win.gutter_width {
-                            let editor_top =
-                                win.chrome.top() + win.banner_height() + win.panel_height();
-                            let status_top =
-                                (client(hwnd).bottom - win.chrome.bottom()).max(editor_top);
-                            let editor_h = (status_top - editor_top - win.results_height()).max(0);
-                            if y >= editor_top && y < editor_top + editor_h {
-                                if let Some(tab) = win.left_tab() {
-                                    if !tab.viewing() {
-                                        let local_y = y - editor_top;
-                                        let (lines, _) =
-                                            editor::visible_lines(tab.edit, win.wrap, editor_h);
-                                        let line_h =
-                                            win.chrome.scale((19 * win.zoom as i32 + 50) / 100);
-                                        if let Some(hit_line) = lines.iter().find(|gl| {
-                                            local_y >= gl.y && local_y < gl.y + line_h.max(12)
-                                        }) {
-                                            editor::select_line(tab.edit, win.wrap, hit_line.line);
-                                            let edit = tab.edit;
-                                            unsafe { SetFocus(edit) };
-                                            self.windows[index].focus_pane(edit);
-                                            refresh(hwnd);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                return self.on_button(index, hwnd, id, x, y);
             }
-            WM_COMMAND => {
-                let id = w as u16 as u32;
-                let code = (w >> 16) as u16 as u32;
-                match id {
-                    FIND_BUTTON if self.windows[index].panel() == Panel::GoTo => self.go_to(index),
-                    FIND_BUTTON => self.find(index, true),
-                    FIND_ALL_BUTTON => self.find_all(index),
-                    CLEAR_FIND_BUTTON => self.windows[index].clear_search_inputs(),
-                    REPLACE_BUTTON => self.replace_query(index, false),
-                    REPLACE_ALL_BUTTON => self.replace_query(index, true),
-                    HIDE_PANEL => self.windows[index].show_panel(Panel::Hidden),
-                    REFRESH_RESULTS_BUTTON => self.refresh_active_results(index),
-                    HIDE_RESULTS_BUTTON => {
-                        self.windows[index].clear_active_results();
-                        self.windows[index].focus_editor();
-                    }
-                    // Moving through the list with the keyboard stays there until Enter.
-                    RESULTS_LIST
-                        if code == LBN_DBLCLK || (code == LBN_SELCHANGE && !self.keyboard_used) =>
-                    {
-                        self.jump_to_result(index);
-                    }
-                    MATCH_CASE_BUTTON => {
-                        let checked =
-                            message(self.windows[index].controls.match_case, BM_GETCHECK, 0, 0)
-                                == BST_CHECKED as isize;
-                        if let Some(tab) = self.windows[index].selected_mut() {
-                            tab.search.match_case = checked;
-                        }
-                        self.live_search(index);
-                    }
-                    WHOLE_WORD_BUTTON => {
-                        let checked =
-                            message(self.windows[index].controls.whole_word, BM_GETCHECK, 0, 0)
-                                == BST_CHECKED as isize;
-                        if let Some(tab) = self.windows[index].selected_mut() {
-                            tab.search.whole_word = checked;
-                        }
-                        self.live_search(index);
-                    }
-                    REGEX_BUTTON => {
-                        let checked =
-                            message(self.windows[index].controls.regex, BM_GETCHECK, 0, 0)
-                                == BST_CHECKED as isize;
-                        if let Some(tab) = self.windows[index].selected_mut() {
-                            tab.search.use_regex = checked;
-                        }
-                        self.windows[index].update_panel_hint();
-                        self.live_search(index);
-                    }
-                    MULTILINE_BUTTON => {
-                        let checked =
-                            message(self.windows[index].controls.multiline, BM_GETCHECK, 0, 0)
-                                == BST_CHECKED as isize;
-                        if let Some(tab) = self.windows[index].selected_mut() {
-                            tab.search.multiline = checked;
-                        }
-                        self.windows[index].update_panel_hint();
-                        self.windows[index].layout();
-                        self.live_search(index);
-                    }
-                    QUERY_EDIT | REPLACE_EDIT if code == EN_CHANGE => {
-                        let window = &mut self.windows[index];
-                        if window.syncing_search_ui {
-                            return Some(0);
-                        }
-                        let panel = window.panel();
-                        let val = ui_text(l as HWND);
-                        let normalized = search::normalize_newlines(&val);
-                        if let Some(tab) = window.selected_mut() {
-                            if id == QUERY_EDIT && panel != Panel::GoTo {
-                                tab.search.query = normalized;
-                                self.find_history.reset_cursor();
-                            } else if id == REPLACE_EDIT {
-                                tab.search.replacement = normalized;
-                                self.replace_history.reset_cursor();
-                            }
-                        }
-                        if matches!(panel, Panel::Find | Panel::Replace)
-                            && !window.multiline_search()
-                            && (val.contains('\n') || val.contains('\r'))
-                        {
-                            if let Some(tab) = window.selected_mut() {
-                                tab.search.multiline = true;
-                            }
-                            message(window.controls.multiline, BM_SETCHECK, 1, 0);
-                            window.update_panel_hint();
-                            window.layout();
-                        }
-                        if id == QUERY_EDIT && matches!(panel, Panel::Find | Panel::Replace) {
-                            window.schedule_live_search();
-                        }
-                    }
-                    _ if code == EN_VSCROLL
-                        && self.windows[index]
-                            .left_tab()
-                            .is_some_and(|tab| tab.edit as isize == l) =>
-                    {
-                        refresh(hwnd);
-                        self.windows[index].sync_preview_scroll();
-                    }
-                    _ if code == EN_CHANGE => {
-                        self.on_editor_changed(index, l as HWND);
-                    }
-                    _ => {}
-                }
-            }
-            WM_NOTIFY if l != 0 => {
-                let header = unsafe { &*(l as *const NMHDR) };
-                if header.code == editor::SEL_CHANGE {
-                    refresh(hwnd);
-                    self.windows[index].sync_preview_scroll();
-                    unsafe { SetTimer(hwnd, SEL_OVERLAY_TIMER, SEL_OVERLAY_DEBOUNCE_MS, None) };
-                } else if header.code == editor::EN_LINK
-                    && header.hwndFrom == self.windows[index].preview
-                {
-                    let link = unsafe { &*(l as *const editor::EnLink) };
-                    if link.msg == WM_LBUTTONUP {
-                        let url = self.windows[index]
-                            .preview_rendered
-                            .link_at(link.range.start.max(0) as u32)
-                            .map(str::to_owned);
-                        if let Some(url) = url {
-                            self.open_preview_link(index, &url);
-                        }
-                    }
-                }
-            }
-            WM_CONTEXTMENU => {
-                let target = w as HWND;
-                let window = &mut self.windows[index];
-                window.focus_pane(target);
-                let kind = if window.selected().is_some() && window.active_edit() == target {
-                    MenuKind::EditorContext
-                } else if window.preview_shown && window.preview == target {
-                    MenuKind::PreviewContext
-                } else {
-                    return None;
-                };
-                let mut pt = POINT { x, y };
-                unsafe {
-                    if GetFocus() != target {
-                        SetFocus(target);
-                    }
-                    if x == -1 && y == -1 {
-                        let mut caret = POINT { x: 16, y: 16 };
-                        if GetCaretPos(&mut caret) == 0 {
-                            caret = POINT { x: 16, y: 16 };
-                        }
-                        let target_rc = client(target);
-                        caret.x = caret.x.clamp(8, (target_rc.right - 8).max(8));
-                        caret.y = caret.y.clamp(8, (target_rc.bottom - 8).max(8));
-                        ClientToScreen(target, &mut caret);
-                        pt = caret;
-                    }
-                    ScreenToClient(hwnd, &mut pt);
-                }
-                self.queue_menu(index, pt, kind);
-            }
-            WM_DROPFILES => {
-                let drop = w as HDROP;
-                let paths = unsafe {
-                    let count = DragQueryFileW(drop, u32::MAX, null_mut(), 0);
-                    let paths = (0..count)
-                        .filter_map(|index| {
-                            let size = DragQueryFileW(drop, index, null_mut(), 0);
-                            let mut buffer = vec![0; size as usize + 1];
-                            let read = DragQueryFileW(drop, index, buffer.as_mut_ptr(), size + 1);
-                            (read != 0).then(|| {
-                                PathBuf::from(OsString::from_wide(&buffer[..read as usize]))
-                            })
-                        })
-                        .collect();
-                    DragFinish(drop);
-                    paths
-                };
-                self.open_paths(index, paths);
-            }
+            WM_COMMAND => return self.on_command(index, hwnd, w, l),
+            WM_NOTIFY if l != 0 => self.on_notify(index, hwnd, l),
+            WM_CONTEXTMENU => return self.on_context_menu(index, hwnd, w, x, y),
+            WM_DROPFILES => self.on_drop_files(index, w),
             _ => return None,
         }
         Some(0)
@@ -7359,6 +5213,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, id: u32, w: WPARAM, l: LPARAM)
     }
     if id == WM_QUERYENDSESSION || id == WM_ENDSESSION {
         return end_session_message(hwnd, id, w);
+    }
+    match id {
+        WM_GETOBJECT => {
+            let describe = || with_app(|app| Some(app.describe(app.index(hwnd)?))).flatten();
+            if let Some(result) = accessibility::answer(hwnd, w, l, describe) {
+                return result;
+            }
+        }
+        accessibility::TELL => {
+            accessibility::tell(hwnd);
+            return 0;
+        }
+        WM_DESTROY => accessibility::forget(hwnd),
+        _ => {}
     }
     if id == WM_GETMINMAXINFO && l != 0 {
         let info = unsafe { &mut *(l as *mut MINMAXINFO) };

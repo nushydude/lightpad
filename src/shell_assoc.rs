@@ -207,20 +207,23 @@ pub fn set_context_menu(enabled: bool, exe_path: &Path) -> Result<(), String> {
     set_context_menu_in(LIVE_ROOTS, enabled, exe_path)
 }
 
-/// Selects a file in its Explorer folder. Runs on its own thread: a dead share can take minutes.
-pub fn reveal_in_explorer(path: PathBuf) {
-    std::thread::spawn(move || unsafe {
+/// Selects a file in its Explorer folder, and returns whether that worked. Needs a thread of its
+/// own, because it initialises COM and a dead share can take minutes.
+pub fn reveal_in_explorer(path: &Path) -> bool {
+    unsafe {
         if CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) < 0 {
-            return;
+            return false;
         }
-        let item = shell_item(&path);
-        if !item.is_null() {
+        let item = shell_item(path);
+        let shown = !item.is_null() && {
             // With no child items, the item itself is selected in its parent folder.
-            SHOpenFolderAndSelectItems(item, 0, null(), 0);
+            let result = SHOpenFolderAndSelectItems(item, 0, null(), 0);
             ILFree(item);
-        }
+            result >= 0
+        };
         CoUninitialize();
-    });
+        shown
+    }
 }
 
 /// The shell's name for an existing file, or null. Free it with `ILFree`.

@@ -295,6 +295,8 @@ pub enum Banner<'a> {
     ExternalChanged {
         message: &'a str,
         can_keep: bool,
+        /// The second button opens the file instead of keeping the text.
+        opens_file: bool,
     },
     #[allow(dead_code)]
     RecoveryFailed {
@@ -372,7 +374,8 @@ pub struct View<'a> {
     pub dark: bool,
     pub gutter: Option<Gutter<'a>>,
     /// Divider between the editor and the Markdown preview: (x, top, height).
-    pub divider: Option<(i32, i32, i32)>,
+    /// The gap between the panes, and where in it the line is drawn.
+    pub divider: Option<(RECT, i32)>,
 }
 
 pub struct Tab<'a> {
@@ -1003,94 +1006,72 @@ impl Chrome {
     }
 
     pub fn hit_test(&self, input: &HitInput<'_>) -> Hit {
-        fn contains(r: &RECT, x: i32, y: i32) -> bool {
-            x >= r.left && x < r.right && y >= r.top && y < r.bottom
-        }
-        if !self.distraction_free && input.y < self.menu_bar_height() {
-            for (menu, rect) in self.menu_rects() {
-                if contains(&rect, input.x, input.y) {
-                    return Hit::Menu(menu);
-                }
-            }
-            let (upd, parse, fmt, lang) = self.right_controls(
+        self.hit_areas(input)
+            .into_iter()
+            .find(|(_, r)| {
+                input.x >= r.left && input.x < r.right && input.y >= r.top && input.y < r.bottom
+            })
+            .map_or(Hit::None, |(hit, _)| hit)
+    }
+
+    /// Everything that can be clicked. Where two overlap, the first one counts.
+    pub fn hit_areas(&self, input: &HitInput<'_>) -> Vec<(Hit, RECT)> {
+        let mut areas = Vec::new();
+        if !self.distraction_free {
+            areas.extend(
+                self.menu_rects()
+                    .map(|(menu, rect)| (Hit::Menu(menu), rect)),
+            );
+            let (update, parse, format, language) = self.right_controls(
                 input.width,
                 input.can_format,
                 input.has_parse,
                 input.has_update,
                 input.show_language,
             );
-            if lang.is_some_and(|r| contains(&r, input.x, input.y)) {
-                return Hit::LanguageBtn;
-            }
-            if fmt.is_some_and(|r| contains(&r, input.x, input.y)) {
-                return Hit::FormatBtn;
-            }
-            if parse.is_some_and(|r| contains(&r, input.x, input.y)) {
-                return Hit::ParseBadge;
-            }
-            if upd.is_some_and(|r| contains(&r, input.x, input.y)) {
-                return Hit::Update;
-            }
-            return Hit::None;
-        }
-        if input.y < self.top() {
+            let controls = [
+                (Hit::LanguageBtn, language),
+                (Hit::FormatBtn, format),
+                (Hit::ParseBadge, parse),
+                (Hit::Update, update),
+            ];
+            areas.extend(controls.into_iter().filter_map(|(hit, r)| Some((hit, r?))));
             let (start, shown, tab_width, overflow) =
                 self.visible_tabs(input.width, input.tab_count, input.active, input.first_tab);
-            if overflow && contains(&self.overflow_rect(input.width), input.x, input.y) {
-                return Hit::TabsOverflow;
+            if overflow {
+                areas.push((Hit::TabsOverflow, self.overflow_rect(input.width)));
             }
-            if contains(&self.new_tab_rect(shown, tab_width), input.x, input.y) {
-                return Hit::New;
-            }
+            areas.push((Hit::New, self.new_tab_rect(shown, tab_width)));
             for i in start..start + shown {
-                let r = self.tab_rect(i, start, tab_width);
-                if contains(&r, input.x, input.y) {
-                    if input.x >= r.right - self.scale(30) {
-                        return Hit::Close(i);
-                    }
-                    return Hit::Tab(i);
-                }
+                let mut tab = self.tab_rect(i, start, tab_width);
+                let edge = (tab.right - self.scale(30)).max(tab.left);
+                let close = RECT { left: edge, ..tab };
+                tab.right = edge;
+                areas.extend([(Hit::Tab(i), tab), (Hit::Close(i), close)]);
             }
-            return Hit::None;
         }
-        let banner_h = self.banner_h(input.banner);
-        if banner_h > 0 && input.y < self.top() + banner_h {
-            return self
-                .banner_buttons(input.width, input.banner)
-                .into_iter()
-                .find(|(_, r)| contains(r, input.x, input.y))
-                .map_or(Hit::None, |(hit, _)| hit);
-        }
+        areas.extend(self.banner_buttons(input.width, input.banner));
         if input.status_segments.is_some() && input.height > 0 {
-            let status_top = (input.height - self.bottom()).max(self.top() + banner_h);
-            if input.y >= status_top && input.y < input.height {
-                let layout = self.status_layout(
-                    None,
-                    input.width,
-                    status_top,
-                    input.height,
-                    input.status,
-                    input.status_is_error,
-                    input.status_segments,
-                );
-                if layout.zoom.is_some_and(|r| contains(&r, input.x, input.y)) {
-                    return Hit::StatusZoom;
-                }
-                if layout.eol.is_some_and(|r| contains(&r, input.x, input.y)) {
-                    return Hit::StatusEol;
-                }
-                if layout
-                    .encoding
-                    .is_some_and(|r| contains(&r, input.x, input.y))
-                {
-                    return Hit::StatusEncoding;
-                }
-                if layout.info.is_some_and(|r| contains(&r, input.x, input.y)) {
-                    return Hit::StatusInfo;
-                }
-            }
+            let status_top =
+                (input.height - self.bottom()).max(self.top() + self.banner_h(input.banner));
+            let layout = self.status_layout(
+                None,
+                input.width,
+                status_top,
+                input.height,
+                input.status,
+                input.status_is_error,
+                input.status_segments,
+            );
+            let segments = [
+                (Hit::StatusZoom, layout.zoom),
+                (Hit::StatusEol, layout.eol),
+                (Hit::StatusEncoding, layout.encoding),
+                (Hit::StatusInfo, layout.info),
+            ];
+            areas.extend(segments.into_iter().filter_map(|(hit, r)| Some((hit, r?))));
         }
-        Hit::None
+        areas
     }
 
     #[cfg(test)]
@@ -1222,7 +1203,8 @@ impl Chrome {
                         }
                     }
                 }
-                if let Some((x, top, divider_h)) = view.divider {
+                if let Some((gap, x)) = view.divider {
+                    fill(dc, gap, p.paper);
                     let hovered = view.hover == Hit::PreviewDivider;
                     let w = if hovered {
                         self.scale(2)
@@ -1234,9 +1216,8 @@ impl Chrome {
                         dc,
                         RECT {
                             left: x,
-                            top,
                             right: x + w,
-                            bottom: top + divider_h,
+                            ..gap
                         },
                         color,
                     );
@@ -1874,7 +1855,11 @@ impl Chrome {
                             p,
                         );
                     }
-                    Banner::ExternalChanged { message, can_keep } => {
+                    Banner::ExternalChanged {
+                        message,
+                        can_keep,
+                        opens_file,
+                    } => {
                         let (reload_r, keep_r) = self.external_changed_buttons(width, can_keep);
                         text(
                             dc,
@@ -1900,7 +1885,11 @@ impl Chrome {
                             self.draw_banner_button(
                                 dc,
                                 keep_r,
-                                "Keep Current",
+                                if opens_file {
+                                    "Open File"
+                                } else {
+                                    "Keep Current"
+                                },
                                 view.hover == Hit::ExternalKeep,
                                 BannerBtnStyle::Neutral,
                                 p,
@@ -1990,7 +1979,7 @@ impl Chrome {
                     Some(seg),
                 );
                 let info_hovered = !view.status_is_error && view.hover == Hit::StatusInfo;
-                if info_hovered && let Some(r) = layout.info {
+                if let Some(r) = layout.info.filter(|_| info_hovered) {
                     round_rect(dc, r, s(4), p.menu_hover, None);
                 }
                 text(
@@ -2603,6 +2592,7 @@ mod tests {
             let ext = Banner::ExternalChanged {
                 message: "File changed on disk",
                 can_keep: true,
+                opens_file: false,
             };
             let (ext_reload, ext_keep) = chrome.external_changed_buttons(width, true);
             let ext_keep = ext_keep.unwrap();

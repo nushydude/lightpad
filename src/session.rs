@@ -175,6 +175,20 @@ pub fn delete_draft(base_dir: &Path, draft_id: &str) {
     }
 }
 
+/// Removes the draft of work that was saved or given up. Until the next snapshot, the session still
+/// names the draft, so a marker says that nothing was lost.
+pub fn retire_draft(base_dir: &Path, draft_id: &str) {
+    if let Some(path) = draft_path(base_dir, draft_id) {
+        if fs::rename(&path, path.with_extension("done")).is_err() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+pub fn draft_is_retired(base_dir: &Path, draft_id: &str) -> bool {
+    draft_path(base_dir, draft_id).is_some_and(|path| path.with_extension("done").is_file())
+}
+
 pub fn draft_exists(base_dir: &Path, draft_id: &str) -> bool {
     draft_path(base_dir, draft_id).is_some_and(|path| path.is_file())
 }

@@ -1108,7 +1108,6 @@ impl App {
     }
 
     pub(super) fn jump_to_result(&mut self, index: usize) {
-        let indent = self.format_options.indent;
         let sel = message(
             self.windows[index].controls.results_list,
             LB_GETCURSEL,
@@ -1170,8 +1169,6 @@ impl App {
             unsafe { SetForegroundWindow(self.windows[target_win_idx].hwnd) };
         }
         let hwnd = self.windows[target_win_idx].hwnd;
-        let syntax_highlight = self.windows[target_win_idx].syntax_highlight;
-        let dark = self.windows[target_win_idx].dark;
         match target {
             MatchTarget::Edit { start, end } => {
                 let edit = self.windows[target_win_idx].active_edit();
@@ -1180,29 +1177,22 @@ impl App {
                 unsafe { SetFocus(edit) };
             }
             MatchTarget::Large { offset } => {
-                let tab = &mut self.windows[target_win_idx].tabs[target_tab_pos];
-                match jump_and_highlight_large(
-                    tab,
+                let found = PageMatch {
                     offset,
-                    None,
-                    &query,
+                    matched_bytes: None,
+                    query,
                     options,
-                    indent,
-                    syntax_highlight,
-                    dark,
-                ) {
-                    Ok(note) => {
-                        self.windows[target_win_idx].notice =
-                            note.unwrap_or_else(|| format!("Match at byte {offset}"));
-                    }
-                    Err(error) => {
-                        self.push_alert(hwnd, error.to_string());
-                    }
-                }
-                self.windows[target_win_idx].sync_clone();
+                };
+                self.open_match(target_win_idx, target_tab_pos, found);
             }
         }
         refresh(hwnd);
+    }
+
+    /// Opens the page around a match, with about 1 KiB before it so that it isn't on the first line.
+    pub(super) fn open_match(&mut self, index: usize, pos: usize, found: PageMatch) {
+        let from = found.offset.saturating_sub(1024);
+        self.open_page(index, pos, from, PageThen::Match(found));
     }
 
     pub(super) fn find_all_tabs(&mut self, index: usize) {
@@ -1229,17 +1219,23 @@ impl App {
         let mut tabs_with_hits = 0usize;
         let mut skipped_large = 0usize;
         let mut unavailable = 0usize;
+        let mut loading = 0usize;
 
-        for pos in 0..window.tabs.len() {
-            // A tab that could not be read is tried again when it is shown, not on each search.
-            let failed = window.tabs[pos]
-                .unloaded()
-                .is_some_and(|held| held.error.is_some());
-            if failed || !window.ensure_loaded(pos) {
-                unavailable += 1;
+        // A tab that could not be read is tried again when it is shown, not on each search.
+        let untried = |tab: &Tab| tab.unloaded().is_some_and(|held| held.error.is_none());
+        let unread: Vec<usize> = (0..window.tabs.len())
+            .filter(|&pos| untried(&window.tabs[pos]))
+            .collect();
+        window.ensure_loaded_by(&unread, soon());
+        for tab in &window.tabs {
+            if let Some(held) = tab.unloaded() {
+                if held.loading {
+                    loading += 1;
+                } else {
+                    unavailable += 1;
+                }
                 continue;
             }
-            let tab = &window.tabs[pos];
             if tab.viewing() {
                 skipped_large += 1;
                 continue;
@@ -1266,11 +1262,17 @@ impl App {
             }
         }
 
-        let unavailable = match unavailable {
+        let mut unavailable = match unavailable {
             0 => String::new(),
             1 => " · 1 unavailable tab skipped".into(),
             n => format!(" · {n} unavailable tabs skipped"),
         };
+        if loading > 0 {
+            let word = if loading == 1 { "tab" } else { "tabs" };
+            unavailable.push_str(&format!(
+                " · {loading} {word} still being opened, search again soon"
+            ));
+        }
         let query_preview = search::compact_preview(&query, 50);
         if total == 0 {
             window.set_cross_tab_results(None);
@@ -1459,56 +1461,28 @@ fn append_edit_search_rows(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn jump_and_highlight_large(
+/// Selects a match on the page that was opened for it. `mapped` is where it is in the page's text.
+/// Returns what to tell the user, if anything is unusual.
+pub(super) fn select_match(
     tab: &mut Tab,
-    offset: u64,
-    matched_bytes: Option<usize>,
-    query: &str,
-    options: SearchOptions,
-    indent: Indent,
+    mapped: Option<(i32, i32)>,
+    found: &PageMatch,
     syntax_highlight: bool,
     dark: bool,
-) -> io::Result<Option<String>> {
-    // Load ~1 KiB of leading context so the match isn't cramped on line 1.
-    let target_start = offset.saturating_sub(1024);
-    show_page(
-        tab,
-        target_start,
-        PageMove::Jump,
-        indent,
-        syntax_highlight,
-        dark,
-    )?;
-
-    let compiled = CompiledQuery::compile(query, options).ok();
+) -> Option<String> {
+    let (offset, matched_bytes) = (found.offset, found.matched_bytes);
+    let compiled = CompiledQuery::compile(&found.query, found.options).ok();
     let (raw_u16_range, is_pretty, raw_start_byte) = {
         let Mode::View {
-            file: Some(file),
-            start,
-            end,
-            raw_text,
-            pretty,
-            ..
-        } = &mut tab.mode
+            raw_text, pretty, ..
+        } = &tab.mode
         else {
-            return Ok(None);
+            return None;
         };
-        let page = Page {
-            start: *start,
-            end: *end,
-            text: std::mem::take(raw_text),
-            had_invalid_utf8: false,
-        };
-        let mapped = match matched_bytes {
-            Some(len) => file.map_raw_range_to_utf16(&page, offset, len)?,
-            None => file.map_raw_range_to_utf16(&page, offset, 0)?,
-        };
-        *raw_text = page.text;
         let Some((u16_start, mut u16_end)) = mapped else {
-            return Ok(Some(format!(
+            return Some(format!(
                 "Match at raw offset {offset} is outside the loaded page"
-            )));
+            ));
         };
         let raw_byte_start = search::utf16_to_byte(raw_text, u16_start);
         if matched_bytes.is_none() {
@@ -1526,7 +1500,7 @@ pub(super) fn jump_and_highlight_large(
     if !is_pretty {
         editor::select(tab.edit, raw_u16_range.0, raw_u16_range.1, true);
         unsafe { SetFocus(tab.edit) };
-        return Ok(None);
+        return None;
     }
 
     // In Pretty mode, try mapping the exact occurrence index if Pretty did not split/alter matches.
@@ -1553,7 +1527,7 @@ pub(super) fn jump_and_highlight_large(
     if let Some((s, e)) = pretty_sel {
         editor::select(tab.edit, s, e, true);
         unsafe { SetFocus(tab.edit) };
-        return Ok(None);
+        return None;
     }
 
     // Pretty mode prevented exact raw-offset mapping: fall back cleanly to raw view.
@@ -1567,7 +1541,7 @@ pub(super) fn jump_and_highlight_large(
     highlight_tab_now(tab, syntax_highlight, dark);
     editor::select(tab.edit, raw_u16_range.0, raw_u16_range.1, true);
     unsafe { SetFocus(tab.edit) };
-    Ok(Some(format!(
+    Some(format!(
         "Match at byte {offset} (switched from Pretty to Raw view for exact highlight)"
-    )))
+    ))
 }

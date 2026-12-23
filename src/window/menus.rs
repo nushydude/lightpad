@@ -711,8 +711,14 @@ impl App {
                     menu.separator();
                     menu.action(PrevPage, 0);
                     menu.action(NextPage, 0);
-                    menu.action(FollowFile, checked(window.follows_end()));
+                } else {
+                    menu.separator();
                 }
+                let available = tab.path.is_some() && tab.unloaded().is_none();
+                menu.action(
+                    FollowFile,
+                    checked(window.follows_end()) | if available { 0 } else { MF_GRAYED },
+                );
             }
             MenuKind::Top(TopMenu::Tabs) => {
                 menu.action(QuickSwitchTab, 0);

@@ -58,42 +58,43 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 
 | ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 |---|---|---|---|---|---|---|---|
-| BL-081 | P2 | perf | window | M | open | Keep format on save from blocking the window | Format on save runs on the UI thread, and twice for Windows-1252 and Latin-1 files (check_save_encoding, then save_to_path_with_policy in src/window.rs). 1,200 nested JS arrays take 5.3 s. |
-| BL-073 | P3 | cleanup | window | S | open | Stop tests racing on the system clipboard | aud001_reopened_untitled_undo_redo_cut_paste_and_periodic_checkpoint failed once when several test runs shared the clipboard; cargo test also overwrites the developer's clipboard. |
-| BL-074 | P3 | perf | search | S | open | Avoid rescanning for the missing newline form in paged multi-line search | From code: find_earliest (src/document.rs) searches the chunk again for the absent CRLF or LF form after every match, quadratic within a chunk when matches are dense. Seen: a needle ending in a newline on a 9.6 MB CRLF file ran over 5 minutes in a debug build. |
-| BL-075 | P3 | bug | document | S | open | Show unpaired surrogates lossily in paged UTF-16 files | From code: decode_large_slice (src/document.rs) fails the page and aborts regex search on one unpaired surrogate, while invalid UTF-8 is shown lossily. |
-| BL-077 | P3 | bug | editor | S | open | Reject rich text and image drops into the editor | From code: RichEdit handles OLE drops itself (editor::create), so dragged rich text or images can still bring formatting or objects in. Needs ES_NOOLEDRAGDROP or an OLE callback. |
-| BL-079 | P3 | bug | editor | S | open | Keep all cursors on Ctrl+Shift+V | From code: classify_clipboard_cmd (src/editor.rs) requires no Shift, so Ctrl+Shift+V with several cursors collapses to one. |
-| BL-080 | P3 | cleanup | window | S | open | Let a failing window test report its message | A panicking test that still holds an App aborts the whole run with a thread-local storage error, hiding the assertion. |
-| BL-082 | P3 | bug | persistence | S | open | Take over the session when the first instance has gone | From code: acquire_or_handoff decides ownership once. If the old instance takes over 500 ms to exit, a quick relaunch runs without restore or backups for its whole life. |
-| BL-083 | P3 | perf | window | S | open | Keep external change checks off the UI thread | From code: Tab::check_disk reads file metadata when a window is activated, so an active tab on a dead share can stall. It could also refresh a missing or stale Tab.canonical. |
-| BL-084 | P3 | bug | persistence | S | open | Do not report saved work as an unrestored draft | From code: a crash within about 5 s of saving a file or closing an Untitled tab makes the next start say 1 saved draft couldn't be restored, although nothing was lost. |
-| BL-085 | P3 | ux | editor | S | open | Group typing in the split clone into fewer undo steps | Each key typed in the right pane of a split document is one undo step in the shared history, which holds 256 steps, so older steps are pushed out sooner. |
 | BL-086 | P3 | bug | editor | M | open | Keep undo history at the first accent or emoji | RichEdit limit, also in v0.12.0: the first combining mark, joined emoji, Thai or Hebrew text in a tab drops the undo steps before it. After that, selecting in lines over 64K units fails. editor.rs join_unrecorded keeps only that edit itself exact for Replace All and transforms; paste and typing are not covered. |
-| BL-087 | P3 | perf | editor | M | open | Avoid the first-edit stall in large emoji documents | Measured in-process: 3.3 to 3.9 s for the first edit in a 7 MB document full of emoji. Opening a split on 7.5 MB also takes about 1.2 s. |
-| BL-088 | P3 | perf | window | M | open | Load restored tabs off the UI thread | Measured: a tab on an unreachable share blocks the window about 21 s the first time it is shown, also at start if it is the active tab. The first Find in All Tabs also reads every unread tab at once. See Window::ensure_loaded. |
-| BL-089 | P3 | ux | window | S | open | Offer a way out when a draft can't be read | Reproduced: with a damaged draft and a good file on disk, the tab shows only the error. Answering Yes to the save prompt does nothing; opening the file needs giving up the draft first. Nothing is lost silently. |
-| BL-090 | P3 | feature | document | M | open | Follow small log files too | Follow end of file works only in the paged viewer, so not for logs under 8 MiB. |
-| BL-091 | P3 | perf | window | M | open | Read pages off the UI thread | From code: page turns, Go To and search jumps read the disk in show_page on the UI thread and can stall on a dead share. |
-| BL-092 | P3 | ux | chrome | L | open | Add UI Automation support | Split from BL-068. Tabs, menus and banners are painted, so screen readers see nothing; the F6 focus on banner buttons is painted too. |
-| BL-093 | P3 | ux | chrome | S | open | Show notices in distraction-free mode | The status bar is hidden in F11, so notices, including how to leave the mode, are never seen. |
-| BL-094 | P3 | bug | window | S | open | Do not save automatic wrap as a setting | From code: opening a file with very long lines turns wrap on for the window and the next save stores that as the user's choice. |
-| BL-095 | P3 | ux | window | S | open | Say so when Reveal in Explorer fails | From code: nothing happens and nothing is said if the file was deleted or renamed. shell_assoc.rs reveal_in_explorer. |
-| BL-096 | P3 | ux | editor | S | open | Use system colours for editor overlays in high contrast | Compare tints, occurrences, brackets and the current line keep fixed blended colours in high contrast. editor.rs overlay painting; chrome::contrast(). |
-| BL-097 | P3 | bug | editor | S | open | Restore the exact caret when undoing a line command from the second pane | From BL-065: after Ctrl+/ in the clone, undo puts the caret at the start of the changed span, not at its old column. |
-| BL-098 | P3 | bug | scripts | S | open | Make tests that fake held keys independent of real input | Found: SetKeyboardState is reset by real keyboard or focus activity, so tests such as shift_enter_inserts_an_ordinary_line_break fail now and then, and a failed RichEdit test then ends the process with an access violation. See also BL-073. |
-| BL-099 | P3 | perf | window | S | open | Colour undo and redo without recolouring plain documents | From code: Window::restore_default_ink recolours a whole plain-text document on every undo and redo. Not measured on large files. |
-| BL-106 | P3 | bug | chrome | S | open | Paint the whole gap between panes | Seen in screenshots, also in v0.11: only 1 px of the 5 px divider is painted, so the rest keeps old pixels after a theme change. chrome.rs draws view.divider; fill preview_divider_rect first. |
-| BL-107 | P3 | cleanup | chrome | S | open | Match the declared Rust version to the code | From code: Cargo.toml says rust-version 1.86, but chrome.rs uses a let chain (if info_hovered && let Some(r)), which needs 1.88. Nest the two ifs or raise rust-version. |
-| BL-108 | P3 | cleanup | window | L | open | Break up the longest functions in window.rs | Left by BL-071, which moved code only: App::action (1,104 lines), finish_jobs (646), execute_modal_task (579) and window_message (499). This changes code, so split it by function. |
 | BL-109 | P3 | bug | editor | L | open | Undo and redo exactly in lines over 48K units with emoji | RichEdit's own undo loses its place there, in v0.12.0 too. The first undo of most Lightpad commands is now right, without the old caret position; joining lines into such a row (Minify JSON), redo, a second undo, undo after turning wrap off, undo of plain typing (from tests) and undo of inserting over 48K units with an emoji (wrap on, or caret at the end) can still give wrong text or do nothing. Wrapping during edit and undo fixed most cases but took 13 s at 300K units. See apply_diff in src/editor.rs. |
-| BL-110 | P3 | bug | search | S | open | Count every match of a regex in paged files | Seen, also in v0.12.0: "[^"]*" finds 339,622 of 339,624 strings in a 9 MB file, so a match at a chunk edge is probably paired wrongly. scan_regex_chunks in src/document.rs. |
-| BL-111 | P3 | perf | editor | S | open | Make Select all occurrences linear | Measured, debug build, also in v0.12.0: Ctrl+Shift+L on a letter takes 38, 93 and 300 ms at 25, 50 and 100 KB. |
+| BL-112 | P3 | perf | editor | M | open | Shorten loading and splitting large emoji documents | Measured, release build without LTO, text dense in joined emoji: 2 MB loads in 4.9 s and splits in 7.0 s; 7 MB loads in 20.6 s and splits in 24.3 s. The time is RichEdit streaming the text in (EM_STREAMIN) on the UI thread. Left by BL-087. |
 
 ## Completed
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-111 | P3 | perf | editor | S | done | Make Select all occurrences linear | 2026-12-23: Select all occurrences is linear. |
+| BL-110 | P3 | bug | search | S | done | Count every match of a regex in paged files | 2026-12-23: Regex matches at page edges are all counted in paged files. |
+| BL-108 | P3 | cleanup | window | L | done | Break up the longest functions in window.rs | 2026-12-23: Split by function into actions, jobs, flows and messages; window.rs went from about 7,500 to 5,200 lines. |
+| BL-107 | P3 | cleanup | chrome | S | done | Match the declared Rust version to the code | 2026-12-23: Declared Rust version and code agree. |
+| BL-106 | P3 | bug | chrome | S | done | Paint the whole gap between panes | 2026-12-23: The whole gap between panes is painted. |
+| BL-099 | P3 | perf | window | S | done | Colour undo and redo without recolouring plain documents | 2026-12-23: Undo and redo in plain documents skip the recolouring. |
+| BL-098 | P3 | bug | scripts | S | done | Make tests that fake held keys independent of real input | 2026-12-23: Key state goes through editor::key_down, which tests can set. |
+| BL-097 | P3 | bug | editor | S | done | Restore the exact caret when undoing a line command from the second pane | 2026-12-23: Undo from the second pane restores that pane's caret. |
+| BL-096 | P3 | ux | editor | S | done | Use system colours for editor overlays in high contrast | 2026-12-23: Overlays use system colours in high contrast. |
+| BL-095 | P3 | ux | window | S | done | Say so when Reveal in Explorer fails | 2026-12-23: A failed Reveal in Explorer shows a notice. |
+| BL-094 | P3 | bug | window | S | done | Do not save automatic wrap as a setting | 2026-12-23: Automatic wrap for long lines is no longer saved as the setting. |
+| BL-093 | P3 | ux | chrome | S | done | Show notices in distraction-free mode | 2026-12-23: Notices show in distraction-free mode. |
+| BL-092 | P3 | ux | chrome | L | done | Add UI Automation support | 2026-12-23: UI Automation provider for tabs, menus, banners and status bar, checked with a real client. ADR-0010. |
+| BL-091 | P3 | perf | window | M | done | Read pages off the UI thread | 2026-12-23: Pages are read on a worker. ADR-0009. |
+| BL-090 | P3 | feature | document | M | done | Follow small log files too | 2026-12-23: Follow works on files of any size. |
+| BL-089 | P3 | ux | window | S | done | Offer a way out when a draft can't be read | 2026-12-23: The banner for an unreadable draft offers Open File. |
+| BL-088 | P3 | perf | window | M | done | Load restored tabs off the UI thread | 2026-12-23: Restored tabs load on a worker. ADR-0009. |
+| BL-087 | P3 | perf | editor | M | done | Avoid the first-edit stall in large emoji documents | 2026-12-23: The gutter takes its line count from the line index instead of EM_GETLINECOUNT: first edit about 7 ms, was 3.4 s at 2 MB. Load and split time is BL-112. |
+| BL-085 | P3 | ux | editor | S | done | Group typing in the split clone into fewer undo steps | 2026-12-23: Consecutive typing in the split clone merges into one undo step. |
+| BL-084 | P3 | bug | persistence | S | done | Do not report saved work as an unrestored draft | 2026-12-23: A draft that matches the saved file is no longer reported as unrestored. |
+| BL-083 | P3 | perf | window | S | done | Keep external change checks off the UI thread | 2026-12-23: Disk checks run on a worker, waited on for at most 150 ms. ADR-0009. |
+| BL-082 | P3 | bug | persistence | S | done | Take over the session when the first instance has gone | 2026-12-23: A running instance takes the session over when its owner has gone. |
+| BL-081 | P2 | perf | window | M | done | Keep format on save from blocking the window | 2026-12-23: Formatting and staging a save run on a worker; the UI thread only finishes it. ADR-0009. |
+| BL-080 | P3 | cleanup | window | S | done | Let a failing window test report its message | 2026-12-23: A failing window test reports its message; cleanup destroys only Lightpad windows. |
+| BL-079 | P3 | bug | editor | S | done | Keep all cursors on Ctrl+Shift+V | 2026-12-23: Ctrl+Shift+V is classified as paste and keeps all cursors. |
+| BL-077 | P3 | bug | editor | S | done | Reject rich text and image drops into the editor | 2026-12-23: Editors take only text and file drops (src/ole_drop.rs). |
+| BL-075 | P3 | bug | document | S | done | Show unpaired surrogates lossily in paged UTF-16 files | 2026-12-23: Unpaired surrogates show as U+FFFD in paged UTF-16 files, also in the first 64 KB. |
+| BL-074 | P3 | perf | search | S | done | Avoid rescanning for the missing newline form in paged multi-line search | 2026-12-23: Paged multi-line search remembers that a newline form is missing and no longer rescans for it. |
+| BL-073 | P3 | cleanup | window | S | done | Stop tests racing on the system clipboard | 2026-12-23: Tests that show windows take turns through a named mutex and put the clipboard text back. |
 | BL-071 | P3 | cleanup | window | L | done | Split window.rs into focused modules | 2026-12-22: Split into src/window/ by BL-100 to BL-105, moving code only; window.rs is 7,376 lines. The long functions left are BL-108. |
 | BL-105 | P3 | cleanup | window | M | done | Move tabs, paging and comparison to window/tabs.rs and window/panes.rs | 2026-12-22: Moved code only. src/window/tabs.rs and panes.rs, 2,222 lines. |
 | BL-104 | P3 | cleanup | window | M | done | Move session and close flows to window/session_flow.rs | 2026-12-22: Moved code only. src/window/session_flow.rs, 1,345 lines. |

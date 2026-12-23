@@ -14,6 +14,8 @@ This directory records notable architectural, packaging, UX, and Windows OS-inte
 | [ADR-0006](0006-split-editor-as-a-mirror.md) | Split Editor as a Mirror, and the Focused Pane as Active Tab | Accepted | 2026-12-22 |
 | [ADR-0007](0007-system-colours-in-high-contrast.md) | System Colours in High Contrast | Accepted | 2026-12-22 |
 | [ADR-0008](0008-colour-only-what-is-on-screen.md) | Colour Only What Is on Screen | Accepted | 2026-12-22 |
+| [ADR-0009](0009-slow-disk-work-off-the-ui-thread.md) | Slow Disk Work off the UI Thread | Accepted | 2026-12-23 |
+| [ADR-0010](0010-ui-automation-from-a-description.md) | UI Automation from a Description of the Window | Accepted | 2026-12-23 |
 
 ## Creating a New ADR
 

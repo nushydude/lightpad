@@ -2,21 +2,48 @@
 
 use super::*;
 
-pub(super) struct SingleInstanceGuard(pub(super) HANDLE);
+/// The single-instance mutex. An instance that does not own it keeps it open to notice when the
+/// owner is gone.
+pub(super) struct SingleInstanceGuard {
+    mutex: HANDLE,
+    owned: bool,
+}
 
 impl SingleInstanceGuard {
     /// False when another Lightpad holds the mutex, and with it the session folder.
     fn owns_session(&self) -> bool {
-        !self.0.is_null()
+        self.owned
+    }
+
+    pub(super) fn owned(mutex: HANDLE) -> Self {
+        Self { mutex, owned: true }
+    }
+
+    pub(super) fn unowned(mutex: HANDLE) -> Self {
+        Self {
+            mutex,
+            owned: false,
+        }
+    }
+
+    /// Takes the mutex if its owner is gone. Only the thread that calls this owns it.
+    fn acquire(&mut self) -> bool {
+        if !self.owned && !self.mutex.is_null() {
+            let waited = unsafe { WaitForSingleObject(self.mutex, 0) };
+            self.owned = waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED;
+        }
+        self.owned
     }
 }
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if !self.mutex.is_null() {
             unsafe {
-                ReleaseMutex(self.0);
-                CloseHandle(self.0);
+                if self.owned {
+                    ReleaseMutex(self.mutex);
+                }
+                CloseHandle(self.mutex);
             }
         }
     }
@@ -142,19 +169,18 @@ fn try_send_handoff(paths: &[PathBuf]) -> bool {
 pub(super) fn acquire_or_handoff(launch: &LaunchArgs) -> Option<SingleInstanceGuard> {
     let mutex = unsafe { CreateMutexW(null(), 1, SINGLE_INSTANCE_MUTEX) };
     if mutex.is_null() {
-        return Some(SingleInstanceGuard(null_mut()));
+        return Some(SingleInstanceGuard::unowned(mutex));
     }
     let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     if !already_exists {
-        return Some(SingleInstanceGuard(mutex));
+        return Some(SingleInstanceGuard::owned(mutex));
     }
     if launch.relaunch {
         let waited = unsafe { WaitForSingleObject(mutex, 15_000) };
         if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
-            return Some(SingleInstanceGuard(mutex));
+            return Some(SingleInstanceGuard::owned(mutex));
         }
-        unsafe { CloseHandle(mutex) };
-        return Some(SingleInstanceGuard(null_mut()));
+        return Some(SingleInstanceGuard::unowned(mutex));
     }
     if try_send_handoff(&launch.paths) {
         unsafe { CloseHandle(mutex) };
@@ -162,14 +188,13 @@ pub(super) fn acquire_or_handoff(launch: &LaunchArgs) -> Option<SingleInstanceGu
     }
     let waited = unsafe { WaitForSingleObject(mutex, 500) };
     if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
-        return Some(SingleInstanceGuard(mutex));
+        return Some(SingleInstanceGuard::owned(mutex));
     }
     if try_send_handoff(&launch.paths) {
         unsafe { CloseHandle(mutex) };
         return None;
     }
-    unsafe { CloseHandle(mutex) };
-    Some(SingleInstanceGuard(null_mut()))
+    Some(SingleInstanceGuard::unowned(mutex))
 }
 
 /// What a finished snapshot changes on the tabs it covered.
@@ -715,8 +740,46 @@ impl App {
         let Some(tab) = self.windows[index].selected_mut() else {
             return false;
         };
-        fill_draft_tab(tab, saved, text, syntax_highlight, dark);
+        let file = saved
+            .path
+            .as_deref()
+            .map(|path| DraftFile::read(Path::new(path)));
+        fill_draft_tab(tab, saved, file, text, syntax_highlight, dark);
         true
+    }
+
+    /// Takes over the session once the instance that kept it is gone.
+    pub(super) fn try_take_over_session(&mut self) {
+        // A dialog may belong to a window that this would close.
+        let busy = self
+            .windows
+            .iter()
+            .any(|win| unsafe { IsWindowEnabled(win.hwnd) } == 0);
+        let owns = |guard: &mut SingleInstanceGuard| guard.acquire();
+        if busy || !self.instance_guard.as_mut().is_some_and(owns) {
+            return;
+        }
+        unsafe { KillTimer(self.notify_hwnd, TAKEOVER_TIMER) };
+        self.session_dir = self.unowned_session.take();
+        self.autosave_alert = None;
+        let before = self.windows.len();
+        self.restore_session(Vec::new());
+        if self.windows.len() > before {
+            let blank = self.windows[..before].iter().position(|win| {
+                win.pending == 0
+                    && matches!(&win.tabs[..], [tab] if tab.path.is_none() && !tab.dirty()
+                        && !tab.viewing() && editor::length(tab.edit) == 0)
+            });
+            let notice = self.windows[0].notice.clone();
+            self.windows[before].notice = notice;
+            if let Some(blank) = blank {
+                self.destroy_window(blank);
+            }
+        }
+        for index in 0..self.windows.len() {
+            self.windows[index].layout();
+            self.schedule_autosave(index);
+        }
     }
 
     pub(super) fn restore_session(&mut self, cli_paths: Vec<PathBuf>) -> Option<usize> {
@@ -726,7 +789,10 @@ impl App {
             .is_some_and(|guard| !guard.owns_session())
         {
             // Writing here would prune the drafts of the instance that owns the folder.
-            self.session_dir = None;
+            self.unowned_session = self.session_dir.take();
+            if !self.notify_hwnd.is_null() {
+                unsafe { SetTimer(self.notify_hwnd, TAKEOVER_TIMER, 2_000, None) };
+            }
             if self.settings.restore_session {
                 self.autosave_alert = Some(
                     "Another Lightpad is running and keeps the session. Edits here are not backed up; save your work."
@@ -759,6 +825,7 @@ impl App {
         } else {
             None
         };
+        let taking_over = !self.windows.is_empty();
         let mut restored_tabs = 0usize;
         let mut restored_drafts = 0usize;
         let mut missing_drafts = 0usize;
@@ -789,12 +856,26 @@ impl App {
                             .is_none_or(|dir| session::draft_is_gone(dir, id))
                     });
                     if gone || (saved_tab.dirty && id.is_none()) {
-                        missing_drafts += 1;
+                        // The app stopped after the work was saved or closed, and before the
+                        // session could say so.
+                        let retired = id.zip(base_dir.as_deref());
+                        if !retired.is_some_and(|(id, dir)| session::draft_is_retired(dir, id)) {
+                            missing_drafts += 1;
+                        }
                         saved_tab.draft_id = None;
                         if saved_tab.path.is_none() {
                             continue;
                         }
                         saved_tab.dirty = false;
+                    }
+                    let open_already = taking_over
+                        && saved_tab.draft_id.is_none()
+                        && saved_tab.path.as_deref().is_some_and(|path| {
+                            let canonical = saved_tab.canonical.as_deref().map(Path::new);
+                            self.find_open_path(Path::new(path), canonical).is_some()
+                        });
+                    if open_already {
+                        continue;
                     }
                     let unread = saved_tab.path.is_some() || saved_tab.draft_id.is_some();
                     let tab = if let (true, Some(dir)) = (unread, &base_dir) {
@@ -818,6 +899,10 @@ impl App {
                     window.tabs.push(tab);
                 }
 
+                if taking_over && self.windows[win_idx].tabs.is_empty() {
+                    self.destroy_window(win_idx);
+                    continue;
+                }
                 if self.windows[win_idx].tabs.is_empty() {
                     self.new_tab(win_idx, None);
                 } else {
@@ -1151,7 +1236,7 @@ impl App {
                 if err != ERROR_ALREADY_EXISTS
                     || unsafe { WaitForSingleObject(mutex, 100) } == WAIT_OBJECT_0
                 {
-                    self.instance_guard = Some(SingleInstanceGuard(mutex));
+                    self.instance_guard = Some(SingleInstanceGuard::owned(mutex));
                 } else {
                     unsafe { CloseHandle(mutex) };
                 }
@@ -1305,6 +1390,10 @@ pub(super) unsafe extern "system" fn notify_proc(
         with_app(App::finish_jobs);
         return 0;
     }
+    if id == WM_TIMER && w == TAKEOVER_TIMER {
+        with_app(App::try_take_over_session);
+        return 0;
+    }
     if id == WM_COPYDATA && l != 0 {
         let cds = unsafe { &*(l as *const COPYDATASTRUCT) };
         if cds.dwData == IPC_ACTIVATE_MAGIC {
@@ -1333,10 +1422,13 @@ pub(super) fn end_session_message(hwnd: HWND, id: u32, w: WPARAM) -> LRESULT {
         }
         return 0;
     }
-    let reason = APP.with(|slot| match slot.try_borrow_mut() {
-        Ok(mut app) => app.as_mut().and_then(|app| app.end_session_blocker()),
-        Err(_) => Some("Lightpad is busy and may have unsaved changes."),
-    });
+    let reason = APP
+        .try_with(|slot| match slot.try_borrow_mut() {
+            Ok(mut app) => app.as_mut().and_then(|app| app.end_session_blocker()),
+            Err(_) => Some("Lightpad is busy and may have unsaved changes."),
+        })
+        .ok()
+        .flatten();
     if let Some(reason) = reason {
         unsafe { ShutdownBlockReasonCreate(hwnd, wide(reason).as_ptr()) };
         return 0;
