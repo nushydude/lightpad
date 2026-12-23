@@ -5,6 +5,7 @@ mod chrome;
 mod commands;
 mod diff;
 mod document;
+mod edit_history;
 mod edit_ops;
 mod editor;
 mod format;

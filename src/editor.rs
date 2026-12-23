@@ -34,6 +34,7 @@ use windows_sys::Win32::{
 };
 
 use crate::diff::{DiffBand, DiffKind};
+use crate::edit_history::{History, Kind};
 use crate::highlight::HighlightSpan;
 use crate::multi_cursor::{self, Cursors, Op, Outcome, Sel};
 
@@ -115,6 +116,16 @@ impl LineIndex {
         let ends = self.starts[1..].iter().chain([&self.len]);
         let lengths = self.starts.iter().zip(ends).map(|(start, end)| end - start);
         lengths.max().unwrap_or(0)
+    }
+
+    /// How much of its line is before `start`, and after `end`. A break right next to them does not
+    /// count, as Backspace and Delete remove it.
+    fn around(&self, start: i32, end: i32) -> (u32, u32) {
+        let (start, end) = (start.max(0) as u32, (end.max(0) as u32).min(self.len));
+        let first = self.starts.partition_point(|&at| at < start.max(1));
+        let last = self.starts.partition_point(|&at| at <= end + 1);
+        let line_end = self.starts.get(last).copied().unwrap_or(self.len);
+        (start - self.starts[first - 1], line_end.saturating_sub(end))
     }
 
     fn logical_caret(&self, pos: usize) -> (isize, isize) {
@@ -345,9 +356,12 @@ struct EditSubclassState {
     is_mirror: bool,
     /// Never read, but the control uses it until it is gone.
     _drops: Box<crate::ole_drop::Callback>,
-    unwrapped: bool,
     /// Whether the control may have held characters that join, which changes it for good.
     joined: bool,
+    /// Stands in for RichEdit's history where that is not exact, which is off meanwhile.
+    history: Option<Box<History>>,
+    /// How many `Recording`s there are; only the outermost one records.
+    recording: u32,
     ink: Option<Ink>,
     box_anchor: Option<(usize, usize)>,
     box_active: Option<(usize, usize)>,
@@ -394,6 +408,10 @@ unsafe extern "system" fn edit_subclass_proc(
     if let Some(result) = handle_multi_cursor(hwnd, msg, w) {
         return result;
     }
+    if let Some(result) = handle_history(hwnd, msg, w) {
+        return result;
+    }
+    let _recording = record_message(hwnd, msg, w, l);
     let typing = is_typing_message(msg, w);
     let mutates_text = !typing && is_mutating_message(msg, w);
     if typing || mutates_text {
@@ -626,11 +644,6 @@ unsafe extern "system" fn edit_subclass_proc(
     let result = unsafe { CallWindowProcW(orig_proc, hwnd, msg, w, l) };
     if typing {
         end_typing(hwnd);
-    }
-    if matches!(msg, EM_UNDO | WM_UNDO | REDO) && has_huge_row(hwnd) {
-        // It can leave the whole text selected, for the next key to replace.
-        let start = selection(hwnd).start;
-        select(hwnd, start, start, true);
     }
     if mutates_text {
         invalidate_line_index(hwnd);
@@ -1068,7 +1081,7 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
     if !control.is_null() {
         message(control, SET_TEXT_MODE, TM_RICHTEXT, 0);
         message(control, EX_LIMIT_TEXT, 0, EDIT_LIMIT as isize);
-        message(control, SET_UNDO_LIMIT, 256, 0);
+        message(control, SET_UNDO_LIMIT, UNDO_LIMIT, 0);
         message(control, SET_BACKGROUND, 0, crate::chrome::PAPER as isize);
         message(control, SET_EVENT_MASK, 0, BASE_EVENT_MASK);
         set_font(control, font);
@@ -1100,8 +1113,9 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
             high_surrogate: None,
             is_mirror: false,
             _drops: crate::ole_drop::attach(control),
-            unwrapped: false,
             joined: false,
+            history: None,
+            recording: 0,
             ink: None,
             box_anchor: None,
             box_active: None,
@@ -1134,20 +1148,7 @@ pub fn set_padding(control: HWND, horizontal: i32, top: i32, bottom: i32) {
 
 pub fn set_view(control: HWND, wrap: bool, zoom: usize) {
     message(control, SET_TARGET, 0, isize::from(!wrap));
-    if let Some(state) = subclass_state(control) {
-        state.unwrapped = !wrap;
-    }
     message(control, SET_ZOOM, zoom, 100);
-}
-
-/// A little below the 64K units where RichEdit loses its place in characters that join.
-const HUGE: u32 = 60_000;
-
-/// Whether the control has a row in which undo can leave wrong text.
-fn has_huge_row(control: HWND) -> bool {
-    subclass_state(control).is_some_and(|state| state.unwrapped)
-        && with_line_index(control, LineIndex::longest_line) > HUGE
-        && subclass_state(control).is_some_and(|state| state.joined)
 }
 
 pub fn zoom(control: HWND) -> Option<usize> {
@@ -1390,6 +1391,7 @@ pub fn load(control: HWND, text: &str, read_only: bool) {
     }
     message(control, EM_SETREADONLY, 0, 0);
     let units: Vec<u16> = text.encode_utf16().collect();
+    let _quiet = Recording::quiet(control);
     stream_plain(control, &units, 0);
     invalidate_line_index(control);
     let dark = subclass_state(control).is_some_and(|state| state.dark);
@@ -1424,6 +1426,7 @@ pub fn restore_default_ink(control: HWND, default_color: u32) {
 pub fn append(control: HWND, text: &str) {
     let units: Vec<u16> = text.encode_utf16().collect();
     let end = length(control);
+    let _quiet = Recording::quiet(control);
     let mut view = view_state(control);
     let mask = message(control, GET_EVENT_MASK, 0, 0);
     let shown = pause_redraw(control);
@@ -1640,9 +1643,12 @@ fn replace_selection(control: HWND, mut units: Vec<u16>) {
 
 pub fn replace(control: HWND, text: &str) {
     clear_cursors(control);
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let sel = selection(control);
+    let _recording = Recording::begin(control, Kind::Command, sel.start, Edit::Span(sel, &units));
     invalidate_line_index(control);
     message(control, STOP_GROUP_TYPING, 0, 0);
-    replace_selection(control, text.encode_utf16().collect());
+    replace_selection(control, units);
     message(control, STOP_GROUP_TYPING, 0, 0);
     invalidate_line_index(control);
 }
@@ -1669,7 +1675,7 @@ impl Change {
 }
 
 /// The smallest span that turns `old` into `new` without cutting a surrogate pair.
-fn changed_span(old: &[u16], new: &[u16]) -> Option<Change> {
+pub fn changed_span(old: &[u16], new: &[u16]) -> Option<Change> {
     if old == new {
         return None;
     }
@@ -1984,7 +1990,6 @@ fn apply_change(
             state.joined = true;
         }
     }
-    let huge_row = undo_caret.is_some() && has_huge_row(control);
     let index_dirty = subclass_state(control).is_none_or(|state| state.line_index_dirty);
     let mut rewritten = false;
     let view = view_state(control);
@@ -1998,10 +2003,9 @@ fn apply_change(
     let right = {
         let _group = EditCollection::begin(control);
         let mut exact = true;
-        if let Some(caret) = undo_caret.filter(|_| !huge_row) {
+        if let Some(caret) = undo_caret {
             // Undo restores the caret of a selection edit but not of a range edit, so the step
-            // starts with a selection edit that cancels itself out. In a huge row, undo could
-            // leave part of it behind.
+            // starts with a selection edit that cancels itself out.
             if set_range(control, caret, caret, &[b'x' as u16]) {
                 exact = set_range(control, caret, caret + 1, &[]);
             }
@@ -2040,24 +2044,16 @@ fn apply_diff(
     undo_caret: Option<i32>,
 ) -> bool {
     let mut span = widen(change, &old, new);
-    let row = |at: usize| {
-        let breaks = |&unit: &u16| unit == CR || unit == LF;
-        let end = old[at..].iter().position(breaks);
-        let start = old[..at].iter().rev().position(breaks);
-        start.unwrap_or(at) + end.unwrap_or(old.len() - at)
-    };
-    if span.start == span.old_end
-        && span.new_end - span.start < HUGE as i32
-        && row(span.start as usize) > HUGE as usize
-        && undo_caret.is_some()
-        && has_huge_row(control)
-    {
-        // Undo leaves an insertion before characters that join in such a row, but not a rewrite.
-        span = Change {
-            start: 0,
-            old_end: old.len() as i32,
-            new_end: new.len() as i32,
-        };
+    if span.new_end == span.start && subclass_state(control).is_some_and(|s| s.history.is_some()) {
+        // Deleting takes RichEdit 0.4 s in a line of 300K units, but putting a neighbour of the
+        // deleted text in its place takes less than 1 ms.
+        if span.start > 0 {
+            span.start -= 1;
+        } else if (span.old_end as usize) < old.len() {
+            span.old_end += 1;
+            span.new_end += 1;
+        }
+        span = widen(span, &old, new);
     }
     let undo_caret = undo_caret.map(|at| insertable(&old, at.max(0) as usize) as i32);
     let units = &new[span.start as usize..span.new_end as usize];
@@ -2077,7 +2073,8 @@ pub fn replace_text(control: HWND, new: &str) -> bool {
         return false;
     };
     let caret = selection(control).start.min(old.len() as i32);
-    let undo_caret = (!is_mirror(control)).then_some(caret);
+    let _recording = Recording::begin(control, Kind::Command, caret, Edit::Whole(&new));
+    let undo_caret = records_natively(control).then_some(caret);
     apply_diff(control, change, old, &new, undo_caret);
     if let Some(state) = subclass_state(control).filter(|state| state.is_mirror) {
         state.replaced_at = Some(caret);
@@ -2110,7 +2107,6 @@ fn repeat_typing(
             && subclass_state(control).is_some_and(|state| !state.joined)
             && can_undo(control)
             && !can_redo(control)
-            && !has_huge_row(control)
     };
     let (mut span, mut caret) = (change, undo_caret);
     if let Some(run) = run.filter(joins) {
@@ -2178,8 +2174,7 @@ pub enum Mirrored {
 /// until the current edit, so typing does not have to compare the documents.
 pub fn mirror(source: HWND, target: HWND, one_edit: bool) -> Mirrored {
     let replaced_at = subclass_state(source).and_then(|state| state.replaced_at.take());
-    let undo_caret =
-        |change: Change| (!is_mirror(target)).then_some(replaced_at.unwrap_or(change.old_end));
+    let caret = |change: Change| replaced_at.unwrap_or(change.old_end);
     let done = |change, right| {
         if right {
             Mirrored::Changed(change)
@@ -2201,10 +2196,17 @@ pub fn mirror(source: HWND, target: HWND, one_edit: bool) -> Mirrored {
                 let whole = |exact: bool| {
                     (!exact || length(target) != length(source)).then(|| raw_utf16(source))
                 };
-                let undo_caret = undo_caret(change);
-                let right = match undo_caret {
-                    Some(caret) => repeat_typing(target, change, units, caret, whole),
-                    None => apply_change(target, change, change, &units, None, whole),
+                let caret = caret(change);
+                let sel = Selection {
+                    start: change.start,
+                    end: change.old_end,
+                };
+                let edit = Edit::Span(sel, &units);
+                let _recording =
+                    Recording::begin(target, Kind::Typing, caret, edit).ending_at(change.new_end);
+                let right = match records_natively(target) {
+                    true => repeat_typing(target, change, units, caret, whole),
+                    false => apply_change(target, change, change, &units, None, whole),
                 };
                 return done(change, right);
             }
@@ -2214,8 +2216,295 @@ pub fn mirror(source: HWND, target: HWND, one_edit: bool) -> Mirrored {
     let Some(change) = changed_span(&old, &new) else {
         return Mirrored::Same;
     };
-    let undo_caret = undo_caret(change);
+    let caret = caret(change);
+    // One character, which can have two units, was typed rather than pasted.
+    let one = change.old_end == change.start && change.new_end - change.start <= 2;
+    let kind = if one && replaced_at.is_none() {
+        Kind::Typing
+    } else {
+        Kind::Command
+    };
+    let _recording =
+        Recording::begin(target, kind, caret, Edit::Whole(&new)).ending_at(change.new_end);
+    let undo_caret = records_natively(target).then_some(caret);
     done(change, apply_diff(target, change, old, &new, undo_caret))
+}
+
+/// RichEdit's own undo loses its place in lines of 64K units and more with characters that join,
+/// and in some a little shorter. Edits that involve such a line go into a `History` instead.
+const EXACT_LINE: u32 = 48_000;
+
+/// What an edit is about to do, as far as it is known.
+enum Edit<'a> {
+    /// It replaces about this span with these units.
+    Span(Selection, &'a [u16]),
+    /// It turns the whole text into this.
+    Whole(&'a [u16]),
+}
+
+/// Whether RichEdit's own undo could be wrong for `edit`, before or after it.
+fn needs_exact_history(control: HWND, edit: &Edit) -> bool {
+    let is_break = |&unit: &u16| unit == CR || unit == LF;
+    let (Edit::Span(_, units) | Edit::Whole(units)) = *edit;
+    let len = match edit {
+        Edit::Span(..) => length(control) as usize + units.len(),
+        Edit::Whole(_) => units.len().max(length(control) as usize),
+    };
+    if len <= EXACT_LINE as usize {
+        return false;
+    }
+    let longest = with_line_index(control, |index| match *edit {
+        Edit::Span(sel, _) => {
+            let (head, tail) = index.around(sel.start, sel.end);
+            let mut parts: Vec<u32> = units
+                .split(is_break)
+                .map(|part| part.len() as u32)
+                .collect();
+            parts[0] += head;
+            *parts.last_mut().unwrap() += tail;
+            parts.into_iter().chain([index.longest_line()]).max()
+        }
+        Edit::Whole(_) => {
+            let parts = units.split(is_break).map(|part| part.len() as u32);
+            parts.chain([index.longest_line()]).max()
+        }
+    });
+    let joined = subclass_state(control).is_some_and(|state| state.joined);
+    longest > Some(EXACT_LINE) && (joined || !units.iter().copied().all(stands_alone))
+}
+
+/// Whether RichEdit keeps the history of what is edited now.
+fn records_natively(control: HWND) -> bool {
+    subclass_state(control).is_some_and(|state| !state.is_mirror && state.history.is_none())
+}
+
+/// How many steps RichEdit keeps.
+const UNDO_LIMIT: usize = 256;
+/// How long taking over RichEdit's steps may take. Steps older than what fits are lost.
+const TAKE_OVER: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Moves RichEdit's undo steps into a `History` and turns its own off. They must still be right, so
+/// this comes before the edit that needs it.
+fn start_history(control: HWND) {
+    let text = raw_utf16(control);
+    let mut history = Box::new(History::new(text.clone()));
+    if can_undo(control) {
+        let started = std::time::Instant::now();
+        let was_dirty = dirty(control);
+        let view = view_state(control);
+        let mask = message(control, GET_EVENT_MASK, 0, 0);
+        let shown = pause_redraw(control);
+        message(control, SET_EVENT_MASK, 0, 0);
+        let (mut new, mut after) = (text.clone(), view.selection.start);
+        while can_undo(control) && started.elapsed() < TAKE_OVER {
+            if message(control, EM_UNDO, 0, 0) == 0 {
+                break;
+            }
+            let (old, before) = (raw_utf16(control), selection(control).start);
+            history.prepend(&old, &new, before, after);
+            (new, after) = (old, before);
+        }
+        message(control, SET_UNDO_LIMIT, 0, 0);
+        if let Some(change) = changed_span(&new, &text) {
+            apply_diff(control, change, new, &text, None);
+        }
+        restore_view(control, &view, None);
+        message(control, EM_SETMODIFY, usize::from(was_dirty), 0);
+        message(control, SET_EVENT_MASK, 0, mask);
+        resume_redraw(control, shown);
+    }
+    message(control, SET_UNDO_LIMIT, 0, 0);
+    if let Some(state) = subclass_state(control) {
+        state.history = Some(history);
+        state.joined = true;
+    }
+}
+
+/// Puts the edit made while it exists into the control's `History`, if it has or needs one.
+struct Recording {
+    control: HWND,
+    kind: Kind,
+    before: i32,
+    after: Option<i32>,
+}
+
+impl Recording {
+    /// Records nothing, and keeps the messages sent meanwhile from being recorded.
+    fn quiet(control: HWND) -> Self {
+        if let Some(state) = subclass_state(control) {
+            state.recording += 1;
+        }
+        Self {
+            control,
+            kind: Kind::Command,
+            before: -1,
+            after: None,
+        }
+    }
+
+    fn begin(control: HWND, kind: Kind, caret: i32, edit: Edit) -> Self {
+        let outer = subclass_state(control)
+            .is_some_and(|state| state.recording == 0 && !state.is_mirror)
+            && !is_read_only(control);
+        let mut recording = Self::quiet(control);
+        if !outer {
+            return recording;
+        }
+        recording.kind = kind;
+        recording.before = caret;
+        let steps = |state: &EditSubclassState| state.history.as_ref().map(|all| all.has_undo());
+        match subclass_state(control).and_then(|state| steps(state)) {
+            Some(true) => {}
+            None => {
+                if needs_exact_history(control, &edit) {
+                    start_history(control);
+                }
+            }
+            // Everything in it is undone, so RichEdit can start again.
+            Some(false) => {
+                if !needs_exact_history(control, &edit) {
+                    end_history(control);
+                }
+            }
+        }
+        recording
+    }
+
+    fn ending_at(mut self, caret: i32) -> Self {
+        self.after = Some(caret);
+        self
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        let Some(state) = subclass_state(self.control) else {
+            return;
+        };
+        state.recording -= 1;
+        if state.recording == 0 && self.before >= 0 {
+            let after = self.after.unwrap_or_else(|| selection(self.control).start);
+            record(self.control, self.before, after, self.kind);
+        }
+    }
+}
+
+fn end_history(control: HWND) {
+    if subclass_state(control).is_some_and(|state| state.history.take().is_some()) {
+        message(control, SET_UNDO_LIMIT, UNDO_LIMIT, 0);
+    }
+}
+
+/// Records what changed since the last step, if the control has a `History`.
+fn record(control: HWND, before: i32, after: i32, kind: Kind) {
+    if records_natively(control) {
+        return;
+    }
+    let now = raw_utf16(control);
+    if let Some(history) = subclass_state(control).and_then(|state| state.history.as_mut()) {
+        history.record(now, before, after, kind);
+    }
+}
+
+/// Starts recording the edit that a message makes.
+fn record_message(control: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<Recording> {
+    let undoes = matches!(msg, EM_UNDO | WM_UNDO | REDO)
+        || (msg == WM_KEYDOWN && matches!(w as u8, b'Z' | b'Y'))
+        || msg == WM_SYSKEYDOWN;
+    // Whatever streams text in does its own recording.
+    if undoes || msg == STREAM_IN || !(is_typing_message(msg, w) || is_mutating_message(msg, w)) {
+        return None;
+    }
+    if subclass_state(control).is_none_or(|state| state.is_mirror || state.recording > 0) {
+        return None;
+    }
+    let (kind, units) = match msg {
+        WM_CHAR if w >= 0x20 => (Kind::Typing, vec![w as u16]),
+        WM_CHAR | WM_KEYDOWN if !matches!(w as u16, VK_INSERT) && !key_down(VK_CONTROL) => {
+            (Kind::Typing, Vec::new())
+        }
+        // It could bring anything.
+        WM_IME_CHAR | WM_IME_COMPOSITION => (Kind::Composing, vec![0x200D]),
+        EM_REPLACESEL if l != 0 => {
+            let text = l as *const u16;
+            let units = (0..).map(|at| unsafe { *text.add(at) });
+            (Kind::Command, units.take_while(|&unit| unit != 0).collect())
+        }
+        WM_PASTE | PASTE_SPECIAL | WM_KEYDOWN => {
+            (Kind::Command, clipboard_text(control).unwrap_or_default())
+        }
+        _ => (Kind::Command, Vec::new()),
+    };
+    let sel = selection(control);
+    Some(Recording::begin(
+        control,
+        kind,
+        sel.start,
+        Edit::Span(sel, &units),
+    ))
+}
+
+/// Answers the messages about undo while the control has a `History`.
+fn handle_history(control: HWND, msg: u32, w: WPARAM) -> Option<LRESULT> {
+    let state = subclass_state(control)?;
+    let history = state.history.as_mut()?;
+    let ctrl_key = |key: u8| {
+        msg == WM_KEYDOWN
+            && w == key as usize
+            && key_down(VK_CONTROL)
+            && !key_down(VK_SHIFT)
+            && !key_down(VK_MENU)
+    };
+    match msg {
+        EM_CANUNDO => Some(history.has_undo() as LRESULT),
+        CAN_REDO => Some(history.has_redo() as LRESULT),
+        EM_UNDO | WM_UNDO => Some(step_history(control, false) as LRESULT),
+        REDO => Some(step_history(control, true) as LRESULT),
+        WM_KEYDOWN if ctrl_key(b'Z') || ctrl_key(b'Y') => {
+            step_history(control, w == b'Y' as usize);
+            Some(0)
+        }
+        WM_SYSKEYDOWN if w as u16 == VK_BACK => {
+            step_history(control, false);
+            Some(0)
+        }
+        // Making an edit sends it too, which must not end the group that the edit is part of.
+        STOP_GROUP_TYPING if state.recording == 0 => {
+            history.seal();
+            None
+        }
+        EM_EMPTYUNDOBUFFER => {
+            end_history(control);
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Undoes or redoes one step of a control with a `History`.
+fn step_history(control: HWND, redo: bool) -> bool {
+    if is_read_only(control) || subclass_state(control).is_none_or(|state| state.recording > 0) {
+        return false;
+    }
+    let caret = selection(control).start;
+    // Dropped text, for one, arrives without a message.
+    record(control, caret, caret, Kind::Command);
+    let _quiet = Recording::quiet(control);
+    let Some(history) = subclass_state(control).and_then(|state| state.history.as_mut()) else {
+        return false;
+    };
+    let old = history.text().to_vec();
+    let Some(target) = (if redo { history.redo() } else { history.undo() }) else {
+        return false;
+    };
+    if !apply_diff(control, target.change, old, &target.text, None) {
+        // RichEdit does not hold the text that the other steps are about.
+        end_history(control);
+    }
+    select(control, target.caret, target.caret, true);
+    message(control, EM_SETMODIFY, 1, 0);
+    notify_change(control);
+    true
 }
 
 /// Marks a control that shows another control's text: it keeps no undo history of its own.
@@ -2722,6 +3011,18 @@ fn apply_cursor_ops(control: HWND, cursors: Cursors, ops: Vec<Op>) {
         store_cursors(control, cursors);
         return;
     }
+    let added = ops.iter().map(|op| op.text.len()).sum::<usize>();
+    let new = if length(control) as usize + added > EXACT_LINE as usize {
+        let mut new = raw_utf16(control);
+        for op in ops.iter().rev() {
+            new.splice(op.start..op.end, op.text.iter().copied());
+        }
+        new
+    } else {
+        Vec::new()
+    };
+    let caret = selection(control).start;
+    let recording = Recording::begin(control, Kind::Command, caret, Edit::Whole(&new));
     invalidate_line_index(control);
     let mask = message(control, GET_EVENT_MASK, 0, 0);
     let shown = pause_redraw(control);
@@ -2742,6 +3043,7 @@ fn apply_cursor_ops(control: HWND, cursors: Cursors, ops: Vec<Op>) {
     invalidate_line_index(control);
     show_primary(control, &cursors, true);
     store_cursors(control, cursors);
+    drop(recording);
     notify_change(control);
 }
 
@@ -4826,10 +5128,6 @@ mod tests {
             ),
         ] {
             for at in [100, 59_000, 90_000] {
-                // Known limit (BL-109): with the caret at the end, a huge insertion has no undo step.
-                if at == 90_000 && new.len() > old.len() + HUGE as usize {
-                    continue;
-                }
                 let edit = create(host, null_mut(), null_mut());
                 set_view(edit, false, 100);
                 unsafe { MoveWindow(edit, 0, 0, 400, 300, 0) };
@@ -4849,6 +5147,268 @@ mod tests {
         }
         unsafe { DestroyWindow(host) };
         assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// Undoes and redoes everything: each step must give a text that the edits went through.
+    fn check_history(edit: HWND, seen: &[String]) -> Result<(), String> {
+        let find = |text: &String| seen.iter().position(|old| old == text);
+        let mut at = seen.len() - 1;
+        for (command, end) in [(EM_UNDO, 0), (REDO, seen.len() - 1), (EM_UNDO, 0)] {
+            let possible = || match command {
+                EM_UNDO => can_undo(edit),
+                _ => can_redo(edit),
+            };
+            let mut steps = 0;
+            while possible() {
+                message(edit, command, 0, 0);
+                steps += 1;
+                let now = text(edit);
+                let next = find(&now).ok_or(format!("{command} {steps}: wrong text"))?;
+                if (command == EM_UNDO) != (next < at) || next == at {
+                    return Err(format!("{command} {steps}: from {at} to {next}"));
+                }
+                at = next;
+                let sel = selection(edit);
+                if sel.start != sel.end {
+                    return Err(format!("{command} {steps}: selected {sel:?}"));
+                }
+                if !line_index_is_right(edit) {
+                    return Err(format!("{command} {steps}: line index"));
+                }
+            }
+            if at != end {
+                return Err(format!("{command}: stopped at {at} after {steps}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bl109_history_is_exact_in_very_long_lines_with_emoji() {
+        check_long_line_history(false);
+    }
+
+    #[test]
+    fn bl109_history_is_exact_in_very_long_wrapped_lines_with_emoji() {
+        check_long_line_history(true);
+    }
+
+    fn check_long_line_history(wrap: bool) {
+        type Edit = fn(HWND);
+        fn type_text(edit: HWND, text: &str) {
+            for unit in text.encode_utf16() {
+                message(edit, WM_CHAR, unit as usize, 0);
+            }
+        }
+        fn at(edit: HWND, at: i32) {
+            select(edit, at, at, true);
+        }
+        let row = "a,".repeat(35_000);
+        let long = format!("[a❤\u{fe0f} b,{row}👩\u{200d}💻2]\nnext");
+        let split = format!(
+            "[a❤\u{fe0f} b,\n{}\n2]",
+            format!("{}\n", "a,".repeat(9_000)).repeat(4)
+        );
+        let short = "[a❤\u{fe0f} b]\nplain\n".to_owned();
+        let ascii = format!("{row}\nnext");
+        let cases: &[(&str, &String, &[Edit])] = &[
+            (
+                "replace twice",
+                &long,
+                &[
+                    |e| {
+                        replace_text(e, &text(e).replace("2]", "3]"));
+                    },
+                    |e| {
+                        replace_text(e, &text(e).replace("[a", "// [a"));
+                    },
+                ],
+            ),
+            (
+                "typing",
+                &long,
+                &[
+                    |e| {
+                        at(e, 10);
+                        type_text(e, "xyz");
+                    },
+                    |e| {
+                        at(e, 69_000);
+                        type_text(e, "q");
+                    },
+                    |e| {
+                        at(e, 40_000);
+                        message(e, WM_KEYDOWN, VK_BACK as usize, 0);
+                    },
+                    |e| {
+                        at(e, 2);
+                        type_text(e, "👍🏽");
+                    },
+                    |e| {
+                        at(e, length(e));
+                        type_text(e, "end");
+                    },
+                ],
+            ),
+            (
+                "enter and join",
+                &long,
+                &[
+                    |e| {
+                        at(e, 30_000);
+                        message(e, WM_KEYDOWN, VK_RETURN as usize, 0);
+                        message(e, WM_CHAR, 13, 0);
+                    },
+                    |e| {
+                        at(e, 30_001);
+                        message(e, WM_KEYDOWN, VK_BACK as usize, 0);
+                        // Or this would be the first text again.
+                        message(e, WM_KEYDOWN, VK_BACK as usize, 0);
+                    },
+                    |e| {
+                        select(e, 5, 60_000, false);
+                        message(e, WM_CLEAR, 0, 0);
+                    },
+                ],
+            ),
+            (
+                "minify",
+                &split,
+                &[
+                    |e| {
+                        at(e, 3);
+                        type_text(e, "k");
+                    },
+                    |e| {
+                        replace_text(e, &text(e).replace('\n', ""));
+                    },
+                    |e| {
+                        at(e, 5);
+                        type_text(e, "k");
+                    },
+                ],
+            ),
+            (
+                "format",
+                &long,
+                &[
+                    |e| {
+                        replace_text(e, &text(e).replace("a,a,a,a,", "a,a,a,a,\n"));
+                    },
+                    |e| {
+                        at(e, 5);
+                        type_text(e, "k");
+                    },
+                    |e| {
+                        replace_text(e, &text(e).replace('\n', ""));
+                    },
+                ],
+            ),
+            (
+                "insert",
+                &short,
+                &[
+                    |e| {
+                        at(e, 1);
+                        type_text(e, "k");
+                    },
+                    |e| {
+                        at(e, length(e));
+                        replace(e, &format!("❤\u{fe0f}{}", "b,".repeat(35_000)));
+                    },
+                    |e| {
+                        at(e, 0);
+                        type_text(e, "k");
+                    },
+                ],
+            ),
+            (
+                "insert by command",
+                &short,
+                &[
+                    |e| {
+                        at(e, length(e));
+                        replace_text(e, &format!("{}{}❤\u{fe0f}", text(e), "b,".repeat(35_000)));
+                    },
+                    |e| {
+                        at(e, 0);
+                        replace_text(e, &format!("{}{}", "c;".repeat(35_000), text(e)));
+                    },
+                ],
+            ),
+            (
+                "first emoji",
+                &ascii,
+                &[
+                    |e| {
+                        at(e, 100);
+                        type_text(e, "❤\u{fe0f}");
+                    },
+                    |e| {
+                        at(e, 60_100);
+                        type_text(e, "👍🏽");
+                    },
+                ],
+            ),
+            (
+                "wrap changes",
+                &long,
+                &[
+                    |e| {
+                        at(e, 9);
+                        type_text(e, "k");
+                    },
+                    |e| {
+                        let on = message(e, EM_GETLINECOUNT, 0, 0) > 2;
+                        set_view(e, !on, 100);
+                        at(e, 50_000);
+                        type_text(e, "k");
+                    },
+                    |e| {
+                        let on = message(e, EM_GETLINECOUNT, 0, 0) > 2;
+                        set_view(e, !on, 100);
+                        replace_text(e, &text(e).replace("2]", "3]"));
+                    },
+                ],
+            ),
+            (
+                "several cursors",
+                &long,
+                &[|e| {
+                    at(e, 1);
+                    store_cursors(
+                        e,
+                        Cursors {
+                            whole_word: false,
+                            preferred_col: None,
+                            sels: vec![Sel::caret(1), Sel::caret(40_000), Sel::caret(70_000)],
+                        },
+                    );
+                    message(e, WM_CHAR, 'z' as usize, 0);
+                }],
+            ),
+        ];
+        let host = test_host();
+        let mut wrong = Vec::new();
+        for (name, old, edits) in cases {
+            let edit = create(host, null_mut(), null_mut());
+            unsafe { MoveWindow(edit, 0, 0, 400, 300, 0) };
+            set_view(edit, wrap, 100);
+            load(edit, old, false);
+            let mut seen = vec![text(edit)];
+            for step in *edits {
+                step(edit);
+                let now = text(edit);
+                assert_ne!(Some(&now), seen.last(), "{name}: a step did nothing");
+                seen.push(now);
+            }
+            if let Err(fault) = check_history(edit, &seen) {
+                wrong.push(format!("{name}, wrap {wrap}: {fault}"));
+            }
+            unsafe { DestroyWindow(edit) };
+        }
+        unsafe { DestroyWindow(host) };
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

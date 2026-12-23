@@ -5253,6 +5253,43 @@ fn bl043_joined_characters_reach_both_panes_unchanged() {
 }
 
 #[test]
+fn bl109_undo_is_exact_in_both_panes_of_a_very_long_line_with_emoji() {
+    let old = format!("[a❤\u{fe0f} b,{}2]\nnext", "a,".repeat(35_000));
+    for in_clone in [true, false] {
+        let (mut app, win, edit) = app_with(&old, Language::Plain);
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        let pane = if in_clone { clone } else { edit };
+        APP.with(|slot| slot.replace(Some(app)));
+        let mut seen = vec![old.clone()];
+        for (at, typed) in [(66_000, "xy"), (10, "👍🏽")] {
+            editor::select(pane, at, at, false);
+            for unit in typed.encode_utf16() {
+                message(pane, WM_CHAR, unit as usize, 1);
+            }
+            seen.push(editor::text(pane));
+            assert!(seen.last().unwrap().contains(typed));
+        }
+        let mut wrong = Vec::new();
+        let mut step = |action: Action, expected: &str| {
+            with_app(|app| app.action(win, action));
+            if [edit, clone]
+                .iter()
+                .any(|&pane| editor::text(pane) != expected)
+            {
+                wrong.push((in_clone, format!("{action:?}")));
+            }
+        };
+        step(Action::Undo, &seen[1]);
+        step(Action::Undo, &seen[0]);
+        step(Action::Redo, &seen[1]);
+        step(Action::Redo, &seen[2]);
+        cleanup_app(APP.with(|slot| slot.borrow_mut().take()).unwrap());
+        assert_eq!(wrong, []);
+    }
+}
+
+#[test]
 fn bl043_an_emoji_typed_in_the_clone_is_undone_whole() {
     let (mut app, win, edit) = app_with("ab", Language::Plain);
     app.action(win, Action::SplitEditor);
