@@ -5290,6 +5290,64 @@ fn bl109_undo_is_exact_in_both_panes_of_a_very_long_line_with_emoji() {
 }
 
 #[test]
+fn bl113_bl114_deleting_and_dropping_reach_both_panes_of_a_very_long_line_with_emoji() {
+    let old = format!("[a❤\u{fe0f} b,{}2]\nnext", "a,".repeat(35_000));
+    for in_clone in [false, true] {
+        let (mut app, win, edit) = app_with(&old, Language::Plain);
+        app.action(win, Action::SplitEditor);
+        let clone = app.windows[win].split_clone;
+        let pane = if in_clone { clone } else { edit };
+        APP.with(|slot| slot.replace(Some(app)));
+        let mut wrong = Vec::new();
+        let mut expect = |what: &str, expected: &str| {
+            for shown in [edit, clone] {
+                if editor::text(shown) != expected {
+                    wrong.push((in_clone, what.to_owned(), shown == clone));
+                }
+            }
+        };
+        let quick = editor::QUICK_DELETIONS.get();
+        editor::select(pane, 60_000, 60_000, false);
+        for _ in 0..3 {
+            message(pane, WM_KEYDOWN, VK_BACK as usize, 1);
+        }
+        let mut erased: Vec<u16> = old.encode_utf16().collect();
+        erased.drain(59_997..60_000);
+        let erased = String::from_utf16(&erased).unwrap();
+        expect("erased", &erased);
+        assert_eq!(editor::QUICK_DELETIONS.get(), quick + 3);
+        editor::select(pane, 1, 1, true);
+        let mut place = POINT { x: 0, y: 0 };
+        message(pane, EM_POSFROMCHAR, &mut place as *mut POINT as usize, 1);
+        place.y += 2;
+        unsafe { ClientToScreen(pane, &mut place) };
+        crate::ole_drop::drop_text(pane, "xyz", place.x, place.y);
+        unsafe {
+            let mut msg = std::mem::zeroed();
+            while PeekMessageW(&mut msg, pane, 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+        // It lands where the control finds the place, which is not next to an emoji's parts.
+        let dropped = editor::text(pane);
+        assert_eq!(dropped.replacen("xyz", "", 1), erased);
+        assert_ne!(dropped, erased);
+        expect("dropped", &dropped);
+        for (action, expected) in [
+            (Action::Undo, &erased),
+            (Action::Undo, &old),
+            (Action::Redo, &erased),
+            (Action::Redo, &dropped),
+        ] {
+            with_app(|app| app.action(win, action));
+            expect(&format!("{action:?}"), expected);
+        }
+        cleanup_app(APP.with(|slot| slot.borrow_mut().take()).unwrap());
+        assert_eq!(wrong, []);
+    }
+}
+
+#[test]
 fn bl043_an_emoji_typed_in_the_clone_is_undone_whole() {
     let (mut app, win, edit) = app_with("ab", Language::Plain);
     app.action(win, Action::SplitEditor);

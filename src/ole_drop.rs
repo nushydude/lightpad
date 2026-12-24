@@ -5,7 +5,7 @@
 
 use std::{ffi::c_void, ptr::null_mut};
 use windows_sys::Win32::{
-    Foundation::{E_NOTIMPL, HWND, S_FALSE, S_OK},
+    Foundation::{E_NOINTERFACE, E_NOTIMPL, HWND, S_FALSE, S_OK},
     System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
     UI::WindowsAndMessaging::{GetParent, PostMessageW, WM_DROPFILES, WM_USER},
 };
@@ -14,6 +14,7 @@ const SET_OLE_CALLBACK: u32 = WM_USER + 70;
 const CF_UNICODETEXT: u16 = 13;
 const CF_HDROP: u16 = 15;
 const TYMED_HGLOBAL: u32 = 1;
+const RECO_DROP: u32 = 1;
 
 type Unused = unsafe extern "system" fn() -> i32;
 
@@ -117,7 +118,8 @@ pub fn attach(control: HWND) -> Box<Callback> {
         control,
     });
     let at = &*callback as *const Callback as isize;
-    crate::editor::message(control, SET_OLE_CALLBACK, 0, at);
+    let attached = crate::editor::message(control, SET_OLE_CALLBACK, 0, at);
+    debug_assert_ne!(attached, 0, "the control did not take the callback");
     callback
 }
 
@@ -164,11 +166,36 @@ unsafe fn forward_files(control: HWND, data: *mut DataObject) {
     }
 }
 
+/// The text that is about to be inserted.
+unsafe fn dropped_text(data: *mut DataObject) -> Vec<u16> {
+    let mut medium = Medium {
+        kind: 0,
+        global: null_mut(),
+        owner: null_mut(),
+    };
+    let mut units = Vec::new();
+    unsafe {
+        if ((*(*data).vtable).get_data)(data, &global(CF_UNICODETEXT), &mut medium) != S_OK {
+            return units;
+        }
+        if medium.kind == TYMED_HGLOBAL {
+            let text = GlobalLock(medium.global) as *const u16;
+            if !text.is_null() {
+                let all = std::slice::from_raw_parts(text, GlobalSize(medium.global) / 2);
+                units.extend(all.iter().take_while(|&&unit| unit != 0));
+                GlobalUnlock(medium.global);
+            }
+        }
+        ReleaseStgMedium(&mut medium);
+    }
+    units
+}
+
 unsafe extern "system" fn query_accept_data(
     this: *mut Callback,
     data: *mut DataObject,
     format: *mut u16,
-    _operation: u32,
+    operation: u32,
     really: i32,
     _picture: *mut c_void,
 ) -> i32 {
@@ -186,6 +213,13 @@ unsafe extern "system" fn query_accept_data(
         }
         if offers(data, CF_UNICODETEXT) {
             *format = CF_UNICODETEXT;
+            let control = (*this).control;
+            if really != 0 && operation == RECO_DROP && crate::editor::records_drops(control) {
+                // The selection is where the text would go by now.
+                if crate::editor::take_drop(control, dropped_text(data)) {
+                    return S_FALSE;
+                }
+            }
             return S_OK;
         }
         // Anything else has nothing that could go into a text file.
@@ -195,11 +229,20 @@ unsafe extern "system" fn query_accept_data(
 
 unsafe extern "system" fn query_interface(
     this: *mut Callback,
-    _id: *const c_void,
+    id: *const c_void,
     out: *mut *mut c_void,
 ) -> i32 {
-    unsafe { *out = this as *mut c_void };
-    S_OK
+    // IUnknown and IRichEditOleCallback: anything else has functions that are not there.
+    let known = [0u32, 0x0002_0D03].map(|first| [first, 0, 0x0000_00C0, 0x4600_0000]);
+    let known = known.contains(unsafe { &*(id as *const [u32; 4]) });
+    unsafe {
+        *out = if known {
+            this as *mut c_void
+        } else {
+            null_mut()
+        }
+    };
+    if known { S_OK } else { E_NOINTERFACE }
 }
 
 /// The control's state owns the callback, so references are not counted.
@@ -263,6 +306,89 @@ unsafe extern "system" fn get_context_menu(
     _: *mut *mut c_void,
 ) -> i32 {
     E_NOTIMPL
+}
+
+/// Drops `text` on a control the way another program would, at a place on the screen.
+#[cfg(test)]
+pub fn drop_text(control: HWND, text: &str, x: i32, y: i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetPropW;
+    type Drag = unsafe extern "system" fn(*mut Target, *mut DataObject, u32, i64, *mut u32) -> i32;
+    #[repr(C)]
+    struct Target {
+        vtable: *const TargetVtable,
+    }
+    #[repr(C)]
+    struct TargetVtable {
+        unknown: [Unused; 3],
+        enter: Drag,
+        over: unsafe extern "system" fn(*mut Target, u32, i64, *mut u32) -> i32,
+        leave: Unused,
+        drop: Drag,
+    }
+    #[repr(C)]
+    struct Source {
+        object: DataObject,
+        units: Vec<u16>,
+    }
+    unsafe extern "system" fn unused() -> i32 {
+        E_NOTIMPL
+    }
+    unsafe extern "system" fn count() -> i32 {
+        1
+    }
+    unsafe extern "system" fn query(_: *mut DataObject, format: *const Format) -> i32 {
+        let known = unsafe { (*format).format } == CF_UNICODETEXT;
+        if known { S_OK } else { S_FALSE }
+    }
+    unsafe extern "system" fn get(
+        this: *mut DataObject,
+        format: *const Format,
+        out: *mut Medium,
+    ) -> i32 {
+        unsafe {
+            if (*format).format != CF_UNICODETEXT {
+                return windows_sys::Win32::Foundation::E_FAIL;
+            }
+            let units = &(*(this as *mut Source)).units;
+            let copy = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2);
+            let to = GlobalLock(copy) as *mut u16;
+            std::ptr::copy_nonoverlapping(units.as_ptr(), to, units.len());
+            GlobalUnlock(copy);
+            *out = Medium {
+                kind: TYMED_HGLOBAL,
+                global: copy,
+                owner: null_mut(),
+            };
+        }
+        S_OK
+    }
+    let vtable = DataObjectVtable {
+        unknown: [unused, count, count],
+        get_data: get,
+        get_data_here: unused,
+        query_get_data: query,
+    };
+    // The control may look for the functions that come after these, and may keep the object, which
+    // does not count references. So it stays.
+    let vtable = Box::leak(Box::new((vtable, [unused as Unused; 6])));
+    let source = Box::leak(Box::new(Source {
+        object: DataObject { vtable: &vtable.0 },
+        units: text.encode_utf16().chain([0]).collect(),
+    }));
+    let data = source as *mut Source as *mut DataObject;
+    let at = (x as u32 as i64) | ((y as i64) << 32);
+    unsafe {
+        let name = windows_sys::w!("OleDropTargetInterface");
+        let target = GetPropW(control, name) as *mut Target;
+        assert!(!target.is_null(), "no drop target");
+        let vtable = &*(*target).vtable;
+        let mut effect = 1;
+        (vtable.enter)(target, data, 1, at, &mut effect);
+        effect = 1;
+        (vtable.over)(target, 1, at, &mut effect);
+        effect = 1;
+        (vtable.drop)(target, data, 0, at, &mut effect);
+    }
 }
 
 #[cfg(test)]
