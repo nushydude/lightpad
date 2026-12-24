@@ -59,13 +59,15 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 | ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 |---|---|---|---|---|---|---|---|
 | BL-086 | P3 | bug | editor | M | open | Keep undo history at the first accent or emoji | RichEdit limit, also in v0.12.0: the first combining mark, joined emoji, Thai or Hebrew text in a tab drops the undo steps before it. After that, selecting in lines over 64K units fails. editor.rs join_unrecorded keeps only that edit itself exact for Replace All and transforms; paste and typing are not covered. |
-| BL-109 | P3 | bug | editor | L | open | Undo and redo exactly in lines over 48K units with emoji | RichEdit's own undo loses its place there, in v0.12.0 too. The first undo of most Lightpad commands is now right, without the old caret position; joining lines into such a row (Minify JSON), redo, a second undo, undo after turning wrap off, undo of plain typing (from tests) and undo of inserting over 48K units with an emoji (wrap on, or caret at the end) can still give wrong text or do nothing. Wrapping during edit and undo fixed most cases but took 13 s at 300K units. See apply_diff in src/editor.rs. |
 | BL-112 | P3 | perf | editor | M | open | Shorten loading and splitting large emoji documents | Measured, release build without LTO, text dense in joined emoji: 2 MB loads in 4.9 s and splits in 7.0 s; 7 MB loads in 20.6 s and splits in 24.3 s. The time is RichEdit streaming the text in (EM_STREAMIN) on the UI thread. Left by BL-087. |
+| BL-113 | P3 | perf | editor | S | open | Speed up Backspace and Delete in very long lines with emoji | RichEdit takes about 0.4 s to delete one character in an unwrapped line of 300K units with joined characters. Replacing a neighbour plus the deleted text with that neighbour takes under 1 ms: apply_diff in src/editor.rs does so for undo (BL-109), Backspace, Delete and Cut do not. |
+| BL-114 | P3 | bug | editor | S | open | Undo a mouse drop that makes a very long line with emoji exactly | Text dropped with the mouse arrives without a message, so the exact history (ADR-0011) starts only at the next edit; undoing the drop itself is still RichEdit's. query_accept_data in src/ole_drop.rs could start it. |
 
 ## Completed
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-109 | P3 | bug | editor | L | done | Undo and redo exactly in lines over 48K units with emoji | 2026-12-23: Lines over 48K units with joined characters use an exact history of our own (src/edit_history.rs, ADR-0011): undo and redo restore text and caret for typing, commands, joins, pastes, wrap changes and both panes. Left: BL-113 (slow Backspace), BL-114 (mouse drops). |
 | BL-111 | P3 | perf | editor | S | done | Make Select all occurrences linear | 2026-12-23: Select all occurrences is linear. |
 | BL-110 | P3 | bug | search | S | done | Count every match of a regex in paged files | 2026-12-23: Regex matches at page edges are all counted in paged files. |
 | BL-108 | P3 | cleanup | window | L | done | Break up the longest functions in window.rs | 2026-12-23: Split by function into actions, jobs, flows and messages; window.rs went from about 7,500 to 5,200 lines. |
