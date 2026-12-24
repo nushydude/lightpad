@@ -16,8 +16,8 @@ use windows_sys::Win32::{
     },
     System::{
         DataExchange::{
-            CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
-            OpenClipboard, SetClipboardData,
+            CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+            IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
         },
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
     },
@@ -50,6 +50,7 @@ const GET_EVENT_MASK: u32 = WM_USER + 59;
 const SET_EVENT_MASK: u32 = WM_USER + 69;
 const SET_TARGET: u32 = WM_USER + 72;
 const GET_TEXT_RANGE: u32 = WM_USER + 75;
+const FIND_WORD_BREAK: u32 = WM_USER + 76;
 const SET_UNDO_LIMIT: u32 = WM_USER + 82;
 pub const REDO: u32 = WM_USER + 84;
 const CAN_REDO: u32 = WM_USER + 85;
@@ -66,6 +67,8 @@ const GET_ZOOM: u32 = WM_USER + 224;
 const SET_ZOOM: u32 = WM_USER + 225;
 pub const SEL_CHANGE: u32 = 0x0702;
 pub const WM_APP_CLIPBOARD_FAILED: u32 = WM_APP + 0x55;
+/// Sent to an editor by itself, at the position in `WPARAM`.
+const INSERT_DROPPED: u32 = WM_APP + 0x58;
 const SUBCLASS_PROP: *const u16 = windows_sys::w!("LightpadEditSubclass");
 
 #[derive(Debug, Clone)]
@@ -323,6 +326,12 @@ struct TypedRun {
 /// The longest text that typing in a mirror adds to one undo step.
 const MAX_RUN: usize = 64;
 
+thread_local! {
+    /// RichEdit is handling the mouse in one of the editors. Dragging text out of it happens
+    /// within that.
+    static IN_MOUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct EditSubclassState {
     orig_proc: WNDPROC,
     last_dblclk_time: u32,
@@ -362,6 +371,12 @@ struct EditSubclassState {
     history: Option<Box<History>>,
     /// How many `Recording`s there are; only the outermost one records.
     recording: u32,
+    /// Where the caret was before text was dropped that `history` does not have yet.
+    dropped: Option<i32>,
+    /// Dropped text that is inserted once the drop is over.
+    to_insert: Option<Vec<u16>>,
+    /// An edit made by this module that `text_edited` is about to hear of.
+    noted: Option<Change>,
     ink: Option<Ink>,
     box_anchor: Option<(usize, usize)>,
     box_active: Option<(usize, usize)>,
@@ -405,13 +420,22 @@ unsafe extern "system" fn edit_subclass_proc(
         colour_visible(hwnd);
         return 0;
     }
+    if msg == INSERT_DROPPED {
+        insert_dropped(hwnd, w as i32);
+        return 0;
+    }
     if let Some(result) = handle_multi_cursor(hwnd, msg, w) {
         return result;
     }
     if let Some(result) = handle_history(hwnd, msg, w) {
         return result;
     }
-    let _recording = record_message(hwnd, msg, w, l);
+    let recording = record_message(hwnd, msg, w, l);
+    if delete_quickly(hwnd, msg, w) {
+        drop(recording);
+        report_deletion(hwnd);
+        return 0;
+    }
     let typing = is_typing_message(msg, w);
     let mutates_text = !typing && is_mutating_message(msg, w);
     if typing || mutates_text {
@@ -501,6 +525,7 @@ unsafe extern "system" fn edit_subclass_proc(
                 select(hwnd, s_u16, e_u16, false);
                 return 0;
             }
+            prepare_drag(hwnd, &pt);
         }
         WM_MOUSEMOVE if unsafe { (*raw_ptr).box_dragging } => {
             let pt = POINT {
@@ -641,7 +666,14 @@ unsafe extern "system" fn edit_subclass_proc(
     if typing {
         begin_typing(hwnd);
     }
+    let mouse = matches!(msg, WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_TIMER);
+    let was_in_mouse = IN_MOUSE.get();
+    IN_MOUSE.set(was_in_mouse || mouse);
     let result = unsafe { CallWindowProcW(orig_proc, hwnd, msg, w, l) };
+    IN_MOUSE.set(was_in_mouse);
+    if mouse {
+        record_unannounced(hwnd);
+    }
     if typing {
         end_typing(hwnd);
     }
@@ -1085,6 +1117,8 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
         message(control, SET_BACKGROUND, 0, crate::chrome::PAPER as isize);
         message(control, SET_EVENT_MASK, 0, BASE_EVENT_MASK);
         set_font(control, font);
+        // The control only gets this before `edit_subclass_proc`, which needs its state, is in place.
+        let drops = crate::ole_drop::attach(control);
         let sub_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
             edit_subclass_proc;
         let orig_raw =
@@ -1112,10 +1146,13 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
             mixed_ink: false,
             high_surrogate: None,
             is_mirror: false,
-            _drops: crate::ole_drop::attach(control),
+            _drops: drops,
             joined: false,
             history: None,
             recording: 0,
+            dropped: None,
+            to_insert: None,
+            noted: None,
             ink: None,
             box_anchor: None,
             box_active: None,
@@ -1491,6 +1528,8 @@ pub fn length(control: HWND) -> i32 {
 thread_local! {
     /// Counts reads of a whole document.
     pub static FULL_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Counts deletions that did not go through RichEdit's own.
+    pub static QUICK_DELETIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 pub fn raw_utf16(control: HWND) -> Vec<u16> {
@@ -1642,8 +1681,11 @@ fn replace_selection(control: HWND, mut units: Vec<u16>) {
 }
 
 pub fn replace(control: HWND, text: &str) {
+    replace_with_units(control, text.encode_utf16().collect());
+}
+
+fn replace_with_units(control: HWND, units: Vec<u16>) {
     clear_cursors(control);
-    let units: Vec<u16> = text.encode_utf16().collect();
     let sel = selection(control);
     let _recording = Recording::begin(control, Kind::Command, sel.start, Edit::Span(sel, &units));
     invalidate_line_index(control);
@@ -1822,6 +1864,12 @@ fn end_typing(control: HWND) {
 
 /// Brings what is kept about the text up to date after an edit that was not made by this module.
 pub fn text_edited(control: HWND) {
+    if let Some(state) = subclass_state(control) {
+        if let Some(change) = state.noted.take() {
+            state.typed = Some(change);
+            return;
+        }
+    }
     let change = typed_change(control);
     match change {
         Some(change) => note_change(control, change, None),
@@ -2044,7 +2092,7 @@ fn apply_diff(
     undo_caret: Option<i32>,
 ) -> bool {
     let mut span = widen(change, &old, new);
-    if span.new_end == span.start && subclass_state(control).is_some_and(|s| s.history.is_some()) {
+    if span.new_end == span.start && deletes_slowly(control) {
         // Deleting takes RichEdit 0.4 s in a line of 300K units, but putting a neighbour of the
         // deleted text in its place takes less than 1 ms.
         if span.start > 0 {
@@ -2183,7 +2231,8 @@ pub fn mirror(source: HWND, target: HWND, one_edit: bool) -> Mirrored {
         }
     };
     let typed = subclass_state(source).and_then(|state| state.typed.take());
-    if let Some(change) = typed.filter(|_| one_edit) {
+    let typed = typed.filter(|_| one_edit);
+    if let Some(change) = typed {
         let moved = change.old_end > change.start || change.new_end > change.start;
         if moved
             && length(target) - change.old_end == length(source) - change.new_end
@@ -2204,9 +2253,12 @@ pub fn mirror(source: HWND, target: HWND, one_edit: bool) -> Mirrored {
                 let edit = Edit::Span(sel, &units);
                 let _recording =
                     Recording::begin(target, Kind::Typing, caret, edit).ending_at(change.new_end);
-                let right = match records_natively(target) {
-                    true => repeat_typing(target, change, units, caret, whole),
-                    false => apply_change(target, change, change, &units, None, whole),
+                let right = if records_natively(target) {
+                    repeat_typing(target, change, units, caret, whole)
+                } else if units.is_empty() && deletes_slowly(target) {
+                    apply_diff(target, change, raw_utf16(target), &raw_utf16(source), None)
+                } else {
+                    apply_change(target, change, change, &units, None, whole)
                 };
                 return done(change, right);
             }
@@ -2216,16 +2268,22 @@ pub fn mirror(source: HWND, target: HWND, one_edit: bool) -> Mirrored {
     let Some(change) = changed_span(&old, &new) else {
         return Mirrored::Same;
     };
-    let caret = caret(change);
+    // The same text can come of a change next to the one that was typed.
+    let typed = typed.filter(|typed| {
+        replaced_at.is_none()
+            && typed.new_end - typed.old_end == change.new_end - change.old_end
+            && typed.map(change.old_end) == change.new_end
+    });
+    let after = typed.map_or(change.new_end, |typed| typed.new_end);
+    let caret = typed.map_or_else(|| caret(change), |typed| typed.old_end);
     // One character, which can have two units, was typed rather than pasted.
     let one = change.old_end == change.start && change.new_end - change.start <= 2;
-    let kind = if one && replaced_at.is_none() {
+    let kind = if typed.is_some() || (one && replaced_at.is_none()) {
         Kind::Typing
     } else {
         Kind::Command
     };
-    let _recording =
-        Recording::begin(target, kind, caret, Edit::Whole(&new)).ending_at(change.new_end);
+    let _recording = Recording::begin(target, kind, caret, Edit::Whole(&new)).ending_at(after);
     let undo_caret = records_natively(target).then_some(caret);
     done(change, apply_diff(target, change, old, &new, undo_caret))
 }
@@ -2240,19 +2298,22 @@ enum Edit<'a> {
     Span(Selection, &'a [u16]),
     /// It turns the whole text into this.
     Whole(&'a [u16]),
+    /// It moves the selection, which is these units, to somewhere else.
+    Moved(&'a [u16]),
 }
 
 /// Whether RichEdit's own undo could be wrong for `edit`, before or after it.
 fn needs_exact_history(control: HWND, edit: &Edit) -> bool {
     let is_break = |&unit: &u16| unit == CR || unit == LF;
-    let (Edit::Span(_, units) | Edit::Whole(units)) = *edit;
+    let (Edit::Span(_, units) | Edit::Whole(units) | Edit::Moved(units)) = *edit;
     let len = match edit {
-        Edit::Span(..) => length(control) as usize + units.len(),
+        Edit::Span(..) | Edit::Moved(_) => length(control) as usize + units.len(),
         Edit::Whole(_) => units.len().max(length(control) as usize),
     };
     if len <= EXACT_LINE as usize {
         return false;
     }
+    let sel = selection(control);
     let longest = with_line_index(control, |index| match *edit {
         Edit::Span(sel, _) => {
             let (head, tail) = index.around(sel.start, sel.end);
@@ -2267,6 +2328,12 @@ fn needs_exact_history(control: HWND, edit: &Edit) -> bool {
         Edit::Whole(_) => {
             let parts = units.split(is_break).map(|part| part.len() as u32);
             parts.chain([index.longest_line()]).max()
+        }
+        Edit::Moved(_) => {
+            let parts = units.split(is_break).map(|part| part.len() as u32);
+            let (head, tail) = index.around(sel.start, sel.end);
+            let inserted = parts.max().unwrap_or(0) + index.longest_line();
+            Some(inserted.max(head + tail))
         }
     });
     let joined = subclass_state(control).is_some_and(|state| state.joined);
@@ -2320,6 +2387,203 @@ fn start_history(control: HWND) {
     }
 }
 
+/// Whether RichEdit takes long to delete text: about 0.4 s for one unit in a line of 300K units with
+/// characters that join.
+fn deletes_slowly(control: HWND) -> bool {
+    let Some(state) = subclass_state(control) else {
+        return false;
+    };
+    state.history.is_some()
+        || (state.is_mirror && needs_exact_history(control, &Edit::Span(selection(control), &[])))
+}
+
+/// What Backspace or Delete removes next to a caret, if that is certain. RichEdit has its own rules
+/// for characters that join, so those are left to it.
+fn unit_to_delete(text: &[u16], caret: usize, forward: bool) -> Option<(usize, usize)> {
+    let start = if forward {
+        caret
+    } else {
+        caret.checked_sub(1)?
+    };
+    let around = text.get(start.saturating_sub(1)..(start + 2).min(text.len()))?;
+    (start < text.len() && around.iter().copied().all(stands_alone)).then_some((start, start + 1))
+}
+
+/// What Ctrl+Backspace or Ctrl+Delete removes next to a caret, if that is certain.
+fn word_to_delete(
+    control: HWND,
+    text: &[u16],
+    caret: usize,
+    forward: bool,
+) -> Option<(usize, usize)> {
+    const MOVE_WORD_LEFT: usize = 4;
+    const MOVE_WORD_RIGHT: usize = 5;
+    let way = if forward {
+        MOVE_WORD_RIGHT
+    } else {
+        MOVE_WORD_LEFT
+    };
+    let at = usize::try_from(message(control, FIND_WORD_BREAK, way, caret as isize)).ok()?;
+    let (start, end) = (at.min(caret), at.max(caret).min(text.len()));
+    let around = text.get(start.saturating_sub(1)..(end + 1).min(text.len()))?;
+    (start < end && around.iter().copied().all(stands_alone)).then_some((start, end))
+}
+
+/// Does what a message that deletes text would do, if RichEdit takes long for that.
+fn delete_quickly(control: HWND, msg: u32, w: WPARAM) -> bool {
+    let (ctrl, shift, alt) = (key_down(VK_CONTROL), key_down(VK_SHIFT), key_down(VK_MENU));
+    let key = if msg == WM_KEYDOWN && !alt {
+        w as u16
+    } else {
+        0
+    };
+    let cut = msg == WM_CUT
+        || (key == VK_DELETE && shift && !ctrl)
+        || (key == b'X' as u16 && ctrl && !shift);
+    let plain = key == VK_BACK || (key == VK_DELETE && !shift);
+    if !(cut || plain || msg == WM_CLEAR) || is_read_only(control) || !deletes_slowly(control) {
+        return false;
+    }
+    let old = raw_utf16(control);
+    let sel = selection(control);
+    // The selection can include the final paragraph mark, which stays.
+    let (start, end) = (sel.start as usize, (sel.end as usize).min(old.len()));
+    let range = if plain && ctrl {
+        // RichEdit does not delete the selection then, but the word next to its start.
+        word_to_delete(control, &old, start, key == VK_DELETE)
+    } else if start < end {
+        Some((start, end))
+    } else if plain && sel.start == sel.end {
+        unit_to_delete(&old, start, key == VK_DELETE)
+    } else {
+        None
+    };
+    let Some((start, end)) = range else {
+        return false;
+    };
+    if cut {
+        let orig_proc = subclass_state(control).and_then(|state| state.orig_proc);
+        let copies = unsafe { GetClipboardSequenceNumber() };
+        unsafe { CallWindowProcW(orig_proc, control, WM_COPY, 0, 0) };
+        if unsafe { GetClipboardSequenceNumber() } == copies {
+            notify_clipboard_failed(control);
+            return true;
+        }
+    }
+    let mut new = old.clone();
+    new.drain(start..end);
+    let change = Change {
+        start: start as i32,
+        old_end: end as i32,
+        new_end: start as i32,
+    };
+    if let Some(state) = subclass_state(control) {
+        state.run = None;
+    }
+    apply_diff(control, change, old, &new, None);
+    select(control, change.start, change.start, true);
+    message(control, EM_SETMODIFY, 1, 0);
+    if let Some(state) = subclass_state(control) {
+        state.noted = Some(change);
+    }
+    #[cfg(test)]
+    QUICK_DELETIONS.set(QUICK_DELETIONS.get() + 1);
+    true
+}
+
+/// Tells the window about what `delete_quickly` did, once it is recorded.
+fn report_deletion(control: HWND) {
+    // A failed cut changes nothing.
+    if subclass_state(control).is_none_or(|state| state.noted.is_none()) {
+        return;
+    }
+    notify_change(control);
+    if let Some(state) = subclass_state(control) {
+        state.noted = None;
+        state.typed = None;
+    }
+}
+
+/// Starts a `History` if dragging the selection away could need one. RichEdit's steps can't be
+/// taken over once the drag has begun, as that changes the text for a moment.
+fn prepare_drag(control: HWND, at: &POINT) {
+    let sel = selection(control);
+    if sel.start == sel.end
+        || length(control) <= EXACT_LINE as i32
+        || !records_natively(control)
+        || is_read_only(control)
+    {
+        return;
+    }
+    let hit = message(control, EM_CHARFROMPOS, 0, at as *const POINT as isize) as i32;
+    if !(sel.start..=sel.end).contains(&hit) {
+        return;
+    }
+    let text = raw_utf16(control);
+    let units = &text[sel.start as usize..(sel.end as usize).min(text.len())];
+    if needs_exact_history(control, &Edit::Moved(units)) {
+        start_history(control);
+    }
+}
+
+/// Whether dropping text on the control concerns its history. Pasting asks the same callback, but
+/// records what it does itself.
+pub fn records_drops(control: HWND) -> bool {
+    subclass_state(control).is_some_and(|state| !state.is_mirror && state.recording == 0)
+        && !is_read_only(control)
+}
+
+/// Decides about `units`, which RichEdit is about to insert at the selection without a message.
+/// Returns whether they will be inserted here instead, for the exact history. That waits until the
+/// drop is over: RichEdit crashes if its undo changes during a drag.
+pub fn take_drop(control: HWND, units: Vec<u16>) -> bool {
+    let sel = selection(control);
+    if IN_MOUSE.get() {
+        // The text comes from an editor, which removes it from its old place right after this, so
+        // it can't wait. `prepare_drag` has started the history if the drag stays in one editor.
+        if let Some(state) = subclass_state(control) {
+            state.dropped = state.history.is_some().then_some(sel.start);
+        }
+        return false;
+    }
+    if records_natively(control) && !needs_exact_history(control, &Edit::Span(sel, &units)) {
+        return false;
+    }
+    if let Some(state) = subclass_state(control) {
+        state.to_insert = Some(units);
+    }
+    unsafe { PostMessageW(control, INSERT_DROPPED, sel.start as WPARAM, 0) != 0 }
+}
+
+/// Inserts what `take_drop` kept, and selects it as RichEdit does.
+fn insert_dropped(control: HWND, at: i32) {
+    let Some(units) = subclass_state(control).and_then(|state| state.to_insert.take()) else {
+        return;
+    };
+    select(control, at, at, false);
+    replace_with_units(control, units);
+    select(control, at, selection(control).end, true);
+}
+
+/// Records dropped or dragged text, which arrives and leaves without a message.
+fn record_unannounced(control: HWND) {
+    let Some(state) = subclass_state(control) else {
+        return;
+    };
+    // A move is one step, and is over once RichEdit has handled the mouse.
+    if state.recording > 0 || IN_MOUSE.get() {
+        return;
+    }
+    let Some(len) = state.history.as_ref().map(|history| history.text().len()) else {
+        return;
+    };
+    let dropped = state.dropped.take();
+    if dropped.is_some() || length(control) as usize != len {
+        let caret = selection(control).start;
+        record(control, dropped.unwrap_or(caret), caret, Kind::Command);
+    }
+}
+
 /// Puts the edit made while it exists into the control's `History`, if it has or needs one.
 struct Recording {
     control: HWND,
@@ -2346,6 +2610,9 @@ impl Recording {
         let outer = subclass_state(control)
             .is_some_and(|state| state.recording == 0 && !state.is_mirror)
             && !is_read_only(control);
+        if outer {
+            record_unannounced(control);
+        }
         let mut recording = Self::quiet(control);
         if !outer {
             return recording;
@@ -2446,6 +2713,9 @@ fn record_message(control: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<Recor
 
 /// Answers the messages about undo while the control has a `History`.
 fn handle_history(control: HWND, msg: u32, w: WPARAM) -> Option<LRESULT> {
+    if matches!(msg, EM_CANUNDO | CAN_REDO) {
+        record_unannounced(control);
+    }
     let state = subclass_state(control)?;
     let history = state.history.as_mut()?;
     let ctrl_key = |key: u8| {
@@ -2486,8 +2756,8 @@ fn step_history(control: HWND, redo: bool) -> bool {
     if is_read_only(control) || subclass_state(control).is_none_or(|state| state.recording > 0) {
         return false;
     }
+    record_unannounced(control);
     let caret = selection(control).start;
-    // Dropped text, for one, arrives without a message.
     record(control, caret, caret, Kind::Command);
     let _quiet = Recording::quiet(control);
     let Some(history) = subclass_state(control).and_then(|state| state.history.as_mut()) else {
@@ -5409,6 +5679,302 @@ mod tests {
         }
         unsafe { DestroyWindow(host) };
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn bl113_deleting_in_a_very_long_line_with_emoji_is_quick_and_does_what_rich_edit_does() {
+        let host = test_host();
+        let start = "ab cd❤\u{fe0f}ef😀g\nhi jk";
+        // Around a caret: plain text, the first and last places, a break, and next to emoji.
+        let mut cases: Vec<(i32, i32, &[u16], u16, bool)> = Vec::new();
+        for (at, simple) in [
+            (0, [false, true]),
+            (1, [true, true]),
+            (3, [true, true]),
+            (5, [false, false]),
+            (7, [false, false]),
+            (8, [false, false]),
+            (12, [false, true]),
+            (13, [true, true]),
+        ] {
+            cases.push((at, at, &[], VK_BACK, simple[0]));
+            cases.push((at, at, &[], VK_DELETE, simple[1]));
+            cases.push((at, at, &[VK_SHIFT], VK_BACK, simple[0]));
+        }
+        for at in 0..=15 {
+            cases.push((at, at, &[VK_CONTROL], VK_BACK, false));
+            cases.push((at, at, &[VK_CONTROL], VK_DELETE, false));
+        }
+        for (from, to) in [(0, 2), (1, 9), (12, 13)] {
+            cases.push((from, to, &[VK_CONTROL], VK_BACK, false));
+            cases.push((from, to, &[VK_CONTROL], VK_DELETE, false));
+        }
+        for (from, to) in [(0, 2), (1, 9), (5, 7), (3, 14), (12, 13)] {
+            cases.push((from, to, &[], VK_BACK, true));
+            cases.push((from, to, &[], VK_DELETE, true));
+        }
+        let mut wrong = Vec::new();
+        let long = format!("{start}{}", "a,".repeat(35_000));
+        for &(from, to, modifiers, key, quick) in &cases {
+            let [own, exact] = [start, &long].map(|body| {
+                let edit = create(host, null_mut(), null_mut());
+                unsafe { MoveWindow(edit, 0, 0, 400, 300, 0) };
+                set_view(edit, false, 100);
+                load(edit, body, false);
+                let before = text(edit);
+                select(edit, from, to, true);
+                let count = QUICK_DELETIONS.get();
+                press(edit, modifiers, key);
+                let quick = QUICK_DELETIONS.get() > count;
+                let sel = selection(edit);
+                let now = text(edit);
+                let index = line_index_is_right(edit);
+                let modified = now == before || dirty(edit);
+                message(edit, EM_UNDO, 0, 0);
+                let undone = text(edit) == before;
+                unsafe { DestroyWindow(edit) };
+                let now = now
+                    .strip_suffix(&"a,".repeat(35_000))
+                    .unwrap_or(&now)
+                    .to_owned();
+                (now, sel.start, sel.end, index && undone && modified, quick)
+            });
+            let same = (&own.0, own.1, own.2) == (&exact.0, exact.1, exact.2);
+            if !same
+                || !exact.3
+                || (exact.4 != quick && (quick || modifiers != [VK_CONTROL]))
+                || own.4
+            {
+                wrong.push((from, to, modifiers, key, own, exact));
+            }
+        }
+        unsafe { DestroyWindow(host) };
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Waits as the app does: a clipboard viewer holds the clipboard until it gets an answer.
+    fn answer_messages() {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        while std::time::Instant::now() < until {
+            unsafe {
+                let mut msg = zeroed();
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn bl113_a_quick_cut_copies_first() {
+        let host = test_host();
+        let body = format!("[a❤\u{fe0f} b]{}\nend", "a,".repeat(35_000));
+        let after = body.replacen("❤\u{fe0f} ", "", 1);
+        for (modifiers, key) in [
+            (&[][..], 0),
+            (&[VK_SHIFT][..], VK_DELETE),
+            (&[VK_CONTROL][..], b'X' as u16),
+        ] {
+            let edit = create(host, null_mut(), null_mut());
+            unsafe { MoveWindow(edit, 0, 0, 400, 300, 0) };
+            load(edit, &body, false);
+            let count = QUICK_DELETIONS.get();
+            // Another program can have the clipboard open, and then nothing may be deleted.
+            for _ in 0..40 {
+                select(edit, 2, 5, false);
+                match key {
+                    0 => _ = message(edit, WM_CUT, 0, 0),
+                    _ => press(edit, modifiers, key),
+                }
+                if QUICK_DELETIONS.get() > count {
+                    break;
+                }
+                assert_eq!(text(edit), body);
+                answer_messages();
+            }
+            assert_eq!(text(edit), after);
+            let copied = (0..40).find_map(|_| {
+                clipboard_text(edit).or_else(|| {
+                    answer_messages();
+                    None
+                })
+            });
+            assert_eq!(copied, Some("❤\u{fe0f} ".encode_utf16().collect()));
+            message(edit, EM_UNDO, 0, 0);
+            assert_eq!(text(edit), body);
+            unsafe { DestroyWindow(edit) };
+        }
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn bl113_quick_deletions_keep_colours_and_undo_together() {
+        let host = shown_host();
+        let body = format!("[a❤\u{fe0f} b, {}2]", "\"ab\", 12, ".repeat(9_000));
+        let edit = shown_edit(host, false, &body);
+        let red = |start: i32| HighlightSpan {
+            start_u16: start,
+            end_u16: start + 4,
+            color: 0x0000FF,
+        };
+        let base = body
+            .encode_utf16()
+            .take_while(|&unit| unit != b'"' as u16)
+            .count() as i32;
+        let mut spans: Vec<_> = (0..9_000).map(|at| red(base + at * 10)).collect();
+        apply_highlights(edit, &spans, 0);
+        colour_visible(edit);
+        // Before the caret is the end of a coloured string.
+        let at = base + 25;
+        select(edit, at, at, true);
+        for _ in 0..3 {
+            message(edit, WM_KEYDOWN, VK_BACK as usize, 0);
+        }
+        colour_visible(edit);
+        for span in &mut spans[3..] {
+            span.start_u16 -= 3;
+            span.end_u16 -= 3;
+        }
+        spans[2].end_u16 = at - 3;
+        let (coloured, wrong) = check_colours(edit, &spans, 0);
+        message(edit, EM_UNDO, 0, 0);
+        let undone = text(edit) == body && !can_undo(edit);
+        unsafe { DestroyWindow(host) };
+        assert!(coloured > 0);
+        assert_eq!(wrong, []);
+        assert!(undone);
+    }
+
+    #[test]
+    fn bl114_history_is_exact_after_text_is_dropped() {
+        fn drop_at(edit: HWND, at: i32, units: &str) {
+            select(edit, at, at, true);
+            let mut place = char_pos(edit, at as usize);
+            place.y += 2;
+            unsafe { windows_sys::Win32::Graphics::Gdi::ClientToScreen(edit, &mut place) };
+            crate::ole_drop::drop_text(edit, units, place.x, place.y);
+            answer_messages();
+        }
+        let host = shown_host();
+        let long = "b,".repeat(35_000);
+        let mut wrong = Vec::new();
+        for (name, old, dropped, exact) in [
+            (
+                "emoji line",
+                "[a]\nplain".to_owned(),
+                format!("❤\u{fe0f}{long}"),
+                true,
+            ),
+            (
+                "line beside emoji",
+                "[a❤\u{fe0f} b]\nplain".to_owned(),
+                long.clone(),
+                true,
+            ),
+            (
+                "emoji in line",
+                format!("[a] {long}\nnext"),
+                "👩\u{200d}💻".to_owned(),
+                true,
+            ),
+            (
+                "in exact line",
+                format!("[a] ❤\u{fe0f}{long}\nnext"),
+                "xyz".to_owned(),
+                true,
+            ),
+            (
+                "short",
+                "[a❤\u{fe0f} b]\nplain".to_owned(),
+                "xyz".to_owned(),
+                false,
+            ),
+        ] {
+            for typed_first in [false, true] {
+                let edit = shown_edit(host, false, &old);
+                let mut seen = vec![text(edit)];
+                if typed_first {
+                    select(edit, 1, 1, true);
+                    message(edit, WM_CHAR, 'k' as usize, 0);
+                    seen.push(text(edit));
+                }
+                drop_at(edit, 1, &dropped);
+                seen.push(text(edit));
+                let landed = seen.last().unwrap().contains(&dropped);
+                let took_over = !records_natively(edit);
+                let can = can_undo(edit);
+                select(edit, 0, 0, true);
+                message(edit, WM_CHAR, 'q' as usize, 0);
+                seen.push(text(edit));
+                // Undo of RichEdit's own selects what was dropped.
+                let checked = match exact {
+                    true => check_history(edit, &seen),
+                    false => Ok(()),
+                };
+                if !landed || !can || took_over != exact || checked.is_err() {
+                    wrong.push((name, typed_first, landed, can, took_over, checked));
+                }
+                unsafe { DestroyWindow(edit) };
+            }
+        }
+        unsafe { DestroyWindow(host) };
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn bl114_a_drag_inside_the_text_is_one_exact_step() {
+        let host = shown_host();
+        // Moving the emoji into the long line makes it one that RichEdit's undo is wrong in.
+        let edit = shown_edit(
+            host,
+            false,
+            &format!("[❤\u{fe0f}]\n{}", "b,".repeat(20_000)),
+        );
+        let mut seen = vec![text(edit)];
+        select(edit, length(edit), length(edit), true);
+        message(
+            edit,
+            EM_REPLACESEL,
+            1,
+            wide("b,".repeat(5_000)).as_ptr() as isize,
+        );
+        seen.push(text(edit));
+        select(edit, 1, 3, true);
+        let mut place = char_pos(edit, 2);
+        place.y += 2;
+        prepare_drag(edit, &place);
+        let kept = (
+            text(edit) == seen[1],
+            selection(edit).start,
+            selection(edit).end,
+        );
+        let ready = !records_natively(edit);
+        // What RichEdit does meanwhile: it inserts the text and removes it from its old place.
+        IN_MOUSE.set(true);
+        select(edit, 100, 100, false);
+        let taken = take_drop(edit, "❤\u{fe0f}".encode_utf16().collect());
+        let orig = subclass_state(edit).unwrap().orig_proc;
+        let change = |start: i32, end: i32, units: &str| {
+            let range = Selection { start, end };
+            let units = wide(units);
+            unsafe {
+                CallWindowProcW(orig, edit, EX_SET_SEL, 0, &range as *const _ as isize);
+                CallWindowProcW(orig, edit, EM_REPLACESEL, 1, units.as_ptr() as isize);
+            }
+            can_undo(edit)
+        };
+        change(100, 100, "❤\u{fe0f}");
+        change(1, 3, "");
+        IN_MOUSE.set(false);
+        assert!(!taken);
+        record_unannounced(edit);
+        seen.push(text(edit));
+        let checked = check_history(edit, &seen);
+        unsafe { DestroyWindow(host) };
+        assert_eq!(kept, (true, 1, 3));
+        assert!(ready);
+        checked.unwrap();
     }
 
     #[test]
