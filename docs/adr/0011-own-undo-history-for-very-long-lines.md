@@ -9,7 +9,8 @@ RichEdit's undo loses its place in lines near or over 64K UTF-16 units once the 
 
 ## Decision
 
-- When an edit involves a line of over 48,000 units and characters that join, before or after it, the editor switches to its own history (`src/edit_history.rs`). All other documents keep RichEdit's.
+- When an edit involves a line of over 48,000 units and characters that join, before or after it, the editor switches to its own history (`src/edit_history.rs`). Other documents keep RichEdit's, except as follows.
+- The first combining mark, U+FE0F (in many emoji), or right-to-left, Thai or Indic character in a control changes RichEdit for good, and it forgets its undo steps then (BL-086). If there are steps to keep, the editor switches to its own history just before that edit, in lines of any length. If there are none, it makes RichEdit change beforehand, unrecorded (`settle`), and RichEdit's history goes on. `changes_rich_edit` lists the characters, as measured. Text that is loaded with one has no steps to lose.
 - The switch happens before the edit, while RichEdit's steps are still right. They are undone one by one to copy them, for up to 300 ms, and RichEdit's undo is turned off.
 - `Recording` in `src/editor.rs` surrounds every edit. It compares the whole text before and after, so a step holds what really changed.
 - Backspace, Delete and Cut in these lines replace a neighbour plus the deleted text with that neighbour, as undo does, because RichEdit's own deletion takes 0.4 s at 300K units and 8 s at 2M (BL-113). Next to characters that join, the keys without a selection are left to RichEdit, which has its own rules there.
@@ -28,5 +29,6 @@ RichEdit's undo loses its place in lines near or over 64K UTF-16 units once the 
 
 - Undo and redo are exact in these lines, and the caret returns to where it was.
 - The editor holds a second copy of such a text. Typing a key takes about 2 ms at 300K units and 12 ms at 2M; undoing typing takes about 35 ms and 0.3 s (release build without LTO, no wrap).
-- Steps that do not fit in the 300 ms of the switch are lost. So are those that RichEdit has already dropped (BL-086).
+- Steps that do not fit in the 300 ms of the switch are lost, oldest first. In a release build, 60 small steps fit at 200 KB and about 20 at 2 MB.
+- The first such character from an input method's composition, or dragged from another pane, still loses the steps before it (BL-116).
 - Text dragged from one split pane to the other is not seen in advance. If that alone makes such a line, undoing the drop itself is still RichEdit's.
