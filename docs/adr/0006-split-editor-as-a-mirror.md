@@ -22,4 +22,4 @@ RichEdit cannot show one document in two controls. The split view used a second 
 ## Consequences
 
 - Undo is shared, and each key typed in the mirror is its own undo step (BL-085).
-- RichEdit forgets the undo steps before the first accent or emoji that joins its neighbour (BL-086).
+- RichEdit forgets its undo steps at the first accent or emoji that joins its neighbour. ADR-0011 describes how they are kept (BL-086).
