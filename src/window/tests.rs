@@ -5292,7 +5292,8 @@ fn bl109_undo_is_exact_in_both_panes_of_a_very_long_line_with_emoji() {
 #[test]
 fn bl113_bl114_deleting_and_dropping_reach_both_panes_of_a_very_long_line_with_emoji() {
     let old = format!("[a❤\u{fe0f} b,{}2]\nnext", "a,".repeat(35_000));
-    for in_clone in [false, true] {
+    for (in_clone, quickly) in [(false, true), (true, true), (false, false), (true, false)] {
+        editor::DELETE_QUICKLY.set(Some(quickly));
         let (mut app, win, edit) = app_with(&old, Language::Plain);
         app.action(win, Action::SplitEditor);
         let clone = app.windows[win].split_clone;
@@ -5302,7 +5303,7 @@ fn bl113_bl114_deleting_and_dropping_reach_both_panes_of_a_very_long_line_with_e
         let mut expect = |what: &str, expected: &str| {
             for shown in [edit, clone] {
                 if editor::text(shown) != expected {
-                    wrong.push((in_clone, what.to_owned(), shown == clone));
+                    wrong.push((in_clone, quickly, what.to_owned(), shown == clone));
                 }
             }
         };
@@ -5315,7 +5316,8 @@ fn bl113_bl114_deleting_and_dropping_reach_both_panes_of_a_very_long_line_with_e
         erased.drain(59_997..60_000);
         let erased = String::from_utf16(&erased).unwrap();
         expect("erased", &erased);
-        assert_eq!(editor::QUICK_DELETIONS.get(), quick + 3);
+        let quick = editor::QUICK_DELETIONS.get() - quick;
+        assert_eq!(quick, if quickly { 3 } else { 0 });
         editor::select(pane, 1, 1, true);
         let mut place = POINT { x: 0, y: 0 };
         message(pane, EM_POSFROMCHAR, &mut place as *mut POINT as usize, 1);

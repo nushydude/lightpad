@@ -59,13 +59,14 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 | ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 |---|---|---|---|---|---|---|---|
 | BL-112 | P3 | perf | editor | M | open | Shorten loading and splitting large emoji documents | Measured, release build without LTO, text dense in joined emoji: 2 MB loads in 4.9 s and splits in 7.0 s; 7 MB loads in 20.6 s and splits in 24.3 s. The time is RichEdit streaming the text in (EM_STREAMIN) on the UI thread. Left by BL-087. |
-| BL-115 | P3 | perf | editor | S | open | Speed up Backspace and Delete right next to emoji in very long lines | Left by BL-113: without a selection, next to characters that join, RichEdit still deletes by itself (0.4 s at 300K units, 8 s at 2M), as it has its own rules for what one key removes. unit_to_delete and word_to_delete in src/editor.rs. |
 | BL-116 | P3 | bug | editor | S | open | Keep undo history when an input method or a drag between panes brings the first accent | Left by BL-086: WM_IME_COMPOSITION does not say what it brings, and taking over the steps during a composition or a drag is not safe. record_message and take_drop in src/editor.rs. |
+| BL-117 | P3 | perf | editor | M | open | Load wrapped text with a long stretch without spaces quickly | Found in BL-115: with word wrap, 'abcd ef❤️gh', 10,000 units of 'a,' and then 100K units of prose in one line take 15 s to load and about 5 s per Backspace (release build without LTO); stretches of 2,000 or 50,000 units load in 0.1 s. The time is spent in RichEdit. load and set_view in src/editor.rs. |
 
 ## Completed
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-115 | P3 | perf | editor | S | done | Speed up Backspace and Delete right next to emoji in very long lines | 2026-12-27: Next to emoji, the key is tried in a hidden control and what went there is removed. RichEdit turned out to be slow only in stretches of 300K units and more without spaces, so it deletes by itself everywhere else, up to ten times faster than since BL-113. Left: BL-117 (slow load). |
 | BL-086 | P3 | bug | editor | M | done | Keep undo history at the first accent or emoji | 2026-12-24: Before the first character that changes RichEdit for good, its undo steps move to the exact history (ADR-0011); typing, paste, drops, commands and cursors. Left: BL-116 (input method compositions, drags between panes). |
 | BL-114 | P3 | bug | editor | S | done | Undo a mouse drop that makes a very long line with emoji exactly | 2026-12-24: Dropped text that needs the exact history is inserted by the editor after the drop; drags inside the text start the history at mouse-down. Also repairs BL-077, whose drop filter was never installed. Left: drags between split panes. |
 | BL-113 | P3 | perf | editor | S | done | Speed up Backspace and Delete in very long lines with emoji | 2026-12-24: Backspace, Delete, Cut and their Ctrl forms in lines over 48K units with emoji go through delete_quickly in src/editor.rs, in both panes. Left: BL-115 (caret right next to an emoji). |

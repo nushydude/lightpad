@@ -1535,6 +1535,8 @@ pub fn length(control: HWND) -> i32 {
 thread_local! {
     /// Counts reads of a whole document.
     pub static FULL_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Decides in place of `slow_stretch`.
+    pub static DELETE_QUICKLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Counts deletions that did not go through RichEdit's own.
     pub static QUICK_DELETIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -2143,9 +2145,11 @@ fn apply_diff(
     undo_caret: Option<i32>,
 ) -> bool {
     let mut span = widen(change, &old, new);
-    if span.new_end == span.start && deletes_slowly(control) {
-        // Deleting takes RichEdit 0.4 s in a line of 300K units, but putting a neighbour of the
-        // deleted text in its place takes less than 1 ms.
+    if span.new_end == span.start
+        && in_exact_line(control)
+        && slow_stretch(control, &old, span.start as usize, span.old_end as usize)
+    {
+        // Putting a neighbour of the deleted text in its place is not slow like deleting.
         if span.start > 0 {
             span.start -= 1;
         } else if (span.old_end as usize) < old.len() {
@@ -2306,7 +2310,7 @@ pub fn mirror(source: HWND, target: HWND, one_edit: bool) -> Mirrored {
                     Recording::begin(target, Kind::Typing, caret, edit).ending_at(change.new_end);
                 let right = if records_natively(target) {
                     repeat_typing(target, change, units, caret, whole)
-                } else if units.is_empty() && deletes_slowly(target) {
+                } else if units.is_empty() && in_exact_line(target) {
                     apply_diff(target, change, raw_utf16(target), &raw_utf16(source), None)
                 } else {
                     apply_change(target, change, change, &units, None, whole)
@@ -2324,6 +2328,17 @@ pub fn mirror(source: HWND, target: HWND, one_edit: bool) -> Mirrored {
         replaced_at.is_none()
             && typed.new_end - typed.old_end == change.new_end - change.old_end
             && typed.map(change.old_end) == change.new_end
+    });
+    // RichEdit does not tell what is far into a long line, so Backspace there is not in `typed`.
+    let erased = change.old_end - change.start;
+    let place = selection(source);
+    let typed = typed.or_else(|| {
+        let one = change.new_end == change.start && erased <= 2;
+        (one_edit && one && replaced_at.is_none() && place.start == place.end).then_some(Change {
+            start: place.start,
+            old_end: place.start + erased,
+            new_end: place.start,
+        })
     });
     let after = typed.map_or(change.new_end, |typed| typed.new_end);
     let caret = typed.map_or_else(|| caret(change), |typed| typed.old_end);
@@ -2460,9 +2475,8 @@ fn start_history(control: HWND) {
     }
 }
 
-/// Whether RichEdit takes long to delete text: about 0.4 s for one unit in a line of 300K units with
-/// characters that join.
-fn deletes_slowly(control: HWND) -> bool {
+/// Whether the control holds a line for which an exact history is kept, here or in the other pane.
+fn in_exact_line(control: HWND) -> bool {
     let Some(state) = subclass_state(control) else {
         return false;
     };
@@ -2470,8 +2484,26 @@ fn deletes_slowly(control: HWND) -> bool {
         || (state.is_mirror && needs_exact_history(control, &Edit::Span(selection(control), &[])))
 }
 
-/// What Backspace or Delete removes next to a caret, if that is certain. RichEdit has its own rules
-/// for characters that join, so those are left to it.
+/// Whether RichEdit takes longer to delete `start..end` than `delete_quickly`. Once it has changed
+/// for good (see `changes_rich_edit`), its time grows with the stretch without white space around
+/// the place, as in minified JSON: 0.4 s at 300K units, where both take about as long, and 2.3 s at
+/// 1.5M. In ordinary text and shorter stretches RichEdit is the faster one, up to ten times.
+fn slow_stretch(control: HWND, text: &[u16], start: usize, end: usize) -> bool {
+    const LONG: usize = 300_000;
+    #[cfg(test)]
+    if let Some(quick) = DELETE_QUICKLY.get() {
+        return quick;
+    }
+    if !subclass_state(control).is_some_and(|state| state.settled) {
+        return false;
+    }
+    let solid = |unit: &&u16| !matches!(**unit, 0x09 | 0x0A | 0x0D | 0x20);
+    let before = text[..start].iter().rev().take_while(solid).count();
+    let after = text[end..].iter().take_while(solid).count();
+    before + after >= LONG
+}
+
+/// What Backspace or Delete removes next to a caret, if that is certain without asking RichEdit.
 fn unit_to_delete(text: &[u16], caret: usize, forward: bool) -> Option<(usize, usize)> {
     let start = if forward {
         caret
@@ -2482,7 +2514,7 @@ fn unit_to_delete(text: &[u16], caret: usize, forward: bool) -> Option<(usize, u
     (start < text.len() && around.iter().copied().all(stands_alone)).then_some((start, start + 1))
 }
 
-/// What Ctrl+Backspace or Ctrl+Delete removes next to a caret, if that is certain.
+/// What Ctrl+Backspace or Ctrl+Delete removes next to a caret, if that is certain without trying.
 fn word_to_delete(
     control: HWND,
     text: &[u16],
@@ -2502,7 +2534,66 @@ fn word_to_delete(
     (start < end && around.iter().copied().all(stands_alone)).then_some((start, end))
 }
 
-/// Does what a message that deletes text would do, if RichEdit takes long for that.
+/// The part of `text` that reaches at least `reach` units to both sides of `caret`, and on to where
+/// `widen` would stop. `None` if that is far away.
+fn surroundings(text: &[u16], caret: usize, reach: usize) -> Option<(usize, usize)> {
+    const FAR: usize = 4_096;
+    let safe = |&at: &usize| {
+        at == 0 || at == text.len() || (stands_alone(text[at - 1]) && stands_alone(text[at]))
+    };
+    let first = caret.saturating_sub(reach);
+    let last = (caret + reach).min(text.len());
+    let start = (first.saturating_sub(FAR)..=first).rev().find(safe)?;
+    let end = (last..=(last + FAR).min(text.len())).find(safe)?;
+    Some((start, end))
+}
+
+/// What a key that deletes removes next to a caret, found by pressing it in another control that
+/// holds only the text around the caret. RichEdit has its own rules for characters that join, but
+/// they do not depend on text further away.
+fn try_deletion(control: HWND, text: &[u16], caret: usize, key: u16) -> Option<(usize, usize)> {
+    /// How close to the end of its text the other control may delete. A word can go on there.
+    const MARGIN: usize = 8;
+    // Nothing to remove, and RichEdit may beep.
+    if caret == if key == VK_DELETE { text.len() } else { 0 } {
+        return None;
+    }
+    let font = message(control, WM_GETFONT, 0, 0) as HFONT;
+    let trial = create(HWND_MESSAGE, null_mut(), font);
+    if trial.is_null() {
+        return None;
+    }
+    // Some rules are different once a control has changed for good.
+    if subclass_state(control).is_some_and(|state| state.settled) {
+        settle(trial);
+    }
+    let removed = [64, 1_024].into_iter().find_map(|reach| {
+        let (from, to) = surroundings(text, caret, reach)?;
+        let old = &text[from..to];
+        load(trial, &String::from_utf16(old).ok()?, false);
+        let at = (caret - from) as i32;
+        select(trial, at, at, false);
+        let sel = selection(trial);
+        if (sel.start, sel.end) != (at, at) || raw_utf16(trial) != old {
+            return None;
+        }
+        message(trial, WM_KEYDOWN, key as usize, 1);
+        let new = raw_utf16(trial);
+        let start = selection(trial).start as usize;
+        let end = start + old.len().checked_sub(new.len())?;
+        let whole =
+            (from == 0 || start >= MARGIN) && (to == text.len() || end + MARGIN <= old.len());
+        let right = start < end
+            && end <= old.len()
+            && new[..start] == old[..start]
+            && new[start..] == old[end..];
+        (whole && right).then_some((from + start, from + end))
+    });
+    unsafe { DestroyWindow(trial) };
+    removed
+}
+
+/// Does what a message that deletes text would do, if RichEdit takes long for that, or for a cut.
 fn delete_quickly(control: HWND, msg: u32, w: WPARAM) -> bool {
     let (ctrl, shift, alt) = (key_down(VK_CONTROL), key_down(VK_SHIFT), key_down(VK_MENU));
     let key = if msg == WM_KEYDOWN && !alt {
@@ -2514,20 +2605,26 @@ fn delete_quickly(control: HWND, msg: u32, w: WPARAM) -> bool {
         || (key == VK_DELETE && shift && !ctrl)
         || (key == b'X' as u16 && ctrl && !shift);
     let plain = key == VK_BACK || (key == VK_DELETE && !shift);
-    if !(cut || plain || msg == WM_CLEAR) || is_read_only(control) || !deletes_slowly(control) {
+    if !(cut || plain || msg == WM_CLEAR) || is_read_only(control) || !in_exact_line(control) {
         return false;
     }
     let old = raw_utf16(control);
     let sel = selection(control);
     // The selection can include the final paragraph mark, which stays.
     let (start, end) = (sel.start as usize, (sel.end as usize).min(old.len()));
+    // Cutting is always done here, as nothing may be deleted if the clipboard is busy.
+    if start > end || !(cut || slow_stretch(control, &old, start, end)) {
+        return false;
+    }
     let range = if plain && ctrl {
         // RichEdit does not delete the selection then, but the word next to its start.
         word_to_delete(control, &old, start, key == VK_DELETE)
+            .or_else(|| try_deletion(control, &old, start, key))
     } else if start < end {
         Some((start, end))
     } else if plain && sel.start == sel.end {
         unit_to_delete(&old, start, key == VK_DELETE)
+            .or_else(|| try_deletion(control, &old, start, key))
     } else {
         None
     };
@@ -5777,23 +5874,15 @@ mod tests {
 
     #[test]
     fn bl113_deleting_in_a_very_long_line_with_emoji_is_quick_and_does_what_rich_edit_does() {
+        DELETE_QUICKLY.set(Some(true));
         let host = test_host();
         let start = "ab cd❤\u{fe0f}ef😀g\nhi jk";
         // Around a caret: plain text, the first and last places, a break, and next to emoji.
         let mut cases: Vec<(i32, i32, &[u16], u16, bool)> = Vec::new();
-        for (at, simple) in [
-            (0, [false, true]),
-            (1, [true, true]),
-            (3, [true, true]),
-            (5, [false, false]),
-            (7, [false, false]),
-            (8, [false, false]),
-            (12, [false, true]),
-            (13, [true, true]),
-        ] {
-            cases.push((at, at, &[], VK_BACK, simple[0]));
-            cases.push((at, at, &[], VK_DELETE, simple[1]));
-            cases.push((at, at, &[VK_SHIFT], VK_BACK, simple[0]));
+        for at in [0, 1, 3, 5, 7, 8, 9, 11, 12, 13] {
+            cases.push((at, at, &[], VK_BACK, at > 0));
+            cases.push((at, at, &[], VK_DELETE, true));
+            cases.push((at, at, &[VK_SHIFT], VK_BACK, at > 0));
         }
         for at in 0..=15 {
             cases.push((at, at, &[VK_CONTROL], VK_BACK, false));
@@ -5844,6 +5933,119 @@ mod tests {
         }
         unsafe { DestroyWindow(host) };
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn bl115_trying_a_deletion_finds_what_rich_edit_removes() {
+        let host = test_host();
+        let word = format!("a😀{} b", "x".repeat(200));
+        let samples = [
+            "ab❤\u{fe0f}cd",
+            "ab 👍🏽 cd",
+            "x👨\u{200d}👩\u{200d}👧y",
+            "a🇦🇺🇳🇿🇫🇷b",
+            "ae\u{301}\u{323}o\u{308}b",
+            "a1\u{fe0f}\u{20e3}2",
+            "ab שָׁלוֹם cd",
+            "ab ที่นี่ cd",
+            "ab नमस्ते क्षि cd",
+            "a한\u{1112}\u{1161}\u{11ab}b",
+            "a😀\n😀b\n\ne\u{301}\nc",
+            "a😀😀 😀  😀b",
+            "\u{301}a\u{200d}b\u{200b}c",
+            &word,
+        ];
+        let mut wrong = Vec::new();
+        // Text out of reach can have changed the control for good.
+        for far in ["", "e\u{301}"] {
+            let filler = "lorem ipsum, ".repeat(90);
+            let base = format!("{far}{filler}").encode_utf16().count() as i32;
+            for sample in samples {
+                if !far.is_empty() && sample.encode_utf16().any(changes_rich_edit) {
+                    continue;
+                }
+                let edit = create(host, null_mut(), null_mut());
+                unsafe { MoveWindow(edit, 0, 0, 400, 300, 0) };
+                load(edit, &format!("{far}{filler}{sample}{filler}"), false);
+                let old = raw_utf16(edit);
+                let len = sample.encode_utf16().count() as i32;
+                for at in (0..=len).filter(|&at| at < 20 || at == len) {
+                    select(edit, 0, 0, false);
+                    select(edit, base + at, base + at, false);
+                    // RichEdit moves a caret out of a surrogate pair.
+                    if selection(edit).start != base + at {
+                        continue;
+                    }
+                    for modifiers in [&[][..], &[VK_CONTROL][..]] {
+                        for key in [VK_BACK, VK_DELETE] {
+                            hold_keys(modifiers);
+                            let tried = try_deletion(edit, &old, (base + at) as usize, key);
+                            hold_keys(&[]);
+                            select(edit, base + at, base + at, false);
+                            press(edit, modifiers, key);
+                            let caret = selection(edit).start as usize;
+                            let new = raw_utf16(edit);
+                            let right = tried.is_some_and(|(start, end)| {
+                                start == caret && [&old[..start], &old[end..]].concat() == new
+                            });
+                            if !right {
+                                wrong.push((sample, far, at, modifiers, key, tried, caret));
+                            }
+                            message(edit, EM_UNDO, 0, 0);
+                            assert_eq!(raw_utf16(edit), old);
+                        }
+                    }
+                }
+                unsafe { DestroyWindow(edit) };
+            }
+        }
+        unsafe { DestroyWindow(host) };
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn bl115_text_that_joins_all_along_is_left_to_rich_edit() {
+        let text: Vec<u16> = "😀".repeat(5_000).encode_utf16().collect();
+        assert_eq!(surroundings(&text, 5_000, 64), None);
+        let text: Vec<u16> = "ab😀cd".repeat(100).encode_utf16().collect();
+        assert_eq!(surroundings(&text, 300, 64), Some((235, 365)));
+        assert_eq!(surroundings(&text, 10, 64), Some((0, 77)));
+    }
+
+    #[test]
+    fn bl115_rich_edit_deletes_by_itself_where_it_is_faster() {
+        let host = test_host();
+        let json = "{\"id\":123,\"name\":\"abc\"},".repeat(12_500);
+        let prose = "lorem ipsum, ".repeat(25_000);
+        for (body, quick) in [
+            (format!("ab❤\u{fe0f}{json}"), true),
+            // This emoji does not change RichEdit for good.
+            (format!("ab😀{json}"), false),
+            (format!("ab❤\u{fe0f}{prose}"), false),
+            (format!("ab❤\u{fe0f}{}{prose}", &json[..50_000]), false),
+        ] {
+            let edit = create(host, null_mut(), null_mut());
+            unsafe { MoveWindow(edit, 0, 0, 400, 300, 0) };
+            set_view(edit, false, 100);
+            load(edit, &body, false);
+            let count = QUICK_DELETIONS.get();
+            for (at, key) in [(1, VK_BACK), (3, VK_BACK)] {
+                select(edit, at, at, false);
+                press(edit, &[], key);
+            }
+            let start: String = body.chars().take(20).collect();
+            assert_eq!(
+                QUICK_DELETIONS.get() - count,
+                if quick { 2 } else { 0 },
+                "{start}"
+            );
+            while can_undo(edit) {
+                message(edit, EM_UNDO, 0, 0);
+            }
+            assert!(text(edit) == body, "{start}");
+            unsafe { DestroyWindow(edit) };
+        }
+        unsafe { DestroyWindow(host) };
     }
 
     /// Waits as the app does: a clipboard viewer holds the clipboard until it gets an answer.
@@ -5904,6 +6106,7 @@ mod tests {
 
     #[test]
     fn bl113_quick_deletions_keep_colours_and_undo_together() {
+        DELETE_QUICKLY.set(Some(true));
         let host = shown_host();
         let body = format!("[a❤\u{fe0f} b, {}2]", "\"ab\", 12, ".repeat(9_000));
         let edit = shown_edit(host, false, &body);
