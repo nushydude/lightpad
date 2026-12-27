@@ -367,6 +367,9 @@ struct EditSubclassState {
     _drops: Box<crate::ole_drop::Callback>,
     /// Whether the control may have held characters that join, which changes it for good.
     joined: bool,
+    /// Whether RichEdit has changed for good, so that it no longer forgets its undo steps (see
+    /// `changes_rich_edit`).
+    settled: bool,
     /// Stands in for RichEdit's history where that is not exact, which is off meanwhile.
     history: Option<Box<History>>,
     /// How many `Recording`s there are; only the outermost one records.
@@ -1148,6 +1151,7 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
             is_mirror: false,
             _drops: drops,
             joined: false,
+            settled: false,
             history: None,
             recording: 0,
             dropped: None,
@@ -1430,6 +1434,9 @@ pub fn load(control: HWND, text: &str, read_only: bool) {
     let units: Vec<u16> = text.encode_utf16().collect();
     let _quiet = Recording::quiet(control);
     stream_plain(control, &units, 0);
+    if let Some(state) = subclass_state(control) {
+        state.settled |= units.iter().copied().any(changes_rich_edit);
+    }
     invalidate_line_index(control);
     let dark = subclass_state(control).is_some_and(|state| state.dark);
     let base_cf = CharFormatW::color(crate::highlight::default_color(dark));
@@ -1768,6 +1775,38 @@ fn stands_alone(unit: u16) -> bool {
         | 0xFF01..=0xFF5E)
 }
 
+/// Whether `unit` is one of those that change a RichEdit control for good when the first of them
+/// arrives, at which point it forgets its undo steps and gets the current one wrong: combining
+/// marks, U+FE0F, and scripts that are written from right to left or need shaping. These are the
+/// ones for which that was measured, with the gaps between them filled. Emoji alone do not do it.
+/// Outside the first 64K units, the first half of a pair decides, as they are typed in halves.
+fn changes_rich_edit(unit: u16) -> bool {
+    matches!(unit,
+        0x300..=0x36F
+        | 0x590..=0x109F
+        | 0x1100..=0x139F
+        | 0x1780..=0x18AF
+        | 0x1900..=0x1A1F
+        | 0x200F
+        | 0x202A..=0x202E
+        | 0x20AA
+        | 0x20D0..=0x20FF
+        | 0x2D30..=0x2DDF
+        | 0x3099..=0x309A
+        | 0xA800..=0xA82F
+        | 0xA900..=0xA92F
+        | 0xA960..=0xA97F
+        | 0xA980..=0xA9DF
+        | 0xAA00..=0xAA7F
+        | 0xD7B0..=0xD7FF
+        | 0xD800
+        | 0xD802..=0xD804
+        | 0xD80C..=0xD80D
+        | 0xD83A
+        | 0xFDF2
+        | 0xFE0E..=0xFE0F)
+}
+
 /// Grows `change` until RichEdit can replace exactly that span.
 fn widen(change: Change, old: &[u16], new: &[u16]) -> Change {
     let safe = |units: &[u16], at: usize| {
@@ -1996,27 +2035,42 @@ pub fn restore_view(control: HWND, view: &ViewState, change: Option<Change>) {
     }
 }
 
-/// The first accent or emoji that a control joins to its neighbour loses text from the undo record
-/// of that edit, and RichEdit forgets the steps before it. This joins one where nothing is
-/// recorded, so that the edit itself can be undone; the steps before it are lost either way. It is
-/// not done for every control, as RichEdit can't select in lines of over 64K units afterwards.
-fn join_unrecorded(control: HWND, at: i32) {
+/// Makes RichEdit change for good (see `changes_rich_edit`) where nothing is recorded. It has no undo
+/// steps to forget now, and keeps those that come. This is not done for every control, as RichEdit
+/// can't select in lines of over 64K units afterwards.
+fn settle(control: HWND) {
     type Undo = unsafe extern "system" fn(*mut *const usize, i32, *mut i32) -> i32;
     type Release = unsafe extern "system" fn(*mut *const usize) -> u32;
     let Some(doc) = text_document(control) else {
         return;
     };
+    let was_dirty = dirty(control);
+    let view = view_state(control);
+    let mask = message(control, GET_EVENT_MASK, 0, 0);
+    let shown = pause_redraw(control);
+    let index_dirty = subclass_state(control).is_none_or(|state| state.line_index_dirty);
+    message(control, SET_EVENT_MASK, 0, 0);
     unsafe {
         let undo: Undo = std::mem::transmute(*(*doc).add(22));
         if undo(doc, TOM_SUSPEND, null_mut()) >= 0 {
-            if set_range(control, at, at, &[b'x' as u16, 0x301]) {
-                set_range(control, at, at + 2, &[]);
+            // Nothing follows the end that these could join.
+            let end = length(control);
+            if set_range(control, end, end, &[b'x' as u16, 0x301]) {
+                set_range(control, end, end + 2, &[]);
             }
             undo(doc, TOM_RESUME, null_mut());
         }
         let release: Release = std::mem::transmute(*(*doc).add(2));
         release(doc);
     }
+    if let Some(state) = subclass_state(control) {
+        state.line_index_dirty = index_dirty;
+        state.settled = true;
+    }
+    restore_view(control, &view, None);
+    message(control, EM_SETMODIFY, usize::from(was_dirty), 0);
+    message(control, SET_EVENT_MASK, 0, mask);
+    resume_redraw(control, shown);
 }
 
 /// Replaces `span` with `units` as one undo step, keeping the selection and the view on the same
@@ -2045,9 +2099,6 @@ fn apply_change(
     let shown = pause_redraw(control);
     message(control, SET_EVENT_MASK, 0, 0);
     message(control, STOP_GROUP_TYPING, 0, 0);
-    if let Some(caret) = undo_caret.filter(|_| !units.iter().copied().all(stands_alone)) {
-        join_unrecorded(control, caret);
-    }
     let right = {
         let _group = EditCollection::begin(control);
         let mut exact = true;
@@ -2302,7 +2353,21 @@ enum Edit<'a> {
     Moved(&'a [u16]),
 }
 
-/// Whether RichEdit's own undo could be wrong for `edit`, before or after it.
+impl Edit<'_> {
+    /// Whether it makes the control change for good (see `changes_rich_edit`).
+    fn unsettles(&self, control: HWND) -> bool {
+        let (Edit::Span(_, units) | Edit::Whole(units) | Edit::Moved(units)) = self;
+        subclass_state(control).is_some_and(|state| !state.settled)
+            && units.iter().copied().any(changes_rich_edit)
+    }
+}
+
+/// Whether `edit` would make RichEdit forget steps that can still be undone.
+fn forgets_steps(control: HWND, edit: &Edit) -> bool {
+    edit.unsettles(control) && can_undo(control)
+}
+
+/// Whether RichEdit's own undo could be wrong for `edit`, before or after it, because of long lines.
 fn needs_exact_history(control: HWND, edit: &Edit) -> bool {
     let is_break = |&unit: &u16| unit == CR || unit == LF;
     let (Edit::Span(_, units) | Edit::Whole(units) | Edit::Moved(units)) = *edit;
@@ -2361,6 +2426,7 @@ fn start_history(control: HWND) {
         let view = view_state(control);
         let mask = message(control, GET_EVENT_MASK, 0, 0);
         let shown = pause_redraw(control);
+        let ink = subclass_state(control).and_then(|state| state.ink.take());
         message(control, SET_EVENT_MASK, 0, 0);
         let (mut new, mut after) = (text.clone(), view.selection.start);
         while can_undo(control) && started.elapsed() < TAKE_OVER {
@@ -2374,6 +2440,13 @@ fn start_history(control: HWND) {
         message(control, SET_UNDO_LIMIT, 0, 0);
         if let Some(change) = changed_span(&new, &text) {
             apply_diff(control, change, new, &text, None);
+        }
+        if let Some(state) = subclass_state(control) {
+            // The text is the same again, but what came back has no colours.
+            state.ink = ink.map(|ink| Ink {
+                coloured: Vec::new(),
+                ..ink
+            });
         }
         restore_view(control, &view, None);
         message(control, EM_SETMODIFY, usize::from(was_dirty), 0);
@@ -2542,11 +2615,14 @@ pub fn take_drop(control: HWND, units: Vec<u16>) -> bool {
         // The text comes from an editor, which removes it from its old place right after this, so
         // it can't wait. `prepare_drag` has started the history if the drag stays in one editor.
         if let Some(state) = subclass_state(control) {
+            state.settled |= units.iter().copied().any(changes_rich_edit);
             state.dropped = state.history.is_some().then_some(sel.start);
         }
         return false;
     }
-    if records_natively(control) && !needs_exact_history(control, &Edit::Span(sel, &units)) {
+    let edit = Edit::Span(sel, &units);
+    if records_natively(control) && !edit.unsettles(control) && !needs_exact_history(control, &edit)
+    {
         return false;
     }
     if let Some(state) = subclass_state(control) {
@@ -2623,7 +2699,7 @@ impl Recording {
         match subclass_state(control).and_then(|state| steps(state)) {
             Some(true) => {}
             None => {
-                if needs_exact_history(control, &edit) {
+                if forgets_steps(control, &edit) || needs_exact_history(control, &edit) {
                     start_history(control);
                 }
             }
@@ -2633,6 +2709,9 @@ impl Recording {
                     end_history(control);
                 }
             }
+        }
+        if edit.unsettles(control) {
+            settle(control);
         }
         recording
     }
@@ -2691,14 +2770,27 @@ fn record_message(control: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<Recor
             (Kind::Typing, Vec::new())
         }
         // It could bring anything.
-        WM_IME_CHAR | WM_IME_COMPOSITION => (Kind::Composing, vec![0x200D]),
+        WM_IME_CHAR => (Kind::Composing, vec![w as u16, 0x200D]),
+        WM_IME_COMPOSITION => (Kind::Composing, vec![0x200D]),
         EM_REPLACESEL if l != 0 => {
             let text = l as *const u16;
             let units = (0..).map(|at| unsafe { *text.add(at) });
             (Kind::Command, units.take_while(|&unit| unit != 0).collect())
         }
+        WM_KEYDOWN if !matches!(w as u16, VK_INSERT) && w != b'V' as usize => {
+            (Kind::Command, Vec::new())
+        }
         WM_PASTE | PASTE_SPECIAL | WM_KEYDOWN => {
-            (Kind::Command, clipboard_text(control).unwrap_or_default())
+            let units = clipboard_text(control).unwrap_or_else(|| {
+                // Another program can have the clipboard open now and be done when RichEdit pastes,
+                // so the text could be anything.
+                if clipboard_has_text() {
+                    vec![0x200D, 0xFE0F]
+                } else {
+                    Vec::new()
+                }
+            });
+            (Kind::Command, units)
         }
         _ => (Kind::Command, Vec::new()),
     };
@@ -3282,7 +3374,9 @@ fn apply_cursor_ops(control: HWND, cursors: Cursors, ops: Vec<Op>) {
         return;
     }
     let added = ops.iter().map(|op| op.text.len()).sum::<usize>();
-    let new = if length(control) as usize + added > EXACT_LINE as usize {
+    let unsettles = |op: &Op| op.text.iter().copied().any(changes_rich_edit);
+    let long = length(control) as usize + added > EXACT_LINE as usize;
+    let new = if long || ops.iter().any(unsettles) {
         let mut new = raw_utf16(control);
         for op in ops.iter().rev() {
             new.splice(op.start..op.end, op.text.iter().copied());
@@ -6749,6 +6843,196 @@ mod tests {
                 seen.push(colors[1]);
             }
         }
+        unsafe { DestroyWindow(host) };
+    }
+
+    /// Edits a control that never held a character that changes RichEdit for good, then checks that
+    /// everything can be undone and redone.
+    #[test]
+    fn bl086_the_first_accent_or_emoji_keeps_the_undo_steps() {
+        type Bring = fn(HWND, &str);
+        fn type_text(edit: HWND, text: &str) {
+            for unit in text.encode_utf16() {
+                message(edit, WM_CHAR, unit as usize, 0);
+            }
+        }
+        /// Other programs, such as the clipboard history, can have the clipboard open for a moment.
+        fn paste(edit: HWND, text: &str) {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let before = self::text(edit);
+            for _ in 0..40 {
+                if set_clipboard_text(edit, &units) {
+                    message(edit, WM_PASTE, 0, 0);
+                    if self::text(edit) != before {
+                        break;
+                    }
+                }
+                answer_messages();
+            }
+        }
+        fn whole(edit: HWND, text: &str) {
+            let now = self::text(edit);
+            assert!(replace_text(edit, &format!("{text}{now}{text}")));
+        }
+        fn cursors(edit: HWND, text: &str) {
+            select(edit, 0, 3, false);
+            assert_eq!(add_next_occurrence(edit).1, 2);
+            let mut cursors = take_cursors(edit).unwrap();
+            let units = || Some(text.encode_utf16().collect());
+            let ops = paste_cursors_with(&mut cursors, units);
+            apply_cursor_ops(edit, cursors, ops);
+            clear_cursors(edit);
+            let end = selection(edit).end;
+            select(edit, end, end, false);
+        }
+        fn ime(edit: HWND, text: &str) {
+            for unit in text.encode_utf16() {
+                message(edit, WM_IME_CHAR, unit as usize, 0);
+            }
+        }
+        fn drop(edit: HWND, text: &str) {
+            assert!(take_drop(edit, text.encode_utf16().collect()));
+            answer_messages();
+        }
+        let host = shown_host();
+        let mut wrong = Vec::new();
+        let ways: [(&str, Bring); 7] = [
+            ("type", type_text),
+            ("paste", paste),
+            ("replace", replace),
+            ("whole", whole),
+            ("cursors", cursors),
+            ("ime", ime),
+            ("drop", drop),
+        ];
+        for (name, bring) in ways {
+            for mark in ["e\u{301}", "❤\u{fe0f}", "ไทย", "שלום", "कि", "\u{1e900}"]
+            {
+                for steps_before in [0, 3] {
+                    let edit = shown_edit(host, false, "one two one\nnext");
+                    let mut seen = vec![text(edit)];
+                    for at in 0..steps_before {
+                        select(edit, 11, 11, false);
+                        replace(edit, &format!("<{at}>"));
+                        seen.push(text(edit));
+                    }
+                    message(edit, EM_SETMODIFY, 0, 0);
+                    select(edit, 4, 4, false);
+                    message(edit, STOP_GROUP_TYPING, 0, 0);
+                    // Each character can be a step.
+                    if matches!(name, "type" | "ime") {
+                        for part in mark.chars() {
+                            bring(edit, &part.to_string());
+                            seen.push(text(edit));
+                        }
+                    } else {
+                        bring(edit, mark);
+                        seen.push(text(edit));
+                    }
+                    let brought = seen.last().unwrap().contains(mark);
+                    let modified = dirty(edit);
+                    let took_over = !records_natively(edit);
+                    // Typing the letter that the mark goes on is a step as well.
+                    let letter = !mark.encode_utf16().next().is_some_and(changes_rich_edit);
+                    let typed = matches!(name, "type" | "ime");
+                    let to_keep = steps_before > 0 || (typed && letter);
+                    // An ordinary edit afterwards.
+                    select(edit, 0, 0, false);
+                    replace(edit, "z");
+                    seen.push(text(edit));
+                    let checked = walk(edit, &seen);
+                    if !brought || !modified || took_over != to_keep || checked.is_err() {
+                        wrong.push((
+                            name,
+                            mark,
+                            steps_before,
+                            brought,
+                            modified,
+                            took_over,
+                            checked,
+                        ));
+                    }
+                    unsafe { DestroyWindow(edit) };
+                }
+            }
+        }
+        unsafe { DestroyWindow(host) };
+        assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+
+        /// Like `check_history`, but RichEdit's own undo may select what it brought back.
+        fn walk(edit: HWND, seen: &[String]) -> Result<(), String> {
+            for (command, end) in [(EM_UNDO, 0), (REDO, seen.len() - 1), (EM_UNDO, 0)] {
+                for step in 0..seen.len() * 2 {
+                    message(edit, command, 0, 0);
+                    let now = text(edit);
+                    if !seen.contains(&now) {
+                        return Err(format!("{command} {step}: {now:?}"));
+                    }
+                }
+                if text(edit) != seen[end] {
+                    return Err(format!("{command} ends at {:?}", text(edit)));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bl086_rich_edit_keeps_the_history_where_nothing_is_lost() {
+        let host = shown_host();
+        for (body, typed, native) in [
+            // Characters that change nothing, and a control that has already changed.
+            ("one", "é→€😀世👍🏽", true),
+            ("cafe\u{301}", "e\u{301}", true),
+            ("one", "e\u{301}", false),
+        ] {
+            let edit = shown_edit(host, false, body);
+            replace(edit, "first ");
+            replace(edit, typed);
+            assert_eq!(records_natively(edit), native, "{typed}");
+            let mut steps = 0;
+            while can_undo(edit) {
+                message(edit, EM_UNDO, 0, 0);
+                steps += 1;
+            }
+            assert_eq!((text(edit).as_str(), steps), (body, 2), "{typed}");
+            // Once everything is undone, RichEdit takes over again, for good.
+            replace(edit, "e\u{301}");
+            replace(edit, "x");
+            assert!(records_natively(edit), "{typed}");
+            unsafe { DestroyWindow(edit) };
+        }
+        unsafe { DestroyWindow(host) };
+    }
+
+    #[test]
+    fn bl086_taking_over_the_steps_keeps_colours_and_view() {
+        use crate::document::Language;
+        let host = shown_host();
+        let body = "fn item(x: u32) -> u32 { 12 } // note\n".repeat(400);
+        let edit = shown_edit(host, false, &body);
+        for _ in 0..5 {
+            select(edit, 0, 0, false);
+            replace(edit, "let a = 1;\n");
+        }
+        let at = 6_000;
+        select(edit, at, at, true);
+        let now = text(edit);
+        let spans = crate::highlight::tokenize(Language::Rust, &now, false);
+        apply_highlights(edit, &spans, crate::highlight::COLOR_DEFAULT);
+        settle_colours(edit);
+        let top = view_place(edit);
+        start_history(edit);
+        settle(edit);
+        settle_colours(edit);
+        let (shown, wrong) = check_colours(edit, &spans, crate::highlight::COLOR_DEFAULT);
+        assert!(shown > 0);
+        assert_eq!(wrong, []);
+        assert_eq!(text(edit), now);
+        assert_eq!(view_place(edit), top);
+        assert_eq!(selection(edit), Selection { start: at, end: at });
+        assert!(line_index_is_right(edit));
+        unsafe { DestroyWindow(edit) };
         unsafe { DestroyWindow(host) };
     }
 }
