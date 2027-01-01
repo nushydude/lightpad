@@ -3,45 +3,45 @@
 use super::*;
 
 impl App {
-    pub(super) fn run_save(&mut self, index: usize, action: Action) {
+    pub(super) fn run_save(&mut self, win_idx: usize, action: Action) {
         use Action::*;
-        if let Some(tab) = self.windows[index].selected() {
-            if !tab.viewing() {
-                let window_id = self.windows[index].id;
+        if let Some(tab) = self.windows[win_idx].selected() {
+            if !tab.is_read_only() {
+                let window_id = self.windows[win_idx].id;
                 let tab_id = tab.id;
                 self.deferred.push_back(ModalTask::SaveFlow {
                     window_id,
                     tab_id,
-                    save_as: matches!(action, SaveAs),
+                    save_as: matches!(action, SaveAs | ConflictSaveCopy),
                     then: AfterSave::None,
                 });
             }
         }
     }
 
-    pub(super) fn run_copy_path(&mut self, index: usize) {
-        let hwnd = self.windows[index].hwnd;
-        if let Some(path) = self.windows[index]
+    pub(super) fn run_copy_path(&mut self, win_idx: usize) {
+        let hwnd = self.windows[win_idx].hwnd;
+        if let Some(path) = self.windows[win_idx]
             .selected()
             .and_then(|t| t.path.as_ref())
             .map(|p| p.to_string_lossy().into_owned())
         {
             if copy_to_clipboard(hwnd, &path) {
-                self.windows[index].notice = "File path copied to clipboard".into();
-                self.windows[index].show_toast("✓ Copied file path");
+                self.windows[win_idx].notice = "File path copied to clipboard".into();
+                self.windows[win_idx].show_toast("✓ Copied file path");
                 refresh(hwnd);
             }
         }
     }
 
-    pub(super) fn run_reveal_in_explorer(&mut self, index: usize) {
-        if let Some(path) = self.windows[index]
+    pub(super) fn run_reveal_in_explorer(&mut self, win_idx: usize) {
+        if let Some(path) = self.windows[win_idx]
             .selected()
             .and_then(|t| t.path.as_ref())
             .cloned()
         {
             let worker = self.worker();
-            let window = self.windows[index].id;
+            let window = self.windows[win_idx].id;
             // A dead share can take minutes.
             thread::spawn(move || {
                 if !shell_assoc::reveal_in_explorer(&path) {
@@ -51,12 +51,12 @@ impl App {
         }
     }
 
-    pub(super) fn run_toggle_restore_session(&mut self, index: usize) {
+    pub(super) fn run_toggle_restore_session(&mut self, win_idx: usize) {
         self.settings.restore_session = !self.settings.restore_session;
         self.save_settings();
         if self.settings.restore_session {
             let _ = self.snapshot_session();
-            self.windows[index].notice = if self.keeps_session() {
+            self.windows[win_idx].notice = if self.keeps_session() {
                 "Session & draft restore enabled".into()
             } else {
                 "Session & draft restore enabled for the next start".into()
@@ -79,29 +79,33 @@ impl App {
                 session::clear_session(dir, &keep);
             }
             for win in &mut self.windows {
+                let mut had_conflict = false;
                 for tab in &mut win.tabs {
                     if tab.unloaded().is_some() {
                         continue;
                     }
                     tab.draft_id = None;
-                    tab.disk_conflict = false;
+                    had_conflict |= std::mem::take(&mut tab.disk_conflict);
+                }
+                if had_conflict {
+                    win.layout();
                 }
             }
             self.autosave_alert = None;
             self.autosave_retry = None;
             self.sync_recovery_banner();
-            self.windows[index].notice = "Session & draft restore disabled".into();
+            self.windows[win_idx].notice = "Session & draft restore disabled".into();
         }
-        refresh(self.windows[index].hwnd);
+        refresh(self.windows[win_idx].hwnd);
     }
 
-    pub(super) fn run_register_file_types(&mut self, index: usize) {
-        let hwnd = self.windows[index].hwnd;
+    pub(super) fn run_register_file_types(&mut self, win_idx: usize) {
+        let hwnd = self.windows[win_idx].hwnd;
         match std::env::current_exe() {
             Ok(exe) => match shell_assoc::register_file_types(&exe) {
                 Ok(()) => {
                     let opened = shell_assoc::open_default_apps_settings(hwnd);
-                    self.windows[index].notice = if opened {
+                    self.windows[win_idx].notice = if opened {
                         "Registered 15 file types & icons — choose defaults in Windows Settings"
                             .into()
                     } else {
@@ -109,29 +113,29 @@ impl App {
                     };
                     refresh(hwnd);
                 }
-                Err(err) => alert(hwnd, &err),
+                Err(err) => self.push_alert(hwnd, err),
             },
-            Err(err) => alert(hwnd, &format!("Couldn't locate lightpad.exe: {err}")),
+            Err(err) => self.push_alert(hwnd, format!("Couldn't locate lightpad.exe: {err}")),
         }
     }
 
-    pub(super) fn run_open_default_apps(&mut self, index: usize) {
-        let hwnd = self.windows[index].hwnd;
+    pub(super) fn run_open_default_apps(&mut self, win_idx: usize) {
+        let hwnd = self.windows[win_idx].hwnd;
         if let Ok(exe) = std::env::current_exe() {
             if matches!(
                 shell_assoc::registration_state(&exe),
                 RegistrationState::Unregistered
             ) {
                 if let Err(err) = shell_assoc::register_file_types(&exe) {
-                    alert(hwnd, &err);
+                    self.push_alert(hwnd, err);
                     return;
                 }
             }
         }
         if shell_assoc::open_default_apps_settings(hwnd) {
-            self.windows[index].notice = "Opened Windows Default Apps for Lightpad".into();
+            self.windows[win_idx].notice = "Opened Windows Default Apps for Lightpad".into();
         } else {
-            alert(
+            self.push_alert(
                 hwnd,
                 "Couldn't open Windows Default Apps. Open Settings → Apps → Default apps manually.",
             );
@@ -139,40 +143,40 @@ impl App {
         refresh(hwnd);
     }
 
-    pub(super) fn run_toggle_context_menu(&mut self, index: usize) {
-        let hwnd = self.windows[index].hwnd;
+    pub(super) fn run_toggle_context_menu(&mut self, win_idx: usize) {
+        let hwnd = self.windows[win_idx].hwnd;
         let enable = !shell_assoc::is_context_menu_enabled();
         match std::env::current_exe() {
             Ok(exe) => match shell_assoc::set_context_menu(enable, &exe) {
                 Ok(()) => {
-                    self.windows[index].notice = if enable {
+                    self.windows[win_idx].notice = if enable {
                         "Added \"Open with Lightpad\" to Explorer right-click menu".into()
                     } else {
                         "Removed \"Open with Lightpad\" from Explorer right-click menu".into()
                     };
                     refresh(hwnd);
                 }
-                Err(err) => alert(hwnd, &err),
+                Err(err) => self.push_alert(hwnd, err),
             },
-            Err(err) => alert(hwnd, &format!("Couldn't locate lightpad.exe: {err}")),
+            Err(err) => self.push_alert(hwnd, format!("Couldn't locate lightpad.exe: {err}")),
         }
     }
 
-    pub(super) fn run_unregister_file_types(&mut self, index: usize) {
-        let hwnd = self.windows[index].hwnd;
+    pub(super) fn run_unregister_file_types(&mut self, win_idx: usize) {
+        let hwnd = self.windows[win_idx].hwnd;
         match shell_assoc::unregister_file_types() {
             Ok(()) => {
-                self.windows[index].notice = "Removed Lightpad file type registrations".into();
+                self.windows[win_idx].notice = "Removed Lightpad file type registrations".into();
                 refresh(hwnd);
             }
-            Err(err) => alert(hwnd, &err),
+            Err(err) => self.push_alert(hwnd, err),
         }
     }
 
-    pub(super) fn run_add_next_occurrence(&mut self, index: usize, action: Action) {
+    pub(super) fn run_occurrence_cursor(&mut self, win_idx: usize, action: Action) {
         use Action::*;
-        let window = &mut self.windows[index];
-        if window.selected().is_none_or(Tab::viewing) {
+        let window = &mut self.windows[win_idx];
+        if window.selected().is_none_or(Tab::is_read_only) {
             return;
         }
         let edit = window.active_edit();
@@ -180,7 +184,8 @@ impl App {
             AddNextOccurrence => editor::add_next_occurrence(edit),
             SkipOccurrence => editor::skip_occurrence(edit),
             SelectAllOccurrences => editor::select_all_occurrences(edit),
-            _ => (Outcome::Moved, editor::remove_last_cursor(edit)),
+            RemoveLastCursor => (Outcome::Moved, editor::remove_last_cursor(edit)),
+            _ => return,
         };
         window.notice = match outcome {
             Outcome::NoMatch if count > 1 => {
@@ -193,8 +198,8 @@ impl App {
         refresh(window.hwnd);
     }
 
-    pub(super) fn run_split_editor(&mut self, index: usize) {
-        let win = &mut self.windows[index];
+    pub(super) fn run_split_editor(&mut self, win_idx: usize) {
+        let win = &mut self.windows[win_idx];
         let Some(active_id) = win.selected().map(|t| t.id) else {
             return;
         };
@@ -212,34 +217,29 @@ impl App {
         refresh(win.hwnd);
     }
 
-    pub(super) fn run_compare_with_tab(&mut self, index: usize) {
-        let win = &self.windows[index];
+    pub(super) fn run_compare_with_tab(&mut self, win_idx: usize) {
+        let win = &self.windows[win_idx];
         if win.tabs.len() < 2 {
-            self.windows[index].notice = "Open at least two tabs to compare".into();
-            refresh(self.windows[index].hwnd);
+            self.windows[win_idx].set_notice("Open at least two tabs to compare");
             return;
         }
         if win.tabs.len() == 2 {
             let active_id = win.selected().map(|t| t.id);
             if let Some(other) = win.tabs.iter().find(|t| Some(t.id) != active_id) {
                 let right_id = other.id;
-                self.start_compare_with_tab(index, right_id);
+                self.start_compare_with_tab(win_idx, right_id);
             }
             return;
         }
-        let window_id = win.id;
-        self.deferred.push_back(ModalTask::ShowPicker {
-            window_id,
-            kind: PickerKind::CompareTab,
-        });
+        self.queue_picker(win_idx, PickerKind::CompareTab);
     }
 
-    pub(super) fn run_toggle_markdown_preview(&mut self, index: usize) {
-        let window = &mut self.windows[index];
+    pub(super) fn run_toggle_markdown_preview(&mut self, win_idx: usize) {
+        let window = &mut self.windows[win_idx];
         window.markdown_preview = !window.markdown_preview;
         let markdown_tab = window
             .selected()
-            .is_some_and(|t| !t.viewing() && t.language == Language::Markdown);
+            .is_some_and(|t| !t.is_read_only() && t.language == Language::Markdown);
         window.notice = match (window.markdown_preview, markdown_tab) {
             (true, true) => "Markdown preview on".into(),
             (true, false) => "Markdown preview on — it opens beside Markdown tabs".into(),
@@ -251,11 +251,11 @@ impl App {
         refresh(hwnd);
     }
 
-    pub(super) fn run_toggle_in_selection(&mut self, index: usize) {
-        let win = &mut self.windows[index];
+    pub(super) fn run_toggle_in_selection(&mut self, win_idx: usize) {
+        let win = &mut self.windows[win_idx];
         let edit = win.active_edit();
         if let Some(tab) = win.selected_mut() {
-            if tab.viewing() {
+            if tab.is_read_only() {
                 return;
             }
             if tab.search.in_selection.is_some() {
@@ -273,12 +273,12 @@ impl App {
                 }
             }
         }
-        refresh(self.windows[index].hwnd);
-        self.live_search(index);
+        refresh(self.windows[win_idx].hwnd);
+        self.live_search(win_idx);
     }
 
-    pub(super) fn run_toggle_pin_tab(&mut self, index: usize) {
-        let win = &mut self.windows[index];
+    pub(super) fn run_toggle_pin_tab(&mut self, win_idx: usize) {
+        let win = &mut self.windows[win_idx];
         let active_idx = win.active;
         if active_idx >= win.tabs.len() {
             return;
@@ -296,123 +296,139 @@ impl App {
             "Tab unpinned".into()
         };
         win.update_title();
-        refresh(win.hwnd);
-        self.schedule_autosave(index);
+        win.layout();
+        self.schedule_autosave(win_idx);
     }
 
-    pub(super) fn run_toggle_whole_word(&mut self, index: usize) {
-        let win = &mut self.windows[index];
-        if let Some(tab) = win.selected_mut() {
-            tab.search.whole_word = !tab.search.whole_word;
-            let checked = tab.search.whole_word;
-            message(
-                win.controls.whole_word,
-                BM_SETCHECK,
-                usize::from(checked),
-                0,
-            );
-        }
-        self.live_search(index);
+    pub(super) fn toggle_search_option(
+        &mut self,
+        win_idx: usize,
+        kind: SearchOptionKind,
+        open_panel: bool,
+    ) {
+        let Some(tab) = self.windows[win_idx].selected() else {
+            return;
+        };
+        let next = match kind {
+            SearchOptionKind::MatchCase => !tab.search.match_case,
+            SearchOptionKind::WholeWord => !tab.search.whole_word,
+            SearchOptionKind::Regex => !tab.search.use_regex,
+            SearchOptionKind::Multiline => !tab.search.multiline,
+        };
+        self.set_search_option(win_idx, kind, next, open_panel);
     }
 
-    pub(super) fn run_toggle_regex(&mut self, index: usize) {
-        let win = &mut self.windows[index];
+    pub(super) fn set_search_option(
+        &mut self,
+        win_idx: usize,
+        kind: SearchOptionKind,
+        value: bool,
+        open_panel: bool,
+    ) {
+        let win = &mut self.windows[win_idx];
         let Some(tab) = win.selected_mut() else {
             return;
         };
-        tab.search.use_regex = !tab.search.use_regex;
-        let checked = tab.search.use_regex;
-        message(win.controls.regex, BM_SETCHECK, usize::from(checked), 0);
-        win.update_panel_hint();
-        if win.panel() == Panel::Hidden {
+        let ctrl = match kind {
+            SearchOptionKind::MatchCase => {
+                tab.search.match_case = value;
+                win.controls.match_case
+            }
+            SearchOptionKind::WholeWord => {
+                tab.search.whole_word = value;
+                win.controls.whole_word
+            }
+            SearchOptionKind::Regex => {
+                tab.search.use_regex = value;
+                win.controls.regex
+            }
+            SearchOptionKind::Multiline => {
+                tab.search.multiline = value;
+                win.controls.multiline
+            }
+        };
+        message(ctrl, BM_SETCHECK, usize::from(value), 0);
+        if matches!(kind, SearchOptionKind::Regex | SearchOptionKind::Multiline) {
+            win.update_panel_hint();
+        }
+        if open_panel && win.panel() == Panel::Hidden {
             win.show_panel(Panel::Find);
-        } else {
+            return;
+        }
+        if matches!(kind, SearchOptionKind::Multiline) {
+            win.layout();
+        } else if matches!(kind, SearchOptionKind::Regex) {
             refresh(win.hwnd);
         }
+        self.live_search(win_idx);
     }
 
-    pub(super) fn run_toggle_multiline(&mut self, index: usize) {
-        let win = &mut self.windows[index];
-        let Some(tab) = win.selected_mut() else {
-            return;
-        };
-        tab.search.multiline = !tab.search.multiline;
-        let checked = tab.search.multiline;
-        message(win.controls.multiline, BM_SETCHECK, usize::from(checked), 0);
-        win.update_panel_hint();
-        if win.panel() == Panel::Hidden {
-            win.show_panel(Panel::Find);
-        } else {
-            win.layout();
-        }
-    }
-
-    pub(super) fn run_find_all(&mut self, index: usize) {
-        let win = &mut self.windows[index];
+    pub(super) fn run_find_all(&mut self, win_idx: usize, all_tabs: bool) {
+        let win = &mut self.windows[win_idx];
         if matches!(win.panel(), Panel::Hidden | Panel::GoTo) || win.query_text().is_empty() {
             win.show_panel(Panel::Find);
         }
-        if !self.windows[index].query_text().is_empty() {
-            self.find_all(index);
+        if !self.windows[win_idx].query_text().is_empty() {
+            if all_tabs {
+                self.find_all_tabs(win_idx);
+            } else {
+                self.find_all(win_idx);
+            }
         }
     }
 
-    pub(super) fn run_find_all_tabs(&mut self, index: usize) {
-        let win = &mut self.windows[index];
-        if matches!(win.panel(), Panel::Hidden | Panel::GoTo) || win.query_text().is_empty() {
-            win.show_panel(Panel::Find);
-        }
-        if !self.windows[index].query_text().is_empty() {
-            self.find_all_tabs(index);
-        }
-    }
-
-    pub(super) fn run_add_cursor_above(&mut self, index: usize, action: Action) {
+    pub(super) fn run_add_cursor_vertical(&mut self, win_idx: usize, action: Action) {
         use Action::*;
         let up = matches!(action, AddCursorAbove);
-        let Some(tab) = self.windows[index].selected() else {
+        let Some(tab) = self.windows[win_idx].selected() else {
             return;
         };
-        if tab.viewing() {
+        if tab.is_read_only() {
             return;
         }
-        let count = editor::add_cursor_vertical(self.windows[index].active_edit(), up);
-        self.windows[index].notice = if count > 1 {
+        let count = editor::add_cursor_vertical(self.windows[win_idx].active_edit(), up);
+        self.windows[win_idx].notice = if count > 1 {
             format!("{count} cursors active — Esc to exit")
         } else {
             "Already at document boundary".into()
         };
-        refresh(self.windows[index].hwnd);
+        refresh(self.windows[win_idx].hwnd);
     }
 
-    pub(super) fn run_to_lowercase(&mut self, index: usize, action: Action) {
+    pub(super) fn run_text_transform(&mut self, win_idx: usize, action: Action) {
         use Action::*;
-        let window = &self.windows[index];
-        let Some((lang, viewing)) = window.selected().map(|t| (t.language, t.viewing())) else {
+        enum Transform {
+            Apply(Option<String>, String, usize, usize),
+            Notice(String),
+            None,
+        }
+        let window = &self.windows[win_idx];
+        let Some((lang, viewing)) = window.selected().map(|t| (t.language, t.is_read_only()))
+        else {
             return;
         };
-        let edit = window.active_edit();
         if viewing {
             return;
         }
+        let edit = window.active_edit();
         let text = editor::text(edit);
         let sel = editor::selection(edit);
         let s = search::utf16_to_byte(&text, sel.start);
         let e = search::utf16_to_byte(&text, sel.end);
-        match action {
+        let outcome = match action {
             DuplicateLine => {
                 let (out, ns, ne) = edit_ops::duplicate_line_or_selection(&text, s, e);
-                self.apply_edit_transform(index, None, out, ns, ne);
+                Transform::Apply(None, out, ns, ne)
             }
             DeleteLine => {
                 let (out, ns, ne) = edit_ops::delete_lines(&text, s, e);
-                self.apply_edit_transform(index, None, out, ns, ne);
+                Transform::Apply(None, out, ns, ne)
             }
             InsertLineBelow | InsertLineAbove => {
                 let above = matches!(action, InsertLineAbove);
                 let (out, ns, ne) =
-                    edit_ops::insert_blank_line(&text, sel_pos_for_insert(s, e, above), above);
-                self.apply_edit_transform(index, None, out, ns, ne);
+                    edit_ops::insert_blank_line(&text, if above { s } else { e }, above);
+                Transform::Apply(None, out, ns, ne)
             }
             SelectLine => {
                 let (ns, ne) = edit_ops::select_expand_line(&text, s, e);
@@ -420,7 +436,8 @@ impl App {
                 let u_end = search::byte_to_utf16(&text, ne);
                 editor::clear_cursors(edit);
                 editor::select(edit, u_start, u_end, true);
-                refresh(self.windows[index].hwnd);
+                refresh(self.windows[win_idx].hwnd);
+                Transform::None
             }
             IndentLines | OutdentLines => {
                 let indent_str = match self.format_options.indent {
@@ -428,132 +445,118 @@ impl App {
                     Indent::Spaces4 => "    ",
                     Indent::Tabs => "\t",
                 };
-                let outdent = matches!(action, OutdentLines);
-                if let Some((out, ns, ne)) =
-                    edit_ops::indent_lines(&text, s, e, indent_str, outdent)
-                {
-                    self.apply_edit_transform(index, None, out, ns, ne);
+                match edit_ops::indent_lines(
+                    &text,
+                    s,
+                    e,
+                    indent_str,
+                    matches!(action, OutdentLines),
+                ) {
+                    Some((out, ns, ne)) => Transform::Apply(None, out, ns, ne),
+                    None => Transform::None,
                 }
             }
             MoveLineUp | MoveLineDown => {
-                if let Some((out, ns, ne)) =
-                    edit_ops::move_lines(&text, s, e, matches!(action, MoveLineUp))
-                {
-                    self.apply_edit_transform(index, None, out, ns, ne);
+                match edit_ops::move_lines(&text, s, e, matches!(action, MoveLineUp)) {
+                    Some((out, ns, ne)) => Transform::Apply(None, out, ns, ne),
+                    None => Transform::None,
                 }
             }
-            ToggleComment => {
-                if let Some((out, ns, ne)) = edit_ops::toggle_comment(&text, s, e, lang) {
-                    self.apply_edit_transform(index, None, out, ns, ne);
-                } else {
-                    self.windows[index].notice =
-                        format!("Line comments are not defined for {}", lang.label());
-                    refresh(self.windows[index].hwnd);
-                }
-            }
+            ToggleComment => match edit_ops::toggle_comment(&text, s, e, lang) {
+                Some((out, ns, ne)) => Transform::Apply(None, out, ns, ne),
+                None => Transform::Notice(format!(
+                    "Line comments are not defined for {}",
+                    lang.label()
+                )),
+            },
             SortLinesAsc | SortLinesDesc => {
                 let desc = matches!(action, SortLinesDesc);
                 let (out, ns, ne) = edit_ops::sort_lines(&text, s, e, desc);
-                self.apply_edit_transform(
-                    index,
-                    Some(if desc {
-                        "Sorted lines (Z → A)".into()
-                    } else {
-                        "Sorted lines (A → Z)".into()
-                    }),
-                    out,
-                    ns,
-                    ne,
-                );
+                let notice = if desc {
+                    "Sorted lines (Z → A)"
+                } else {
+                    "Sorted lines (A → Z)"
+                };
+                Transform::Apply(Some(notice.into()), out, ns, ne)
             }
             SortLinesNaturalAsc | SortLinesNaturalDesc => {
                 let desc = matches!(action, SortLinesNaturalDesc);
                 let (out, ns, ne) = edit_ops::sort_lines_natural(&text, s, e, desc);
-                self.apply_edit_transform(
-                    index,
-                    Some(if desc {
-                        "Sorted lines naturally (10 → 1)".into()
-                    } else {
-                        "Sorted lines naturally (1 → 10)".into()
-                    }),
-                    out,
-                    ns,
-                    ne,
-                );
+                let notice = if desc {
+                    "Sorted lines naturally (10 → 1)"
+                } else {
+                    "Sorted lines naturally (1 → 10)"
+                };
+                Transform::Apply(Some(notice.into()), out, ns, ne)
             }
             ReverseLines => {
                 let (out, ns, ne) = edit_ops::reverse_lines(&text, s, e);
-                self.apply_edit_transform(index, Some("Reversed line order".into()), out, ns, ne);
+                Transform::Apply(Some("Reversed line order".into()), out, ns, ne)
             }
             RemoveEmptyLines => {
                 let (out, removed, ns, ne) = edit_ops::remove_empty_lines(&text, s, e);
                 if removed == 0 {
-                    self.windows[index].notice = "No empty lines found".into();
-                    refresh(self.windows[index].hwnd);
+                    Transform::Notice("No empty lines found".into())
                 } else {
-                    self.apply_edit_transform(
-                        index,
-                        Some(format!(
-                            "Removed {removed} empty line{}",
-                            if removed == 1 { "" } else { "s" }
-                        )),
+                    let sfx = if removed == 1 { "" } else { "s" };
+                    Transform::Apply(
+                        Some(format!("Removed {removed} empty line{sfx}")),
                         out,
                         ns,
                         ne,
-                    );
+                    )
                 }
             }
             DeduplicateLines => {
                 let (out, removed, ns, ne) = edit_ops::deduplicate_lines(&text, s, e);
                 if removed == 0 {
-                    self.windows[index].notice = "No duplicate lines found".into();
-                    refresh(self.windows[index].hwnd);
+                    Transform::Notice("No duplicate lines found".into())
                 } else {
-                    self.apply_edit_transform(
-                        index,
-                        Some(format!(
-                            "Removed {removed} duplicate line{}",
-                            if removed == 1 { "" } else { "s" }
-                        )),
+                    let sfx = if removed == 1 { "" } else { "s" };
+                    Transform::Apply(
+                        Some(format!("Removed {removed} duplicate line{sfx}")),
                         out,
                         ns,
                         ne,
-                    );
+                    )
                 }
             }
             TrimTrailingWhitespace => {
                 let (out, count) = edit_ops::trim_trailing_whitespace(&text);
                 if count == 0 {
-                    self.windows[index].notice = "No trailing whitespace found".into();
-                    refresh(self.windows[index].hwnd);
+                    Transform::Notice("No trailing whitespace found".into())
                 } else {
                     let clamped = s.min(out.len());
-                    self.apply_edit_transform(
-                        index,
-                        Some(format!(
-                            "Trimmed trailing whitespace on {count} line{}",
-                            if count == 1 { "" } else { "s" }
-                        )),
+                    let sfx = if count == 1 { "" } else { "s" };
+                    Transform::Apply(
+                        Some(format!("Trimmed trailing whitespace on {count} line{sfx}")),
                         out,
                         clamped,
                         clamped,
-                    );
+                    )
                 }
             }
             ToUppercase | ToLowercase => {
-                let upper = matches!(action, ToUppercase);
-                let (out, ns, ne) = edit_ops::transform_case(&text, s, e, upper);
-                self.apply_edit_transform(index, None, out, ns, ne);
+                let (out, ns, ne) =
+                    edit_ops::transform_case(&text, s, e, matches!(action, ToUppercase));
+                Transform::Apply(None, out, ns, ne)
             }
-            _ => {}
+            _ => Transform::None,
+        };
+        match outcome {
+            Transform::Apply(notice, out, ns, ne) => {
+                self.apply_edit_transform(win_idx, notice, out, ns, ne);
+            }
+            Transform::Notice(msg) => self.windows[win_idx].set_notice(msg),
+            Transform::None => {}
         }
     }
 
-    pub(super) fn run_reload(&mut self, index: usize) {
-        let hwnd = self.windows[index].hwnd;
-        let window_id = self.windows[index].id;
+    pub(super) fn run_reload(&mut self, win_idx: usize) {
+        let hwnd = self.windows[win_idx].hwnd;
+        let window_id = self.windows[win_idx].id;
         let (has_path, is_conflict, is_dirty, is_searching, tab_id) =
-            match self.windows[index].selected() {
+            match self.windows[win_idx].selected() {
                 Some(tab) => (
                     tab.path.is_some(),
                     tab.disk_conflict,
@@ -567,7 +570,7 @@ impl App {
             return;
         }
         if is_conflict {
-            self.force_reload_active_tab(index);
+            self.force_reload_active_tab(win_idx);
         } else if is_dirty {
             self.push_alert(hwnd, "Save your changes before reloading this tab.");
         } else if !is_searching {
@@ -575,60 +578,45 @@ impl App {
         }
     }
 
-    pub(super) fn run_external_reload(&mut self, index: usize) {
-        let window_id = self.windows[index].id;
-        let Some(tab) = self.windows[index].selected() else {
+    pub(super) fn run_external_reload(&mut self, win_idx: usize) {
+        let window_id = self.windows[win_idx].id;
+        let Some(tab) = self.windows[win_idx].selected() else {
             return;
         };
-        if tab.path.is_none() || tab.viewing() {
+        if tab.path.is_none() || tab.is_read_only() {
             return;
         }
         if tab.dirty() {
-            self.force_reload_active_tab(index);
+            self.force_reload_active_tab(win_idx);
         } else {
             self.schedule_reload_preserving_pos(window_id, tab.id);
         }
     }
 
-    pub(super) fn run_external_keep(&mut self, index: usize) {
-        if self.windows[index]
+    pub(super) fn run_external_keep(&mut self, win_idx: usize) {
+        if self.windows[win_idx]
             .selected()
             .is_some_and(|tab| tab.unloaded().is_some())
         {
-            self.open_file_without_draft(index);
+            self.open_file_without_draft(win_idx);
             return;
         }
-        if let Some(tab) = self.windows[index].selected_mut() {
+        if let Some(tab) = self.windows[win_idx].selected_mut() {
             tab.keep_buffer();
         }
-        self.windows[index].notice = "Keeping current buffer".into();
-        self.windows[index].update_title();
-        self.windows[index].layout();
-        self.schedule_autosave(index);
+        self.windows[win_idx].notice = "Keeping current buffer".into();
+        self.windows[win_idx].update_title();
+        self.windows[win_idx].layout();
+        self.schedule_autosave(win_idx);
     }
 
-    pub(super) fn run_conflict_save_copy(&mut self, index: usize) {
-        if let Some(tab) = self.windows[index].selected() {
-            if !tab.viewing() {
-                let window_id = self.windows[index].id;
-                let tab_id = tab.id;
-                self.deferred.push_back(ModalTask::SaveFlow {
-                    window_id,
-                    tab_id,
-                    save_as: true,
-                    then: AfterSave::None,
-                });
-            }
-        }
-    }
-
-    pub(super) fn run_toggle_live_diagnostics(&mut self, index: usize) {
+    pub(super) fn run_toggle_live_diagnostics(&mut self, win_idx: usize) {
         self.settings.live_diagnostics = !self.settings.live_diagnostics;
         let enabled = self.settings.live_diagnostics;
         self.save_settings();
         if enabled {
-            self.windows[index].notice = "Live syntax diagnostics enabled".into();
-            self.run_validation_for_active(index);
+            self.windows[win_idx].notice = "Live syntax diagnostics enabled".into();
+            self.run_validation_for_active(win_idx);
         } else {
             self.validation_worker.cancel_current();
             for win in &mut self.windows {
@@ -636,48 +624,43 @@ impl App {
                     tab.validation = ValidationState::Idle;
                 }
             }
-            self.windows[index].notice = "Live syntax diagnostics disabled".into();
-            refresh(self.windows[index].hwnd);
+            self.schedule_all_stale_panes();
+            self.windows[win_idx].notice = "Live syntax diagnostics disabled".into();
+            refresh(self.windows[win_idx].hwnd);
         }
     }
 
-    pub(super) fn run_document_info(&mut self, index: usize) {
-        let hwnd = self.windows[index].hwnd;
-        if let Some(text) = self.document_info_text(index) {
+    pub(super) fn run_info_modal(
+        &mut self,
+        win_idx: usize,
+        title: &str,
+        build: fn(&Self, usize) -> Option<String>,
+    ) {
+        let hwnd = self.windows[win_idx].hwnd;
+        if let Some(text) = build(self, win_idx) {
             self.deferred.push_back(ModalTask::Info {
                 hwnd,
-                title: "Document Info".into(),
+                title: title.into(),
                 text,
             });
         }
     }
 
-    pub(super) fn run_word_count(&mut self, index: usize) {
-        let hwnd = self.windows[index].hwnd;
-        if let Some(text) = self.word_count_text(index) {
-            self.deferred.push_back(ModalTask::Info {
-                hwnd,
-                title: "Word Count".into(),
-                text,
-            });
-        }
-    }
-
-    pub(super) fn run_format_on_save(&mut self, index: usize) {
+    pub(super) fn run_format_on_save(&mut self, win_idx: usize) {
         self.format_on_save = !self.format_on_save;
-        self.windows[index].notice = if self.format_on_save {
+        self.windows[win_idx].notice = if self.format_on_save {
             "Format on save enabled".into()
         } else {
             "Format on save disabled".into()
         };
         self.save_settings();
-        refresh(self.windows[index].hwnd);
+        refresh(self.windows[win_idx].hwnd);
     }
 
-    pub(super) fn run_install_update(&mut self, index: usize) {
+    pub(super) fn run_install_update(&mut self, win_idx: usize) {
         if let Some(info) = self.available_update.clone() {
-            let window_id = self.windows[index].id;
-            let hwnd = self.windows[index].hwnd;
+            let window_id = self.windows[win_idx].id;
+            let hwnd = self.windows[win_idx].hwnd;
             self.deferred.push_back(ModalTask::ConfirmUpdate {
                 window_id,
                 hwnd,
@@ -686,7 +669,7 @@ impl App {
         }
     }
 
-    pub(super) fn run_channel_stable(&mut self, index: usize, action: Action) {
+    pub(super) fn set_update_channel(&mut self, win_idx: usize, action: Action) {
         use Action::*;
         let channel = if matches!(action, ChannelPreview) {
             UpdateChannel::Preview
@@ -696,15 +679,17 @@ impl App {
         if self.update_channel != channel {
             self.update_channel = channel;
             self.available_update = None;
-            let id = self.windows[index].id;
-            self.windows[index].notice = format!("Switched to {} update channel", channel.label());
+            let id = self.windows[win_idx].id;
+            self.windows[win_idx].notice =
+                format!("Switched to {} update channel", channel.label());
+            self.save_settings();
             self.refresh_all();
-            self.check_updates(id, false);
+            self.start_update_check(id, false);
         }
     }
 
-    pub(super) fn run_about(&mut self, index: usize) {
-        let hwnd = self.windows[index].hwnd;
+    pub(super) fn run_about(&mut self, win_idx: usize) {
+        let hwnd = self.windows[win_idx].hwnd;
         self.deferred.push_back(ModalTask::Info {
             hwnd,
             title: "About Lightpad".into(),
@@ -716,13 +701,13 @@ impl App {
         });
     }
 
-    pub(super) fn clipboard_command(&mut self, index: usize, action: Action) {
+    pub(super) fn clipboard_command(&mut self, win_idx: usize, action: Action) {
         use Action::*;
-        let window = &mut self.windows[index];
+        let window = &mut self.windows[win_idx];
         let Some(tab) = window.selected() else { return };
         let tab_edit = tab.edit;
         let edit = window.active_edit();
-        let viewing = tab.viewing();
+        let viewing = tab.is_read_only();
         let preview = window.preview;
         let mut edited = false;
         match action {
@@ -736,7 +721,7 @@ impl App {
                 let (ret, seen) = probe_en_change(tab_edit, || message(tab_edit, command, 0, 0));
                 if ret != 0 || seen {
                     window.restore_default_ink();
-                    let change = self.on_editor_changed(index, tab_edit);
+                    let change = self.on_editor_changed(win_idx, tab_edit);
                     if edit != tab_edit {
                         // The caret goes to the undone edit in the focused pane.
                         let caret = editor::selection(tab_edit);
@@ -750,15 +735,25 @@ impl App {
                 let (_, seen) = probe_en_change(edit, || message(edit, WM_CUT, 0, 0));
                 edited = seen;
             }
-            Copy => {
-                let (selected_chars, cursor_count) = editor::selection_copy_stats(edit);
+            Copy | PreviewCopy => {
+                let target = if matches!(action, PreviewCopy) {
+                    preview
+                } else {
+                    edit
+                };
+                let (selected_chars, cursor_count) = editor::selection_copy_stats(target);
                 if selected_chars > 0 {
                     let seq_before = unsafe { GetClipboardSequenceNumber() };
-                    message(edit, WM_COPY, 0, 0);
+                    message(target, WM_COPY, 0, 0);
                     let seq_after = unsafe { GetClipboardSequenceNumber() };
                     if seq_after != seq_before {
-                        self.windows[index]
-                            .show_toast(format_copy_toast(selected_chars, cursor_count));
+                        let cursors = if matches!(action, PreviewCopy) {
+                            1
+                        } else {
+                            cursor_count
+                        };
+                        self.windows[win_idx]
+                            .show_toast(format_copy_toast(selected_chars, cursors));
                     }
                 }
             }
@@ -771,30 +766,19 @@ impl App {
                 edited = seen;
             }
             SelectAll => editor::select(edit, 0, -1, false),
-            PreviewCopy => {
-                let (selected_chars, _) = editor::selection_copy_stats(preview);
-                if selected_chars > 0 {
-                    let seq_before = unsafe { GetClipboardSequenceNumber() };
-                    message(preview, WM_COPY, 0, 0);
-                    let seq_after = unsafe { GetClipboardSequenceNumber() };
-                    if seq_after != seq_before {
-                        self.windows[index].show_toast(format_copy_toast(selected_chars, 1));
-                    }
-                }
-            }
             PreviewSelectAll => editor::select(preview, 0, -1, false),
             _ => {}
         }
         if edited {
-            self.on_editor_changed(index, edit);
-        } else if let Some(win) = self.windows.get(index) {
+            self.on_editor_changed(win_idx, edit);
+        } else if let Some(win) = self.windows.get(win_idx) {
             win.update_title();
         }
     }
 
-    pub(super) fn next_page_command(&mut self, index: usize, action: Action) {
+    pub(super) fn turn_page(&mut self, win_idx: usize, action: Action) {
         use Action::*;
-        let window = &mut self.windows[index];
+        let window = &mut self.windows[win_idx];
         let active = window.active;
         let Some(Tab {
             mode:
@@ -821,19 +805,19 @@ impl App {
             (before, PageMove::Previous)
         };
         if let Some(next) = next {
-            self.open_page(index, active, next, PageThen::Turn(direction));
+            self.open_page(win_idx, active, next, PageThen::Turn(direction));
         }
     }
 
-    pub(super) fn edit_action(&mut self, index: usize, action: Action) {
+    pub(super) fn edit_action(&mut self, win_idx: usize, action: Action) {
         use Action::*;
-        let window = &mut self.windows[index];
+        let window = &mut self.windows[win_idx];
         let Some(tab) = window.selected() else { return };
-        let viewing = tab.viewing();
+        let viewing = tab.is_read_only();
         match action {
             Undo | Redo | Cut | Copy | Paste | Delete | SelectAll | PreviewCopy
             | PreviewSelectAll => {
-                self.clipboard_command(index, action);
+                self.clipboard_command(win_idx, action);
             }
             Find => window.show_panel(Panel::Find),
             Replace if !viewing => window.show_panel(Panel::Replace),
@@ -874,7 +858,7 @@ impl App {
                 self.save_settings();
             }
             ToggleWhitespace => {
-                let win = &mut self.windows[index];
+                let win = &mut self.windows[win_idx];
                 win.visual_aids.show_whitespace = !win.visual_aids.show_whitespace;
                 let aids = win.visual_aids;
                 for edit in win.editors() {
@@ -888,7 +872,7 @@ impl App {
                 refresh(win.hwnd);
             }
             ToggleHighlightCurrentLine => {
-                let win = &mut self.windows[index];
+                let win = &mut self.windows[win_idx];
                 win.visual_aids.highlight_current_line = !win.visual_aids.highlight_current_line;
                 let aids = win.visual_aids;
                 for edit in win.editors() {
@@ -897,7 +881,7 @@ impl App {
                 refresh(win.hwnd);
             }
             ToggleDistractionFree => {
-                let win = &mut self.windows[index];
+                let win = &mut self.windows[win_idx];
                 let entering = !win.chrome.is_distraction_free();
                 if entering {
                     win.distraction_free_backup = Some(win.line_numbers);
@@ -916,9 +900,9 @@ impl App {
                 refresh(win.hwnd);
             }
             JumpMatchingBracket => {
-                if !editor::jump_matching_bracket(self.windows[index].active_edit()) {
-                    self.windows[index].notice = "No matching bracket at cursor".into();
-                    refresh(self.windows[index].hwnd);
+                if !editor::jump_matching_bracket(self.windows[win_idx].active_edit()) {
+                    self.windows[win_idx].notice = "No matching bracket at cursor".into();
+                    refresh(self.windows[win_idx].hwnd);
                 }
             }
             ToggleAlwaysOnTop => {
@@ -953,9 +937,197 @@ impl App {
                 refresh(hwnd);
             }
             NextPage | PrevPage => {
-                self.next_page_command(index, action);
+                self.turn_page(win_idx, action);
             }
             _ => {}
         }
+    }
+}
+
+impl App {
+    pub(super) fn action(&mut self, win_idx: usize, action: Action) {
+        #[cfg(test)]
+        if let Some(actions) = &mut self.test_hooks.actions {
+            actions.push(action);
+            return;
+        }
+        use Action::*;
+        let active = self.windows[win_idx].active;
+        match action {
+            New => {
+                self.new_tab(win_idx, None);
+            }
+            NewWindow => {
+                self.new_window(true, None);
+            }
+            Open => {
+                let window_id = self.windows[win_idx].id;
+                let hwnd = self.windows[win_idx].hwnd;
+                self.deferred
+                    .push_back(ModalTask::OpenDialog { window_id, hwnd });
+            }
+            Save | SaveAs | ConflictSaveCopy => self.run_save(win_idx, action),
+            CloseTab => self.queue_close_tab(win_idx, active),
+            CloseOtherTabs => self.close_other_tabs(win_idx),
+            CloseTabsRight => self.close_tabs_right(win_idx),
+            ReopenClosedTab => self.reopen_closed_tab(win_idx),
+            CopyPath => self.run_copy_path(win_idx),
+            RevealInExplorer => self.run_reveal_in_explorer(win_idx),
+            Exit => {
+                if self.keeps_session() {
+                    self.exit_app();
+                } else {
+                    self.queue_close_window(win_idx);
+                }
+            }
+            ToggleRestoreSession => self.run_toggle_restore_session(win_idx),
+            RegisterFileTypes => self.run_register_file_types(win_idx),
+            OpenDefaultApps => self.run_open_default_apps(win_idx),
+            ToggleContextMenu => self.run_toggle_context_menu(win_idx),
+            UnregisterFileTypes => self.run_unregister_file_types(win_idx),
+            Detach => {
+                if self.windows[win_idx].selected().is_some() {
+                    self.detach(win_idx, active, None);
+                }
+            }
+            NextMatch | PrevMatch => self.find(win_idx, matches!(action, NextMatch)),
+            AddNextOccurrence | SkipOccurrence | SelectAllOccurrences | RemoveLastCursor => {
+                self.run_occurrence_cursor(win_idx, action)
+            }
+            SplitEditor => self.run_split_editor(win_idx),
+            SplitWithTab => self.queue_picker(win_idx, PickerKind::SplitTab),
+            CompareWithTab => self.run_compare_with_tab(win_idx),
+            FollowFile => self.toggle_follow(win_idx),
+            NextDiff => self.step_diff(win_idx, DiffStep::Next),
+            PrevDiff => self.step_diff(win_idx, DiffStep::Previous),
+            CloseSplit => {
+                let win = &mut self.windows[win_idx];
+                win.set_split(SplitMode::None);
+                win.set_notice("Split view closed");
+            }
+            ToggleMarkdownPreview => self.run_toggle_markdown_preview(win_idx),
+            ToggleInSelection => self.run_toggle_in_selection(win_idx),
+            DocumentOutline => self.queue_picker(win_idx, PickerKind::Outline),
+            NavigateBack => self.navigate_history(win_idx, false),
+            NavigateForward => self.navigate_history(win_idx, true),
+            GoToLastEdit => self.go_to_last_edit(win_idx),
+            TogglePinTab => self.run_toggle_pin_tab(win_idx),
+            CommandPalette => self.queue_picker(win_idx, PickerKind::Commands),
+            QuickSwitchTab => self.queue_picker(win_idx, PickerKind::Tabs),
+            ToggleWholeWord => {
+                self.toggle_search_option(win_idx, SearchOptionKind::WholeWord, false)
+            }
+            ToggleRegex => self.toggle_search_option(win_idx, SearchOptionKind::Regex, true),
+            ToggleMultiline => {
+                self.toggle_search_option(win_idx, SearchOptionKind::Multiline, true)
+            }
+            FindAll => self.run_find_all(win_idx, false),
+            FindAllTabs => self.run_find_all(win_idx, true),
+            AddCursorAbove | AddCursorBelow => self.run_add_cursor_vertical(win_idx, action),
+            DuplicateLine
+            | DeleteLine
+            | InsertLineBelow
+            | InsertLineAbove
+            | SelectLine
+            | IndentLines
+            | OutdentLines
+            | MoveLineUp
+            | MoveLineDown
+            | ToggleComment
+            | SortLinesAsc
+            | SortLinesDesc
+            | SortLinesNaturalAsc
+            | SortLinesNaturalDesc
+            | ReverseLines
+            | RemoveEmptyLines
+            | DeduplicateLines
+            | TrimTrailingWhitespace
+            | ToUppercase
+            | ToLowercase => self.run_text_transform(win_idx, action),
+            FindNextFromSelection | FindPrevFromSelection => {
+                let forward = matches!(action, FindNextFromSelection);
+                self.find_from_selection(win_idx, forward);
+            }
+            Reload | ExternalReload
+                if self.windows[win_idx]
+                    .selected()
+                    .is_some_and(|tab| tab.unloaded().is_some()) =>
+            {
+                let window = &mut self.windows[win_idx];
+                window.ensure_loaded(window.active);
+                window.show_tab(window.active, window.split_left);
+            }
+            Reload => self.run_reload(win_idx),
+            ExternalReload => self.run_external_reload(win_idx),
+            ExternalKeep => self.run_external_keep(win_idx),
+            ConflictReload => self.force_reload_active_tab(win_idx),
+            ConflictKeep => {
+                if let Some(tab) = self.windows[win_idx].selected_mut() {
+                    tab.keep_buffer();
+                }
+                self.windows[win_idx].notice = "Keeping draft".into();
+                self.windows[win_idx].update_title();
+                self.windows[win_idx].layout();
+                self.schedule_autosave(win_idx);
+            }
+            Format => self.format(win_idx, false),
+            MinifyJson => self.format(win_idx, true),
+            ValidateDocument => self.validate_active_document_explicit(win_idx),
+            ToggleLiveDiagnostics => self.run_toggle_live_diagnostics(win_idx),
+            DocumentInfo => self.run_info_modal(win_idx, "Document Info", Self::document_info_text),
+            WordCount => self.run_info_modal(win_idx, "Word Count", Self::word_count_text),
+            InsertDateTime => {
+                self.insert_date_time(win_idx);
+            }
+            IndentSpaces2 | IndentSpaces4 | IndentTabs => {
+                let (indent, notice) = match action {
+                    IndentSpaces2 => (Indent::Spaces2, "Indent set to 2 spaces"),
+                    IndentSpaces4 => (Indent::Spaces4, "Indent set to 4 spaces"),
+                    _ => (Indent::Tabs, "Indent set to tabs"),
+                };
+                self.format_options.indent = indent;
+                self.save_settings();
+                self.windows[win_idx].set_notice(notice);
+            }
+            FormatOnSave => self.run_format_on_save(win_idx),
+            ThemeSystem | ThemeLight | ThemeDark => {
+                let (mode, notice) = match action {
+                    ThemeSystem => (ThemeMode::System, "Theme set to Follow Windows"),
+                    ThemeLight => (ThemeMode::Light, "Theme set to Light (Warm Paper)"),
+                    _ => (ThemeMode::Dark, "Theme set to Dark (Charcoal)"),
+                };
+                self.set_theme_mode(mode);
+                self.windows[win_idx].set_notice(notice);
+            }
+            CheckUpdates => {
+                let id = self.windows[win_idx].id;
+                self.check_updates(id);
+            }
+            InstallUpdate => self.run_install_update(win_idx),
+            ChannelStable | ChannelPreview => self.set_update_channel(win_idx, action),
+            About => self.run_about(win_idx),
+            _ => self.edit_action(win_idx, action),
+        }
+    }
+
+    pub(super) fn press_banner_button(&mut self, win_idx: usize, hit: Hit) -> bool {
+        match hit {
+            Hit::CancelOp => self.cancel_active_operation(win_idx),
+            Hit::ViewPrev => self.action(win_idx, Action::PrevPage),
+            Hit::ViewNext => self.action(win_idx, Action::NextPage),
+            Hit::ViewJump => self.action(win_idx, Action::GoTo),
+            Hit::ViewPretty => self.toggle_view_pretty(win_idx),
+            Hit::ViewWrap => self.action(win_idx, Action::Wrap),
+            Hit::ConflictReload => self.action(win_idx, Action::ConflictReload),
+            Hit::ConflictSaveCopy => self.action(win_idx, Action::ConflictSaveCopy),
+            Hit::ConflictKeep => self.action(win_idx, Action::ConflictKeep),
+            Hit::ExternalReload => self.action(win_idx, Action::ExternalReload),
+            Hit::ExternalKeep => self.action(win_idx, Action::ExternalKeep),
+            Hit::RecoveryDiscard => self.discard_preserved_recovery(win_idx),
+            Hit::RecoveryOpen => self.open_preserved_drafts(win_idx),
+            Hit::RecoveryDismiss => self.dismiss_recovery_banner(win_idx),
+            _ => return false,
+        }
+        true
     }
 }

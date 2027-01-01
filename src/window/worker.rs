@@ -48,10 +48,28 @@ impl App {
 }
 
 impl Worker {
-    pub(super) fn send(&self, job: Job) {
-        if self.send.send(job).is_ok() {
-            wake_ui(self.notify as HWND, self.ui);
+    pub(super) fn wake(&self) {
+        let notify_hwnd = self.notify as HWND;
+        unsafe {
+            if !notify_hwnd.is_null() {
+                PostMessageW(notify_hwnd, WORK_READY, 0, 0);
+            } else {
+                PostThreadMessageW(self.ui, WORK_READY, 0, 0);
+            }
         }
+    }
+
+    pub(super) fn try_send(&self, job: Job) -> bool {
+        if self.send.send(job).is_ok() {
+            self.wake();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn send(&self, job: Job) {
+        let _ = self.try_send(job);
     }
 
     /// Runs `work` on a thread. If its result comes too late for `Pending::wait`, it is sent as the

@@ -57,7 +57,7 @@ impl DraftFile {
         // An unreachable file is compared by name; resolving it could stall a second time.
         let found = disk.to_parts().1.is_some();
         Self {
-            readable: Stamp::read_path(path).is_ok(),
+            readable: Stamp::read(path).is_ok(),
             canonical: found.then(|| std::fs::canonicalize(path).ok()).flatten(),
             disk,
         }
@@ -163,9 +163,9 @@ pub(super) struct Tab {
     pub(super) small_view: bool,
     /// A thread is reading a page and has the file.
     pub(super) paging: bool,
-    page_token: u64,
+    pub(super) page_token: u64,
     /// A thread is looking whether the file changed.
-    checking: bool,
+    pub(super) checking: bool,
     /// A thread is formatting the text to be saved.
     pub(super) saving: bool,
     pub(super) search: TabSearchState,
@@ -235,8 +235,18 @@ impl Tab {
         match self.mode {
             Mode::View {
                 start, end, pretty, ..
-            } => (self.edit_seq, start, end, pretty),
-            Mode::Edit { .. } | Mode::Unloaded(_) => (self.edit_seq, 0, 0, false),
+            } => TextRev {
+                edit_seq: self.edit_seq,
+                page_start: start,
+                page_end: end,
+                pretty,
+            },
+            Mode::Edit { .. } | Mode::Unloaded(_) => TextRev {
+                edit_seq: self.edit_seq,
+                page_start: 0,
+                page_end: 0,
+                pretty: false,
+            },
         }
     }
 
@@ -264,7 +274,7 @@ impl Tab {
     }
 
     /// The file to compare with the tab and the state it had, unless a banner is up already.
-    fn disk_to_check(&self) -> Option<(&Path, &Stamp)> {
+    pub(super) fn disk_to_check(&self) -> Option<(&Path, &Stamp)> {
         match (&self.path, &self.mode) {
             (Some(path), Mode::Edit { stamp: Some(saved) })
                 if !self.disk_conflict && !self.external_changed =>
@@ -279,13 +289,13 @@ impl Tab {
     pub(super) fn check_disk(&mut self) -> bool {
         let disk = self
             .disk_to_check()
-            .and_then(|(path, _)| Stamp::read_path(path).ok());
+            .and_then(|(path, _)| Stamp::read(path).ok());
         disk.is_some_and(|disk| self.note_disk(disk))
     }
 
     /// Raises the banner if `disk` is not the state the tab came from, and records what it warns
     /// about.
-    fn note_disk(&mut self, disk: Stamp) -> bool {
+    pub(super) fn note_disk(&mut self, disk: Stamp) -> bool {
         if self.disk_to_check().is_none_or(|(_, saved)| *saved == disk) {
             return false;
         }
@@ -318,12 +328,17 @@ impl Tab {
     }
 
     /// Whether the editor holds no editable document: a page of a large file, or nothing yet.
-    pub(super) fn viewing(&self) -> bool {
+    pub(super) fn is_read_only(&self) -> bool {
         !matches!(self.mode, Mode::Edit { .. })
     }
 
+    /// Whether the tab holds a paged large-file view (as opposed to an unloaded session stub).
+    pub(super) fn is_paged(&self) -> bool {
+        matches!(self.mode, Mode::View { .. })
+    }
+
     /// Whether a search has the large file.
-    pub(super) fn searching(&self) -> bool {
+    pub(super) fn is_paged_searching(&self) -> bool {
         matches!(self.mode, Mode::View { file: None, .. }) && !self.paging
     }
 
@@ -377,7 +392,7 @@ impl Tab {
         if let (Mode::View { pretty, .. }, Some(page)) = (&mut self.mode, page) {
             *pretty = saved.large_pretty;
             put_page(self, page, indent, syntax_highlight, dark);
-        } else if !self.viewing() {
+        } else if !self.is_read_only() {
             restore_caret(self.edit, &saved);
         }
         Ok(auto_wrap)
@@ -387,7 +402,7 @@ impl Tab {
         if self.unloaded().is_some() {
             return self.draft_id.is_some();
         }
-        if self.viewing() {
+        if self.is_read_only() {
             return false;
         }
         if self.path.is_none() && editor::length(self.edit) == 0 {
@@ -399,7 +414,27 @@ impl Tab {
     /// Whether the editor holds text that only a draft would bring back. The draft of an unloaded
     /// tab is already on the disk.
     pub(super) fn needs_recovery(&self) -> bool {
-        !self.viewing() && (self.dirty() || (self.path.is_none() && editor::length(self.edit) > 0))
+        !self.is_read_only()
+            && (self.dirty() || (self.path.is_none() && editor::length(self.edit) > 0))
+    }
+
+    /// Whether the tab is an empty, untouched untitled buffer.
+    pub(super) fn is_blank_untitled(&self) -> bool {
+        !self.is_read_only()
+            && self.path.is_none()
+            && !self.dirty()
+            && editor::length(self.edit) == 0
+    }
+
+    /// Reloads the paged view's editor from `raw_text` using its current `pretty` flag.
+    pub(super) fn reload_view_display(&mut self, indent: Indent) {
+        if let Mode::View {
+            raw_text, pretty, ..
+        } = &self.mode
+        {
+            let display = format_view_slice(self.language, raw_text, *pretty, indent);
+            editor::load(self.edit, &display, true);
+        }
     }
 
     pub(super) fn extension(&self) -> Option<String> {
@@ -423,7 +458,7 @@ impl Tab {
     }
 
     pub(super) fn refresh_untitled_label(&mut self) {
-        if self.path.is_some() || self.viewing() {
+        if self.path.is_some() || self.is_read_only() {
             return;
         }
         let preview = editor::text_prefix(self.edit, 256);
@@ -471,7 +506,7 @@ pub(super) struct ClosedTab {
 
 impl Window {
     pub(super) fn create_editor(&self, instance: HINSTANCE) -> HWND {
-        let edit = editor::create(self.hwnd, instance, self.edit_font);
+        let edit = editor::create(self.hwnd, instance, self.fonts.edit);
         if !edit.is_null() {
             let palette = Palette::for_theme(self.dark);
             editor::set_background(edit, palette.paper, self.dark);
@@ -483,12 +518,12 @@ impl Window {
     }
 
     /// Opens a tab: in the left pane, or in the right one if it is already there.
-    pub(super) fn activate(&mut self, index: usize) {
-        if index >= self.tabs.len() {
+    pub(super) fn activate(&mut self, tab_idx: usize) {
+        if tab_idx >= self.tabs.len() {
             return;
         }
         let old = self.selected().map(|tab| tab.id);
-        let new = Some(self.tabs[index].id);
+        let new = Some(self.tabs[tab_idx].id);
         let left = if old == new {
             self.split_left
         } else {
@@ -496,7 +531,7 @@ impl Window {
             let same_document = matches!(self.split_mode, SplitMode::SplitEditor { .. });
             old.filter(|_| self.right_tab_id() == new && !same_document)
         };
-        self.show_tab(index, left);
+        self.show_tab(tab_idx, left);
         self.focus_editor();
     }
 
@@ -507,22 +542,27 @@ impl Window {
             .split_left
             .filter(|_| removed == self.active)
             .and_then(|id| self.tabs.iter().position(|tab| tab.id == id));
-        self.active = other_pane.unwrap_or_else(|| {
+        let next = other_pane.unwrap_or_else(|| {
             let shift = usize::from(removed < self.active);
             (self.active - shift).min(self.tabs.len() - 1)
         });
-        self.activate(self.active);
+        if removed == self.active {
+            self.active = usize::MAX;
+        } else {
+            self.active = next;
+        }
+        self.activate(next);
     }
 
     /// Makes the editor of a restored tab that has none yet.
-    fn ensure_editor(&mut self, index: usize) -> bool {
-        if self.tabs[index].edit.is_null() {
+    fn ensure_editor(&mut self, tab_idx: usize) -> bool {
+        if self.tabs[tab_idx].edit.is_null() {
             let edit = self.create_editor(unsafe { GetModuleHandleW(null()) });
             if edit.is_null() {
                 return false;
             }
             message(edit, EM_SETREADONLY, 1, 0);
-            self.tabs[index].edit = edit;
+            self.tabs[tab_idx].edit = edit;
         }
         true
     }
@@ -530,10 +570,10 @@ impl Window {
     /// Reads a restored tab if that has not happened yet, or failed before. Anything that needs the
     /// text of a tab the user may not have looked at calls this first; false means there is none.
     /// A file that takes long to read is not there yet either: `Job::TabRead` follows.
-    pub(super) fn ensure_loaded(&mut self, index: usize) -> bool {
-        self.ensure_loaded_by(&[index], Instant::now() + QUICK);
+    pub(super) fn ensure_loaded(&mut self, tab_idx: usize) -> bool {
+        self.ensure_loaded_by(&[tab_idx], Instant::now() + QUICK);
         self.tabs
-            .get(index)
+            .get(tab_idx)
             .is_some_and(|tab| tab.unloaded().is_none())
     }
 
@@ -551,13 +591,13 @@ impl Window {
     }
 
     /// Starts to read a restored tab, unless it has been read or that is already going on.
-    fn start_load(&mut self, index: usize) -> Option<Pending<io::Result<Restored>>> {
-        if self.tabs.get(index)?.unloaded()?.loading || !self.ensure_editor(index) {
+    fn start_load(&mut self, tab_idx: usize) -> Option<Pending<io::Result<Restored>>> {
+        if self.tabs.get(tab_idx)?.unloaded()?.loading || !self.ensure_editor(tab_idx) {
             return None;
         }
         #[cfg(test)]
         LOAD_ATTEMPTS.with(|count| count.set(count.get() + 1));
-        let tab = &mut self.tabs[index];
+        let tab = &mut self.tabs[tab_idx];
         let (id, path) = (tab.id, tab.path.clone());
         let Mode::Unloaded(unloaded) = &mut tab.mode else {
             return None;
@@ -571,9 +611,9 @@ impl Window {
     }
 
     /// Fills a tab with what `start_load` read. Returns whether it holds its text now.
-    pub(super) fn finish_load(&mut self, index: usize, read: io::Result<Restored>) -> bool {
+    pub(super) fn finish_load(&mut self, tab_idx: usize, read: io::Result<Restored>) -> bool {
         let (syntax_highlight, dark) = (self.syntax_highlight, self.dark);
-        let tab = &mut self.tabs[index];
+        let tab = &mut self.tabs[tab_idx];
         let loaded = tab.load(read, syntax_highlight, dark);
         if let Mode::Unloaded(unloaded) = &mut tab.mode {
             unloaded.loading = false;
@@ -593,26 +633,26 @@ impl Window {
     }
 
     /// Shows the tab of a file the user opened again, which also retries one that can't be read.
-    pub(super) fn reopen_tab(&mut self, index: usize) {
-        if index == self.active {
-            self.ensure_loaded(index);
+    pub(super) fn focus_or_retry_tab(&mut self, tab_idx: usize) {
+        if tab_idx == self.active {
+            self.ensure_loaded(tab_idx);
         }
-        self.activate(index);
+        self.activate(tab_idx);
     }
 
-    pub(super) fn show_tab(&mut self, index: usize, left: Option<u64>) {
+    pub(super) fn show_tab(&mut self, tab_idx: usize, left: Option<u64>) {
         // A failure is not repeated while the tab just stays active: a dead share takes seconds.
-        let tried = self.tabs[index]
+        let tried = self.tabs[tab_idx]
             .unloaded()
             .is_some_and(|held| held.error.is_some());
-        if index != self.active || !tried {
-            self.ensure_loaded(index);
+        if tab_idx != self.active || !tried {
+            self.ensure_loaded(tab_idx);
         }
         self.cancel_live_search();
         self.save_active_search_ui();
-        self.clone_focused &= self.active == index;
+        self.clone_focused &= self.active == tab_idx;
         self.split_left = left;
-        self.active = index;
+        self.active = tab_idx;
         self.notice.clear();
         self.sync_panel_for_mode();
         self.load_active_search_ui();
@@ -623,42 +663,90 @@ impl Window {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LoadEncoding {
+    Auto,
+    Forced(Encoding),
+    Preferred(Encoding),
+}
+
 #[cfg(test)]
 pub(super) fn load(path: &Path) -> io::Result<Loaded> {
-    load_with_encoding_progress(path, None, || false, |_, _| {})
+    load_with_progress(path, LoadEncoding::Auto, || false, |_, _| {})
 }
 
 pub(super) fn load_with_preferred_encoding(
     path: &Path,
     preferred_encoding: Option<Encoding>,
 ) -> io::Result<Loaded> {
-    load_with_preferred_encoding_progress(path, preferred_encoding, || false, |_, _| {})
+    let hint = preferred_encoding.map_or(LoadEncoding::Auto, LoadEncoding::Preferred);
+    load_with_progress(path, hint, || false, |_, _| {})
 }
 
-fn load_with_encoding_progress(
+fn open_file_in_worker(
     path: &Path,
-    forced_encoding: Option<Encoding>,
+    replace: Option<ReloadSpec>,
+    is_cancelled: impl Fn() -> bool,
+    mut on_progress: impl FnMut(u64, u64),
+) -> io::Result<Loaded> {
+    let forced_encoding = replace.and_then(|spec| spec.forced_encoding);
+    let preferred_encoding = replace.and_then(|spec| spec.preferred_encoding);
+    let data = if replace.is_some_and(|spec| spec.paged) {
+        let encoding = forced_encoding.or(preferred_encoding);
+        document::open_paged(path, encoding, &is_cancelled, &mut on_progress)
+            .and_then(|opened| finish_opened(path, opened, &is_cancelled))
+    } else {
+        let hint = match (forced_encoding, preferred_encoding) {
+            (Some(enc), _) => LoadEncoding::Forced(enc),
+            (None, Some(enc)) => LoadEncoding::Preferred(enc),
+            (None, None) => LoadEncoding::Auto,
+        };
+        load_with_progress(path, hint, &is_cancelled, &mut on_progress)
+    };
+    // Retry here: probing can read megabytes, which must not happen on the UI thread.
+    let data = match data {
+        Err(error) if error.kind() == io::ErrorKind::InvalidData && replace.is_none() => {
+            let fallback = document::probe_open_failure(path).map(|hint| match hint {
+                OpenEncodingHint::LegacySingleByte => Encoding::Windows1252,
+                OpenEncodingHint::BomlessUtf16 { suggested } => suggested,
+            });
+            match fallback {
+                Some(enc) => {
+                    load_with_progress(path, LoadEncoding::Forced(enc), &is_cancelled, on_progress)
+                }
+                None => Err(error),
+            }
+        }
+        data => data,
+    };
+    data.and_then(|mut loaded| {
+        if let (Loaded::View { file, page, .. }, Some(at)) =
+            (&mut loaded, replace.and_then(|spec| spec.restore_page))
+        {
+            // The file may have become shorter.
+            let last = file.len().saturating_sub(PAGE_BYTES);
+            *page = file.page(if at < file.len() { at } else { last })?;
+        }
+        Ok(loaded)
+    })
+}
+
+fn load_with_progress(
+    path: &Path,
+    encoding: LoadEncoding,
     cancelled: impl Fn() -> bool,
     on_progress: impl FnMut(u64, u64),
 ) -> io::Result<Loaded> {
-    finish_opened(
-        path,
-        document::open_with_encoding(path, forced_encoding, &cancelled, on_progress)?,
-        cancelled,
-    )
-}
-
-fn load_with_preferred_encoding_progress(
-    path: &Path,
-    preferred_encoding: Option<Encoding>,
-    cancelled: impl Fn() -> bool,
-    on_progress: impl FnMut(u64, u64),
-) -> io::Result<Loaded> {
-    finish_opened(
-        path,
-        document::open_with_preferred_encoding(path, preferred_encoding, &cancelled, on_progress)?,
-        cancelled,
-    )
+    let opened = match encoding {
+        LoadEncoding::Auto => document::open_with_encoding(path, None, &cancelled, on_progress)?,
+        LoadEncoding::Forced(enc) => {
+            document::open_with_encoding(path, Some(enc), &cancelled, on_progress)?
+        }
+        LoadEncoding::Preferred(enc) => {
+            document::open_with_preferred_encoding(path, Some(enc), &cancelled, on_progress)?
+        }
+    };
+    finish_opened(path, opened, cancelled)
 }
 
 fn finish_opened(path: &Path, opened: Opened, cancelled: impl Fn() -> bool) -> io::Result<Loaded> {
@@ -693,8 +781,8 @@ fn has_very_long_line(text: &str) -> bool {
 }
 
 impl App {
-    pub(super) fn force_reload_active_tab(&mut self, index: usize) {
-        let Some(window) = self.windows.get_mut(index) else {
+    pub(super) fn force_reload_active_tab(&mut self, win_idx: usize) {
+        let Some(window) = self.windows.get_mut(win_idx) else {
             return;
         };
         let window_id = window.id;
@@ -749,7 +837,7 @@ impl App {
             return;
         };
         let target = {
-            let Some(tab) = self.windows[index].tabs.iter_mut().find(|t| t.id == tab_id) else {
+            let Some(tab) = self.windows[index].tab_mut(tab_id) else {
                 return;
             };
             let Some(path) = tab.path.clone() else {
@@ -791,66 +879,6 @@ impl App {
         self.open_into(index, vec![target.0], Some(target.1));
     }
 
-    pub(super) fn check_active_tab_external_change(&mut self, index: usize) {
-        let Some(window) = self.windows.get_mut(index) else {
-            return;
-        };
-        if window.pending > 0 {
-            return;
-        }
-        let Some(tab_id) = window.selected().map(|t| t.id) else {
-            return;
-        };
-        if window.active_requests.values().any(|r| {
-            matches!(r.kind, RequestKind::Reload { tab_id: id } if id == tab_id)
-                && !r.cancelled.load(Ordering::Relaxed)
-        }) {
-            return;
-        }
-        let worker = window.worker.clone();
-        let Some(tab) = window.selected_mut().filter(|tab| !tab.checking) else {
-            return;
-        };
-        let Some((path, saved)) = tab.disk_to_check() else {
-            return;
-        };
-        let (path, saved) = (path.to_path_buf(), saved.clone());
-        tab.checking = true;
-        let check = worker.run(
-            move || DiskCheck {
-                tab: tab_id,
-                disk: Stamp::read_path(&path).ok(),
-                canonical: std::fs::canonicalize(&path).ok(),
-                path,
-                saved,
-            },
-            Job::DiskChecked,
-        );
-        if let Some(check) = check {
-            self.finish_disk_check(check);
-        }
-    }
-
-    pub(super) fn finish_disk_check(&mut self, check: DiskCheck) {
-        let Some((index, pos)) = self.find_tab(check.tab) else {
-            return;
-        };
-        let window = &mut self.windows[index];
-        let tab = &mut window.tabs[pos];
-        tab.checking = false;
-        // The tab may have been saved or reloaded since.
-        if tab.disk_to_check() != Some((&check.path, &check.saved)) {
-            return;
-        }
-        if check.canonical.is_some() {
-            tab.canonical = check.canonical;
-        }
-        if check.disk.is_some_and(|disk| tab.note_disk(disk)) {
-            window.layout();
-        }
-    }
-
-    /// The window and position of a tab.
     pub(super) fn find_tab(&self, id: u64) -> Option<(usize, usize)> {
         self.windows.iter().enumerate().find_map(|(index, window)| {
             let pos = window.tabs.iter().position(|tab| tab.id == id)?;
@@ -875,8 +903,8 @@ impl App {
 
     /// Opens the file of a tab whose draft can't be read. The draft stays on the disk, and is
     /// offered again at the next start.
-    pub(super) fn open_file_without_draft(&mut self, index: usize) {
-        let window = &mut self.windows[index];
+    pub(super) fn open_file_without_draft(&mut self, win_idx: usize) {
+        let window = &mut self.windows[win_idx];
         let active = window.active;
         let Some(tab) = window.selected_mut().filter(|tab| tab.path.is_some()) else {
             return;
@@ -897,119 +925,11 @@ impl App {
         window.ensure_loaded(active);
         window.show_tab(active, window.split_left);
         window.notice = "Opened the saved file; the unreadable draft is kept on disk".into();
-        self.schedule_autosave(index);
-        self.run_validation_for_active(index);
+        self.schedule_autosave(win_idx);
+        self.run_validation_for_active(win_idx);
     }
 
     /// Reads a page of the paged viewer and does with it what `then` says.
-    pub(super) fn open_page(&mut self, index: usize, pos: usize, offset: u64, then: PageThen) {
-        let window = &mut self.windows[index];
-        let (hwnd, worker) = (window.hwnd, window.worker.clone());
-        let tab = &mut window.tabs[pos];
-        if tab.paging {
-            return;
-        }
-        tab.page_token += 1;
-        let token = tab.page_token;
-        let Mode::View { file, total, .. } = &mut tab.mode else {
-            return;
-        };
-        let offset = offset.min(total.saturating_sub(1));
-        let Some(mut source) = file.take() else {
-            self.push_alert(hwnd, "Wait for the large-file search to finish.");
-            return;
-        };
-        let id = tab.id;
-        tab.paging = true;
-        let read = worker.run(
-            move || {
-                let result = source.page(offset).and_then(|page| {
-                    let mapped = match &then {
-                        PageThen::Match(found) => source.map_raw_range_to_utf16(
-                            &page,
-                            found.offset,
-                            found.matched_bytes.unwrap_or(0),
-                        )?,
-                        PageThen::Turn(_) | PageThen::GoTo => None,
-                    };
-                    Ok((page, mapped))
-                });
-                PageRead {
-                    tab: id,
-                    token,
-                    file: source,
-                    result,
-                    then,
-                }
-            },
-            |read| Job::PageRead(Box::new(read)),
-        );
-        match read {
-            Some(read) => self.finish_page(read),
-            None => self.windows[index].layout(),
-        }
-    }
-
-    pub(super) fn finish_page(&mut self, read: PageRead) {
-        let indent = self.format_options.indent;
-        let Some((index, pos)) = self.find_tab(read.tab) else {
-            return;
-        };
-        let window = &mut self.windows[index];
-        let (hwnd, syntax_highlight, dark) = (window.hwnd, window.syntax_highlight, window.dark);
-        let tab = &mut window.tabs[pos];
-        if tab.page_token != read.token {
-            return;
-        }
-        // A reload in the meantime has its own file.
-        let Mode::View { file: slot, .. } = &mut tab.mode else {
-            return;
-        };
-        if slot.is_some() || !std::mem::take(&mut tab.paging) {
-            return;
-        }
-        *slot = Some(read.file);
-        let (page, mapped) = match read.result {
-            Ok(page) => page,
-            Err(error) => {
-                window.layout();
-                self.push_alert(hwnd, error.to_string());
-                return;
-            }
-        };
-        let invalid = page.had_invalid_utf8;
-        let direction = match &read.then {
-            PageThen::Turn(direction) => *direction,
-            PageThen::GoTo | PageThen::Match(_) => PageMove::Jump,
-        };
-        turn_page(tab, page, direction, indent, syntax_highlight, dark);
-        if let PageThen::Match(found) = read.then {
-            let note = select_match(tab, mapped, &found, syntax_highlight, dark);
-            let offset = found.offset;
-            if let (Mode::View { match_end, .. }, Some(bytes)) =
-                (&mut tab.mode, found.matched_bytes)
-            {
-                *match_end = Some((found.query, found.options, offset + bytes.max(1) as u64));
-            }
-            window.notice = note.unwrap_or_else(|| format!("Match at byte {offset}"));
-        } else {
-            window.notice.clear();
-            if invalid {
-                window.notice = "Invalid UTF-8 bytes on this page — use File → Reopen with Encoding → Windows-1252".into();
-            }
-            if matches!(read.then, PageThen::GoTo) && pos == window.active {
-                let notice = std::mem::take(&mut window.notice);
-                window.show_panel(Panel::Hidden);
-                window.notice = notice;
-            }
-        }
-        window.stop_progress_timer_if_idle();
-        window.sync_clone();
-        window.layout();
-        self.schedule_autosave(index);
-    }
-
-    /// Finds the tab showing `path`. Never touches the disk; see `Tab::is_file`.
     pub(super) fn find_open_path(
         &self,
         path: &Path,
@@ -1027,9 +947,9 @@ impl App {
         None
     }
 
-    pub(super) fn new_tab(&mut self, index: usize, loaded: Option<(PathBuf, Loaded)>) -> bool {
+    pub(super) fn new_tab(&mut self, win_idx: usize, loaded: Option<(PathBuf, Loaded)>) -> bool {
         let id = self.id();
-        let window = &mut self.windows[index];
+        let window = &mut self.windows[win_idx];
         let edit = window.create_editor(self.instance);
         if edit.is_null() {
             let hwnd = window.hwnd;
@@ -1051,55 +971,18 @@ impl App {
             self.settings.push_recent(&path);
             self.save_settings();
         }
-        self.schedule_autosave(index);
+        self.schedule_autosave(win_idx);
         if has_loaded {
-            self.run_validation_for_active(index);
+            self.run_validation_for_active(win_idx);
         }
         true
     }
 
-    pub(super) fn toggle_view_pretty(&mut self, index: usize) {
-        let indent = self.format_options.indent;
-        let Some(window) = self.windows.get_mut(index) else {
-            return;
-        };
-        let syntax_highlight = window.syntax_highlight;
-        let dark = window.dark;
-        let Some(tab) = window.selected_mut() else {
-            return;
-        };
-        let language = tab.language;
-        if !format::can_pretty_slice(language) {
-            return;
-        }
-        if let Mode::View {
-            raw_text, pretty, ..
-        } = &mut tab.mode
-        {
-            *pretty = !*pretty;
-            let display = if *pretty {
-                format::pretty_slice(language, raw_text, indent)
-            } else {
-                raw_text.clone()
-            };
-            editor::load(tab.edit, &display, true);
-            let is_pretty = *pretty;
-            highlight_tab_now(tab, syntax_highlight, dark);
-            window.sync_clone();
-            window.notice = if is_pretty {
-                "Pretty view enabled for current page".into()
-            } else {
-                "Raw view enabled for current page".into()
-            };
-            refresh(window.hwnd);
-        }
+    pub(super) fn open_paths(&mut self, win_idx: usize, paths: Vec<PathBuf>) {
+        self.open_into(win_idx, paths, None);
     }
 
-    pub(super) fn open_paths(&mut self, index: usize, paths: Vec<PathBuf>) {
-        self.open_into(index, paths, None);
-    }
-
-    fn open_into(&mut self, index: usize, paths: Vec<PathBuf>, replace: Option<ReloadSpec>) {
+    fn open_into(&mut self, win_idx: usize, paths: Vec<PathBuf>, replace: Option<ReloadSpec>) {
         if paths.is_empty() {
             return;
         }
@@ -1110,9 +993,9 @@ impl App {
                 let open = self
                     .find_open_path(&path, None)
                     .filter(|&(win, tab)| self.windows[win].tabs[tab].path.as_ref() == Some(&path));
-                if let Some((win_idx, tab_idx)) = open {
-                    let hwnd = self.windows[win_idx].hwnd;
-                    self.windows[win_idx].reopen_tab(tab_idx);
+                if let Some((open_win, open_tab)) = open {
+                    let hwnd = self.windows[open_win].hwnd;
+                    self.windows[open_win].focus_or_retry_tab(open_tab);
                     unsafe { SetForegroundWindow(hwnd) };
                 } else {
                     to_open.push(path);
@@ -1135,7 +1018,7 @@ impl App {
                 },
                 None => RequestKind::Open { batch_id },
             };
-            self.windows[index].active_requests.insert(
+            self.windows[win_idx].active_requests.insert(
                 req_id,
                 ActiveRequest {
                     kind,
@@ -1144,7 +1027,7 @@ impl App {
             );
             queued.push((path.clone(), req_id, item_cancelled));
         }
-        let window = &mut self.windows[index];
+        let window = &mut self.windows[win_idx];
         let id = window.id;
         let first_label = file_label(&to_open[0]);
         let done = Arc::new(AtomicU64::new(0));
@@ -1160,11 +1043,7 @@ impl App {
         });
         window.start_progress_timer();
         window.layout();
-        let send = self.send.clone();
-        let notify = self.notify_hwnd as usize;
-        let ui = self.main_thread;
-        let forced_encoding = replace.and_then(|spec| spec.forced_encoding);
-        let preferred_encoding = replace.and_then(|spec| spec.preferred_encoding);
+        let worker = self.worker();
         thread::spawn(move || {
             for (path, request_id, item_cancelled) in queued {
                 if batch_cancelled.load(Ordering::Relaxed) {
@@ -1180,64 +1059,16 @@ impl App {
                     done.store(d, Ordering::Relaxed);
                     total.store(t, Ordering::Relaxed);
                 };
-                let data = if replace.is_some_and(|spec| spec.paged) {
-                    let encoding = forced_encoding.or(preferred_encoding);
-                    document::open_paged(&path, encoding, is_cancelled, on_progress)
-                        .and_then(|opened| finish_opened(&path, opened, is_cancelled))
-                } else if forced_encoding.is_some() {
-                    load_with_encoding_progress(&path, forced_encoding, is_cancelled, on_progress)
-                } else {
-                    load_with_preferred_encoding_progress(
-                        &path,
-                        preferred_encoding,
-                        is_cancelled,
-                        on_progress,
-                    )
-                };
-                // Retry here: probing can read megabytes, which must not happen on the UI thread.
-                let data = match data {
-                    Err(error)
-                        if error.kind() == io::ErrorKind::InvalidData && replace.is_none() =>
-                    {
-                        let fallback = document::probe_open_failure(&path).map(|hint| match hint {
-                            OpenEncodingHint::LegacySingleByte => Encoding::Windows1252,
-                            OpenEncodingHint::BomlessUtf16 { suggested } => suggested,
-                        });
-                        match fallback {
-                            Some(_) => load_with_encoding_progress(
-                                &path,
-                                fallback,
-                                is_cancelled,
-                                on_progress,
-                            ),
-                            None => Err(error),
-                        }
-                    }
-                    data => data,
-                };
-                let data = data.and_then(|mut loaded| {
-                    if let (Loaded::View { file, page, .. }, Some(at)) =
-                        (&mut loaded, replace.and_then(|spec| spec.restore_page))
-                    {
-                        // The file may have become shorter.
-                        let last = file.len().saturating_sub(PAGE_BYTES);
-                        *page = file.page(if at < file.len() { at } else { last })?;
-                    }
-                    Ok(loaded)
-                });
-                if send
-                    .send(Job::Opened {
-                        window: id,
-                        request_id,
-                        path,
-                        data,
-                        replace,
-                    })
-                    .is_err()
-                {
+                let data = open_file_in_worker(&path, replace, is_cancelled, on_progress);
+                if !worker.try_send(Job::Opened {
+                    window: id,
+                    request_id,
+                    path,
+                    data,
+                    replace,
+                }) {
                     return;
                 }
-                wake_ui(notify as HWND, ui);
                 if batch_cancelled.load(Ordering::Relaxed) {
                     break;
                 }
@@ -1250,49 +1081,41 @@ impl App {
         origin_window_id: u64,
         request_id: u64,
     ) -> Option<(usize, bool)> {
-        if let Some(win_idx) = self.index_by_id(origin_window_id) {
-            if let Some(req) = self.windows[win_idx].active_requests.remove(&request_id) {
-                let cancelled = req.cancelled.load(Ordering::Relaxed);
-                self.windows[win_idx].sync_pending_ui();
-                self.windows[win_idx].stop_progress_timer_if_idle();
-                self.windows[win_idx].layout();
-                return Some((win_idx, cancelled));
-            }
-        }
-        for (win_idx, win) in self.windows.iter_mut().enumerate() {
-            if let Some(req) = win.active_requests.remove(&request_id) {
-                let cancelled = req.cancelled.load(Ordering::Relaxed);
-                win.sync_pending_ui();
-                win.stop_progress_timer_if_idle();
-                win.layout();
-                return Some((win_idx, cancelled));
-            }
-        }
-        None
+        let win_idx = self
+            .index_by_id(origin_window_id)
+            .filter(|&i| self.windows[i].active_requests.contains_key(&request_id))
+            .or_else(|| {
+                self.windows
+                    .iter()
+                    .position(|w| w.active_requests.contains_key(&request_id))
+            })?;
+        let win = &mut self.windows[win_idx];
+        let req = win.active_requests.remove(&request_id)?;
+        let cancelled = req.cancelled.load(Ordering::Relaxed);
+        win.sync_pending_ui();
+        win.stop_progress_timer_if_idle();
+        win.layout();
+        Some((win_idx, cancelled))
     }
 
     pub(super) fn remove_tab_by_id(&mut self, window_id: u64, tab_id: u64) {
-        let Some(index) = self.index_by_id(window_id) else {
+        let Some(win_idx) = self.index_by_id(window_id) else {
             return;
         };
-        let Some(tab_index) = self.windows[index].tabs.iter().position(|t| t.id == tab_id) else {
+        let Some(tab_idx) = self.windows[win_idx].tab_pos(tab_id) else {
             return;
         };
         self.settle_autosave();
-        self.windows[index].cancel_tab_requests(tab_id);
-        let window = &mut self.windows[index];
-        let removed = window.tabs.remove(tab_index);
+        self.windows[win_idx].cancel_tab_requests(tab_id);
+        let removed = self.windows[win_idx].tabs.remove(tab_idx);
         if let Some(draft_id) = &removed.draft_id {
-            if !self.preserved_draft_ids.contains(draft_id) {
-                if let Some(dir) = &self.session_dir {
-                    session::retire_draft(dir, draft_id);
-                }
-            }
+            self.retire_draft(draft_id);
         }
+        let window = &mut self.windows[win_idx];
         let should_remember =
-            removed.path.is_some() || (!removed.viewing() && editor::length(removed.edit) > 0);
+            removed.path.is_some() || (!removed.is_read_only() && editor::length(removed.edit) > 0);
         if should_remember {
-            let text = if removed.path.is_none() && !removed.viewing() {
+            let text = if removed.path.is_none() && !removed.is_read_only() {
                 Some(editor::text(removed.edit))
             } else {
                 None
@@ -1308,32 +1131,33 @@ impl App {
                 window.closed_tabs.remove(0);
             }
         }
-        unsafe { DestroyWindow(removed.edit) };
-        if self.windows[index].tabs.is_empty() {
-            self.windows[index].cancel_pending();
+        if !removed.edit.is_null() {
+            unsafe { DestroyWindow(removed.edit) };
+        }
+        if self.windows[win_idx].tabs.is_empty() {
+            self.windows[win_idx].cancel_pending();
             if self.windows.len() == 1 && !self.shutting_down_for_update {
                 if let Some(dir) = &self.session_dir {
                     session::clear_session(dir, &self.preserved_draft_ids);
                 }
             }
-            self.destroy_window(index);
+            self.destroy_window(win_idx);
         } else {
-            self.windows[index].activate_after_removal(tab_index);
-            self.schedule_autosave(index);
+            self.windows[win_idx].activate_after_removal(tab_idx);
+            self.schedule_autosave(win_idx);
         }
     }
 
-    pub(super) fn reopen_closed_tab(&mut self, index: usize) {
-        let Some(closed) = self.windows[index].closed_tabs.pop() else {
-            self.windows[index].notice = "No recently closed tabs".into();
-            refresh(self.windows[index].hwnd);
+    pub(super) fn reopen_closed_tab(&mut self, win_idx: usize) {
+        let Some(closed) = self.windows[win_idx].closed_tabs.pop() else {
+            self.windows[win_idx].set_notice("No recently closed tabs");
             return;
         };
         if let Some(path) = closed.path {
-            self.open_paths(index, vec![path]);
+            self.open_paths(win_idx, vec![path]);
         } else if let Some(body) = closed.text {
-            if self.new_tab(index, None) {
-                let win = &mut self.windows[index];
+            if self.new_tab(win_idx, None) {
+                let win = &mut self.windows[win_idx];
                 if let Some(tab) = win.selected_mut() {
                     tab.label = closed.label;
                     tab.language = closed.language;
@@ -1346,18 +1170,19 @@ impl App {
                     tab.edit_seq += 1;
                 }
                 win.update_title();
-                self.schedule_autosave(index);
-                self.run_validation_for_active(index);
+                win.layout();
+                self.schedule_autosave(win_idx);
+                self.run_validation_for_active(win_idx);
             }
         }
     }
 
-    pub(super) fn close_other_tabs(&mut self, index: usize) {
-        let active_id = match self.windows[index].selected() {
+    pub(super) fn close_other_tabs(&mut self, win_idx: usize) {
+        let active_id = match self.windows[win_idx].selected() {
             Some(tab) => tab.id,
             None => return,
         };
-        let to_close: Vec<usize> = self.windows[index]
+        let to_close: Vec<usize> = self.windows[win_idx]
             .tabs
             .iter()
             .enumerate()
@@ -1366,27 +1191,27 @@ impl App {
             .rev()
             .collect();
         for tab_idx in to_close {
-            self.queue_close_tab(index, tab_idx);
+            self.queue_close_tab(win_idx, tab_idx);
         }
     }
 
-    pub(super) fn close_tabs_right(&mut self, index: usize) {
-        let active = self.windows[index].active;
-        let len = self.windows[index].tabs.len();
+    pub(super) fn close_tabs_right(&mut self, win_idx: usize) {
+        let active = self.windows[win_idx].active;
+        let len = self.windows[win_idx].tabs.len();
         for tab_idx in (active + 1..len).rev() {
-            if !self.windows[index].tabs[tab_idx].pinned {
-                self.queue_close_tab(index, tab_idx);
+            if !self.windows[win_idx].tabs[tab_idx].pinned {
+                self.queue_close_tab(win_idx, tab_idx);
             }
         }
     }
 
-    pub(super) fn queue_close_tab(&mut self, index: usize, tab_index: usize) {
-        if tab_index >= self.windows[index].tabs.len() {
+    pub(super) fn queue_close_tab(&mut self, win_idx: usize, tab_idx: usize) {
+        if tab_idx >= self.windows[win_idx].tabs.len() {
             return;
         }
-        let window_id = self.windows[index].id;
-        let tab_id = self.windows[index].tabs[tab_index].id;
-        if !self.windows[index].tabs[tab_index].dirty() {
+        let window_id = self.windows[win_idx].id;
+        let tab_id = self.windows[win_idx].tabs[tab_idx].id;
+        if !self.windows[win_idx].tabs[tab_idx].dirty() {
             self.remove_tab_by_id(window_id, tab_id);
         } else {
             self.deferred
@@ -1397,33 +1222,34 @@ impl App {
     pub(super) fn move_tab(
         &mut self,
         from: usize,
-        tab_index: usize,
+        tab_idx: usize,
         to: usize,
         insert: Option<usize>,
     ) {
-        if tab_index >= self.windows[from].tabs.len() {
+        if tab_idx >= self.windows[from].tabs.len() {
             return;
         }
         if from == to {
             let window = &mut self.windows[from];
             let target = insert.unwrap_or_else(|| window.tabs.len().saturating_sub(1));
-            if target != tab_index {
+            if target != tab_idx {
                 window.save_active_search_ui();
-                let tab = window.tabs.remove(tab_index);
+                let tab = window.tabs.remove(tab_idx);
                 let target = target.min(window.tabs.len());
                 window.tabs.insert(target, tab);
-                window.active = target;
+                window.active = usize::MAX;
                 window.activate(target);
+                self.schedule_autosave(from);
             }
             return;
         }
         self.windows[from].save_active_search_ui();
         self.windows[to].save_active_search_ui();
         // A tab that was not read yet is read once it is shown in the other window.
-        if !self.windows[from].ensure_editor(tab_index) {
+        if !self.windows[from].ensure_editor(tab_idx) {
             return;
         }
-        let edit = self.windows[from].tabs[tab_index].edit;
+        let edit = self.windows[from].tabs[tab_idx].edit;
         unsafe { ShowWindow(edit, SW_HIDE) };
         if unsafe { SetParent(edit, self.windows[to].hwnd) }.is_null() {
             self.windows[from].layout();
@@ -1431,7 +1257,7 @@ impl App {
             self.push_alert(hwnd, "Lightpad couldn't move the tab to that window.");
             return;
         }
-        let tab = self.windows[from].tabs.remove(tab_index);
+        let tab = self.windows[from].tabs.remove(tab_idx);
         let moved_tab_id = tab.id;
         let moved_req_ids: Vec<u64> = self.windows[from]
             .active_requests
@@ -1454,17 +1280,22 @@ impl App {
             }
         }
         self.windows[from].sync_pending_ui();
+        let has_moved_reqs = !moved_reqs.is_empty() || tab.is_paged_searching();
         let target = &mut self.windows[to];
         for (req_id, req) in moved_reqs {
             target.active_requests.insert(req_id, req);
         }
         target.sync_pending_ui();
+        if has_moved_reqs {
+            target.start_progress_timer();
+        }
         let new_index = insert.unwrap_or(target.tabs.len()).min(target.tabs.len());
         if target.active >= new_index && !target.tabs.is_empty() {
             target.active += 1;
         }
-        editor::set_font(edit, target.edit_font);
+        editor::set_font(edit, target.fonts.edit);
         editor::set_view(edit, target.wrap, target.zoom);
+        editor::set_visual_aids(edit, target.visual_aids);
         target.tabs.insert(new_index, tab);
         target.activate(new_index);
         let target_handle = target.hwnd;
@@ -1475,18 +1306,19 @@ impl App {
         } else if source.tabs.is_empty() {
             self.new_tab(from, None);
         } else {
-            source.activate_after_removal(tab_index);
+            source.activate_after_removal(tab_idx);
         }
         unsafe { SetForegroundWindow(target_handle) };
         if let Some(target) = self.index(target_handle) {
             self.windows[target].focus_editor();
+            self.schedule_autosave(target);
         }
     }
 
-    pub(super) fn detach(&mut self, index: usize, tab: usize, at: Option<POINT>) {
+    pub(super) fn detach(&mut self, win_idx: usize, tab_idx: usize, at: Option<POINT>) {
         if let Some(to) = self.new_window(false, at) {
             let new_id = self.windows[to].id;
-            self.move_tab(index, tab, to, None);
+            self.move_tab(win_idx, tab_idx, to, None);
             if let Some(new_idx) = self.index_by_id(new_id) {
                 if self.windows[new_idx].tabs.is_empty() {
                     self.destroy_window(new_idx);
@@ -1495,8 +1327,8 @@ impl App {
         }
     }
 
-    pub(super) fn drop_tab(&mut self, index: usize, x: i32, y: i32) {
-        let window = &mut self.windows[index];
+    pub(super) fn drop_tab(&mut self, win_idx: usize, x: i32, y: i32) {
+        let window = &mut self.windows[win_idx];
         let Some((tab, start)) = window.drag.take() else {
             return;
         };
@@ -1509,10 +1341,10 @@ impl App {
         unsafe { ClientToScreen(window.hwnd, &mut point) };
         let hovered = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
         // Another program's window over this strip does not turn the drop into a detach.
-        let own = &self.windows[index];
+        let own = &self.windows[win_idx];
         let over_bar =
             (0..client(own.hwnd).right).contains(&x) && (0..own.chrome.top()).contains(&y);
-        if let Some(target) = self.index(hovered).or(over_bar.then_some(index)) {
+        if let Some(target) = self.index(hovered).or(over_bar.then_some(win_idx)) {
             let mut local = point;
             unsafe { ScreenToClient(self.windows[target].hwnd, &mut local) };
             // Above the strip, the drop still goes to the tab below the pointer.
@@ -1524,63 +1356,49 @@ impl App {
             };
             let target_top = self.windows[target].chrome.top();
             let detach_y = target_top + self.windows[target].chrome.scale(32);
-            if target != index || local.y < target_top {
-                self.move_tab(index, tab, target, before);
+            if target != win_idx || local.y < target_top {
+                self.move_tab(win_idx, tab, target, before);
             } else if local.y > detach_y {
-                self.detach(index, tab, Some(point));
+                self.detach(win_idx, tab, Some(point));
             }
         } else {
-            self.detach(index, tab, Some(point));
+            self.detach(win_idx, tab, Some(point));
         }
     }
 
-    pub(super) fn tab_picker_entries(&self, index: usize) -> (Vec<PickerItem>, Vec<(u64, u64)>) {
-        struct OwnedTabEntry {
-            label: String,
-            path: Option<PathBuf>,
-            dirty: bool,
-            pinned: bool,
-            win_label: Option<String>,
-            win_id: u64,
-            tab_id: u64,
-        }
+    pub(super) fn tab_picker_entries(&self, win_idx: usize) -> (Vec<PickerItem>, Vec<(u64, u64)>) {
         let multi_win = self.windows.len() > 1;
-        let mut entries_owned: Vec<OwnedTabEntry> = Vec::new();
-        let win_order: Vec<usize> = std::iter::once(index)
-            .chain((0..self.windows.len()).filter(|&i| i != index))
-            .collect();
-        for w_idx in win_order {
-            let win = &self.windows[w_idx];
-            let win_label = multi_win.then(|| format!("Window {}", w_idx + 1));
-            for tab in &win.tabs {
-                entries_owned.push(OwnedTabEntry {
-                    label: tab.label.clone(),
-                    path: tab.path.clone(),
-                    dirty: tab.dirty(),
-                    pinned: tab.pinned,
-                    win_label: win_label.clone(),
-                    win_id: win.id,
-                    tab_id: tab.id,
-                });
-            }
-        }
-        let open_entries: Vec<OpenTabEntry<'_>> = entries_owned
-            .iter()
-            .map(|e| OpenTabEntry {
-                label: e.label.as_str(),
-                path: e.path.as_deref(),
-                dirty: e.dirty,
-                pinned: e.pinned,
-                window_label: e.win_label.as_deref(),
-            })
-            .collect();
-        let items = picker::build_tab_picker_items(&open_entries);
-        let targets: Vec<(u64, u64)> = entries_owned
-            .into_iter()
-            .map(|e| (e.win_id, e.tab_id))
-            .collect();
-        (items, targets)
+        build_tab_picker(
+            std::iter::once(win_idx)
+                .chain((0..self.windows.len()).filter(|&i| i != win_idx))
+                .flat_map(|w_idx| {
+                    let win = &self.windows[w_idx];
+                    let win_label = multi_win.then(|| format!("Window {}", w_idx + 1));
+                    win.tabs
+                        .iter()
+                        .map(move |tab| (tab, win_label.clone(), (win.id, tab.id)))
+                }),
+        )
     }
+}
+
+pub(super) fn build_tab_picker<'a, T>(
+    rows: impl IntoIterator<Item = (&'a Tab, Option<String>, T)>,
+) -> (Vec<PickerItem>, Vec<T>) {
+    let rows: Vec<_> = rows.into_iter().collect();
+    let entries: Vec<OpenTabEntry<'_>> = rows
+        .iter()
+        .map(|(tab, win_label, _)| OpenTabEntry {
+            label: tab.label.as_str(),
+            path: tab.path.as_deref(),
+            dirty: tab.dirty(),
+            pinned: tab.pinned,
+            window_label: win_label.as_deref(),
+        })
+        .collect();
+    let items = picker::build_tab_picker_items(&entries);
+    let targets = rows.into_iter().map(|(_, _, id)| id).collect();
+    (items, targets)
 }
 
 pub(super) fn untitled_tab_label(text: &str) -> String {
@@ -1634,6 +1452,10 @@ pub(super) fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Ind
     tab.canonical = loaded.canonical().map(Path::to_path_buf);
     tab.validation = ValidationState::Idle;
     tab.validation_seq += 1;
+    tab.needs_validation = true;
+    tab.has_highlights = false;
+    tab.search.in_selection = None;
+    tab.search.anchor = None;
     tab.disk_conflict = false;
     tab.external_changed = false;
     tab.draft_id = None;
@@ -1664,11 +1486,8 @@ pub(super) fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Ind
                 Mode::View { pretty, .. } => pretty,
                 Mode::Edit { .. } | Mode::Unloaded(_) => very_long,
             } && format::can_pretty_slice(tab.language);
-            let display = if pretty {
-                format::pretty_slice(tab.language, &page.text, indent)
-            } else {
-                page.text.clone()
-            };
+            let display = format_view_slice(tab.language, &page.text, pretty, indent);
+            editor::load(tab.edit, &display, true);
             tab.mode = Mode::View {
                 file: Some(file),
                 bom,
@@ -1683,7 +1502,6 @@ pub(super) fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Ind
                 search_hits: Arc::new(AtomicU64::new(0)),
                 cancelled: Arc::new(AtomicBool::new(false)),
             };
-            editor::load(tab.edit, &display, true);
             very_long
         }
     }
@@ -1739,137 +1557,4 @@ pub(super) fn fill_draft_tab(
     }
     highlight_tab_now(tab, syntax_highlight, dark);
     restore_caret(tab.edit, &saved);
-}
-
-/// What was found on the disk for a tab whose file may have changed.
-pub(super) struct DiskCheck {
-    tab: u64,
-    path: PathBuf,
-    saved: Stamp,
-    disk: Option<Stamp>,
-    canonical: Option<PathBuf>,
-}
-
-/// A page that was read, and the file it came from.
-pub(super) struct PageRead {
-    tab: u64,
-    /// The tab's `page_token` at the time.
-    token: u64,
-    file: LargeFile,
-    result: io::Result<(Page, Option<(i32, i32)>)>,
-    then: PageThen,
-}
-
-pub(super) enum PageThen {
-    Turn(PageMove),
-    GoTo,
-    Match(PageMatch),
-}
-
-/// A match in the whole file, to be selected on its page.
-pub(super) struct PageMatch {
-    pub(super) offset: u64,
-    pub(super) matched_bytes: Option<usize>,
-    pub(super) query: String,
-    pub(super) options: SearchOptions,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum PageMove {
-    Next,
-    Previous,
-    Jump,
-}
-
-#[cfg(test)]
-pub(super) fn show_page(
-    tab: &mut Tab,
-    offset: u64,
-    direction: PageMove,
-    indent: Indent,
-    syntax_highlight: bool,
-    dark: bool,
-) -> io::Result<bool> {
-    let Mode::View {
-        file: Some(file), ..
-    } = &mut tab.mode
-    else {
-        return Err(io::ErrorKind::ResourceBusy.into());
-    };
-    let page = file.page(offset)?;
-    let had_invalid_utf8 = page.had_invalid_utf8;
-    turn_page(tab, page, direction, indent, syntax_highlight, dark);
-    Ok(had_invalid_utf8)
-}
-
-/// Shows another page and keeps the way back.
-fn turn_page(
-    tab: &mut Tab,
-    page: Page,
-    direction: PageMove,
-    indent: Indent,
-    syntax_highlight: bool,
-    dark: bool,
-) {
-    let Mode::View {
-        start,
-        back,
-        match_end,
-        ..
-    } = &mut tab.mode
-    else {
-        return;
-    };
-    match direction {
-        PageMove::Next if page.start != *start => {
-            if back.len() == 256 {
-                back.pop_front();
-            }
-            back.push_back(*start);
-        }
-        PageMove::Previous => {
-            back.pop_back();
-        }
-        PageMove::Jump => back.clear(),
-        PageMove::Next => {}
-    }
-    *match_end = None;
-    put_page(tab, page, indent, syntax_highlight, dark);
-}
-
-/// Shows a page that has been read.
-pub(super) fn put_page(
-    tab: &mut Tab,
-    page: Page,
-    indent: Indent,
-    syntax_highlight: bool,
-    dark: bool,
-) {
-    let language = tab.language;
-    let Mode::View {
-        start,
-        end,
-        raw_text,
-        pretty,
-        ..
-    } = &mut tab.mode
-    else {
-        return;
-    };
-    *start = page.start;
-    *end = page.end;
-    let display = if *pretty && format::can_pretty_slice(language) {
-        format::pretty_slice(language, &page.text, indent)
-    } else {
-        page.text.clone()
-    };
-    *raw_text = page.text;
-    editor::load(tab.edit, &display, true);
-    let default_ink = highlight::default_color(dark);
-    if syntax_highlight && language != Language::Plain && tab.follow.is_none() {
-        let spans = highlight::tokenize(language, &display, dark);
-        editor::apply_highlights(tab.edit, &spans, default_ink);
-    } else {
-        editor::apply_highlights(tab.edit, &[], default_ink);
-    }
 }

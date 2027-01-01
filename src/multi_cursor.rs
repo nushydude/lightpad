@@ -37,6 +37,15 @@ impl Sel {
     pub fn is_empty(self) -> bool {
         self.anchor == self.active
     }
+
+    pub fn move_to(&mut self, target: usize, extend: bool) {
+        if extend {
+            self.active = target;
+        } else {
+            self.anchor = target;
+            self.active = target;
+        }
+    }
 }
 
 /// A replacement of `start..end` with `text`, in original-document offsets.
@@ -95,11 +104,11 @@ fn class(unit: u16) -> Class {
     }
 }
 
-pub fn is_word(unit: u16) -> bool {
+fn is_word(unit: u16) -> bool {
     unit == b'_' as u16 || char::from_u32(unit as u32).is_some_and(char::is_alphanumeric)
 }
 
-fn fold(unit: u16) -> u16 {
+fn to_lowercase_bmp(unit: u16) -> u16 {
     if unit < 0x80 {
         return (unit as u8).to_ascii_lowercase() as u16;
     }
@@ -114,7 +123,7 @@ fn fold(unit: u16) -> u16 {
 }
 
 /// Returns the word touching `pos`, preferring the word to the right of the caret.
-pub fn word_at(text: &[u16], pos: usize) -> Option<(usize, usize)> {
+fn word_at(text: &[u16], pos: usize) -> Option<(usize, usize)> {
     let pos = pos.min(text.len());
     let on_right = text.get(pos).is_some_and(|&u| is_word(u));
     let on_left = pos > 0 && is_word(text[pos - 1]);
@@ -142,7 +151,7 @@ fn matches_at(text: &[u16], needle: &[u16], at: usize, case_sensitive: bool) -> 
         window
             .iter()
             .zip(needle)
-            .all(|(&a, &b)| a == b || fold(a) == fold(b))
+            .all(|(&a, &b)| a == b || to_lowercase_bmp(a) == to_lowercase_bmp(b))
     }
 }
 
@@ -158,7 +167,7 @@ fn overlaps(taken: &[Sel], start: usize, end: usize) -> bool {
 
 /// Finds the next occurrence of `needle` at or after `from`, wrapping to the top of the
 /// document, skipping any occurrence that overlaps a selection in `taken`.
-pub fn find_next(
+fn find_next(
     text: &[u16],
     needle: &[u16],
     from: usize,
@@ -345,17 +354,17 @@ impl Cursors {
             outcome = Outcome::SelectedWord;
         }
         let primary = self.primary();
+        let taken = [primary];
         let mut found = Vec::new();
         let mut from = 0;
-        // Each search starts after the last match, so none can overlap an earlier one.
-        while let Some((start, end)) = self.search(text, from, &[]) {
+        // Each search starts after the last match and skips anything overlapping `primary`.
+        while let Some((start, end)) = self.search(text, from, &taken) {
             if start < from {
                 break;
             }
             found.push(Sel::range(start, end));
             from = end;
         }
-        found.retain(|sel| (sel.start(), sel.end()) != (primary.start(), primary.end()));
         let added = !found.is_empty();
         found.push(primary);
         self.sels = found;
@@ -409,7 +418,15 @@ impl Cursors {
             let next_end = line_end(text, next_start);
             (next_start, next_end)
         };
-        let target = (target_bounds.0 + col).min(target_bounds.1);
+        let mut target = (target_bounds.0 + col).min(target_bounds.1);
+        // Never land between a UTF-16 high and low surrogate.
+        if target > target_bounds.0
+            && target < text.len()
+            && (0xDC00..=0xDFFF).contains(&text[target])
+            && (0xD800..=0xDBFF).contains(&text[target - 1])
+        {
+            target -= 1;
+        }
         let before = self.sels.len();
         self.sels.push(Sel::caret(target));
         self.normalize();
@@ -453,6 +470,7 @@ impl Cursors {
     /// Replaces every selection using `f(rank, sel) -> (start, end, text)` where `rank` is the
     /// selection's position in document order, then leaves a caret after each insertion.
     fn edit(&mut self, mut f: impl FnMut(usize, Sel) -> (usize, usize, Vec<u16>)) -> Vec<Op> {
+        self.preferred_col = None;
         let mut order: Vec<usize> = (0..self.sels.len()).collect();
         order.sort_by_key(|&i| (self.sels[i].start(), self.sels[i].end()));
         let mut ops = Vec::with_capacity(order.len());
@@ -476,14 +494,12 @@ impl Cursors {
 
     /// Types `text` at every selection.
     pub fn insert(&mut self, text: &[u16]) -> Vec<Op> {
-        self.preferred_col = None;
         self.edit(|_, sel| (sel.start(), sel.end(), text.to_vec()))
     }
 
     /// Inserts a newline (`\r`) at every selection, carrying forward each line's leading
     /// spaces/tabs up to the selection start.
     pub fn insert_newline_with_indent(&mut self, text: &[u16]) -> Vec<Op> {
-        self.preferred_col = None;
         self.edit(|_, sel| {
             let s = sel.start().min(text.len());
             let ls = line_start(text, s);
@@ -507,34 +523,28 @@ impl Cursors {
         })
     }
 
-    pub fn backspace(&mut self, text: &[u16], word: bool) -> Vec<Op> {
+    fn delete_step(&mut self, text: &[u16], forward: bool, word: bool) -> Vec<Op> {
         self.edit(|_, sel| {
             if !sel.is_empty() {
                 return (sel.start(), sel.end(), Vec::new());
             }
             let pos = sel.active.min(text.len());
-            let start = if word {
-                word_left(text, pos)
-            } else {
-                prev_char(text, pos)
+            let (start, end) = match (forward, word) {
+                (false, true) => (word_left(text, pos), pos),
+                (false, false) => (prev_char(text, pos), pos),
+                (true, true) => (pos, word_right(text, pos)),
+                (true, false) => (pos, next_char(text, pos)),
             };
-            (start, pos, Vec::new())
+            (start, end, Vec::new())
         })
     }
 
+    pub fn backspace(&mut self, text: &[u16], word: bool) -> Vec<Op> {
+        self.delete_step(text, false, word)
+    }
+
     pub fn delete(&mut self, text: &[u16], word: bool) -> Vec<Op> {
-        self.edit(|_, sel| {
-            if !sel.is_empty() {
-                return (sel.start(), sel.end(), Vec::new());
-            }
-            let pos = sel.active.min(text.len());
-            let end = if word {
-                word_right(text, pos)
-            } else {
-                next_char(text, pos)
-            };
-            (pos, end, Vec::new())
-        })
+        self.delete_step(text, true, word)
     }
 
     pub fn move_horizontal(&mut self, text: &[u16], forward: bool, word: bool, extend: bool) {
@@ -550,17 +560,14 @@ impl Cursors {
                 (false, true) => word_left(text, sel.active),
                 (false, false) => prev_char(text, sel.active),
             };
-            if extend {
-                sel.active = target;
-            } else {
-                *sel = Sel::caret(target);
-            }
+            sel.move_to(target, extend);
         }
         self.normalize();
     }
 
     /// Home toggles between the first non-blank character and column 1; End goes to line end.
     pub fn move_home_end(&mut self, text: &[u16], end: bool, extend: bool) {
+        self.preferred_col = None;
         for sel in &mut self.sels {
             let pos = sel.active.min(text.len());
             let target = if end {
@@ -574,11 +581,7 @@ impl Cursors {
                 let first = start + indent;
                 if pos == first { start } else { first }
             };
-            if extend {
-                sel.active = target;
-            } else {
-                *sel = Sel::caret(target);
-            }
+            sel.move_to(target, extend);
         }
         self.normalize();
     }
@@ -594,7 +597,7 @@ impl Cursors {
 }
 
 /// Collects `(start, end)` UTF-16 ranges for every logical line in `text`.
-pub fn logical_lines(text: &[u16]) -> Vec<(usize, usize)> {
+fn logical_lines(text: &[u16]) -> Vec<(usize, usize)> {
     let mut lines = Vec::new();
     let mut start = 0;
     for (i, &u) in text.iter().enumerate() {
@@ -613,14 +616,19 @@ pub fn line_and_visual_col(text: &[u16], offset: usize, tab_width: usize) -> (us
     let tw = tab_width.max(1);
     let mut line = 0usize;
     let mut col = 0usize;
-    for &u in &text[..pos] {
+    let mut i = 0usize;
+    while i < pos {
+        let u = text[i];
         if u == CR || u == LF {
             line += 1;
             col = 0;
+            i += 1;
         } else if u == b'\t' as u16 {
             col += tw - (col % tw);
+            i += 1;
         } else {
             col += 1;
+            i = next_char(text, i).min(pos);
         }
     }
     (line, col)
@@ -628,7 +636,7 @@ pub fn line_and_visual_col(text: &[u16], offset: usize, tab_width: usize) -> (us
 
 /// Maps a visual column (with tab stops of `tab_width`) on `text[line_start..line_end]`
 /// to the nearest UTF-16 offset on that line.
-pub fn offset_for_visual_col(
+fn offset_for_visual_col(
     text: &[u16],
     line_start: usize,
     line_end: usize,
@@ -681,10 +689,7 @@ pub fn box_select(
     for (idx, &(ls, le)) in lines.iter().enumerate().take(bottom + 1).skip(top) {
         let a = offset_for_visual_col(text, ls, le, anchor_col, tab_width);
         let b = offset_for_visual_col(text, ls, le, active_col, tab_width);
-        let sel = Sel {
-            anchor: a,
-            active: b,
-        };
+        let sel = Sel::range(a, b);
         if idx == l1 {
             active_sel = Some(sel);
         } else {
@@ -713,8 +718,7 @@ pub fn split_paste(clip: &[u16], cursors: usize) -> Option<Vec<Vec<u16>>> {
     (pieces.len() == cursors).then_some(pieces)
 }
 
-/// Applies `ops` (ascending, non-overlapping) to `text`; the reference model for tests.
-#[cfg(test)]
+/// Applies `ops` (ascending, non-overlapping) to `text` in a single O(N) pass.
 pub fn apply_ops(text: &[u16], ops: &[Op]) -> Vec<u16> {
     let mut out = Vec::with_capacity(text.len());
     let mut cursor = 0;
@@ -930,5 +934,20 @@ mod tests {
             s(&apply_ops(&box_doc, &ops)),
             "\tXYZ123\rshorXYZ\r    XYZ456"
         );
+
+        // Surrogate-pair safety: add_cursor_vertical does not split emoji; visual col counts scalars.
+        let emoji_lines = u("ab\r😀x");
+        let mut ec = Cursors::single(Sel::caret(1));
+        assert!(ec.add_cursor_vertical(&emoji_lines, false));
+        // Col 1 on line 1 ("😀x") must snap to start of 😀 (index 3), not mid-surrogate (4).
+        assert_eq!(ec.sels[1], Sel::caret(3));
+        assert_eq!(line_and_visual_col(&u("😀a"), 3, 4), (0, 2));
+
+        // select_all must not produce overlapping selections with primary.
+        let aaa = u("aaa");
+        let mut sc = Cursors::single(Sel::range(1, 3));
+        sc.select_all(&aaa);
+        let ops = sc.insert(&u("x"));
+        assert_eq!(s(&apply_ops(&aaa, &ops)), "ax");
     }
 }

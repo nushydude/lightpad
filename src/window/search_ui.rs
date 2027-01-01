@@ -1,29 +1,17 @@
-//! The find, replace and go-to panel, live search, find in all tabs and the results list.
+//! The find, replace and go-to panel, live search, find next/prev and replace.
 
 use super::*;
 
-#[derive(Clone, Copy)]
-pub(super) enum MatchTarget {
-    Edit { start: i32, end: i32 },
-    Large { offset: u64 },
-}
-
-#[derive(Clone)]
-pub(super) struct SearchHit {
-    pub(super) tab_id: u64,
-    pub(super) doc_revision: u64,
-    pub(super) target: MatchTarget,
-}
-
-#[derive(Clone)]
-pub(super) struct SearchResults {
-    pub(super) query: String,
-    pub(super) options: SearchOptions,
-    pub(super) cross_tab: bool,
-    pub(super) stale: bool,
-    pub(super) hits: Vec<SearchHit>,
-    pub(super) header: String,
-    pub(super) rows: Vec<String>,
+pub(super) fn clamped_selection_bytes(
+    text: &str,
+    max_u16: i32,
+    (sel_s, sel_e): (i32, i32),
+) -> (usize, usize, i32) {
+    let clamped_s = sel_s.clamp(0, max_u16);
+    let clamped_e = sel_e.clamp(clamped_s, max_u16);
+    let bs = search::utf16_to_byte(text, clamped_s);
+    let be = bs + search::utf16_to_byte(&text[bs..], clamped_e - clamped_s);
+    (bs, be, clamped_s)
 }
 
 #[derive(Clone, Default)]
@@ -36,7 +24,7 @@ pub(super) struct TabSearchState {
     pub(super) in_selection: Option<(i32, i32)>,
     pub(super) use_regex: bool,
     pub(super) multiline: bool,
-    anchor: Option<i32>,
+    pub(super) anchor: Option<i32>,
     pub(super) results: Option<SearchResults>,
 }
 
@@ -199,10 +187,10 @@ impl Controls {
     }
 
     fn tab_order(&self, panel: Panel) -> Vec<HWND> {
-        match panel {
-            Panel::Hidden => Vec::new(),
-            Panel::GoTo => vec![self.query, self.find, self.hide],
-            Panel::Find => vec![
+        let mut order = match panel {
+            Panel::Hidden => return Vec::new(),
+            Panel::GoTo => return vec![self.query, self.find, self.hide],
+            Panel::Find | Panel::Replace => vec![
                 self.query,
                 self.clear_query,
                 self.match_case,
@@ -213,21 +201,11 @@ impl Controls {
                 self.find_all,
                 self.hide,
             ],
-            Panel::Replace => vec![
-                self.query,
-                self.clear_query,
-                self.match_case,
-                self.whole_word,
-                self.regex,
-                self.multiline,
-                self.find,
-                self.find_all,
-                self.hide,
-                self.replacement,
-                self.replace,
-                self.all,
-            ],
+        };
+        if panel == Panel::Replace {
+            order.extend([self.replacement, self.replace, self.all]);
         }
+        order
     }
 
     pub(super) fn is_text_input(&self, hwnd: HWND) -> bool {
@@ -260,7 +238,7 @@ impl Window {
         self.selected().is_some_and(|t| t.search.multiline)
     }
 
-    fn search_options(&self) -> SearchOptions {
+    pub(super) fn search_options(&self) -> SearchOptions {
         SearchOptions {
             match_case: self.match_case(),
             regex: self.use_regex(),
@@ -270,12 +248,6 @@ impl Window {
 
     pub(super) fn is_multiline_panel(&self) -> bool {
         self.multiline_search() && matches!(self.panel(), Panel::Find | Panel::Replace)
-    }
-
-    pub(super) fn active_results(&self) -> Option<&SearchResults> {
-        self.cross_tab_results
-            .as_ref()
-            .or_else(|| self.selected().and_then(|t| t.search.results.as_ref()))
     }
 
     pub(super) fn query_text(&self) -> String {
@@ -297,7 +269,7 @@ impl Window {
         };
         let query_raw = search::normalize_newlines(&ui_text(self.controls.query));
         let replacement_raw = search::normalize_newlines(&ui_text(self.controls.replacement));
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == loaded_id) {
+        if let Some(tab) = self.tab_mut(loaded_id) {
             if tab.search.panel != Panel::GoTo {
                 tab.search.query = query_raw;
             }
@@ -305,116 +277,141 @@ impl Window {
         }
     }
 
-    pub(super) fn refresh_results_controls(&self) {
-        message(self.controls.results_list, LB_RESETCONTENT, 0, 0);
-        if let Some(res) = self.active_results() {
-            unsafe { SetWindowTextW(self.controls.results_header, wide(&res.header).as_ptr()) };
-            if !res.rows.is_empty() {
-                let mut max_chars = 0usize;
-                for row in &res.rows {
-                    max_chars = max_chars.max(row.chars().count());
-                    message(
-                        self.controls.results_list,
-                        LB_ADDSTRING,
-                        0,
-                        wide(row).as_ptr() as isize,
-                    );
+    pub(super) fn sync_search_controls(
+        &self,
+        query: Option<&str>,
+        replacement: Option<&str>,
+        options: SearchOptions,
+        multiline: Option<bool>,
+    ) {
+        unsafe {
+            if let Some(query) = query {
+                if query.is_empty() {
+                    SetWindowTextW(self.controls.query, w!(""));
+                } else {
+                    SetWindowTextW(self.controls.query, wide(search::to_crlf(query)).as_ptr());
                 }
-                message(
-                    self.controls.results_list,
-                    LB_SETHORIZONTALEXTENT,
-                    (max_chars * self.chrome.scale(8) as usize).min(4096),
-                    0,
+            }
+            if let Some(replacement) = replacement {
+                SetWindowTextW(
+                    self.controls.replacement,
+                    wide(search::to_crlf(replacement)).as_ptr(),
                 );
             }
-        }
-    }
-
-    pub(super) fn load_active_search_ui(&mut self) {
-        self.syncing_search_ui = true;
-        let (active_id, panel, query, replacement, match_case, whole_word, use_regex, multiline) =
-            self.selected()
-                .map(|t| {
-                    (
-                        Some(t.id),
-                        t.search.panel,
-                        t.search.query.clone(),
-                        t.search.replacement.clone(),
-                        t.search.match_case,
-                        t.search.whole_word,
-                        t.search.use_regex,
-                        t.search.multiline,
-                    )
-                })
-                .unwrap_or((
-                    None,
-                    Panel::Hidden,
-                    String::new(),
-                    String::new(),
-                    false,
-                    false,
-                    false,
-                    false,
-                ));
-        self.loaded_search_tab = active_id;
-        unsafe {
-            if panel == Panel::GoTo {
-                SetWindowTextW(self.controls.query, w!(""));
-            } else {
-                SetWindowTextW(self.controls.query, wide(search::to_crlf(&query)).as_ptr());
-            }
-            SetWindowTextW(
-                self.controls.replacement,
-                wide(search::to_crlf(&replacement)).as_ptr(),
-            );
         }
         message(
             self.controls.match_case,
             BM_SETCHECK,
-            usize::from(match_case),
+            usize::from(options.match_case),
             0,
         );
         message(
             self.controls.whole_word,
             BM_SETCHECK,
-            usize::from(whole_word),
+            usize::from(options.whole_word),
             0,
         );
-        message(self.controls.regex, BM_SETCHECK, usize::from(use_regex), 0);
         message(
-            self.controls.multiline,
+            self.controls.regex,
             BM_SETCHECK,
-            usize::from(multiline),
+            usize::from(options.regex),
             0,
         );
+        if let Some(multiline) = multiline {
+            message(
+                self.controls.multiline,
+                BM_SETCHECK,
+                usize::from(multiline),
+                0,
+            );
+        }
+    }
+
+    pub(super) fn load_active_search_ui(&mut self) {
+        self.syncing_search_ui = true;
+        self.loaded_search_tab = self.selected().map(|t| t.id);
+        let panel = self.panel();
+        if let Some(tab) = self.selected() {
+            let query = if panel == Panel::GoTo {
+                ""
+            } else {
+                tab.search.query.as_str()
+            };
+            let options = SearchOptions {
+                match_case: tab.search.match_case,
+                whole_word: tab.search.whole_word,
+                regex: tab.search.use_regex,
+            };
+            self.sync_search_controls(
+                Some(query),
+                Some(tab.search.replacement.as_str()),
+                options,
+                Some(tab.search.multiline),
+            );
+        } else {
+            self.sync_search_controls(Some(""), Some(""), SearchOptions::default(), Some(false));
+        }
         self.apply_panel_labels(panel);
-        self.refresh_results_controls();
+        if self.cross_tab_results.is_none() {
+            self.refresh_results_controls();
+        }
         self.syncing_search_ui = false;
     }
 
-    fn set_tab_results(&mut self, results: Option<SearchResults>) {
-        self.cross_tab_results = None;
-        if let Some(tab) = self.selected_mut() {
-            tab.search.results = results;
+    pub(super) fn compile_panel_query(
+        &mut self,
+        query: &str,
+        options: SearchOptions,
+    ) -> Option<CompiledQuery> {
+        match CompiledQuery::compile(query, options) {
+            Ok(compiled) => Some(compiled),
+            Err(err) => {
+                self.set_notice(err);
+                None
+            }
         }
-        self.refresh_results_controls();
-        self.layout();
     }
 
-    fn set_cross_tab_results(&mut self, results: Option<SearchResults>) {
-        self.cross_tab_results = results;
-        self.refresh_results_controls();
+    pub(super) fn begin_paged_search(
+        &mut self,
+        request_id: u64,
+        kind: RequestKind,
+        initial_offset: u64,
+    ) -> Option<PagedSearchHandle> {
+        let tab = self.selected_mut()?;
+        let Mode::View {
+            file,
+            search_done,
+            search_hits,
+            cancelled,
+            ..
+        } = &mut tab.mode
+        else {
+            return None;
+        };
+        let source = file.take()?;
+        cancelled.store(false, Ordering::Relaxed);
+        search_done.store(initial_offset, Ordering::Relaxed);
+        search_hits.store(0, Ordering::Relaxed);
+        let cancelled = Arc::clone(cancelled);
+        let progress = Arc::clone(search_done);
+        let hits = Arc::clone(search_hits);
+        self.active_requests.insert(
+            request_id,
+            ActiveRequest {
+                kind,
+                cancelled: Arc::clone(&cancelled),
+            },
+        );
+        self.notice.clear();
+        self.start_progress_timer();
         self.layout();
-    }
-
-    pub(super) fn clear_active_results(&mut self) {
-        if self.cross_tab_results.is_some() {
-            self.cross_tab_results = None;
-        } else if let Some(tab) = self.selected_mut() {
-            tab.search.results = None;
-        }
-        self.refresh_results_controls();
-        self.layout();
+        Some(PagedSearchHandle {
+            file: source,
+            cancelled,
+            progress,
+            hits,
+        })
     }
 
     pub(super) fn update_panel_hint(&self) {
@@ -449,18 +446,7 @@ impl Window {
     }
 
     pub(super) fn results_height(&self) -> i32 {
-        if self.active_results().is_none() {
-            return 0;
-        }
-        let client = client(self.hwnd);
-        let editor_top = self.chrome.top() + self.banner_height() + self.panel_height();
-        let status_top = (client.bottom - self.chrome.bottom()).max(editor_top);
-        let avail_h = (status_top - editor_top).max(0);
-        if avail_h > self.chrome.scale(120) {
-            self.chrome.scale(190).min(avail_h / 2)
-        } else {
-            0
-        }
+        self.editor_vertical_bounds().2
     }
 
     pub(super) fn clear_search_inputs(&mut self) {
@@ -485,7 +471,7 @@ impl Window {
             None
         };
         if let (Some(anchor), Some(tab)) = (anchor, self.selected()) {
-            if !tab.viewing() {
+            if !tab.is_read_only() {
                 let edit = self.active_edit();
                 let pos = anchor.clamp(0, editor::length(edit));
                 editor::select(edit, pos, pos, false);
@@ -501,7 +487,7 @@ impl Window {
 
     pub(super) fn sync_panel_for_mode(&mut self) {
         if let Some(tab) = self.selected_mut() {
-            if tab.viewing() && tab.search.panel == Panel::Replace {
+            if tab.is_read_only() && tab.search.panel == Panel::Replace {
                 tab.search.panel = Panel::Hidden;
             }
         }
@@ -522,7 +508,7 @@ impl Window {
     }
 
     fn apply_panel_labels(&self, panel: Panel) {
-        let large = self.selected().is_some_and(Tab::viewing);
+        let large = self.selected().is_some_and(Tab::is_paged);
         let (label, button) = match panel {
             Panel::GoTo if large => (w!("Jump to"), w!("Go to")),
             Panel::GoTo => (w!("Line"), w!("Go to line")),
@@ -538,14 +524,17 @@ impl Window {
     pub(super) fn show_panel(&mut self, panel: Panel) {
         self.save_active_search_ui();
         let mut prefilled_from_selection = false;
-        let is_viewing = self.selected().is_some_and(Tab::viewing);
+        let is_paged = self.selected().is_some_and(Tab::is_paged);
         if matches!(panel, Panel::Find | Panel::Replace) {
             let edit = self.active_edit();
             let sel_start = editor::selection(edit).start;
             let selected = editor::selected_text(edit);
             if let Some(tab) = self.selected_mut() {
                 tab.search.anchor = Some(sel_start);
-                if !selected.is_empty() && selected.chars().count() <= 8_192 {
+                if tab.search.in_selection.is_none()
+                    && !selected.is_empty()
+                    && selected.chars().count() <= 8_192
+                {
                     let has_breaks = selected.contains('\n') || selected.contains('\r');
                     if has_breaks {
                         tab.search.multiline = true;
@@ -567,7 +556,7 @@ impl Window {
         }
         self.load_active_search_ui();
         self.notice.clear();
-        if panel == Panel::GoTo && is_viewing {
+        if panel == Panel::GoTo && is_paged {
             self.notice = "Tip: enter a byte offset, % (e.g. 25%), or size (e.g. 100MB)".into();
         }
         self.layout();
@@ -584,6 +573,13 @@ impl Window {
             message(self.controls.query, EM_SETSEL, 0, -1);
         }
     }
+}
+
+pub(super) struct PagedSearchHandle {
+    pub(super) file: LargeFile,
+    pub(super) cancelled: Arc<AtomicBool>,
+    pub(super) progress: Arc<AtomicU64>,
+    pub(super) hits: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -646,16 +642,16 @@ impl InputHistory {
 }
 
 impl App {
-    pub(super) fn live_search(&mut self, index: usize) {
-        if !matches!(self.windows[index].panel(), Panel::Find | Panel::Replace) {
+    pub(super) fn live_search(&mut self, win_idx: usize) {
+        if !matches!(self.windows[win_idx].panel(), Panel::Find | Panel::Replace) {
             return;
         }
-        let window = &mut self.windows[index];
+        let window = &mut self.windows[win_idx];
         let query = window.query_text();
         if query.is_empty() {
             window.notice.clear();
             if let Some(tab) = window.selected() {
-                if let (Some(anchor), false) = (tab.search.anchor, tab.viewing()) {
+                if let (Some(anchor), false) = (tab.search.anchor, tab.is_read_only()) {
                     let edit = window.active_edit();
                     let pos = anchor.clamp(0, editor::length(edit));
                     editor::select(edit, pos, pos, false);
@@ -665,13 +661,8 @@ impl App {
             return;
         }
         let options = window.search_options();
-        let compiled = match CompiledQuery::compile(&query, options) {
-            Ok(c) => c,
-            Err(err) => {
-                window.notice = err;
-                refresh(window.hwnd);
-                return;
-            }
+        let Some(compiled) = window.compile_panel_query(&query, options) else {
+            return;
         };
         let Some(tab) = window.selected() else {
             return;
@@ -679,25 +670,29 @@ impl App {
         let anchor_opt = tab.search.anchor;
         let in_selection = tab.search.in_selection;
         let edit = window.active_edit();
-        let viewing = tab.viewing();
+        let viewing = tab.is_read_only();
+        let paged = tab.is_paged();
         let text = editor::text(edit);
         let max_u16 = editor::length(edit);
         let anchor_u16 = anchor_opt
             .unwrap_or_else(|| editor::selection(edit).start)
             .clamp(0, max_u16);
         let anchor_byte = search::utf16_to_byte(&text, anchor_u16);
-        let found_hit = if let (Some((sel_s, sel_e)), false) = (in_selection, viewing) {
-            let bs = search::utf16_to_byte(&text, sel_s.clamp(0, max_u16));
-            let be = search::utf16_to_byte(&text, sel_e.clamp(0, max_u16));
+        let found_hit = if let (Some(sel), false) = (in_selection, viewing) {
+            let (bs, be, _) = clamped_selection_bytes(&text, max_u16, sel);
             compiled.find_from_in_range(&text, bs, be, anchor_byte)
         } else {
             compiled.find_from(&text, anchor_byte)
         };
         if let Some((found, current, total)) = found_hit {
             let start_u16 = search::byte_to_utf16(&text, found.byte_start);
-            let end_u16 = search::byte_to_utf16(&text, found.byte_end);
+            let end_u16 = start_u16
+                + search::byte_to_utf16(
+                    &text[found.byte_start..],
+                    found.byte_end - found.byte_start,
+                );
             editor::select(edit, start_u16, end_u16, true);
-            window.notice = if viewing {
+            window.notice = if paged {
                 format!("Match {current} of {total} on page · Enter to search full file")
             } else if in_selection.is_some() {
                 format!("Match {current} of {total} (in selection)")
@@ -708,7 +703,7 @@ impl App {
             if !viewing {
                 editor::select(edit, anchor_u16, anchor_u16, false);
             }
-            window.notice = if viewing {
+            window.notice = if paged {
                 "Not on this page · press Enter to search full file".into()
             } else {
                 "No matches".into()
@@ -717,11 +712,12 @@ impl App {
         refresh(window.hwnd);
     }
 
-    pub(super) fn find_from_selection(&mut self, index: usize, forward: bool) {
-        let Some(window) = self.windows.get_mut(index) else {
+    pub(super) fn find_from_selection(&mut self, win_idx: usize, forward: bool) {
+        let Some(window) = self.windows.get_mut(win_idx) else {
             return;
         };
         let edit = window.active_edit();
+        let panel = window.panel();
         let Some(tab) = window.selected_mut() else {
             return;
         };
@@ -737,14 +733,18 @@ impl App {
             return;
         }
         let multiline = needle.contains('\n');
+        let multiline_changed = tab.search.multiline != multiline;
         tab.search.query = needle.clone();
         tab.search.use_regex = false;
         tab.search.multiline = multiline;
-        unsafe {
-            SetWindowTextW(
-                window.controls.query,
-                wide(search::to_crlf(&needle)).as_ptr(),
-            );
+        window.syncing_search_ui = true;
+        if panel != Panel::GoTo {
+            unsafe {
+                SetWindowTextW(
+                    window.controls.query,
+                    wide(search::to_crlf(&needle)).as_ptr(),
+                );
+            }
         }
         message(window.controls.regex, BM_SETCHECK, 0, 0);
         message(
@@ -753,73 +753,59 @@ impl App {
             usize::from(multiline),
             0,
         );
-        self.find(index, forward);
+        window.update_panel_hint();
+        if multiline_changed && matches!(panel, Panel::Find | Panel::Replace) {
+            window.layout();
+        }
+        window.syncing_search_ui = false;
+        self.find(win_idx, forward);
     }
 
-    pub(super) fn find(&mut self, index: usize, forward: bool) {
+    pub(super) fn find(&mut self, win_idx: usize, forward: bool) {
         let request_id = self.id();
-        self.windows[index].cancel_live_search();
-        let query = self.windows[index].query_text();
+        self.windows[win_idx].cancel_live_search();
+        let query = self.windows[win_idx].query_text();
         if query.is_empty() {
-            self.windows[index].show_panel(Panel::Find);
+            self.windows[win_idx].show_panel(Panel::Find);
             return;
         }
         self.find_history.push(&query);
-        let window = &mut self.windows[index];
+        let window = &mut self.windows[win_idx];
         let options = window.search_options();
-        let compiled = match CompiledQuery::compile(&query, options) {
-            Ok(c) => c,
-            Err(err) => {
-                window.notice = err;
-                refresh(window.hwnd);
-                return;
-            }
+        let Some(compiled) = window.compile_panel_query(&query, options) else {
+            return;
         };
         let edit = window.active_edit();
-        let Some(tab) = window.selected_mut() else {
+        let Some(tab) = window.selected() else {
             return;
         };
         let id = tab.id;
         if let Mode::View {
-            file,
-            start,
-            match_end,
-            search_done,
-            search_hits,
-            cancelled,
-            ..
-        } = &mut tab.mode
+            start, match_end, ..
+        } = &tab.mode
         {
             if !forward {
-                window.notice = "Large files support forward search (or use Find all)".into();
-                refresh(window.hwnd);
+                window.set_notice("Large files support forward search (or use Find all)");
                 return;
             }
-            let Some(mut source) = file.take() else {
-                return;
-            };
             let offset = match_end
                 .as_ref()
                 .filter(|(last, last_opts, _)| *last == query && *last_opts == options)
                 .map_or(*start, |(_, _, end)| *end);
-            cancelled.store(false, Ordering::Relaxed);
-            search_done.store(offset, Ordering::Relaxed);
-            search_hits.store(0, Ordering::Relaxed);
-            let send = self.send.clone();
-            let notify = self.notify_hwnd as usize;
-            let ui = self.main_thread;
-            let cancelled = Arc::clone(cancelled);
-            let progress = Arc::clone(search_done);
-            window.active_requests.insert(
+            let Some(PagedSearchHandle {
+                file: mut source,
+                cancelled,
+                progress,
+                ..
+            }) = window.begin_paged_search(
                 request_id,
-                ActiveRequest {
-                    kind: RequestKind::PagedFind { tab_id: id },
-                    cancelled: Arc::clone(&cancelled),
-                },
-            );
-            window.notice.clear();
-            window.start_progress_timer();
-            window.layout();
+                RequestKind::PagedFind { tab_id: id },
+                offset,
+            )
+            else {
+                return;
+            };
+            let worker = self.worker();
             thread::spawn(move || {
                 let stopped = || cancelled.load(Ordering::Relaxed);
                 let result = source
@@ -835,19 +821,14 @@ impl App {
                             Ok(result)
                         }
                     });
-                if send
-                    .send(Job::Searched {
-                        tab: id,
-                        request_id,
-                        file: source,
-                        result,
-                        query,
-                        options,
-                    })
-                    .is_ok()
-                {
-                    wake_ui(notify as HWND, ui);
-                }
+                worker.send(Job::Searched {
+                    tab: id,
+                    request_id,
+                    file: source,
+                    result,
+                    query,
+                    options,
+                });
             });
             return;
         }
@@ -858,9 +839,8 @@ impl App {
         let caret = editor::selection(edit);
         let caret_start = search::utf16_to_byte(&text, caret.start);
         let caret_end = search::utf16_to_byte(&text, caret.end);
-        let found_hit = if let Some((sel_s, sel_e)) = in_selection {
-            let bs = search::utf16_to_byte(&text, sel_s.clamp(0, max_u16));
-            let be = search::utf16_to_byte(&text, sel_e.clamp(0, max_u16));
+        let found_hit = if let Some(sel) = in_selection {
+            let (bs, be, _) = clamped_selection_bytes(&text, max_u16, sel);
             compiled.find_relative_in_range(&text, bs, be, caret_start, caret_end, forward)
         } else {
             compiled.find_relative(&text, caret_start, caret_end, forward)
@@ -869,7 +849,9 @@ impl App {
             let start_u16 = search::byte_to_utf16(&text, found.byte_start);
             let end_u16 = search::byte_to_utf16(&text, found.byte_end);
             editor::select(edit, start_u16, end_u16, true);
-            tab.search.anchor = Some(start_u16);
+            if let Some(tab) = window.selected_mut() {
+                tab.search.anchor = Some(start_u16);
+            }
             let focused = unsafe { GetFocus() };
             if focused != window.controls.query && focused != window.controls.replacement {
                 unsafe { SetFocus(edit) };
@@ -889,659 +871,137 @@ impl App {
         refresh(window.hwnd);
     }
 
-    pub(super) fn find_all(&mut self, index: usize) {
-        let request_id = self.id();
-        let query = self.windows[index].query_text();
-        if query.is_empty() {
-            self.windows[index].show_panel(Panel::Find);
-            return;
-        }
-        self.find_history.push(&query);
-        let window = &mut self.windows[index];
-        let options = window.search_options();
-        let compiled = match CompiledQuery::compile(&query, options) {
-            Ok(c) => c,
-            Err(err) => {
-                window.set_tab_results(None);
-                window.notice = err;
-                refresh(window.hwnd);
-                return;
-            }
-        };
-        let Some(tab) = window.selected_mut() else {
+    pub(super) fn replace_query(&mut self, win_idx: usize, all: bool) {
+        let options = self.windows[win_idx].search_options();
+        let query = self.windows[win_idx].query_text();
+        let replacement = self.windows[win_idx].replacement_text();
+        let Some(tab) = self.windows[win_idx].selected() else {
             return;
         };
-        let id = tab.id;
-        if let Mode::View {
-            file,
-            search_done,
-            search_hits,
-            cancelled,
-            ..
-        } = &mut tab.mode
-        {
-            let Some(mut source) = file.take() else {
-                return;
-            };
-            cancelled.store(false, Ordering::Relaxed);
-            search_done.store(0, Ordering::Relaxed);
-            search_hits.store(0, Ordering::Relaxed);
-            let send = self.send.clone();
-            let notify = self.notify_hwnd as usize;
-            let ui = self.main_thread;
-            let cancelled = Arc::clone(cancelled);
-            let progress = Arc::clone(search_done);
-            let hits_counter = Arc::clone(search_hits);
-            window.active_requests.insert(
-                request_id,
-                ActiveRequest {
-                    kind: RequestKind::PagedFindAll { tab_id: id },
-                    cancelled: Arc::clone(&cancelled),
-                },
-            );
-            window.notice.clear();
-            window.start_progress_timer();
-            window.layout();
-            thread::spawn(move || {
-                let stopped = || cancelled.load(Ordering::Relaxed);
-                let result = source.find_all_with_progress(
-                    &query,
-                    options,
-                    MAX_SEARCH_ALL_HITS,
-                    stopped,
-                    |pos, count| {
-                        progress.store(pos, Ordering::Relaxed);
-                        hits_counter.store(count as u64, Ordering::Relaxed);
-                    },
-                );
-                if send
-                    .send(Job::SearchedAll {
-                        tab: id,
-                        request_id,
-                        file: source,
-                        result,
-                        query,
-                        options,
-                    })
-                    .is_ok()
-                {
-                    wake_ui(notify as HWND, ui);
-                }
-            });
-            return;
-        }
-
-        let doc_revision = tab.edit_seq;
-        let in_selection = tab.search.in_selection;
-        let edit = tab.edit;
-        let text = editor::text(edit);
-        let bounded = if let Some((sel_s, sel_e)) = in_selection {
-            let max_u16 = editor::length(edit);
-            let bs = search::utf16_to_byte(&text, sel_s.clamp(0, max_u16));
-            let be = search::utf16_to_byte(&text, sel_e.clamp(0, max_u16));
-            compiled.find_all_bounded_in_range(&text, bs, be, MAX_SEARCH_ALL_HITS)
-        } else {
-            compiled.find_all_bounded(&text, MAX_SEARCH_ALL_HITS)
-        };
-        let total = bounded.total;
-        let query_preview = search::compact_preview(&query, 60);
-        if total == 0 {
-            window.set_tab_results(None);
-            window.notice = format!("No matches for \"{query_preview}\"");
-            refresh(window.hwnd);
-            return;
-        }
-
-        let mut hits = Vec::with_capacity(bounded.matches.len());
-        let mut rows = Vec::with_capacity(bounded.matches.len());
-        append_edit_search_rows(
-            id,
-            doc_revision,
-            None,
-            &text,
-            &bounded.matches,
-            140,
-            &mut hits,
-            &mut rows,
-        );
-
-        let truncated = total > hits.len();
-        let mode_tag = if options.regex { " (regex)" } else { "" };
-        let header = if truncated {
-            format!(
-                "Find all{mode_tag}: \"{query_preview}\" — {total} matches (showing first {}) · click a result to jump",
-                hits.len()
-            )
-        } else {
-            format!(
-                "Find all{mode_tag}: \"{query_preview}\" — {total} match{} · click a result to jump",
-                if total == 1 { "" } else { "es" }
-            )
-        };
-        window.notice = format!("Found {total} match{}", if total == 1 { "" } else { "es" });
-        window.set_tab_results(Some(SearchResults {
-            query,
-            options,
-            cross_tab: false,
-            stale: false,
-            hits,
-            header,
-            rows,
-        }));
-    }
-
-    pub(super) fn mark_search_results_stale(&mut self, tab_id: u64) {
-        let mark_res = |res: &mut SearchResults| {
-            if !res.stale {
-                res.stale = true;
-                if !res.header.starts_with("⚠ Outdated · ") {
-                    res.header = format!("⚠ Outdated · {}", res.header);
-                }
-            }
-        };
-        for win in &mut self.windows {
-            let mut update_header = false;
-            let active_id = win.selected().map(|t| t.id);
-            if let Some(res) = &mut win.cross_tab_results {
-                if res.hits.iter().any(|h| h.tab_id == tab_id) {
-                    mark_res(res);
-                    update_header = true;
-                }
-            }
-            for tab in &mut win.tabs {
-                if tab.id == tab_id {
-                    if let Some(res) = &mut tab.search.results {
-                        mark_res(res);
-                        if win.cross_tab_results.is_none() && active_id == Some(tab_id) {
-                            update_header = true;
-                        }
-                    }
-                }
-            }
-            if update_header {
-                if let Some(res) = win.active_results() {
-                    unsafe {
-                        SetWindowTextW(win.controls.results_header, wide(&res.header).as_ptr())
-                    };
-                }
-            }
-        }
-    }
-
-    pub(super) fn refresh_active_results(&mut self, index: usize) {
-        let Some((query, options, cross_tab)) = self.windows[index]
-            .active_results()
-            .map(|r| (r.query.clone(), r.options, r.cross_tab))
-        else {
-            return;
-        };
-        {
-            let win = &mut self.windows[index];
-            win.syncing_search_ui = true;
-            unsafe {
-                SetWindowTextW(win.controls.query, wide(search::to_crlf(&query)).as_ptr());
-            }
-            message(
-                win.controls.match_case,
-                BM_SETCHECK,
-                usize::from(options.match_case),
-                0,
-            );
-            message(
-                win.controls.regex,
-                BM_SETCHECK,
-                usize::from(options.regex),
-                0,
-            );
-            if let Some(tab) = win.selected_mut() {
-                tab.search.query = query;
-                tab.search.match_case = options.match_case;
-                tab.search.use_regex = options.regex;
-            }
-            win.syncing_search_ui = false;
-        }
-        if cross_tab {
-            self.find_all_tabs(index);
-        } else {
-            self.find_all(index);
-        }
-    }
-
-    pub(super) fn jump_to_result(&mut self, index: usize) {
-        let sel = message(
-            self.windows[index].controls.results_list,
-            LB_GETCURSEL,
-            0,
-            0,
-        );
-        if sel < 0 {
-            return;
-        }
-        let Some((tab_id, doc_revision, target, query, options)) =
-            self.windows[index].active_results().and_then(|res| {
-                res.hits.get(sel as usize).map(|hit| {
-                    (
-                        hit.tab_id,
-                        hit.doc_revision,
-                        hit.target,
-                        res.query.clone(),
-                        res.options,
-                    )
-                })
-            })
-        else {
-            return;
-        };
-        let location = self.windows.iter().enumerate().find_map(|(win_idx, w)| {
-            w.tabs
-                .iter()
-                .position(|t| t.id == tab_id)
-                .map(|tab_pos| (win_idx, tab_pos))
-        });
-        let Some((target_win_idx, target_tab_pos)) = location else {
-            let win = &mut self.windows[index];
-            if let Some(res) = win.cross_tab_results.as_mut() {
-                if !res.stale {
-                    res.stale = true;
-                    if !res.header.starts_with("⚠ Outdated · ") {
-                        res.header = format!("⚠ Outdated · {}", res.header);
-                    }
-                    unsafe {
-                        SetWindowTextW(win.controls.results_header, wide(&res.header).as_ptr());
-                    }
-                }
-            }
-            win.notice = "That tab was closed — click Refresh to re-run Find all".into();
-            refresh(win.hwnd);
-            return;
-        };
-        if self.windows[target_win_idx].tabs[target_tab_pos].edit_seq != doc_revision {
-            self.mark_search_results_stale(tab_id);
-            self.windows[index].notice =
-                "Search results are outdated after document edits — click Refresh to re-run".into();
-            refresh(self.windows[index].hwnd);
-            return;
-        }
-        if self.windows[target_win_idx].active != target_tab_pos {
-            self.windows[target_win_idx].activate(target_tab_pos);
-        }
-        if target_win_idx != index {
-            unsafe { SetForegroundWindow(self.windows[target_win_idx].hwnd) };
-        }
-        let hwnd = self.windows[target_win_idx].hwnd;
-        match target {
-            MatchTarget::Edit { start, end } => {
-                let edit = self.windows[target_win_idx].active_edit();
-                let max = editor::length(edit);
-                editor::select(edit, start.min(max), end.min(max), true);
-                unsafe { SetFocus(edit) };
-            }
-            MatchTarget::Large { offset } => {
-                let found = PageMatch {
-                    offset,
-                    matched_bytes: None,
-                    query,
-                    options,
-                };
-                self.open_match(target_win_idx, target_tab_pos, found);
-            }
-        }
-        refresh(hwnd);
-    }
-
-    /// Opens the page around a match, with about 1 KiB before it so that it isn't on the first line.
-    pub(super) fn open_match(&mut self, index: usize, pos: usize, found: PageMatch) {
-        let from = found.offset.saturating_sub(1024);
-        self.open_page(index, pos, from, PageThen::Match(found));
-    }
-
-    pub(super) fn find_all_tabs(&mut self, index: usize) {
-        let query = self.windows[index].query_text();
-        if query.is_empty() {
-            self.windows[index].show_panel(Panel::Find);
-            return;
-        }
-        self.find_history.push(&query);
-        let window = &mut self.windows[index];
-        let options = window.search_options();
-        let compiled = match CompiledQuery::compile(&query, options) {
-            Ok(c) => c,
-            Err(err) => {
-                window.set_cross_tab_results(None);
-                window.notice = err;
-                refresh(window.hwnd);
-                return;
-            }
-        };
-        let mut hits = Vec::new();
-        let mut rows = Vec::new();
-        let mut total = 0usize;
-        let mut tabs_with_hits = 0usize;
-        let mut skipped_large = 0usize;
-        let mut unavailable = 0usize;
-        let mut loading = 0usize;
-
-        // A tab that could not be read is tried again when it is shown, not on each search.
-        let untried = |tab: &Tab| tab.unloaded().is_some_and(|held| held.error.is_none());
-        let unread: Vec<usize> = (0..window.tabs.len())
-            .filter(|&pos| untried(&window.tabs[pos]))
-            .collect();
-        window.ensure_loaded_by(&unread, soon());
-        for tab in &window.tabs {
-            if let Some(held) = tab.unloaded() {
-                if held.loading {
-                    loading += 1;
-                } else {
-                    unavailable += 1;
-                }
-                continue;
-            }
-            if tab.viewing() {
-                skipped_large += 1;
-                continue;
-            }
-            let remaining = MAX_SEARCH_ALL_HITS.saturating_sub(hits.len());
-            let text = editor::text(tab.edit);
-            let bounded = compiled.find_all_bounded(&text, remaining);
-            if bounded.total == 0 {
-                continue;
-            }
-            tabs_with_hits += 1;
-            total += bounded.total;
-            if !bounded.matches.is_empty() {
-                append_edit_search_rows(
-                    tab.id,
-                    tab.edit_seq,
-                    Some(&tab.label),
-                    &text,
-                    &bounded.matches,
-                    120,
-                    &mut hits,
-                    &mut rows,
-                );
-            }
-        }
-
-        let mut unavailable = match unavailable {
-            0 => String::new(),
-            1 => " · 1 unavailable tab skipped".into(),
-            n => format!(" · {n} unavailable tabs skipped"),
-        };
-        if loading > 0 {
-            let word = if loading == 1 { "tab" } else { "tabs" };
-            unavailable.push_str(&format!(
-                " · {loading} {word} still being opened, search again soon"
-            ));
-        }
-        let query_preview = search::compact_preview(&query, 50);
-        if total == 0 {
-            window.set_cross_tab_results(None);
-            window.notice = if skipped_large > 0 {
-                format!("No matches across open editable tabs ({skipped_large} large tab skipped)")
-            } else {
-                format!("No matches for \"{query_preview}\" across open tabs")
-            };
-            window.notice.push_str(&unavailable);
-            refresh(window.hwnd);
-            return;
-        }
-        let mode_tag = if options.regex { " (regex)" } else { "" };
-        let header = if total > hits.len() {
-            format!(
-                "Find in all tabs{mode_tag}: \"{query_preview}\" — {total} matches (showing first {}) in {tabs_with_hits} tab{} · click to jump",
-                hits.len(),
-                if tabs_with_hits == 1 { "" } else { "s" },
-            )
-        } else {
-            format!(
-                "Find in all tabs{mode_tag}: \"{query_preview}\" — {total} match{} in {tabs_with_hits} tab{} · click to jump",
-                if total == 1 { "" } else { "es" },
-                if tabs_with_hits == 1 { "" } else { "s" },
-            )
-        };
-        window.notice = format!(
-            "Found {total} match{} across {tabs_with_hits} tab{}{unavailable}",
-            if total == 1 { "" } else { "es" },
-            if tabs_with_hits == 1 { "" } else { "s" },
-        );
-        window.set_cross_tab_results(Some(SearchResults {
-            query,
-            options,
-            cross_tab: true,
-            stale: false,
-            hits,
-            header,
-            rows,
-        }));
-    }
-
-    pub(super) fn replace_query(&mut self, index: usize, all: bool) {
-        let hwnd = self.windows[index].hwnd;
-        let options = self.windows[index].search_options();
-        let query = self.windows[index].query_text();
-        let replacement = self.windows[index].replacement_text();
-        let Some(tab) = self.windows[index].selected() else {
-            return;
-        };
-        if query.is_empty() || tab.viewing() {
+        if query.is_empty() || tab.is_read_only() {
             return;
         }
         self.find_history.push(&query);
         self.replace_history.push(&replacement);
-        let compiled = match CompiledQuery::compile(&query, options) {
-            Ok(c) => c,
-            Err(err) => {
-                self.windows[index].notice = err;
-                refresh(hwnd);
-                return;
-            }
+        let Some(compiled) = self.windows[win_idx].compile_panel_query(&query, options) else {
+            return;
         };
-        let edit = self.windows[index].active_edit();
-        let in_selection = tab.search.in_selection;
+        let edit = self.windows[win_idx].active_edit();
+        let in_selection = self.windows[win_idx]
+            .selected()
+            .and_then(|t| t.search.in_selection);
         let source = editor::text(edit);
-        let max_u16 = editor::length(edit);
         if all {
-            let (count, output, updated_sel) = if let Some((sel_s, sel_e)) = in_selection {
-                let s_clamped = sel_s.clamp(0, max_u16);
-                let e_clamped = sel_e.clamp(s_clamped, max_u16);
-                let bs = search::utf16_to_byte(&source, s_clamped);
-                let be = search::utf16_to_byte(&source, e_clamped);
-                match compiled.replace_all_bounded_in_range(
-                    &source,
-                    bs,
-                    be,
-                    &replacement,
-                    editor::EDIT_LIMIT,
-                ) {
-                    Ok((count, out, new_be)) => {
-                        let new_e_u16 = search::byte_to_utf16(&out, new_be);
-                        (count, out, Some((s_clamped, new_e_u16)))
-                    }
-                    Err(_err) => {
-                        self.push_alert(
-                            hwnd,
-                            "The replacement would exceed Lightpad's editable buffer limit.",
-                        );
-                        return;
-                    }
-                }
-            } else {
-                match compiled.replace_all_bounded(&source, &replacement, editor::EDIT_LIMIT) {
-                    Ok((count, out)) => (count, out, None),
-                    Err(_err) => {
-                        self.push_alert(
-                            hwnd,
-                            "The replacement would exceed Lightpad's editable buffer limit.",
-                        );
-                        return;
-                    }
-                }
-            };
-            if count > 0 && output != source {
-                editor::replace_text(edit, &output);
-                editor::collapse_selection(edit);
-                if let (Some(new_sel), Some(tab)) =
-                    (updated_sel, self.windows[index].selected_mut())
-                {
-                    tab.search.in_selection = Some(new_sel);
-                }
-                self.text_changed(index, edit);
-            }
-            self.windows[index].notice = if in_selection.is_some() {
-                format!(
-                    "Replaced {count} match{} in selection",
-                    if count == 1 { "" } else { "es" }
-                )
-            } else {
-                format!(
-                    "Replaced {count} match{}",
-                    if count == 1 { "" } else { "es" }
-                )
-            };
-            refresh(hwnd);
+            self.replace_all(
+                win_idx,
+                edit,
+                &compiled,
+                &source,
+                &replacement,
+                in_selection,
+            );
         } else {
-            let selected = editor::selection(edit);
-            let within_sel = in_selection
-                .is_none_or(|(sel_s, sel_e)| selected.start >= sel_s && selected.end <= sel_e);
-            let sel_range = TextMatch {
-                byte_start: search::utf16_to_byte(&source, selected.start),
-                byte_end: search::utf16_to_byte(&source, selected.end),
-            };
-            let matches_current = within_sel
-                && (selected.start < selected.end || compiled.is_regex())
-                && compiled.matches_range(&source, sel_range);
-            if matches_current {
-                let expanded = compiled.expand_replacement(&source, sel_range, &replacement);
-                let old_u16 = selected.end - selected.start;
-                let new_u16 = expanded.encode_utf16().count() as i32;
-                let delta_u16 = new_u16 - old_u16;
-                editor::replace(edit, &expanded);
-                if let Some(tab) = self.windows[index].selected_mut() {
-                    if let Some((sel_s, sel_e)) = tab.search.in_selection {
-                        tab.search.in_selection = Some((sel_s, (sel_e + delta_u16).max(sel_s)));
-                    }
-                }
-                self.text_changed(index, edit);
-            }
-            self.find(index, true);
+            self.replace_next(
+                win_idx,
+                edit,
+                &compiled,
+                &source,
+                &replacement,
+                in_selection,
+            );
         }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn append_edit_search_rows(
-    tab_id: u64,
-    doc_revision: u64,
-    tab_prefix: Option<&str>,
-    text: &str,
-    matches: &[TextMatch],
-    max_snippet_chars: usize,
-    hits: &mut Vec<SearchHit>,
-    rows: &mut Vec<String>,
-) {
-    if matches.is_empty() {
-        return;
-    }
-    let infos = search::extract_match_line_infos(text, matches, max_snippet_chars);
-    let u16_ranges = search::matches_to_utf16(text, matches);
-    for (info, &(start_u16, end_u16)) in infos.iter().zip(u16_ranges.iter()) {
-        let row = match tab_prefix {
-            Some(label) => format!("[{label}]  Ln {:>4} |  {}", info.line, info.snippet),
-            None => format!("Ln {:>4} |  {}", info.line, info.snippet),
+    fn replace_all(
+        &mut self,
+        win_idx: usize,
+        edit: HWND,
+        compiled: &CompiledQuery,
+        source: &str,
+        replacement: &str,
+        in_selection: Option<(i32, i32)>,
+    ) {
+        let hwnd = self.windows[win_idx].hwnd;
+        let max_u16 = editor::length(edit);
+        let replaced = if let Some(sel) = in_selection {
+            let (bs, be, s_clamped) = clamped_selection_bytes(source, max_u16, sel);
+            compiled
+                .replace_all_bounded_in_range(source, bs, be, replacement, editor::EDIT_LIMIT)
+                .map(|(count, out, new_be)| {
+                    let new_e_u16 = search::byte_to_utf16(&out, new_be);
+                    (count, out, Some((s_clamped, new_e_u16)))
+                })
+        } else {
+            compiled
+                .replace_all_bounded(source, replacement, editor::EDIT_LIMIT)
+                .map(|(count, out)| (count, out, None))
         };
-        rows.push(row);
-        hits.push(SearchHit {
-            tab_id,
-            doc_revision,
-            target: MatchTarget::Edit {
-                start: start_u16,
-                end: end_u16,
-            },
+        let Ok((count, output, updated_sel)) = replaced else {
+            self.push_alert(
+                hwnd,
+                "The replacement would exceed Lightpad's editable buffer limit.",
+            );
+            return;
+        };
+        if count > 0 && output != source {
+            editor::replace_text(edit, &output);
+            editor::collapse_selection(edit);
+            if let (Some(new_sel), Some(tab)) = (updated_sel, self.windows[win_idx].selected_mut())
+            {
+                tab.search.in_selection = Some(new_sel);
+            }
+            self.text_changed(win_idx, edit);
+        }
+        self.windows[win_idx].notice = if in_selection.is_some() {
+            format!(
+                "Replaced {count} match{} in selection",
+                if count == 1 { "" } else { "es" }
+            )
+        } else {
+            format!(
+                "Replaced {count} match{}",
+                if count == 1 { "" } else { "es" }
+            )
+        };
+        refresh(hwnd);
+    }
+
+    fn replace_next(
+        &mut self,
+        win_idx: usize,
+        edit: HWND,
+        compiled: &CompiledQuery,
+        source: &str,
+        replacement: &str,
+        in_selection: Option<(i32, i32)>,
+    ) {
+        let selected = editor::selection(edit);
+        let within_sel = in_selection
+            .is_none_or(|(sel_s, sel_e)| selected.start >= sel_s && selected.end <= sel_e);
+        let range_end = in_selection.map_or(source.len(), |sel| {
+            clamped_selection_bytes(source, editor::length(edit), sel).1
         });
-    }
-}
-
-/// Selects a match on the page that was opened for it. `mapped` is where it is in the page's text.
-/// Returns what to tell the user, if anything is unusual.
-pub(super) fn select_match(
-    tab: &mut Tab,
-    mapped: Option<(i32, i32)>,
-    found: &PageMatch,
-    syntax_highlight: bool,
-    dark: bool,
-) -> Option<String> {
-    let (offset, matched_bytes) = (found.offset, found.matched_bytes);
-    let compiled = CompiledQuery::compile(&found.query, found.options).ok();
-    let (raw_u16_range, is_pretty, raw_start_byte) = {
-        let Mode::View {
-            raw_text, pretty, ..
-        } = &tab.mode
-        else {
-            return None;
+        let sel_range = TextMatch {
+            byte_start: search::utf16_to_byte(source, selected.start),
+            byte_end: search::utf16_to_byte(source, selected.end),
         };
-        let Some((u16_start, mut u16_end)) = mapped else {
-            return Some(format!(
-                "Match at raw offset {offset} is outside the loaded page"
-            ));
-        };
-        let raw_byte_start = search::utf16_to_byte(raw_text, u16_start);
-        if matched_bytes.is_none() {
-            if let Some(ref c) = compiled {
-                if let Some((m, _, _)) = c.find_from(raw_text, raw_byte_start) {
-                    if m.byte_start == raw_byte_start {
-                        u16_end = search::byte_to_utf16(raw_text, m.byte_end);
-                    }
+        let matches_current = within_sel
+            && (selected.start < selected.end || compiled.is_regex())
+            && compiled.matches_range_in_bounds(source, range_end, sel_range);
+        if matches_current {
+            let expanded =
+                compiled.expand_replacement_in_bounds(source, range_end, sel_range, replacement);
+            let old_u16 = selected.end - selected.start;
+            let new_u16 = expanded.encode_utf16().count() as i32;
+            let delta_u16 = new_u16 - old_u16;
+            editor::replace(edit, &expanded);
+            if let Some(tab) = self.windows[win_idx].selected_mut() {
+                if let Some((sel_s, sel_e)) = tab.search.in_selection {
+                    tab.search.in_selection = Some((sel_s, (sel_e + delta_u16).max(sel_s)));
                 }
             }
+            self.text_changed(win_idx, edit);
         }
-        ((u16_start, u16_end), *pretty, raw_byte_start)
-    };
-
-    if !is_pretty {
-        editor::select(tab.edit, raw_u16_range.0, raw_u16_range.1, true);
-        unsafe { SetFocus(tab.edit) };
-        return None;
+        self.find(win_idx, true);
     }
-
-    // In Pretty mode, try mapping the exact occurrence index if Pretty did not split/alter matches.
-    let pretty_sel = compiled.as_ref().and_then(|c| {
-        let Mode::View { raw_text, .. } = &tab.mode else {
-            return None;
-        };
-        let raw_hits = c.find_all(raw_text);
-        let nth = raw_hits
-            .iter()
-            .position(|m| m.byte_start == raw_start_byte)?;
-        let displayed = editor::text(tab.edit);
-        let disp_hits = c.find_all(&displayed);
-        if disp_hits.len() != raw_hits.len() {
-            return None;
-        }
-        let chosen = disp_hits.get(nth)?;
-        Some((
-            search::byte_to_utf16(&displayed, chosen.byte_start),
-            search::byte_to_utf16(&displayed, chosen.byte_end),
-        ))
-    });
-
-    if let Some((s, e)) = pretty_sel {
-        editor::select(tab.edit, s, e, true);
-        unsafe { SetFocus(tab.edit) };
-        return None;
-    }
-
-    // Pretty mode prevented exact raw-offset mapping: fall back cleanly to raw view.
-    if let Mode::View {
-        raw_text, pretty, ..
-    } = &mut tab.mode
-    {
-        *pretty = false;
-        editor::load(tab.edit, raw_text, true);
-    }
-    highlight_tab_now(tab, syntax_highlight, dark);
-    editor::select(tab.edit, raw_u16_range.0, raw_u16_range.1, true);
-    unsafe { SetFocus(tab.edit) };
-    Some(format!(
-        "Match at byte {offset} (switched from Pretty to Raw view for exact highlight)"
-    ))
 }

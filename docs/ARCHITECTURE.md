@@ -21,25 +21,25 @@ Lightpad is a native Windows text editor written in Rust that compiles into a si
 flowchart TB
     subgraph Entry["Entry & Orchestration"]
         Main["src/main.rs (WinMain entry, old-binary cleanup)"]
-        Window["src/window.rs (App and Window state, messages, layout, actions, request-ID jobs, saving)"]
-        WinParts["src/window/: tabs, panes, menus, dialogs, search_ui, session_flow (methods of App and Window by feature)"]
+        Window["src/window.rs (Core App/Window state, lifecycle, timers, Win32 helpers)"]
+        WinParts["src/window/: actions, chrome_view, describe, dialogs, dialogs_custom, flows, handoff, input, inspect, jobs, menus, messages, paging, panes, save, search_results, search_ui, session_flow, tabs, validation, worker"]
     end
 
     subgraph UI["UI Chrome & Editor"]
-        Chrome["src/chrome.rs (GDI chrome, quiet top bar, distraction-free, banners, gutter, status segments)"]
+        Chrome["src/chrome.rs + src/chrome/ (palette, layout, paint, gdi: double-buffered GDI chrome, banners, gutter, status)"]
         Access["src/accessibility.rs (UI Automation for the painted parts)"]
         Drop["src/ole_drop.rs (Plain text and files only, for drops and pastes)"]
         Commands["src/commands.rs (Command table: labels, shortcuts, scopes)"]
-        Editor["src/editor.rs (RichEdit wrapper, cached LineIndex, multi-cursor/box overlay, visual aids, RTF preview)"]
+        Editor["src/editor.rs + src/editor/ (tom, line_index, ink, sync, history, cursors, overlays, preview)"]
         EditOps["src/edit_ops.rs (Line tools, indent/auto-indent, natural sort, reverse, comments, triple-click)"]
         MultiCursor["src/multi_cursor.rs (VS Code-style Ctrl+D, vertical cursors & column/box selection)"]
-        MdPreview["src/markdown_preview.rs (pulldown-cmark to themed RTF, links, heading targets, anchors)"]
+        MdPreview["src/markdown_preview.rs + src/markdown_preview/ (table: pulldown-cmark to themed RTF, tables, links, heading targets, anchors)"]
         Picker["src/picker.rs (Fuzzy matcher, Command Palette, Quick Switch Tab, Markdown/JSON outline)"]
         Diff["src/diff.rs (Bounded Myers line diff with unique-line fallback)"]
     end
 
     subgraph Pipeline["Document Pipeline"]
-        Doc["src/document.rs (Encodings incl. Windows-1252, EOL, TextStats, 256 KiB paged LargeFile & regex scan)"]
+        Doc["src/document.rs + src/document/ (codec, io, large: encodings, atomic save, 256 KiB paged LargeFile)"]
         Fmt["src/format.rs (Conservative formatters & async diagnostics)"]
         Hl["src/highlight.rs (Lexer & UTF-16 highlight spans)"]
         Search["src/search.rs (O(1) streaming find, find_all_bounded, replace_all_bounded)"]
@@ -50,7 +50,7 @@ flowchart TB
         Session["src/session.rs (Two-phase Hot Exit drafts, SessionLoad, manifest quarantine)"]
         Shell["src/shell_assoc.rs (HKCU ProgIDs, OpenWithProgids, Default Apps, context menu, path healing)"]
         Res["build.rs + assets/icons/ (Embedded app icon #1 & 15 file icons #101..#115)"]
-        Update["src/update.rs (WinHTTP GitHub Releases + CNG SHA-256 self-updater)"]
+        Update["src/update.rs + src/update/ (changelog, http: WinHTTP GitHub Releases + CNG SHA-256 self-updater)"]
     end
 
     Main --> Window
@@ -109,40 +109,49 @@ sequenceDiagram
 | File | Responsibility |
 | --- | --- |
 | `src/main.rs` | Application entry point; cleans up `.old` update artifacts and starts `window::run()`. |
-| `src/window.rs` | The core of the window layer: the `App`, `Window`, `Job` and `ModalTask` types, the message loop and `window_message`, layout and painting, `App::action` (which hands longer commands to `actions.rs`) and shortcuts, one helper after every edit (`App::text_changed`), starting background jobs with request-ID cancellation (`active_requests`), saving with atomic format-on-save, live validation, the Markdown preview, external file change checks on `WM_ACTIVATE`, cross-tab navigation history (`NavHistory`), and keyboard focus for banner buttons (`F6`). The files in `src/window/` hold the rest of the same `App` and `Window` methods, grouped by feature. |
-| `src/window/actions.rs` | The menu and keyboard commands that take more than a few lines, one method each. |
-| `src/window/messages.rs` | The larger window messages: mouse buttons, `WM_COMMAND`, cursor, context menu and dropped files. |
-| `src/window/jobs.rs` | What the UI thread does with the results of other threads (`finish_opened`, `finish_searched`, …). |
-| `src/window/flows.rs` | Tasks that show a dialog or a menu (`ModalTask`): saving, closing, updates. The app is borrowed only in between. |
+| `src/window.rs` | Core `App` and `Window` structs, Win32 message loop (`run`), request-ID cancellation (`active_requests`), window creation (`new_window`), theme/settings sync, one helper after every edit (`App::text_changed`), and shared Win32 helpers. All feature-specific `App` and `Window` methods live in focused `src/window/*.rs` submodules. |
+| `src/window/actions.rs` | `App::action`, `App::press_banner_button`, and the menu/keyboard command handlers, one focused method per group. |
+| `src/window/chrome_view.rs` | `Window` chrome layout (`layout_find_panel`, `layout_editor_panes`, `layout_results_pane`), double-buffered painting, banners (`BannerKind`), `ParseBadge`, Markdown preview rendering/scroll sync, DPI changes, theming, and hit-testing. |
+| `src/window/messages.rs` | `window_proc`, `App::window_message`, timer dispatch (`on_timer`), mouse/button/cursor/command/notify/context-menu/drop handlers. |
+| `src/window/jobs.rs` | `Job` enum, `App::finish_jobs`, update polling/install job launchers, and worker-result handlers (`finish_opened`, `finish_searched`, …). |
+| `src/window/flows.rs` | `ModalTask`, `AfterSave`, `drain_deferred`, `execute_modal_task`, and modal dialog/menu flows where the app is borrowed only between dialogs. |
+| `src/window/save.rs` | `PendingSave`, `StagedSave`, `SaveOutcome`, atomic format-on-save staging/commit, conflict/lossy-encoding policy checks, and encoding/EOL actions. |
+| `src/window/validation.rs` | `ValidationWorker`, async parse validation (`ValidationState`), diagnostic jump, document formatting, and syntax highlighting triggers. |
+| `src/window/input.rs` | Keyboard shortcut routing (`shortcut`, chords, panel keys, menus, command table), banner keyboard navigation (`F6`), Go To Line/Offset, `NavHistory`, and local date/time insertion. |
+| `src/window/inspect.rs` | Word count, document info, command palette entries, outline picker entries, memory/byte-size formatting, and picker payload types. |
 | `src/window/worker.rs` | `Worker`: runs slow work on a thread and waits briefly for the result (ADR-0009). |
 | `src/window/describe.rs` | Describes the painted parts for `accessibility.rs`, and presses them for screen readers. |
-| `src/window/tabs.rs` | `Tab` and its `Mode`: opening and reloading files, lazy loading (`Mode::Unloaded`, `ensure_loaded`), the paged viewer's pages, closing and reopening, and moving or detaching tabs. |
-| `src/window/panes.rs` | The second pane (`SplitMode`): the split editor (`SplitEditor` mirrors one document in a clone, `TwoTabs` shows two; the focused pane's tab is the active tab, see ADR-0006), tab comparison (`Compare`, with tinted lines and `F7`/`Shift+F7`; the result is cached by tab, `edit_seq` and page, and large texts are compared on a worker), and following a growing file (`Follow`; a small file is reloaded into the paged viewer for it, `Tab::small_view`). |
-| `src/window/search_ui.rs` | The find, replace and go-to panel, per-tab search state (`TabSearchState`: `doc_revision`-stamped hits, in-selection bounds, bounded input histories), live search, find in all tabs, and the results list. |
-| `src/window/session_flow.rs` | Single-instance handoff, taking over the session when the instance that kept it is gone, session checkpoints and restore, the recovery banner, non-mutating close tracking (`CloseAttempt`), session backup at sign-out (`end_session_message`), and update restarts. |
-| `src/window/menus.rs` | Building and showing the menu bar and context menus (`Popup`, `App::build_menu`), and moving between open menus by hovering. |
-| `src/window/dialogs.rs` | Message boxes behind the `ModalUi` trait, the update, recovery and picker dialogs, the file dialog, and the click-through `Lightpad.Toast` copy confirmation. |
-| `src/window/tests.rs` | Tests of the window layer. They create real windows and RichEdit controls. |
+| `src/window/tabs.rs` | `Tab` and its `Mode`: opening and reloading files, lazy loading (`Mode::Unloaded`, `ensure_loaded`), closing and reopening, and moving or detaching tabs. |
+| `src/window/paging.rs` | Large-file paging (`open_page`, `finish_page`, `put_page`, `toggle_view_pretty`), external file change polling (`check_active_tab_external_change`), and `DiskCheck` handling. |
+| `src/window/panes.rs` | The second pane (`SplitMode`): split editor (`SplitEditor` mirrors one document in a clone, `TwoTabs` shows two; see ADR-0006), tab comparison (`Compare` with tinted lines and `F7`/`Shift+F7`), and following a growing file (`Follow`). |
+| `src/window/search_ui.rs` | The find, replace and go-to panel, `Controls`, per-tab search state (`TabSearchState`: in-selection bounds, bounded input histories), live search, find next/previous, and replace (`replace_all`, `replace_next`). |
+| `src/window/search_results.rs` | Find-all and cross-tab search (`find_all`, `find_all_tabs`), `SearchResults` / `SearchHit` (`doc_revision`-stamped), results drawer UI, stale tracking, `jump_to_result`, and paged match highlighting (`select_match`). |
+| `src/window/session_flow.rs` | Session checkpoints and restore, recovery banner, non-mutating close tracking (`CloseAttempt`), session takeover, and update restarts. |
+| `src/window/handoff.rs` | Single-instance mutex (`SingleInstanceGuard`), launch-arg parsing, `WM_COPYDATA` IPC handoff, `notify_proc`, and session-end blocking (`end_session_message`). |
+| `src/window/menus.rs` | Building and showing the menu bar and context menus (`Popup`, `App::build_menu`), and top-menu hover/keyboard switching (`TopMenuSwitchHook`). |
+| `src/window/dialogs.rs` | Message boxes behind the `ModalUi` trait, reusable `ModalDialog` base window/GDI helper, the Win32 file dialog, and the click-through `Lightpad.Toast` copy confirmation. |
+| `src/window/dialogs_custom.rs` | Custom modal dialogs built on `ModalDialog`: update preview (`show_update_dialog`), recovery-failure choices (`show_recovery_close_dialog`), and fuzzy quick picker (`show_picker_dialog`). |
+| `src/window/tests/` | Window-layer integration tests split by domain (`mod.rs` with RAII `TestApp`, `chrome_ui.rs`, `editing.rs`, `files_io.rs`, `find_replace.rs`, `hot_exit.rs`, `panes.rs`). |
 | `src/test_turn.rs` | Tests only: one test at a time uses windows, across processes, and the clipboard text is put back afterwards. |
 | `src/accessibility.rs` | The UI Automation provider: COM tables written by hand, a shared description per window, and announcements (ADR-0010). |
-| `src/ole_drop.rs` | The `IRichEditOleCallback` of each editor. It accepts plain text only and passes dropped files to the window. Dropped text that needs the exact undo history is inserted by `editor.rs` after the drop (ADR-0011). |
+| `src/ole_drop.rs` | The `IRichEditOleCallback` of each editor. It accepts plain text only and passes dropped files to the window. Dropped text that needs the exact undo history is inserted by `editor` after the drop (ADR-0011). |
 | `src/commands.rs` | The one table of commands: menu and palette labels, shortcuts and where they work. The shortcut text is parsed at compile time, so the key shown is the key matched. `App::build_menu` lays out the menus. |
-| `src/chrome.rs` | Double-buffered GDI rendering and hit testing for menu bar, quiet top bar (`show_language`), distraction-free mode (`F11`), tab strip with per-language chips & pin indicators, Conflict / ExternalChanged / RecoveryFailed / LargeView banners (also drawn in distraction-free mode; `banner_buttons` is the one list for painting, clicks and keys), a tab strip that scrolls only to reveal the active tab, the high-contrast palette (`contrast`, ADR-0007), line-number gutter, draggable split divider, clickable status bar segments (`StatusInfo`, `StatusEncoding`, `StatusEol`, `StatusZoom`), and copy-toast pill layout/painting. |
-| `src/editor.rs` | RichEdit (`Msftedit.dll`) control management, `WM_CONTEXTMENU` forwarding, undo/redo/selection/clipboard capability queries, plain-text loading (`EM_STREAMIN` with `SF_TEXT`), replacement of only the changed span as one undo step (`replace_text`) and its mirror into the split clone (`mirror`), Compare line tints painted as an overlay, `LineIndex` cache (updated in place for typed keys, dropped for other edits; without wrap RichEdit counts the lines), syntax colouring of the visible text through TOM (`colour_visible`, queued from `WM_PAINT`), multi-cursor & column/box selection (`Alt+drag` / `Alt+Shift+Arrow`) overlay painting, visual aids (matching brackets + `Ctrl+Shift+\`, debounced selection occurrences, visible whitespace markers, current-line highlight band), bounded/failure-safe multi-cursor clipboard cut/paste (`WM_APP_CLIPBOARD_FAILED`) and `WM_CLEAR`, TOM edit-collection dispatch, RTF Markdown preview streaming & heading scroll, UTF-16 helpers, DPI-aware font sizing, zoom, and theme application. |
-| `src/edit_history.rs` | Exact undo history (steps of changed text, typing groups, caret positions) that replaces RichEdit's while a line of over 48,000 UTF-16 units and characters that join are involved, or from the first accent, U+FE0F or similar character that would make RichEdit forget its undo steps. `Recording` in `src/editor.rs` records every edit, and `handle_history` answers the undo messages (ADR-0011). |
+| `src/chrome.rs` + `src/chrome/` | Double-buffered GDI rendering and hit testing split into `palette.rs` (Light/Dark/High-Contrast palettes & tab badges, ADR-0007), `layout.rs` (DPI scaling, tabs, stack-allocated banner buttons, zero-alloc `visit_hits`, status bar), `paint.rs` (top bar, tabs, banners, gutter, divider, status bar, toast), `gdi.rs` (`OffscreenDC` RAII & GDI drawing helpers), and `tests.rs`. |
+| `src/editor.rs` + `src/editor/` | RichEdit (`Msftedit.dll`) control wrapper and subclassing (`edit_subclass_proc`) split into focused submodules: `tom.rs` (typed COM `TextDocument` & `RedrawEventGuard`), `line_index.rs` (cached `LineIndex`), `ink.rs` (viewport-scoped TOM syntax coloring, ADR-0008), `sync.rs` (minimal-diff `replace_text` & split-pane `mirror`), `history.rs` (`Recording` & exact long-line/emoji undo, ADR-0011), `cursors.rs` (multi-cursor routing & failure-safe clipboard), `overlays.rs` (`AlphaTinter`, brackets, occurrences, whitespace, diff bands, multi-cursor carets), `preview.rs` (RTF Markdown preview streaming & scroll sync), and `tests.rs`. |
+| `src/edit_history.rs` | Exact undo history (steps of changed text, typing groups, caret positions) that replaces RichEdit's while a line of over 48,000 UTF-16 units and characters that join are involved, or from the first accent, U+FE0F or similar character that would make RichEdit forget its undo steps (ADR-0011). |
 | `src/edit_ops.rs` | Text transformations (duplicate/delete/insert/select/move lines, `Tab`/`Shift+Tab` indent/outdent, auto-indent continuation, alphabetical & natural sort, reverse, remove empty/duplicate lines, case conversion, comment toggling, delimiter triple-click). |
 | `src/multi_cursor.rs` | Pure UTF-16 multi-cursor selection, occurrence matching (`Ctrl+D`, `Ctrl+Shift+L`, `Ctrl+K Ctrl+D`, `Ctrl+U`), vertical cursor placement (`Ctrl+Alt+Up/Down`), rectangular box selection, auto-indented Enter, movement, and multi-line paste model. |
-| `src/markdown_preview.rs` | Converts Markdown via `pulldown-cmark` into themed RTF (native tables, shaded code/quote cards, rules, task lists) with exact UTF-16 link ranges, `#heading` targets, and scroll anchors (bounded at `MAX_PREVIEW_BYTES` = 2 MiB). |
+| `src/markdown_preview.rs` + `src/markdown_preview/` | Converts Markdown via `pulldown-cmark` into themed RTF (shaded code/quote cards, rules, task lists, with native RTF table layout/rendering in `table.rs` and unit tests in `tests.rs`) with exact UTF-16 link ranges, `#heading` targets, and scroll anchors (bounded at `MAX_PREVIEW_BYTES` = 2 MiB). |
 | `src/picker.rs` | Fuzzy subsequence scoring (`fuzzy_score` / `filter_items`), duplicate-filename tab disambiguation, and Markdown heading + streaming JSON/JSONC structure outline extraction (`extract_outline`). |
 | `src/diff.rs` | Pure in-memory line diff: prefix/suffix trimming, then Myers over line hashes, bounded to 1,000 edits and 4M steps. Past that it aligns on lines that occur once on each side, and what is still too different becomes one changed block. Gives the line bands to tint and the hunks to step through; rows are not aligned. |
-| `src/document.rs` | Encoding (`UTF-8`, `UTF-8 BOM`, `UTF-16 LE/BE`, `Windows-1252` with `WIN1252_HIGH` & lossy counting, `ISO-8859-1`), structural XML/HTML/CSS declaration sniffing across the 8 MiB threshold, `probe_open_failure` (legacy single-byte & BOM-less UTF-16 hints), `open_with_preferred_encoding` (BOM-safe reload/restore retention), EOL (`CRLF`, `LF`, `CR`) detection/preservation, conservative `Language` detection, zero-allocation `TextStats`, and paged 256 KiB `LargeFile` reader (> 8 MiB) with honest `U+FFFD` / `had_invalid_utf8` flagging, exact unencodable query rejection, single-byte forward paging, full-file regex boundary context (`scan_regex_chunks`), exact `map_raw_range_to_utf16` jump mapping, and `follow` for growing files. Saving copies the target's metadata to a flushed temporary file and renames it over the target, or writes hard-linked files in place (ADR-0005). `Stamp` detects outside changes; `FileFormat` remembers mixed line endings, a missing BOM and text altered by loading. |
+| `src/document.rs` + `src/document/` | Domain types (`Language`, `Encoding`, `Eol`, `FileFormat`, `TextStats`, `Stamp`, `LargeFile`) split into `codec.rs` (UTF-8/16/Windows-1252/Latin-1 decoding, BOM & XML/HTML/CSS declaration sniffing, `probe_open_failure`, EOL detection), `io.rs` (small/large file open, `follow`, atomic metadata-preserving & hard-link-safe `save`, ADR-0005), `large.rs` (256 KiB paged `LargeFile` reader, full-file regex scan, `map_raw_range_to_utf16`), and `tests.rs`. |
 | `src/format.rs` | Conservative formatters (Markdown, JSON, XML, HTML, CSS, JS/TS) and live parse validation diagnostics, run on a thread with a 64 MiB stack so deep nesting or a parser panic can't take the app down (`isolated`). |
 | `src/highlight.rs` | Fast single-pass tokenizer producing merged UTF-16 color spans (documents up to 512 KiB, any number of spans). |
-| `src/search.rs` | Streaming O(1)-memory literal/regex/multi-line/Unicode whole-word search (`for_each_match`), range-bounded in-selection search/replace, 2,000-row capped `find_all_bounded`, pre-bounded `replace_all_bounded` checked against `EDIT_LIMIT`, and UTF-16 offset conversion helpers. |
+| `src/search.rs` + `src/search_tests.rs` | Streaming O(1)-memory literal/regex/multi-line/Unicode whole-word search (`for_each_match`), range-bounded in-selection search/replace, 2,000-row capped `find_all_bounded`, pre-bounded `replace_all_bounded` checked against `EDIT_LIMIT`, and UTF-16 offset conversion helpers. |
 | `src/settings.rs` | Atomic `settings.json` persistence via `session::atomic_write`, `live_diagnostics` toggle (default `false`), recent files (each window merges only the settings it changed), and Windows light/dark theme detection. |
 | `src/session.rs` | Hot Exit persistence (drafts, then `session.json`, then pruning, each flushed), persisted `disk_encoding`, `pinned` and `canonical` path per tab, monotonic `new_draft_id`, `SessionLoad` status classification, `list_draft_ids`, and `quarantine_manifest` (`session.recovered-backup.json`). |
 | `src/shell_assoc.rs` | Zero-admin `HKCU` file-type registration (15 `Lightpad.<type>` ProgIDs), `DefaultIcon` mapping, Explorer context menu toggle, Default Apps launch, Reveal in Explorer (`SHOpenFolderAndSelectItems` on its own thread), and moved-EXE healing. |
-| `src/update.rs` | Stable/Preview GitHub Releases feed polling via WinHTTP, SemVer comparison, SHA-256 verification via Windows CNG, and atomic self-replacement. |
+| `src/update.rs` + `src/update/` | Stable/Preview GitHub Releases feed polling, SemVer comparison, and atomic self-replacement, split with `changelog.rs` (Markdown release-note & commit-history formatting) and `http.rs` (WinHTTP HTTPS client with `UrlPolicy` + Windows CNG `BCrypt` SHA-256). |
 | `build.rs` | Embeds manifest, version metadata, app icon (`#1`), and 15 document icons (`#101`–`#115`) into `lightpad.exe`. |
 | `scripts/generate-file-icons.py` | Deterministic Pillow/NumPy generator for the 15 multi-resolution `.ico` assets under `assets/icons/`. |
 | `scripts/bump-version.mjs` | Synchronizes and checks semantic versions across `Cargo.toml` and `Cargo.lock`. |

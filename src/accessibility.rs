@@ -20,11 +20,11 @@ use std::{
 use windows_sys::{
     Win32::{
         Foundation::{
-            E_INVALIDARG, E_NOINTERFACE, HWND, LPARAM, LRESULT, POINT, S_OK, SysAllocStringLen,
-            SysFreeString, WPARAM,
+            E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, HWND, LPARAM, LRESULT, POINT,
+            S_OK, SysAllocStringLen, SysFreeString, WPARAM,
         },
         Graphics::Gdi::{ClientToScreen, ScreenToClient},
-        System::LibraryLoader::{GetProcAddress, LoadLibraryW},
+        System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
         UI::{
             Accessibility::*,
             WindowsAndMessaging::{PostMessageW, WM_APP},
@@ -164,14 +164,22 @@ pub fn wanted(hwnd: HWND) -> bool {
 
 /// Takes note of what the window shows now.
 pub fn show(hwnd: HWND, tree: Tree) {
-    let mut windows = windows();
-    let Some(shown) = windows.get_mut(&(hwnd as usize)) else {
-        return;
+    let should_post = {
+        let mut windows = windows();
+        let Some(shown) = windows.get_mut(&(hwnd as usize)) else {
+            return;
+        };
+        let events = changes(&shown.tree, &tree);
+        shown.tree = tree;
+        let was_empty = shown.events.is_empty();
+        if !events.is_empty() {
+            shown.events.extend(events);
+            was_empty
+        } else {
+            false
+        }
     };
-    let events = changes(&shown.tree, &tree);
-    shown.tree = tree;
-    if !events.is_empty() {
-        shown.events.extend(events);
+    if should_post {
         // Telling can bring questions and messages, so the app must be done first.
         unsafe { PostMessageW(hwnd, TELL, 0, 0) };
     }
@@ -179,8 +187,12 @@ pub fn show(hwnd: HWND, tree: Tree) {
 
 fn changes(old: &Tree, new: &Tree) -> Vec<Event> {
     let mut events = Vec::new();
-    let keys = |tree: &Tree| -> Vec<u64> { tree.elements.iter().map(|e| e.key).collect() };
-    if keys(old) != keys(new) {
+    if !old
+        .elements
+        .iter()
+        .map(|e| e.key)
+        .eq(new.elements.iter().map(|e| e.key))
+    {
         events.push(Event::Layout);
     }
     let selected = |tree: &Tree| tree.elements.iter().find(|e| e.selected).map(|e| e.key);
@@ -242,7 +254,13 @@ unsafe fn notify(provider: *mut c_void, text: &str) {
         BSTR,
     ) -> HRESULT;
     static RAISE: LazyLock<Option<Raise>> = LazyLock::new(|| unsafe {
-        let module = LoadLibraryW(windows_sys::w!("uiautomationcore.dll"));
+        let mut module = GetModuleHandleW(windows_sys::w!("uiautomationcore.dll"));
+        if module.is_null() {
+            module = LoadLibraryW(windows_sys::w!("uiautomationcore.dll"));
+        }
+        if module.is_null() {
+            return None;
+        }
         let raise = GetProcAddress(module, windows_sys::s!("UiaRaiseNotificationEvent"))?;
         Some(std::mem::transmute::<
             unsafe extern "system" fn() -> isize,
@@ -308,8 +326,22 @@ struct Variant {
     rest: usize,
 }
 
+const VT_EMPTY: u16 = 0;
+const VT_I4: u16 = 3;
+const VT_BSTR: u16 = 8;
+const VT_BOOL: u16 = 11;
+const VARIANT_TRUE: usize = 0xFFFF;
+
+macro_rules! check_out {
+    ($out:expr) => {
+        if $out.is_null() {
+            return E_POINTER;
+        }
+    };
+}
+
 impl Variant {
-    const EMPTY: Self = Self::new(0, 0);
+    const EMPTY: Self = Self::new(VT_EMPTY, 0);
 
     const fn new(kind: u16, value: usize) -> Self {
         Self {
@@ -321,15 +353,15 @@ impl Variant {
     }
 
     fn number(value: i32) -> Self {
-        Self::new(3, value as u32 as usize)
+        Self::new(VT_I4, value as u32 as usize)
     }
 
     fn text(value: &str) -> Self {
-        Self::new(8, bstr(value) as usize)
+        Self::new(VT_BSTR, bstr(value) as usize)
     }
 
-    fn yes(value: bool) -> Self {
-        Self::new(11, if value { 0xFFFF } else { 0 })
+    fn bool(value: bool) -> Self {
+        Self::new(VT_BOOL, if value { VARIANT_TRUE } else { 0 })
     }
 }
 
@@ -345,6 +377,7 @@ struct Area {
 #[link(name = "oleaut32")]
 unsafe extern "system" {
     fn SafeArrayCreateVector(kind: u16, first: i32, count: u32) -> *mut c_void;
+    fn SafeArrayDestroy(array: *mut c_void) -> HRESULT;
     fn SafeArrayPutElement(array: *mut c_void, index: *const i32, value: *const c_void) -> HRESULT;
 }
 
@@ -403,11 +436,11 @@ struct SelectionItemVtable {
 const IID_UNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
 /// The interfaces in the order of `Provider::tables`.
 const INTERFACES: [GUID; 5] = [
-    GUID::from_u128(0xd6dd68d1_86fd_4332_8666_9abedea2d24c),
-    GUID::from_u128(0xf7063da8_8359_439c_9297_bbc5299a7d87),
-    GUID::from_u128(0x620ce2a5_ab8f_40a9_86cb_de3c75599b58),
-    GUID::from_u128(0x54fcb24b_e18e_47a2_b4d3_eccbe77599a2),
-    GUID::from_u128(0x2acad808_b2d4_452d_a407_91ff1ad167b2),
+    GUID::from_u128(0xd6dd68d1_86fd_4332_8666_9abedea2d24c), // IRawElementProviderSimple
+    GUID::from_u128(0xf7063da8_8359_439c_9297_bbc5299a7d87), // IRawElementProviderFragment
+    GUID::from_u128(0x620ce2a5_ab8f_40a9_86cb_de3c75599b58), // IRawElementProviderFragmentRoot
+    GUID::from_u128(0x54fcb24b_e18e_47a2_b4d3_eccbe77599a2), // IInvokeProvider
+    GUID::from_u128(0x2acad808_b2d4_452d_a407_91ff1ad167b2), // ISelectionItemProvider
 ];
 const SIMPLE: usize = 0;
 const FRAGMENT: usize = 1;
@@ -462,7 +495,7 @@ static SELECTION_ITEM_VTABLE: SelectionItemVtable = SelectionItemVtable {
     unknown: unknown::<SELECTION_ITEM>(),
     select: press::<SELECTION_ITEM>,
     add: press::<SELECTION_ITEM>,
-    remove: refuse,
+    remove: remove_from_selection,
     is_selected,
     container,
 };
@@ -494,7 +527,12 @@ impl Provider {
     }
 
     /// The interface `N` of another element of the same window.
-    unsafe fn give<const N: usize>(&self, key: Option<u64>, out: *mut *mut c_void) -> HRESULT {
+    unsafe fn write_provider<const N: usize>(
+        &self,
+        key: Option<u64>,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        check_out!(out);
         let other = key.map_or(null_mut(), |key| {
             (Self::create(self.hwnd(), key) as This).wrapping_add(N) as *mut c_void
         });
@@ -530,6 +568,11 @@ unsafe extern "system" fn query_interface<const N: usize>(
     id: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    check_out!(out);
+    if id.is_null() {
+        unsafe { *out = null_mut() };
+        return E_INVALIDARG;
+    }
     unsafe {
         let provider = Provider::of::<N>(this);
         let same = |a: &GUID, b: &GUID| {
@@ -577,6 +620,7 @@ unsafe fn release(provider: *mut c_void) {
 }
 
 unsafe extern "system" fn options(_: This, out: *mut ProviderOptions) -> HRESULT {
+    check_out!(out);
     unsafe { *out = ProviderOptions_ServerSideProvider };
     S_OK
 }
@@ -586,6 +630,7 @@ unsafe extern "system" fn pattern(
     id: UIA_PATTERN_ID,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    check_out!(out);
     unsafe {
         let provider = Provider::of::<SIMPLE>(this);
         let interface = match id {
@@ -603,6 +648,7 @@ unsafe extern "system" fn pattern(
 }
 
 unsafe extern "system" fn property(this: This, id: UIA_PROPERTY_ID, out: *mut Variant) -> HRESULT {
+    check_out!(out);
     unsafe {
         let provider = Provider::of::<SIMPLE>(this);
         *out = Variant::EMPTY;
@@ -617,10 +663,10 @@ unsafe extern "system" fn property(this: This, id: UIA_PROPERTY_ID, out: *mut Va
         *out = match id {
             UIA_NamePropertyId => Variant::text(&element.name),
             UIA_ControlTypePropertyId => Variant::number(element.role.control_type()),
-            UIA_IsEnabledPropertyId | UIA_IsControlElementPropertyId => Variant::yes(true),
-            UIA_IsContentElementPropertyId => Variant::yes(!element.role.holds_others()),
-            UIA_HasKeyboardFocusPropertyId => Variant::yes(focused()),
-            UIA_IsKeyboardFocusablePropertyId => Variant::yes(focused()),
+            UIA_IsEnabledPropertyId | UIA_IsControlElementPropertyId => Variant::bool(true),
+            UIA_IsContentElementPropertyId => Variant::bool(!element.role.holds_others()),
+            UIA_HasKeyboardFocusPropertyId => Variant::bool(focused()),
+            UIA_IsKeyboardFocusablePropertyId => Variant::bool(focused()),
             UIA_FrameworkIdPropertyId => Variant::text("Lightpad"),
             _ => Variant::EMPTY,
         };
@@ -629,6 +675,7 @@ unsafe extern "system" fn property(this: This, id: UIA_PROPERTY_ID, out: *mut Va
 }
 
 unsafe extern "system" fn host(this: This, out: *mut *mut c_void) -> HRESULT {
+    check_out!(out);
     unsafe {
         let provider = Provider::of::<SIMPLE>(this);
         *out = null_mut();
@@ -645,14 +692,16 @@ unsafe extern "system" fn navigate(
     direction: NavigateDirection,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    check_out!(out);
     unsafe {
         let provider = Provider::of::<FRAGMENT>(this);
         let to = provider.tree(|tree| tree.step(provider.key, direction));
-        provider.give::<FRAGMENT>(to.flatten(), out)
+        provider.write_provider::<FRAGMENT>(to.flatten(), out)
     }
 }
 
 unsafe extern "system" fn runtime_id(this: This, out: *mut *mut c_void) -> HRESULT {
+    check_out!(out);
     unsafe {
         let provider = Provider::of::<FRAGMENT>(this);
         *out = null_mut();
@@ -662,9 +711,16 @@ unsafe extern "system" fn runtime_id(this: This, out: *mut *mut c_void) -> HRESU
                 provider.key as i32,
                 (provider.key >> 32) as i32,
             ];
-            let array = SafeArrayCreateVector(3, 0, id.len() as u32);
+            let array = SafeArrayCreateVector(VT_I4, 0, id.len() as u32);
+            if array.is_null() {
+                return E_OUTOFMEMORY;
+            }
             for (index, part) in (0..).zip(&id) {
-                SafeArrayPutElement(array, &index, part as *const i32 as *const c_void);
+                let hr = SafeArrayPutElement(array, &index, part as *const i32 as *const c_void);
+                if hr < 0 {
+                    SafeArrayDestroy(array);
+                    return hr;
+                }
             }
             *out = array;
         }
@@ -673,6 +729,7 @@ unsafe extern "system" fn runtime_id(this: This, out: *mut *mut c_void) -> HRESU
 }
 
 unsafe extern "system" fn area(this: This, out: *mut Area) -> HRESULT {
+    check_out!(out);
     unsafe {
         let provider = Provider::of::<FRAGMENT>(this);
         *out = Area::default();
@@ -696,6 +753,7 @@ unsafe extern "system" fn area(this: This, out: *mut Area) -> HRESULT {
 }
 
 unsafe extern "system" fn embedded_roots(_: This, out: *mut *mut c_void) -> HRESULT {
+    check_out!(out);
     unsafe { *out = null_mut() };
     S_OK
 }
@@ -705,7 +763,7 @@ unsafe extern "system" fn set_focus(_: This) -> HRESULT {
 }
 
 unsafe extern "system" fn root(this: This, out: *mut *mut c_void) -> HRESULT {
-    unsafe { Provider::of::<FRAGMENT>(this).give::<FRAGMENT_ROOT>(Some(ROOT), out) }
+    unsafe { Provider::of::<FRAGMENT>(this).write_provider::<FRAGMENT_ROOT>(Some(ROOT), out) }
 }
 
 unsafe extern "system" fn from_point(this: This, x: f64, y: f64, out: *mut *mut c_void) -> HRESULT {
@@ -717,7 +775,7 @@ unsafe extern "system" fn from_point(this: This, x: f64, y: f64, out: *mut *mut 
         };
         ScreenToClient(provider.hwnd(), &mut point);
         let at = provider.tree(|tree| tree.at(point.x, point.y));
-        provider.give::<FRAGMENT>(at.flatten(), out)
+        provider.write_provider::<FRAGMENT>(at.flatten(), out)
     }
 }
 
@@ -725,7 +783,7 @@ unsafe extern "system" fn focus(this: This, out: *mut *mut c_void) -> HRESULT {
     unsafe {
         let provider = Provider::of::<FRAGMENT_ROOT>(this);
         let focus = provider.tree(|tree| tree.focus).flatten();
-        provider.give::<FRAGMENT>(focus, out)
+        provider.write_provider::<FRAGMENT>(focus, out)
     }
 }
 
@@ -741,11 +799,12 @@ unsafe extern "system" fn press<const N: usize>(this: This) -> HRESULT {
     S_OK
 }
 
-unsafe extern "system" fn refuse(_: This) -> HRESULT {
+unsafe extern "system" fn remove_from_selection(_: This) -> HRESULT {
     E_INVALIDARG
 }
 
 unsafe extern "system" fn is_selected(this: This, out: *mut i32) -> HRESULT {
+    check_out!(out);
     unsafe {
         let provider = Provider::of::<SELECTION_ITEM>(this);
         let Some(element) = provider.element() else {
@@ -757,10 +816,14 @@ unsafe extern "system" fn is_selected(this: This, out: *mut i32) -> HRESULT {
 }
 
 unsafe extern "system" fn container(this: This, out: *mut *mut c_void) -> HRESULT {
+    check_out!(out);
     unsafe {
         let provider = Provider::of::<SELECTION_ITEM>(this);
-        let parent = provider.element().map(|element| element.parent);
-        provider.give::<SIMPLE>(parent, out)
+        let Some(element) = provider.element() else {
+            *out = null_mut();
+            return ELEMENT_NOT_AVAILABLE;
+        };
+        provider.write_provider::<SIMPLE>(Some(element.parent), out)
     }
 }
 

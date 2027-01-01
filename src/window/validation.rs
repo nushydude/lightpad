@@ -1,0 +1,411 @@
+//! Background document validation worker, diagnostics navigation, formatting, and syntax highlighting.
+
+use super::*;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum ValidationState {
+    #[default]
+    Idle,
+    Valid,
+    Error(Diagnostic),
+}
+
+pub(super) struct ValidationRequest {
+    pub(super) tab_id: u64,
+    pub(super) seq: u64,
+    pub(super) language: Language,
+    pub(super) extension: Option<String>,
+    pub(super) text: String,
+    pub(super) should_validate: bool,
+    pub(super) should_highlight: bool,
+    pub(super) dark: bool,
+    pub(super) explicit: bool,
+    pub(super) cancel: Arc<AtomicBool>,
+}
+
+pub(super) struct ValidationWorkerState {
+    pub(super) latest: Mutex<Option<ValidationRequest>>,
+    pub(super) wake: Condvar,
+    pub(super) shutdown: AtomicBool,
+}
+
+pub(super) struct ValidationWorker {
+    pub(super) state: Arc<ValidationWorkerState>,
+    pub(super) active_cancel: Option<Arc<AtomicBool>>,
+    pub(super) handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ValidationWorker {
+    pub(super) fn new() -> Self {
+        Self {
+            state: Arc::new(ValidationWorkerState {
+                latest: Mutex::new(None),
+                wake: Condvar::new(),
+                shutdown: AtomicBool::new(false),
+            }),
+            active_cancel: None,
+            handle: None,
+        }
+    }
+
+    pub(super) fn cancel_current(&mut self) {
+        if let Some(flag) = self.active_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn submit(&mut self, req: ValidationRequest, worker: Worker) {
+        self.cancel_current();
+        self.active_cancel = Some(Arc::clone(&req.cancel));
+        if self.handle.is_none() {
+            let state = Arc::clone(&self.state);
+            self.handle = Some(thread::spawn(move || {
+                loop {
+                    let req = {
+                        let mut guard = state.latest.lock().unwrap();
+                        loop {
+                            if state.shutdown.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            if let Some(req) = guard.take() {
+                                break req;
+                            }
+                            guard = state.wake.wait(guard).unwrap();
+                        }
+                    };
+                    if req.cancel.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let result = if req.should_validate && !req.cancel.load(Ordering::Relaxed) {
+                        Some(format::validate_document(
+                            req.language,
+                            req.extension.as_deref(),
+                            &req.text,
+                        ))
+                    } else {
+                        None
+                    };
+                    if req.cancel.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let spans = if req.should_highlight {
+                        highlight::tokenize(req.language, &req.text, req.dark)
+                    } else {
+                        Vec::new()
+                    };
+                    if req.cancel.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    worker.send(Job::Validated {
+                        tab: req.tab_id,
+                        seq: req.seq,
+                        language: req.language,
+                        dark: req.dark,
+                        result,
+                        spans,
+                        explicit: req.explicit,
+                    });
+                }
+            }));
+        }
+        let mut guard = self.state.latest.lock().unwrap();
+        *guard = Some(req);
+        self.state.wake.notify_one();
+    }
+}
+
+impl Drop for ValidationWorker {
+    fn drop(&mut self) {
+        self.cancel_current();
+        self.state.shutdown.store(true, Ordering::Relaxed);
+        self.state.wake.notify_all();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub(super) fn highlight_tab_now(tab: &mut Tab, enabled: bool, dark: bool) {
+    let enabled = enabled && tab.follow.is_none();
+    tab.has_highlights = highlight_edit_now(tab.edit, tab.language, enabled, dark);
+}
+
+/// Recolours the whole control for the theme and returns whether it has syntax colours.
+pub(super) fn highlight_edit_now(
+    edit: HWND,
+    language: Language,
+    enabled: bool,
+    dark: bool,
+) -> bool {
+    let spans = if enabled
+        && language != Language::Plain
+        && (editor::length(edit).max(0) as usize) <= highlight::MAX_HIGHLIGHT_BYTES
+    {
+        highlight::tokenize(language, &editor::text(edit), dark)
+    } else {
+        Vec::new()
+    };
+    editor::apply_highlights(edit, &spans, highlight::default_color(dark));
+    !spans.is_empty()
+}
+
+impl App {
+    pub(super) fn run_validation_for_active(&mut self, win_idx: usize) {
+        if let Some(window) = self.windows.get(win_idx) {
+            self.run_validation(win_idx, window.active);
+        }
+    }
+
+    /// Validates and colours one tab, then sees to another pane that still needs it.
+    pub(super) fn run_validation(&mut self, win_idx: usize, tab_idx: usize) {
+        if !self.submit_validation(win_idx, tab_idx) {
+            self.schedule_all_stale_panes();
+        }
+    }
+
+    /// Returns whether the worker got the job. Until its result arrives the tab stays marked,
+    /// because a newer job replaces an unfinished one.
+    pub(super) fn submit_validation(&mut self, win_idx: usize, tab_idx: usize) -> bool {
+        let live_diagnostics = self.settings.live_diagnostics;
+        let Some(window) = self.windows.get_mut(win_idx) else {
+            return false;
+        };
+        let syntax_highlight = window.syntax_highlight;
+        let dark = window.dark;
+        let hwnd = window.hwnd;
+        unsafe { KillTimer(hwnd, VALIDATE_TIMER) };
+        let Some(tab) = window.tabs.get_mut(tab_idx) else {
+            return false;
+        };
+        tab.needs_validation = false;
+        if tab.is_read_only() {
+            tab.validation = ValidationState::Idle;
+            highlight_tab_now(tab, syntax_highlight, dark);
+            if tab_idx == window.active {
+                window.highlight_clone();
+                window.update_preview(false);
+            }
+            refresh(hwnd);
+            return false;
+        }
+        if tab_idx == window.active {
+            window.update_preview(false);
+        }
+        let Some(tab) = window.tabs.get_mut(tab_idx) else {
+            return false;
+        };
+        let u16_len = editor::length(tab.edit).max(0) as usize;
+        let is_plain = tab.language == Language::Plain;
+        let mut should_validate = !is_plain
+            && live_diagnostics
+            && tab.language.can_validate()
+            && u16_len > 0
+            && u16_len <= MAX_LIVE_VALIDATE_BYTES;
+        let mut should_highlight = !is_plain
+            && syntax_highlight
+            && u16_len > 0
+            && u16_len <= highlight::MAX_HIGHLIGHT_BYTES;
+
+        let text = if should_validate || should_highlight {
+            let text = editor::text(tab.edit);
+            should_validate = should_validate && !text.trim().is_empty();
+            should_highlight = should_highlight && text.len() <= highlight::MAX_HIGHLIGHT_BYTES;
+            Some(text)
+        } else {
+            None
+        };
+
+        if !should_validate && !should_highlight {
+            self.validation_worker.cancel_current();
+            if is_plain || live_diagnostics || !tab.language.can_validate() || u16_len == 0 {
+                tab.validation = ValidationState::Idle;
+            }
+            let (id, coloured) = (tab.id, tab.has_highlights);
+            if coloured {
+                window.apply_highlights(id, &[]);
+            }
+            refresh(hwnd);
+            return false;
+        }
+
+        tab.needs_validation = true;
+        tab.validation_seq += 1;
+        let req = ValidationRequest {
+            tab_id: tab.id,
+            seq: tab.validation_seq,
+            language: tab.language,
+            extension: tab.extension(),
+            text: text.unwrap_or_default(),
+            should_validate,
+            should_highlight,
+            dark,
+            explicit: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        refresh(hwnd);
+        let worker = self.worker();
+        self.validation_worker.submit(req, worker);
+        true
+    }
+
+    pub(super) fn validate_active_document_explicit(&mut self, win_idx: usize) {
+        let Some(window) = self.windows.get_mut(win_idx) else {
+            return;
+        };
+        let dark = window.dark;
+        let hwnd = window.hwnd;
+        let Some(tab) = window.selected_mut() else {
+            return;
+        };
+        if tab.is_read_only() || !tab.language.can_validate() {
+            let label = tab.language.label();
+            window.notice = format!("Validation is not available for {label}");
+            refresh(hwnd);
+            return;
+        }
+        let text = editor::text(tab.edit);
+        if text.trim().is_empty() {
+            tab.validation = ValidationState::Valid;
+            window.notice = format!("✓ Valid {}", tab.language.label());
+            refresh(hwnd);
+            return;
+        }
+        tab.validation_seq += 1;
+        let req = ValidationRequest {
+            tab_id: tab.id,
+            seq: tab.validation_seq,
+            language: tab.language,
+            extension: tab.extension(),
+            text,
+            should_validate: true,
+            should_highlight: false,
+            dark,
+            explicit: true,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        window.notice = format!("Validating {}…", tab.language.label());
+        refresh(hwnd);
+        let worker = self.worker();
+        self.validation_worker.submit(req, worker);
+    }
+
+    pub(super) fn jump_to_diagnostic(&mut self, win_idx: usize) {
+        let Some(window) = self.windows.get_mut(win_idx) else {
+            return;
+        };
+        let wrap = window.wrap;
+        let Some(tab) = window.selected() else { return };
+        let edit = window.active_edit();
+        let detail = match &tab.validation {
+            ValidationState::Error(diag) => {
+                if let Some(line) = diag.line.and_then(|l| i32::try_from(l).ok()) {
+                    if let Some(line_start) = editor::line_offset(edit, wrap, line) {
+                        let col_delta = diag
+                            .column
+                            .and_then(|c| i32::try_from(c.saturating_sub(1)).ok())
+                            .unwrap_or(0);
+                        let pos = (line_start + col_delta).min(editor::length(edit));
+                        editor::select(edit, pos, pos, true);
+                        unsafe { SetFocus(edit) };
+                    }
+                }
+                format!("⚠ {}", diag.detail())
+            }
+            ValidationState::Valid => format!("✓ Valid {}", tab.language.label()),
+            ValidationState::Idle => return,
+        };
+        window.notice = detail;
+        refresh(window.hwnd);
+    }
+
+    pub(super) fn format(&mut self, win_idx: usize, minify_json: bool) {
+        let options = self.format_options;
+        let window = &mut self.windows[win_idx];
+        let Some(tab) = window.selected_mut() else {
+            return;
+        };
+        if tab.is_read_only() || tab.formatting {
+            return;
+        }
+        if minify_json && tab.language != Language::Json {
+            window.notice = "Minify is available for JSON documents".into();
+            refresh(window.hwnd);
+            return;
+        }
+        if !tab.language.can_format() {
+            window.notice = format!("Formatting is not available for {}", tab.language.label());
+            refresh(window.hwnd);
+            return;
+        }
+        tab.formatting = true;
+        let id = tab.id;
+        let language = tab.language;
+        let extension = tab.extension();
+        let before = editor::text(tab.edit);
+        let label = if minify_json {
+            "JSON minified"
+        } else {
+            "Document formatted"
+        };
+        refresh(window.hwnd);
+        let worker = self.worker();
+        thread::spawn(move || {
+            let formatted = if minify_json {
+                format::minify_json(&before)
+            } else {
+                format::format_document_for(language, extension.as_deref(), &before, options)
+            };
+            let result = formatted.and_then(|result| {
+                if result.encode_utf16().count() > editor::EDIT_LIMIT {
+                    Err("Formatting would exceed Lightpad's editable buffer limit.".into())
+                } else {
+                    Ok(result)
+                }
+            });
+            worker.send(Job::Formatted {
+                tab: id,
+                language,
+                before,
+                label,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn apply_edit_transform(
+        &mut self,
+        win_idx: usize,
+        notice: Option<String>,
+        new_text: String,
+        new_sel_start_byte: usize,
+        new_sel_end_byte: usize,
+    ) {
+        let hwnd = self.windows[win_idx].hwnd;
+        let Some(tab) = self.windows[win_idx].selected() else {
+            return;
+        };
+        if tab.is_read_only() {
+            return;
+        }
+        if new_text.encode_utf16().count() > editor::EDIT_LIMIT {
+            self.push_alert(
+                hwnd,
+                "That edit would exceed Lightpad's editable buffer limit.",
+            );
+            return;
+        }
+        let edit = self.windows[win_idx].active_edit();
+        let start_u16 = search::byte_to_utf16(&new_text, new_sel_start_byte);
+        let end_u16 = search::byte_to_utf16(&new_text, new_sel_end_byte);
+        let changed = editor::replace_text(edit, &new_text);
+        editor::select(edit, start_u16, end_u16, true);
+        if let Some(msg) = notice {
+            self.windows[win_idx].notice = msg;
+        }
+        if changed {
+            self.text_changed(win_idx, edit);
+        } else {
+            refresh(hwnd);
+        }
+    }
+}

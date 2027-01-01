@@ -2,6 +2,14 @@
 
 use super::*;
 
+fn set_notice(app_access: &mut impl AppAccess, window_id: u64, text: &str) {
+    app_access.access(|app| {
+        if let Some(idx) = app.index_by_id(window_id) {
+            app.windows[idx].set_notice(text);
+        }
+    });
+}
+
 pub(super) fn show_menu(
     window_id: u64,
     hwnd: HWND,
@@ -18,10 +26,11 @@ pub(super) fn show_menu(
                     app.windows[idx].chrome.top_menu_rects()
                 })
                 .flatten();
-            let _hook = rects.map(|rects| MenuHoverHook::install(hwnd, &menu, active_top, rects));
+            let _hook =
+                rects.map(|rects| TopMenuSwitchHook::install(hwnd, &menu, active_top, rects));
             let chosen = menu.show(hwnd, point);
             drop(_hook);
-            (chosen, take_hovered_next_menu())
+            (chosen, take_next_top_menu())
         } else {
             (menu.show(hwnd, point), None)
         };
@@ -91,8 +100,8 @@ pub(super) fn save_flow(
         let info = app_access
             .access(|app| {
                 let window = &app.windows[app.index_by_id(window_id)?];
-                let tab = window.tabs.iter().find(|t| t.id == tab_id)?;
-                (!tab.viewing()).then(|| (window.hwnd, tab.label.clone(), tab.format))
+                let tab = window.tab(tab_id)?;
+                (!tab.is_read_only()).then(|| (window.hwnd, tab.label.clone(), tab.format))
             })
             .flatten();
         let Some((hwnd, label, format)) = info else {
@@ -105,12 +114,7 @@ pub(super) fn save_flow(
         } else {
             return true;
         };
-        app_access.access(|app| {
-            if let Some(idx) = app.index_by_id(window_id) {
-                app.windows[idx].notice = cancelled.into();
-                refresh(app.windows[idx].hwnd);
-            }
-        });
+        set_notice(app_access, window_id, cancelled);
         false
     });
     let Some((path, confirmed)) = target else {
@@ -140,10 +144,7 @@ pub(super) fn close_tab_flow(
     let prompt = app_access
         .access(|app| {
             let win_idx = app.index_by_id(window_id)?;
-            let tab_idx = app.windows[win_idx]
-                .tabs
-                .iter()
-                .position(|t| t.id == tab_id)?;
+            let tab_idx = app.windows[win_idx].tab_pos(tab_id)?;
             if !app.windows[win_idx].tabs[tab_idx].dirty() {
                 app.remove_tab_by_id(window_id, tab_id);
                 return None;
@@ -209,14 +210,13 @@ pub(super) fn close_window_flow(
     }
 }
 
-pub(super) fn close_recovery_failed(
+fn prompt_recovery_choice(
     window_id: u64,
-    reason: String,
-    for_exit: bool,
+    reason: &str,
     app_access: &mut impl AppAccess,
     ui: &mut impl ModalUi,
-) {
-    let info = app_access
+) -> Option<(u64, Option<RecoveryCloseChoice>)> {
+    let (target_id, hwnd, dark) = app_access
         .access(|app| {
             let idx = app
                 .index_by_id(window_id)
@@ -224,11 +224,51 @@ pub(super) fn close_recovery_failed(
             let w = &app.windows[idx];
             Some((w.id, w.hwnd, w.dark))
         })
+        .flatten()?;
+    Some((target_id, ui.recovery_close_choice(hwnd, reason, dark)))
+}
+
+fn confirm_tab_action(
+    window_id: u64,
+    tab_id: u64,
+    only_when_dirty: bool,
+    cancel_notice: &str,
+    app_access: &mut impl AppAccess,
+    prompt: impl FnOnce(HWND, &str) -> bool,
+    on_confirm: impl Fn(&mut App),
+) {
+    let target = app_access
+        .access(|app| {
+            let win_idx = app.index_by_id(window_id)?;
+            let tab = app.windows[win_idx].tab(tab_id)?;
+            if only_when_dirty && !tab.dirty() {
+                on_confirm(app);
+                return None;
+            }
+            Some((app.windows[win_idx].hwnd, tab.label.clone()))
+        })
         .flatten();
-    let Some((target_id, hwnd, dark)) = info else {
+    let Some((hwnd, label)) = target else {
         return;
     };
-    let choice = ui.recovery_close_choice(hwnd, &reason, dark);
+    if prompt(hwnd, &label) {
+        app_access.access(on_confirm);
+    } else {
+        set_notice(app_access, window_id, cancel_notice);
+    }
+}
+
+pub(super) fn close_recovery_failed(
+    window_id: u64,
+    reason: String,
+    for_exit: bool,
+    app_access: &mut impl AppAccess,
+    ui: &mut impl ModalUi,
+) {
+    let Some((target_id, choice)) = prompt_recovery_choice(window_id, &reason, app_access, ui)
+    else {
+        return;
+    };
     app_access.access(|app| {
         app.handle_close_recovery_choice(target_id, for_exit, choice);
     });
@@ -240,30 +280,15 @@ pub(super) fn confirm_conflict_reload(
     app_access: &mut impl AppAccess,
     ui: &mut impl ModalUi,
 ) {
-    let prompt = app_access
-        .access(|app| {
-            let win_idx = app.index_by_id(window_id)?;
-            let tab = app.windows[win_idx].tabs.iter().find(|t| t.id == tab_id)?;
-            if !tab.dirty() {
-                app.schedule_conflict_reload(window_id, tab_id);
-                return None;
-            }
-            Some((app.windows[win_idx].hwnd, tab.label.clone()))
-        })
-        .flatten();
-    let Some((hwnd, label)) = prompt else { return };
-    if ui.confirm_conflict_reload(hwnd, &label) {
-        app_access.access(|app| {
-            app.schedule_conflict_reload(window_id, tab_id);
-        });
-    } else {
-        app_access.access(|app| {
-            if let Some(win_idx) = app.index_by_id(window_id) {
-                app.windows[win_idx].notice = "Reload cancelled — keeping draft".into();
-                refresh(app.windows[win_idx].hwnd);
-            }
-        });
-    }
+    confirm_tab_action(
+        window_id,
+        tab_id,
+        true,
+        "Reload cancelled — keeping draft",
+        app_access,
+        |hwnd, label| ui.confirm_conflict_reload(hwnd, label),
+        |app| app.schedule_conflict_reload(window_id, tab_id),
+    );
 }
 
 pub(super) fn confirm_reopen_encoding(
@@ -273,30 +298,15 @@ pub(super) fn confirm_reopen_encoding(
     app_access: &mut impl AppAccess,
     ui: &mut impl ModalUi,
 ) {
-    let prompt = app_access
-        .access(|app| {
-            let win_idx = app.index_by_id(window_id)?;
-            let tab = app.windows[win_idx].tabs.iter().find(|t| t.id == tab_id)?;
-            if !tab.dirty() {
-                app.schedule_reopen_with_encoding(window_id, tab_id, encoding);
-                return None;
-            }
-            Some((app.windows[win_idx].hwnd, tab.label.clone()))
-        })
-        .flatten();
-    let Some((hwnd, label)) = prompt else { return };
-    if ui.confirm_reopen_encoding(hwnd, &label, encoding) {
-        app_access.access(|app| {
-            app.schedule_reopen_with_encoding(window_id, tab_id, encoding);
-        });
-    } else {
-        app_access.access(|app| {
-            if let Some(win_idx) = app.index_by_id(window_id) {
-                app.windows[win_idx].notice = "Reopen cancelled — keeping current buffer".into();
-                refresh(app.windows[win_idx].hwnd);
-            }
-        });
-    }
+    confirm_tab_action(
+        window_id,
+        tab_id,
+        true,
+        "Reopen cancelled — keeping current buffer",
+        app_access,
+        |hwnd, label| ui.confirm_reopen_encoding(hwnd, label, encoding),
+        |app| app.schedule_reopen_with_encoding(window_id, tab_id, encoding),
+    );
 }
 
 pub(super) fn confirm_lossy_encoding(
@@ -307,26 +317,15 @@ pub(super) fn confirm_lossy_encoding(
     app_access: &mut impl AppAccess,
     ui: &mut impl ModalUi,
 ) {
-    let prompt = app_access
-        .access(|app| {
-            let win_idx = app.index_by_id(window_id)?;
-            let tab = app.windows[win_idx].tabs.iter().find(|t| t.id == tab_id)?;
-            Some((app.windows[win_idx].hwnd, tab.label.clone()))
-        })
-        .flatten();
-    let Some((hwnd, label)) = prompt else { return };
-    if ui.confirm_lossy_encoding(hwnd, &label, encoding, lossy_count) {
-        app_access.access(|app| {
-            app.apply_tab_encoding(window_id, tab_id, encoding);
-        });
-    } else {
-        app_access.access(|app| {
-            if let Some(win_idx) = app.index_by_id(window_id) {
-                app.windows[win_idx].notice = "Encoding unchanged".into();
-                refresh(app.windows[win_idx].hwnd);
-            }
-        });
-    }
+    confirm_tab_action(
+        window_id,
+        tab_id,
+        false,
+        "Encoding unchanged",
+        app_access,
+        |hwnd, label| ui.confirm_lossy_encoding(hwnd, label, encoding, lossy_count),
+        |app| app.apply_tab_encoding(window_id, tab_id, encoding),
+    );
 }
 
 pub(super) fn show_picker(
@@ -362,7 +361,7 @@ pub(super) fn show_picker(
                     ))
                 }
                 PickerKind::Outline => {
-                    let (items, offsets) = app.outline_picker_entries(index);
+                    let (tab_id, items, offsets) = app.outline_picker_entries(index);
                     if items.is_empty() {
                         app.windows[index].notice =
                             "No outline symbols found (supported for Markdown and JSON)".into();
@@ -374,7 +373,7 @@ pub(super) fn show_picker(
                             dark,
                             "Document Outline",
                             items,
-                            PickerPayload::Outline(offsets),
+                            PickerPayload::Outline(tab_id, offsets),
                         ))
                     }
                 }
@@ -420,11 +419,7 @@ pub(super) fn show_picker(
                     if let Some(&(target_win_id, target_tab_id)) = targets.get(chosen_id) {
                         app.record_nav_jump(index);
                         if let Some(w_idx) = app.index_by_id(target_win_id) {
-                            if let Some(t_idx) = app.windows[w_idx]
-                                .tabs
-                                .iter()
-                                .position(|t| t.id == target_tab_id)
-                            {
+                            if let Some(t_idx) = app.windows[w_idx].tab_pos(target_tab_id) {
                                 let target_hwnd = app.windows[w_idx].hwnd;
                                 app.windows[w_idx].activate(t_idx);
                                 unsafe { SetForegroundWindow(target_hwnd) };
@@ -432,13 +427,15 @@ pub(super) fn show_picker(
                         }
                     }
                 }
-                PickerPayload::Outline(offsets) => {
-                    if let Some(&u16_off) = offsets.get(chosen_id) {
-                        app.record_nav_jump(index);
-                        let edit = app.windows[index].active_edit();
-                        let clamped = u16_off.clamp(0, editor::length(edit));
-                        editor::select(edit, clamped, clamped, true);
-                        unsafe { SetFocus(edit) };
+                PickerPayload::Outline(tab_id, offsets) => {
+                    if app.windows[index].selected().map(|t| t.id) == Some(tab_id) {
+                        if let Some(&u16_off) = offsets.get(chosen_id) {
+                            app.record_nav_jump(index);
+                            let edit = app.windows[index].active_edit();
+                            let clamped = u16_off.clamp(0, editor::length(edit));
+                            editor::select(edit, clamped, clamped, true);
+                            unsafe { SetFocus(edit) };
+                        }
                     }
                 }
                 PickerPayload::CompareTab(ids) => {
@@ -465,12 +462,12 @@ pub(super) fn confirm_update(
     app_access: &mut impl AppAccess,
     ui: &mut impl ModalUi,
 ) {
-    let dark = app_access
-        .access(|app| {
-            app.index_by_id(window_id)
-                .is_some_and(|i| app.windows[i].dark)
-        })
-        .unwrap_or(false);
+    let Some(dark) = app_access
+        .access(|app| app.index_by_id(window_id).map(|i| app.windows[i].dark))
+        .flatten()
+    else {
+        return;
+    };
     if ui.confirm_update(hwnd, &info, dark) {
         app_access.access(|app| {
             app.start_update_install(window_id, info);
@@ -523,19 +520,10 @@ pub(super) fn update_recovery_failed(
     app_access: &mut impl AppAccess,
     ui: &mut impl ModalUi,
 ) {
-    let info = app_access
-        .access(|app| {
-            let idx = app
-                .index_by_id(window_id)
-                .or_else(|| (!app.windows.is_empty()).then_some(0))?;
-            let w = &app.windows[idx];
-            Some((w.id, w.hwnd, w.dark))
-        })
-        .flatten();
-    let Some((target_id, hwnd, dark)) = info else {
+    let Some((target_id, choice)) = prompt_recovery_choice(window_id, &reason, app_access, ui)
+    else {
         return;
     };
-    let choice = ui.recovery_close_choice(hwnd, &reason, dark);
     app_access.access(|app| {
         app.handle_update_recovery_choice(target_id, exe, choice);
     });
@@ -561,13 +549,11 @@ pub(super) fn finish_save(
                 LossySaveChoice::SaveAsUtf8 => Some(SaveEncodingPolicy::SwitchToUtf8),
                 LossySaveChoice::SaveLossy => Some(SaveEncodingPolicy::AllowLossy),
                 LossySaveChoice::Cancel => {
-                    app_access.access(|app| {
-                        if let Some(idx) = app.index_by_id(window_id) {
-                            app.windows[idx].notice =
-                                "Save cancelled — encoding would lose characters".into();
-                            refresh(app.windows[idx].hwnd);
-                        }
-                    });
+                    set_notice(
+                        app_access,
+                        window_id,
+                        "Save cancelled — encoding would lose characters",
+                    );
                     None
                 }
             }
@@ -619,4 +605,226 @@ pub(super) fn after_save(app_access: &mut impl AppAccess, then: AfterSave, saved
         | AfterSave::CloseRecoveryRetry { .. }
         | AfterSave::RestartUpdateRecoveryRetry { .. } => {}
     });
+}
+
+pub(super) enum ModalTask {
+    Alert {
+        hwnd: HWND,
+        text: String,
+    },
+    Info {
+        hwnd: HWND,
+        title: String,
+        text: String,
+    },
+    OpenDialog {
+        window_id: u64,
+        hwnd: HWND,
+    },
+    SaveFlow {
+        window_id: u64,
+        tab_id: u64,
+        save_as: bool,
+        then: AfterSave,
+    },
+    /// The rest of a save once its text is formatted.
+    FinishSave {
+        save: PendingSave,
+        staged: StagedSave,
+    },
+    CloseTabFlow {
+        window_id: u64,
+        tab_id: u64,
+    },
+    CloseWindowFlow {
+        window_id: u64,
+    },
+    CloseRecoveryFailed {
+        window_id: u64,
+        reason: String,
+        for_exit: bool,
+    },
+    ConfirmConflictReload {
+        window_id: u64,
+        tab_id: u64,
+    },
+    ConfirmReopenEncoding {
+        window_id: u64,
+        tab_id: u64,
+        encoding: Encoding,
+    },
+    ConfirmLossyEncoding {
+        window_id: u64,
+        tab_id: u64,
+        encoding: Encoding,
+        lossy_count: usize,
+    },
+    ShowPicker {
+        window_id: u64,
+        kind: PickerKind,
+    },
+    ShowMenu {
+        window_id: u64,
+        hwnd: HWND,
+        point: POINT,
+        menu: Popup,
+        top_menu: Option<TopMenu>,
+    },
+    ConfirmUpdate {
+        window_id: u64,
+        hwnd: HWND,
+        info: UpdateInfo,
+    },
+    RestartAfterSaves {
+        window_id: u64,
+        exe: PathBuf,
+    },
+    UpdateRecoveryFailed {
+        window_id: u64,
+        exe: PathBuf,
+        reason: String,
+    },
+}
+
+#[derive(Clone)]
+pub(super) enum AfterSave {
+    None,
+    CloseTab { window_id: u64, tab_id: u64 },
+    CloseWindow { window_id: u64 },
+    CloseRecoveryRetry { window_id: u64, for_exit: bool },
+    RestartUpdate { window_id: u64, exe: PathBuf },
+    RestartUpdateRecoveryRetry { window_id: u64, exe: PathBuf },
+}
+
+pub(super) fn drain_deferred() {
+    while let Some(task) = with_app(|app| app.deferred.pop_front()).flatten() {
+        run_modal_task(task);
+        with_app(App::finish_jobs);
+        if with_app(|app| app.windows.is_empty()).unwrap_or(true) {
+            break;
+        }
+    }
+}
+
+pub(super) trait AppAccess {
+    fn access<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> Option<R>;
+}
+
+pub(super) struct TlsAppAccess;
+
+impl AppAccess for TlsAppAccess {
+    fn access<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> Option<R> {
+        with_app(f)
+    }
+}
+
+#[cfg(test)]
+pub(super) struct DirectAppAccess<'a>(&'a mut App);
+
+#[cfg(test)]
+impl AppAccess for DirectAppAccess<'_> {
+    fn access<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> Option<R> {
+        Some(f(self.0))
+    }
+}
+
+pub(super) fn run_modal_task(task: ModalTask) {
+    let mut access = TlsAppAccess;
+    let mut ui = Win32ModalUi;
+    execute_modal_task(task, &mut access, &mut ui);
+}
+
+pub(super) fn execute_modal_task(
+    task: ModalTask,
+    app_access: &mut impl AppAccess,
+    ui: &mut impl ModalUi,
+) {
+    match task {
+        ModalTask::Alert { hwnd, text } => ui.alert(hwnd, &text),
+        ModalTask::Info { hwnd, title, text } => ui.info(hwnd, &title, &text),
+        ModalTask::OpenDialog { window_id, hwnd } => {
+            if !app_access
+                .access(|app| app.index_by_id(window_id).is_some())
+                .unwrap_or(false)
+            {
+                return;
+            }
+            let paths = ui.open_dialog(hwnd);
+            app_access.access(|app| {
+                if let Some(index) = app.index_by_id(window_id) {
+                    app.open_paths(index, paths);
+                }
+            });
+        }
+        ModalTask::ShowMenu {
+            window_id,
+            hwnd,
+            point,
+            menu,
+            top_menu,
+        } => show_menu(window_id, hwnd, point, menu, top_menu, app_access),
+        ModalTask::SaveFlow {
+            window_id,
+            tab_id,
+            save_as,
+            then,
+        } => save_flow(window_id, tab_id, save_as, then, app_access, ui),
+        ModalTask::FinishSave { save, staged } => finish_save(save, staged, app_access, ui),
+        ModalTask::CloseTabFlow { window_id, tab_id } => {
+            close_tab_flow(window_id, tab_id, app_access, ui)
+        }
+        ModalTask::CloseWindowFlow { window_id } => close_window_flow(window_id, app_access, ui),
+        ModalTask::CloseRecoveryFailed {
+            window_id,
+            reason,
+            for_exit,
+        } => close_recovery_failed(window_id, reason, for_exit, app_access, ui),
+        ModalTask::ConfirmConflictReload { window_id, tab_id } => {
+            confirm_conflict_reload(window_id, tab_id, app_access, ui)
+        }
+        ModalTask::ConfirmReopenEncoding {
+            window_id,
+            tab_id,
+            encoding,
+        } => confirm_reopen_encoding(window_id, tab_id, encoding, app_access, ui),
+        ModalTask::ConfirmLossyEncoding {
+            window_id,
+            tab_id,
+            encoding,
+            lossy_count,
+        } => confirm_lossy_encoding(window_id, tab_id, encoding, lossy_count, app_access, ui),
+        ModalTask::ShowPicker { window_id, kind } => show_picker(window_id, kind, app_access, ui),
+        ModalTask::ConfirmUpdate {
+            window_id,
+            hwnd,
+            info,
+        } => confirm_update(window_id, hwnd, info, app_access, ui),
+        ModalTask::RestartAfterSaves { window_id, exe } => {
+            restart_after_saves(window_id, exe, app_access, ui)
+        }
+        ModalTask::UpdateRecoveryFailed {
+            window_id,
+            exe,
+            reason,
+        } => update_recovery_failed(window_id, exe, reason, app_access, ui),
+    }
+}
+
+#[cfg(test)]
+impl App {
+    pub(super) fn drain_deferred_for_test(&mut self) {
+        let mut hooks = std::mem::take(&mut self.test_hooks);
+        while let Some(task) = self.deferred.pop_front() {
+            let mut ui = TestModalUi { hooks: &mut hooks };
+            let mut access = DirectAppAccess(self);
+            execute_modal_task(task, &mut access, &mut ui);
+            self.finish_jobs();
+            if self.windows.is_empty() {
+                break;
+            }
+        }
+        let trailing = std::mem::take(&mut self.test_hooks);
+        hooks.alerts.extend(trailing.alerts);
+        self.test_hooks = hooks;
+    }
 }

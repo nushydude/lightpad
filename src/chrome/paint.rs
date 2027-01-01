@@ -1,0 +1,913 @@
+use std::{mem::zeroed, ptr::null_mut};
+use windows_sys::Win32::{
+    Foundation::{HWND, RECT},
+    Graphics::Gdi::{
+        BeginPaint, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+        DT_VCENTER, DrawTextW, EndPaint, HDC, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor,
+        TRANSPARENT,
+    },
+    UI::WindowsAndMessaging::GetClientRect,
+};
+
+use super::{
+    Banner, Chrome, Gutter, Hit, Palette, ParseState, View,
+    gdi::{OffscreenDC, fill, format_i32_utf16, frame, inset_h, round_rect, text},
+    layout::BannerBtnStyle,
+    palette::tab_badge,
+};
+
+impl Chrome {
+    pub fn paint(&self, hwnd: HWND, view: &View<'_>) {
+        unsafe {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            if dc.is_null() {
+                return;
+            }
+            let mut client: RECT = zeroed();
+            GetClientRect(hwnd, &mut client);
+            let width = client.right.max(0);
+            let height = client.bottom.max(0);
+            if width > 0 && height > 0 {
+                self.paint_client(dc, width, height, view);
+            }
+            EndPaint(hwnd, &ps);
+        }
+    }
+
+    unsafe fn paint_client(&self, dc: HDC, width: i32, height: i32, view: &View<'_>) {
+        let p = Palette::for_theme(view.dark);
+        let bottom = self.bottom().min(height);
+        let banner_h = self.banner_h(&view.banner);
+        let upper = self
+            .top()
+            .saturating_add(banner_h)
+            .saturating_add(view.panel_height.max(0))
+            .min(height - bottom);
+
+        unsafe {
+            if self.distraction_free {
+                fill(
+                    dc,
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: width,
+                        bottom: height,
+                    },
+                    p.paper,
+                );
+            }
+            if view.tabs.is_empty() && upper < height - bottom {
+                fill(
+                    dc,
+                    RECT {
+                        left: 0,
+                        top: upper,
+                        right: width,
+                        bottom: height - bottom,
+                    },
+                    p.paper,
+                );
+            }
+            if view.results_height > 0 {
+                self.paint_results_header(
+                    dc,
+                    width,
+                    height,
+                    upper,
+                    bottom,
+                    view.results_height,
+                    &p,
+                );
+            }
+            if let Some(gutter) = &view.gutter {
+                if gutter.width > 0 && gutter.height > 0 {
+                    if let Some(buf) = OffscreenDC::new(dc, gutter.width, gutter.height) {
+                        self.draw_gutter(buf.dc(), gutter, &p);
+                        buf.blit_to(dc, 0, gutter.top, gutter.width, gutter.height, 0);
+                    }
+                }
+            }
+            if let Some((gap, x)) = view.divider {
+                self.paint_divider(dc, gap, x, view.hover == Hit::PreviewDivider, &p);
+            }
+            if upper > 0 || bottom > 0 {
+                if let Some(buf) = OffscreenDC::new(dc, width, (upper + bottom).max(1)) {
+                    self.draw(buf.dc(), width, upper, upper, view, &p);
+                    if upper > 0 {
+                        buf.blit_to(dc, 0, 0, width, upper, 0);
+                    }
+                    if bottom > 0 {
+                        buf.blit_to(dc, 0, height - bottom, width, bottom, upper);
+                    }
+                } else {
+                    self.draw(dc, width, upper, height - bottom, view, &p);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn paint_results_header(
+        &self,
+        dc: HDC,
+        width: i32,
+        height: i32,
+        upper: i32,
+        bottom: i32,
+        results_height: i32,
+        p: &Palette,
+    ) {
+        let res_top = (height - bottom - results_height).max(upper);
+        let hdr_h = self.scale(28);
+        unsafe {
+            fill(
+                dc,
+                RECT {
+                    left: 0,
+                    top: res_top,
+                    right: width,
+                    bottom: (res_top + hdr_h).min(height - bottom),
+                },
+                p.paper,
+            );
+            fill(
+                dc,
+                RECT {
+                    left: 0,
+                    top: res_top,
+                    right: width,
+                    bottom: (res_top + self.scale(1)).min(height - bottom),
+                },
+                p.line,
+            );
+        }
+    }
+
+    unsafe fn paint_divider(&self, dc: HDC, gap: RECT, x: i32, hovered: bool, p: &Palette) {
+        let w = if hovered {
+            self.scale(2)
+        } else {
+            self.scale(1)
+        };
+        let color = if hovered { p.green_border } else { p.line };
+        unsafe {
+            fill(dc, gap, p.paper);
+            fill(
+                dc,
+                RECT {
+                    left: x,
+                    right: x + w,
+                    ..gap
+                },
+                color,
+            );
+        }
+    }
+
+    unsafe fn draw_gutter(&self, dc: HDC, gutter: &Gutter<'_>, p: &Palette) {
+        let s = |v| self.scale(v);
+        unsafe {
+            fill(
+                dc,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: gutter.width,
+                    bottom: gutter.height,
+                },
+                p.gutter_bg,
+            );
+            fill(
+                dc,
+                RECT {
+                    left: (gutter.width - s(1)).max(0),
+                    top: 0,
+                    right: gutter.width,
+                    bottom: gutter.height,
+                },
+                p.line,
+            );
+            let old = if !self.mono.is_null() {
+                SelectObject(dc, self.mono as _)
+            } else {
+                null_mut()
+            };
+            SetBkMode(dc, TRANSPARENT as i32);
+            let row_h = gutter.line_height.max(s(16));
+            let pad_r = s(10);
+            for item in gutter.lines {
+                if item.y + row_h < 0 || item.y >= gutter.height {
+                    continue;
+                }
+                let mut digits = [0u16; 16];
+                let wide = format_i32_utf16(item.line, &mut digits);
+                let mut r = RECT {
+                    left: s(4),
+                    top: item.y,
+                    right: (gutter.width - pad_r).max(s(4)),
+                    bottom: item.y + row_h,
+                };
+                SetTextColor(dc, if item.active { p.ink } else { p.muted });
+                DrawTextW(
+                    dc,
+                    wide.as_ptr(),
+                    wide.len() as i32,
+                    &mut r,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+            if !old.is_null() {
+                SelectObject(dc, old);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn draw(
+        &self,
+        dc: HDC,
+        width: i32,
+        upper: i32,
+        status_top: i32,
+        view: &View<'_>,
+        p: &Palette,
+    ) {
+        unsafe {
+            let banner_bottom = self.draw_surfaces(dc, width, upper, status_top, &view.banner, p);
+            let initial_font = [self.regular, self.small, self.semibold, self.badge]
+                .into_iter()
+                .find(|f| !f.is_null());
+            let old = match initial_font {
+                Some(font) => SelectObject(dc, font as _),
+                None => null_mut(),
+            };
+            SetBkMode(dc, TRANSPARENT as i32);
+            if self.distraction_free {
+                self.draw_banner(dc, width, banner_bottom, view, p);
+                if !old.is_null() {
+                    SelectObject(dc, old);
+                }
+                return;
+            }
+            self.draw_menu_bar(dc, view, p);
+            self.draw_right_controls(dc, width, view, p);
+            self.draw_tab_strip(dc, width, upper, view, p);
+            self.draw_banner(dc, width, banner_bottom, view, p);
+            self.draw_status(dc, width, status_top, view, p);
+            if !old.is_null() {
+                SelectObject(dc, old);
+            }
+        }
+    }
+
+    unsafe fn draw_surfaces(
+        &self,
+        dc: HDC,
+        width: i32,
+        upper: i32,
+        status_top: i32,
+        banner: &Banner<'_>,
+        p: &Palette,
+    ) -> i32 {
+        let s = |v| self.scale(v);
+        let banner_h = self.banner_h(banner);
+        let banner_bottom = (self.top() + banner_h).min(upper);
+        let height = status_top + self.bottom();
+        unsafe {
+            fill(
+                dc,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: upper,
+                },
+                p.bar,
+            );
+            fill(
+                dc,
+                RECT {
+                    left: 0,
+                    top: self.menu_bar_height() - s(1),
+                    right: width,
+                    bottom: self.menu_bar_height().min(upper),
+                },
+                p.line,
+            );
+            if banner_h > 0 {
+                fill(
+                    dc,
+                    RECT {
+                        left: 0,
+                        top: self.top(),
+                        right: width,
+                        bottom: banner_bottom,
+                    },
+                    p.banner_bg,
+                );
+                fill(
+                    dc,
+                    RECT {
+                        left: 0,
+                        top: (banner_bottom - s(1)).max(self.top()),
+                        right: width,
+                        bottom: banner_bottom,
+                    },
+                    p.line,
+                );
+            }
+            if upper > banner_bottom {
+                fill(
+                    dc,
+                    RECT {
+                        left: 0,
+                        top: banner_bottom,
+                        right: width,
+                        bottom: upper,
+                    },
+                    p.paper,
+                );
+                fill(
+                    dc,
+                    RECT {
+                        left: 0,
+                        top: (upper - s(1)).max(banner_bottom),
+                        right: width,
+                        bottom: upper,
+                    },
+                    p.line,
+                );
+            }
+            fill(
+                dc,
+                RECT {
+                    left: 0,
+                    top: status_top,
+                    right: width,
+                    bottom: height,
+                },
+                p.paper,
+            );
+            fill(
+                dc,
+                RECT {
+                    left: 0,
+                    top: status_top,
+                    right: width,
+                    bottom: (status_top + s(1)).min(height),
+                },
+                p.line,
+            );
+        }
+        banner_bottom
+    }
+
+    unsafe fn draw_menu_bar(&self, dc: HDC, view: &View<'_>, p: &Palette) {
+        let s = |v| self.scale(v);
+        unsafe {
+            for (menu, rect) in self.menu_rects() {
+                let active = view.open_menu == Some(menu) || view.hover == Hit::Menu(menu);
+                if active {
+                    round_rect(dc, rect, s(5), p.menu_hover, None);
+                }
+                text(dc, menu.label(), rect, p.ink, DT_CENTER);
+            }
+        }
+    }
+
+    unsafe fn draw_right_controls(&self, dc: HDC, width: i32, view: &View<'_>, p: &Palette) {
+        let s = |v| self.scale(v);
+        let has_parse = !matches!(view.parse_state, ParseState::None);
+        let (upd, parse, fmt, lang) = self.right_controls(
+            width,
+            view.can_format,
+            has_parse,
+            view.update_label.is_some(),
+            view.show_language,
+        );
+        unsafe {
+            if !self.small.is_null() {
+                SelectObject(dc, self.small as _);
+            }
+            if let (Some(rect), Some(label)) = (upd, view.update_label) {
+                let bg = if view.hover == Hit::Update {
+                    p.update_hover
+                } else {
+                    p.update_bg
+                };
+                round_rect(dc, rect, s(5), bg, Some(p.update_border));
+                text(dc, label, rect, p.green, DT_CENTER);
+            }
+            if let Some(rect) = parse {
+                match view.parse_state {
+                    ParseState::Valid(msg) => {
+                        round_rect(dc, rect, s(5), p.ok_bg, Some(p.ok_border));
+                        text(dc, msg, inset_h(rect, s(6)), p.ok_ink, DT_CENTER);
+                    }
+                    ParseState::Error(msg) => {
+                        let bg = if view.hover == Hit::ParseBadge {
+                            p.err_hover
+                        } else {
+                            p.err_bg
+                        };
+                        round_rect(dc, rect, s(5), bg, Some(p.err_border));
+                        if !self.semibold.is_null() {
+                            SelectObject(dc, self.semibold as _);
+                        }
+                        text(dc, msg, inset_h(rect, s(6)), p.err_ink, DT_CENTER);
+                        if !self.small.is_null() {
+                            SelectObject(dc, self.small as _);
+                        }
+                    }
+                    ParseState::None => {}
+                }
+            }
+            if let Some(rect) = fmt {
+                let bg = if view.hover == Hit::FormatBtn {
+                    p.format_hover
+                } else {
+                    p.format_bg
+                };
+                round_rect(dc, rect, s(5), bg, Some(p.green_border));
+                if !self.semibold.is_null() {
+                    SelectObject(dc, self.semibold as _);
+                }
+                text(dc, "Format", rect, p.green, DT_CENTER);
+                if !self.small.is_null() {
+                    SelectObject(dc, self.small as _);
+                }
+            }
+            if let Some(rect) = lang {
+                let bg = if view.hover == Hit::LanguageBtn {
+                    p.pill_hover
+                } else {
+                    p.pill_bg
+                };
+                round_rect(dc, rect, s(5), bg, Some(p.line));
+                let label = format!("{} ▾", view.language_label);
+                text(dc, &label, inset_h(rect, s(6)), p.ink, DT_CENTER);
+            }
+        }
+    }
+
+    unsafe fn draw_tab_strip(&self, dc: HDC, width: i32, upper: i32, view: &View<'_>, p: &Palette) {
+        let s = |v| self.scale(v);
+        unsafe {
+            if !self.regular.is_null() {
+                SelectObject(dc, self.regular as _);
+            }
+            fill(
+                dc,
+                RECT {
+                    left: 0,
+                    top: self.top() - s(1),
+                    right: width,
+                    bottom: self.top().min(upper),
+                },
+                p.line,
+            );
+
+            let (start, shown, tab_width, overflow) =
+                self.visible_tabs(width, view.tabs.len(), view.active, view.first_tab);
+            for (i, tab) in view.tabs.iter().enumerate().skip(start).take(shown) {
+                let r = self.tab_rect(i, start, tab_width);
+                self.draw_tab(dc, i, tab, r, view, p);
+            }
+
+            let plus = self.new_tab_rect(shown, tab_width);
+            if view.hover == Hit::New {
+                round_rect(dc, plus, s(5), p.menu_hover, None);
+            }
+            text(
+                dc,
+                "+",
+                plus,
+                if view.hover == Hit::New {
+                    p.ink
+                } else {
+                    p.muted
+                },
+                DT_CENTER,
+            );
+
+            if overflow {
+                let ov = self.overflow_rect(width);
+                let bg = if view.hover == Hit::TabsOverflow {
+                    p.pill_hover
+                } else {
+                    p.pill_bg
+                };
+                round_rect(dc, ov, s(5), bg, Some(p.line));
+                if !self.small.is_null() {
+                    SelectObject(dc, self.small as _);
+                }
+                let hidden = view.tabs.len().saturating_sub(shown);
+                let badge = format!("+{hidden}");
+                text(dc, &badge, ov, p.muted, DT_CENTER);
+            }
+        }
+    }
+
+    unsafe fn draw_tab(
+        &self,
+        dc: HDC,
+        i: usize,
+        tab: &super::Tab<'_>,
+        r: RECT,
+        view: &View<'_>,
+        p: &Palette,
+    ) {
+        let s = |v| self.scale(v);
+        let is_active = i == view.active;
+        let is_tab_hover = view.hover == Hit::Tab(i) || view.hover == Hit::Close(i);
+        unsafe {
+            if is_active {
+                fill(dc, r, p.paper);
+                fill(
+                    dc,
+                    RECT {
+                        left: r.left,
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.top + s(2),
+                    },
+                    p.green,
+                );
+                fill(
+                    dc,
+                    RECT {
+                        left: r.left,
+                        top: r.top,
+                        right: r.left + s(1),
+                        bottom: r.bottom,
+                    },
+                    p.line,
+                );
+                fill(
+                    dc,
+                    RECT {
+                        left: r.right - s(1),
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.bottom,
+                    },
+                    p.line,
+                );
+            } else if is_tab_hover {
+                fill(
+                    dc,
+                    RECT {
+                        left: r.left + s(2),
+                        top: r.top + s(3),
+                        right: r.right - s(2),
+                        bottom: r.bottom - s(2),
+                    },
+                    p.tab_hover,
+                );
+            }
+            let badge_h = s(15);
+            let badge_w = s(20);
+            let badge_y = r.top + ((r.bottom - r.top) - badge_h) / 2 + s(1);
+            let badge_rect = RECT {
+                left: r.left + s(8),
+                top: badge_y,
+                right: r.left + s(8) + badge_w,
+                bottom: badge_y + badge_h,
+            };
+            if badge_rect.right < r.right - s(30) {
+                let (glyph, badge_bg, badge_border, badge_ink) =
+                    tab_badge(tab.language, view.dark, is_active);
+                round_rect(dc, badge_rect, s(4), badge_bg, Some(badge_border));
+                if !self.badge.is_null() {
+                    SelectObject(dc, self.badge as _);
+                }
+                text(dc, glyph, badge_rect, badge_ink, DT_CENTER);
+                if !self.regular.is_null() {
+                    SelectObject(dc, self.regular as _);
+                }
+            }
+            let label = RECT {
+                left: r.left + s(33),
+                top: r.top + s(1),
+                right: (r.right - s(30)).max(r.left + s(33)),
+                bottom: r.bottom,
+            };
+            text(
+                dc,
+                tab.label,
+                label,
+                if is_active { p.ink } else { p.muted },
+                DT_LEFT,
+            );
+            let close = RECT {
+                left: r.right - s(24),
+                top: r.top + s(7),
+                right: r.right - s(5),
+                bottom: r.bottom - s(7),
+            };
+            let close_hovered = view.hover == Hit::Close(i);
+            if close_hovered {
+                round_rect(dc, close, s(4), p.close_hover, None);
+            }
+            let (glyph, color) = if tab.dirty && !close_hovered {
+                ("●", p.green)
+            } else {
+                ("×", if close_hovered { p.ink } else { p.muted })
+            };
+            text(dc, glyph, close, color, DT_CENTER);
+
+            if !is_active && i + 1 != view.active && !is_tab_hover {
+                fill(
+                    dc,
+                    RECT {
+                        left: r.right - s(1),
+                        top: r.top + s(8),
+                        right: r.right,
+                        bottom: r.bottom - s(8),
+                    },
+                    p.line,
+                );
+            }
+        }
+    }
+
+    unsafe fn draw_banner(
+        &self,
+        dc: HDC,
+        width: i32,
+        banner_bottom: i32,
+        view: &View<'_>,
+        p: &Palette,
+    ) {
+        if self.banner_h(&view.banner) == 0 {
+            return;
+        }
+        let s = |v| self.scale(v);
+        unsafe {
+            if !self.small.is_null() {
+                SelectObject(dc, self.small as _);
+            }
+            let (btns, len) = self.layout_banner_buttons(width, &view.banner);
+            let leftmost = btns
+                .first()
+                .filter(|_| len > 0)
+                .map_or(width - s(12), |b| b.rect.left);
+            let (label, label_ink, progress_fraction) = match view.banner {
+                Banner::Progress { label, fraction } => (label, p.ink, Some(fraction)),
+                Banner::LargeFile { label, .. } => (label, p.muted, None),
+                Banner::Conflict { label } => (label, p.err_ink, None),
+                Banner::ExternalChanged { message, .. } => (message, p.ink, None),
+                Banner::RecoveryFailed { message, .. } => (message, p.err_ink, None),
+                Banner::None => return,
+            };
+            let text_right = match progress_fraction {
+                Some(fraction) => self.draw_progress_bar(dc, leftmost, fraction, p),
+                None => (leftmost - s(10)).max(s(14)),
+            };
+            text(
+                dc,
+                label,
+                RECT {
+                    left: s(14),
+                    top: self.top(),
+                    right: text_right,
+                    bottom: banner_bottom - s(1),
+                },
+                label_ink,
+                DT_LEFT,
+            );
+            for btn in &btns[..len] {
+                self.draw_banner_button(
+                    dc,
+                    btn.rect,
+                    btn.label,
+                    view.hover == btn.hit,
+                    btn.style,
+                    p,
+                );
+                if btn.enabled && btn.rect.right > btn.rect.left && view.focus == Some(btn.hit) {
+                    frame(dc, btn.rect, s(2), p.ink);
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_progress_bar(
+        &self,
+        dc: HDC,
+        leftmost: i32,
+        fraction: Option<f64>,
+        p: &Palette,
+    ) -> i32 {
+        let s = |v| self.scale(v);
+        let bar_right = (leftmost - s(12)).max(s(14));
+        let bar_left = (bar_right - s(150)).max(s(14));
+        if bar_right > bar_left + s(20) {
+            let track = RECT {
+                left: bar_left,
+                top: self.top() + s(13),
+                right: bar_right,
+                bottom: self.top() + s(21),
+            };
+            unsafe {
+                round_rect(dc, track, s(4), p.progress_track, None);
+                let pct = fraction.unwrap_or(0.35).clamp(0.05, 1.0);
+                let fill_w = ((track.right - track.left) as f64 * pct).round() as i32;
+                if fill_w > 2 {
+                    round_rect(
+                        dc,
+                        RECT {
+                            right: (track.left + fill_w).min(track.right),
+                            ..track
+                        },
+                        s(4),
+                        p.progress_fill,
+                        None,
+                    );
+                }
+            }
+        }
+        (bar_left - s(12)).max(s(14))
+    }
+
+    unsafe fn draw_status(
+        &self,
+        dc: HDC,
+        width: i32,
+        status_top: i32,
+        view: &View<'_>,
+        p: &Palette,
+    ) {
+        let s = |v| self.scale(v);
+        let height = status_top + self.bottom();
+        unsafe {
+            if !self.small.is_null() {
+                SelectObject(dc, self.small as _);
+            }
+            if let Some(seg) = view.status_segments {
+                let layout = self.status_layout(
+                    Some(dc),
+                    width,
+                    status_top,
+                    height,
+                    view.status,
+                    view.status_is_error,
+                    Some(seg),
+                );
+                let info_hovered = !view.status_is_error && view.hover == Hit::StatusInfo;
+                if let Some(r) = layout.info.filter(|_| info_hovered) {
+                    round_rect(dc, r, s(4), p.menu_hover, None);
+                }
+                text(
+                    dc,
+                    view.status,
+                    RECT {
+                        left: s(14),
+                        top: status_top + s(1),
+                        right: layout.left_text_right,
+                        bottom: height,
+                    },
+                    if view.status_is_error {
+                        p.err_ink
+                    } else if info_hovered {
+                        p.ink
+                    } else {
+                        p.muted
+                    },
+                    DT_LEFT,
+                );
+                for (opt_rect, label, hit_kind) in [
+                    (layout.encoding, seg.encoding, Hit::StatusEncoding),
+                    (layout.eol, seg.eol, Hit::StatusEol),
+                    (layout.zoom, seg.zoom, Hit::StatusZoom),
+                ] {
+                    if let Some(r) = opt_rect {
+                        let hovered = view.hover == hit_kind;
+                        if hovered {
+                            round_rect(dc, r, s(4), p.menu_hover, None);
+                        }
+                        text(
+                            dc,
+                            label,
+                            r,
+                            if hovered { p.ink } else { p.muted },
+                            DT_CENTER,
+                        );
+                    }
+                }
+            } else {
+                text(
+                    dc,
+                    view.status,
+                    RECT {
+                        left: s(14),
+                        top: status_top + s(1),
+                        right: (width - s(14)).max(s(14)),
+                        bottom: height,
+                    },
+                    if view.status_is_error {
+                        p.err_ink
+                    } else {
+                        p.muted
+                    },
+                    DT_LEFT,
+                );
+            }
+        }
+    }
+
+    unsafe fn draw_banner_button(
+        &self,
+        dc: HDC,
+        rect: RECT,
+        label: &str,
+        hovered: bool,
+        style: BannerBtnStyle,
+        p: &Palette,
+    ) {
+        if rect.right <= rect.left {
+            return;
+        }
+        let (bg, border, ink, bold) = match style {
+            BannerBtnStyle::Neutral => (
+                if hovered { p.pill_hover } else { p.pill_bg },
+                p.line,
+                p.ink,
+                false,
+            ),
+            BannerBtnStyle::Active => (
+                if hovered { p.format_hover } else { p.format_bg },
+                p.green_border,
+                p.green,
+                false,
+            ),
+            BannerBtnStyle::Disabled => (p.banner_bg, p.line, p.disabled_ink, false),
+            BannerBtnStyle::Primary => (
+                if hovered { p.format_hover } else { p.format_bg },
+                p.green_border,
+                p.green,
+                true,
+            ),
+            BannerBtnStyle::Danger => (
+                if hovered { p.err_hover } else { p.err_bg },
+                p.err_border,
+                p.err_ink,
+                true,
+            ),
+        };
+        unsafe {
+            round_rect(dc, rect, self.scale(5), bg, Some(border));
+            if bold && !self.semibold.is_null() {
+                SelectObject(dc, self.semibold as _);
+            }
+            text(dc, label, rect, ink, DT_CENTER);
+            if bold && !self.small.is_null() {
+                SelectObject(dc, self.small as _);
+            }
+        }
+    }
+
+    pub fn paint_toast(&self, hwnd: HWND, label: &str, dark: bool) {
+        unsafe {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if hdc.is_null() {
+                return;
+            }
+            let mut rect = RECT::default();
+            GetClientRect(hwnd, &mut rect);
+            let width = (rect.right - rect.left).max(1);
+            let height = (rect.bottom - rect.top).max(1);
+
+            let offscreen = OffscreenDC::new(hdc, width, height);
+            let target_dc = offscreen.as_ref().map_or(hdc, OffscreenDC::dc);
+
+            let p = Palette::for_theme(dark);
+            let pill = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
+            fill(target_dc, pill, p.ok_bg);
+            round_rect(target_dc, pill, self.scale(14), p.ok_bg, Some(p.ok_border));
+            SetBkMode(target_dc, TRANSPARENT as i32);
+            let old_font = if !self.small.is_null() {
+                SelectObject(target_dc, self.small as _)
+            } else {
+                null_mut()
+            };
+            text(target_dc, label, pill, p.ok_ink, DT_CENTER);
+            if !old_font.is_null() {
+                SelectObject(target_dc, old_font);
+            }
+
+            if let Some(buf) = offscreen {
+                buf.blit_to(hdc, 0, 0, width, height, 0);
+            }
+            EndPaint(hwnd, &ps);
+        }
+    }
+}

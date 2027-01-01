@@ -29,7 +29,13 @@ impl Follow {
 }
 
 /// Identifies the text a tab's editor holds: the edit revision and, in the paged viewer, the page.
-pub(super) type TextRev = (u64, u64, u64, bool);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TextRev {
+    pub(super) edit_seq: u64,
+    pub(super) page_start: u64,
+    pub(super) page_end: u64,
+    pub(super) pretty: bool,
+}
 
 /// The texts in the two panes of a comparison.
 pub(super) type ComparedText = [(u64, TextRev); 2];
@@ -66,6 +72,9 @@ pub(super) enum DiffStep {
 impl Window {
     /// The focused pane is the one commands act on: its tab is the active tab.
     pub(super) fn focus_pane(&mut self, edit: HWND) {
+        if edit.is_null() {
+            return;
+        }
         let left = self.left_tab().map(|tab| tab.id);
         let on_clone = edit == self.split_clone && self.clone_tab().is_some();
         let index = if on_clone {
@@ -108,7 +117,7 @@ impl Window {
     /// The tab in the left (or only) pane; the active tab may be the one on the right.
     pub(super) fn left_tab(&self) -> Option<&Tab> {
         self.split_left
-            .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
+            .and_then(|id| self.tab(id))
             .or_else(|| self.selected())
     }
 
@@ -127,7 +136,7 @@ impl Window {
     pub(super) fn set_split(&mut self, mode: SplitMode) -> bool {
         let before = std::mem::replace(&mut self.split_mode, mode);
         if let Some(right) = self.right_tab_id() {
-            let right = self.tabs.iter().position(|tab| tab.id == right);
+            let right = self.tab_pos(right);
             for index in [Some(self.active), right].into_iter().flatten() {
                 if !self.ensure_loaded(index) {
                     self.split_mode = before;
@@ -204,26 +213,22 @@ impl Window {
         };
         let edit = self.active_edit();
         let rested = || {
-            follow
-                .rested
-                .is_some_and(|(pane, (old_width, old_height, old_top))| {
-                    let (width, height, top) = editor::view_place(edit);
-                    pane == edit
-                        && (width, height) == (old_width, old_height)
-                        && top >= old_top
-                        && !editor::has_selection(edit)
-                })
+            follow.rested.is_some_and(|(pane, old)| {
+                let place = editor::view_place(edit);
+                pane == edit
+                    && (place.width, place.height) == (old.width, old.height)
+                    && place.top >= old.top
+                    && !editor::has_selection(edit)
+            })
         };
         let waits = || {
-            follow
-                .jump_from
-                .is_none_or(|(page, pane, (old_width, old_height, old_top))| {
-                    let (width, height, top) = editor::view_place(edit);
-                    page == *start
-                        && (pane != edit
-                            || (width, height) != (old_width, old_height)
-                            || top == old_top)
-                })
+            follow.jump_from.is_none_or(|(page, pane, old)| {
+                let place = editor::view_place(edit);
+                page == *start
+                    && (pane != edit
+                        || (place.width, place.height) != (old.width, old.height)
+                        || place.top == old.top)
+            })
         };
         (follow.jump && waits())
             || ((end == total || follow.tail_page == Some(*start))
@@ -259,11 +264,11 @@ impl Window {
         let active = self.active_edit();
         let clone = self.clone_tab().map(|_| self.split_clone);
         let clone_rev = self.clone_rev;
-        let clone_tab = self.clone_tab;
+        let clone_tab_id = self.clone_tab;
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
-        let clone_is_current = clone_tab == tab.id && clone_rev == Some(tab.text_rev());
+        let clone_is_current = clone_tab_id == tab.id && clone_rev == Some(tab.text_rev());
         let Mode::View {
             file,
             bom,
@@ -348,7 +353,7 @@ impl Window {
         let SplitMode::Compare { right_tab_id, .. } = self.split_mode else {
             return None;
         };
-        let right = self.tabs.iter().find(|tab| tab.id == right_tab_id)?;
+        let right = self.tab(right_tab_id)?;
         let sides = [self.left_tab()?, right];
         Some((
             sides.map(|tab| (tab.id, tab.text_rev())),
@@ -361,7 +366,7 @@ impl Window {
     pub(super) fn sync_comparison(&mut self) {
         let shown = self.compared_text();
         // Another page has nothing to do with the old colours, but an edit moves few of them.
-        let page = |(tab, rev): (u64, TextRev)| (tab, rev.1, rev.3);
+        let page = |(tab, rev): (u64, TextRev)| (tab, rev.page_start, rev.pretty);
         let ended = |old: &Comparison| {
             shown.is_none_or(|(text, edits)| {
                 edits != old.edits || text.map(page) != old.text.map(page)
@@ -416,15 +421,17 @@ impl Window {
     pub(super) fn sync_clone(&mut self) -> Option<editor::Change> {
         self.sync_comparison();
         let tab = self.clone_tab()?;
-        let (id, edit, viewing, rev) = (tab.id, tab.edit, tab.viewing(), tab.text_rev());
+        let (id, edit, read_only, rev) = (tab.id, tab.edit, tab.is_read_only(), tab.text_rev());
         if self.clone_tab == id && self.clone_rev == Some(rev) {
             return None;
         }
         // A clone that is read-only still shows a page of a large file.
         let mirrored = self
             .clone_rev
-            .filter(|_| self.clone_tab == id && !viewing && !editor::is_read_only(self.split_clone))
-            .map(|old| editor::mirror(edit, self.split_clone, rev.0 == old.0 + 1));
+            .filter(|_| {
+                self.clone_tab == id && !read_only && !editor::is_read_only(self.split_clone)
+            })
+            .map(|old| editor::mirror(edit, self.split_clone, rev.edit_seq == old.edit_seq + 1));
         let mut agree = true;
         let change = if let Some(editor::Mirrored::Changed(change)) = mirrored {
             Some(change)
@@ -432,9 +439,9 @@ impl Window {
             None
         } else {
             let view = (self.clone_tab == id).then(|| editor::view_state(self.split_clone));
-            editor::load(self.split_clone, &editor::text(edit), viewing);
+            editor::load(self.split_clone, &editor::text(edit), read_only);
             // Text with half a surrogate pair does not survive the conversion to a string.
-            agree = viewing
+            agree = read_only
                 || !matches!(
                     editor::mirror(edit, self.split_clone, false),
                     editor::Mirrored::Differs
@@ -455,7 +462,7 @@ impl Window {
     pub(super) fn take_clone_edit(&mut self) -> Option<HWND> {
         let tab = self.clone_tab()?;
         let (id, edit, rev) = (tab.id, tab.edit, tab.text_rev());
-        if tab.viewing() || self.clone_tab != id || self.clone_rev != Some(rev) {
+        if tab.is_read_only() || self.clone_tab != id || self.clone_rev != Some(rev) {
             // The clone was not showing this text, so its content must not replace the document.
             self.clone_rev = None;
             self.sync_clone();
@@ -464,7 +471,10 @@ impl Window {
         self.clone_rev = match editor::mirror(self.split_clone, edit, true) {
             editor::Mirrored::Same => return None,
             // Both now hold the revision `text_changed` is about to record.
-            editor::Mirrored::Changed(_) => Some((rev.0 + 1, rev.1, rev.2, rev.3)),
+            editor::Mirrored::Changed(_) => Some(TextRev {
+                edit_seq: rev.edit_seq + 1,
+                ..rev
+            }),
             editor::Mirrored::Differs => None,
         };
         Some(edit)
@@ -496,57 +506,38 @@ impl App {
         }
     }
 
-    pub(super) fn other_tab_picker_entries(&self, index: usize) -> (Vec<PickerItem>, Vec<u64>) {
-        let Some(win) = self.windows.get(index) else {
+    pub(super) fn other_tab_picker_entries(&self, win_idx: usize) -> (Vec<PickerItem>, Vec<u64>) {
+        let Some(win) = self.windows.get(win_idx) else {
             return (Vec::new(), Vec::new());
         };
         let active_id = win.selected().map(|t| t.id);
-        let mut owned: Vec<(String, Option<PathBuf>, bool, bool, u64)> = Vec::new();
-        for tab in &win.tabs {
-            if Some(tab.id) != active_id {
-                owned.push((
-                    tab.label.clone(),
-                    tab.path.clone(),
-                    tab.dirty(),
-                    tab.pinned,
-                    tab.id,
-                ));
-            }
-        }
-        let open_entries: Vec<OpenTabEntry<'_>> = owned
-            .iter()
-            .map(|(label, path, dirty, pinned, _)| OpenTabEntry {
-                label: label.as_str(),
-                path: path.as_deref(),
-                dirty: *dirty,
-                pinned: *pinned,
-                window_label: None,
-            })
-            .collect();
-        let items = picker::build_tab_picker_items(&open_entries);
-        let ids: Vec<u64> = owned.into_iter().map(|(_, _, _, _, id)| id).collect();
-        (items, ids)
+        tabs::build_tab_picker(
+            win.tabs
+                .iter()
+                .filter(|tab| Some(tab.id) != active_id)
+                .map(|tab| (tab, None, tab.id)),
+        )
     }
 
-    pub(super) fn start_compare_with_tab(&mut self, index: usize, right_tab_id: u64) {
+    pub(super) fn start_compare_with_tab(&mut self, win_idx: usize, right_tab_id: u64) {
         let mode = SplitMode::Compare {
             right_tab_id,
             hunk_index: 0,
         };
-        if self.windows[index].set_split(mode) {
-            self.step_diff(index, DiffStep::First);
+        if self.windows[win_idx].set_split(mode) {
+            self.step_diff(win_idx, DiffStep::First);
         }
     }
 
     /// Starts following the file in the active tab, resumes at its end, or stops if it is there.
-    pub(super) fn toggle_follow(&mut self, index: usize) {
-        let window = &mut self.windows[index];
+    pub(super) fn toggle_follow(&mut self, win_idx: usize) {
+        let window = &mut self.windows[win_idx];
         let following = window.follows_end();
         let window_id = window.id;
         let Some(tab) = window.selected_mut().filter(|tab| tab.unloaded().is_none()) else {
             return;
         };
-        if !tab.viewing() || (tab.small_view && following) {
+        if !tab.is_read_only() || (tab.small_view && following) {
             // A small file goes to the paged viewer and comes back when that is over.
             let (tab_id, dirty) = (tab.id, tab.dirty());
             if tab.path.is_none() || dirty {
@@ -562,16 +553,16 @@ impl App {
         window.sync_follow_timer();
         refresh(window.hwnd);
         // Followed text has no syntax colours: colouring the page for every new line is too slow.
-        self.run_validation_for_active(index);
+        self.run_validation_for_active(win_idx);
         if following {
-            editor::scroll_to_end(self.windows[index].active_edit());
+            editor::scroll_to_end(self.windows[win_idx].active_edit());
         }
-        self.poll_followed(index);
+        self.poll_followed(win_idx);
     }
 
     /// Looks for new text in the active tab's file on another thread, one look at a time.
-    pub(super) fn poll_followed(&mut self, index: usize) {
-        let window = &mut self.windows[index];
+    pub(super) fn poll_followed(&mut self, win_idx: usize) {
+        let window = &mut self.windows[win_idx];
         let to_end = window.follows_end();
         let edit = window.active_edit();
         let Some(tab) = window.selected_mut() else {
@@ -600,19 +591,14 @@ impl App {
         let path = path.clone();
         let (id, rev) = (tab.id, tab.text_rev());
         tab.polling = true;
-        let send = self.send.clone();
-        let notify = self.notify_hwnd as usize;
-        let ui = self.main_thread;
+        let worker = self.worker();
         thread::spawn(move || {
-            let job = Job::Followed {
+            worker.send(Job::Followed {
                 tab: id,
                 rev,
                 to_end,
                 result: document::follow(&path, &from),
-            };
-            if send.send(job).is_ok() {
-                wake_ui(notify as HWND, ui);
-            }
+            });
         });
     }
 
@@ -683,8 +669,8 @@ impl App {
 
     /// Compares what the panes show unless that is done already. Returns false if the result
     /// has to come from another thread.
-    pub(super) fn update_comparison(&mut self, index: usize) -> bool {
-        let window = &mut self.windows[index];
+    pub(super) fn update_comparison(&mut self, win_idx: usize) -> bool {
+        let window = &mut self.windows[win_idx];
         unsafe { KillTimer(window.hwnd, COMPARE_TIMER) };
         let Some((text, edits)) = window.compared_text() else {
             return false;
@@ -700,26 +686,21 @@ impl App {
             window.comparing = true;
             let id = window.id;
             let [left, right] = edits.map(editor::raw_utf16);
-            let send = self.send.clone();
-            let notify = self.notify_hwnd as usize;
-            let ui = self.main_thread;
+            let worker = self.worker();
             thread::spawn(move || {
                 let summary = diff::diff_units(&left, &right);
-                let job = Job::Compared {
+                worker.send(Job::Compared {
                     window: id,
                     text,
                     summary,
-                };
-                if send.send(job).is_ok() {
-                    wake_ui(notify as HWND, ui);
-                }
+                });
             });
         }
         false
     }
 
-    pub(super) fn step_diff(&mut self, index: usize, step: DiffStep) {
-        let Some(win) = self.windows.get_mut(index) else {
+    pub(super) fn step_diff(&mut self, win_idx: usize, step: DiffStep) {
+        let Some(win) = self.windows.get_mut(win_idx) else {
             return;
         };
         if !matches!(win.split_mode, SplitMode::Compare { .. }) {
@@ -732,8 +713,8 @@ impl App {
             win.layout();
             return;
         };
-        let ready = self.update_comparison(index);
-        let win = &mut self.windows[index];
+        let ready = self.update_comparison(win_idx);
+        let win = &mut self.windows[win_idx];
         win.pending_step = (!ready).then_some((step, text));
         let (
             SplitMode::Compare {
@@ -755,10 +736,11 @@ impl App {
             return;
         }
         let total = summary.hunks.len();
+        let current = hunk_index.min(total - 1);
         let next_idx = match step {
             DiffStep::First => 0,
-            DiffStep::Next => (hunk_index + 1) % total,
-            DiffStep::Previous => (hunk_index + total - 1) % total,
+            DiffStep::Next => (current + 1) % total,
+            DiffStep::Previous => (current + total - 1) % total,
         };
         win.split_mode = SplitMode::Compare {
             right_tab_id,

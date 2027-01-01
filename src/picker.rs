@@ -8,40 +8,44 @@ use std::path::Path;
 use crate::document::Language;
 
 /// Maximum input bytes scanned when building a document outline (keeps UI instant).
-pub const MAX_OUTLINE_BYTES: usize = 1024 * 1024;
+const MAX_OUTLINE_BYTES: usize = 1024 * 1024;
 /// Maximum outline items emitted so huge JSON/Markdown documents stay responsive.
-pub const MAX_OUTLINE_ITEMS: usize = 2_000;
+const MAX_OUTLINE_ITEMS: usize = 2_000;
 
 /// Case-insensitive subsequence fuzzy scorer.
 /// Returns `Some(score)` (higher is better) when all query characters appear in `candidate`
 /// in order, or `None` when no match exists.
-pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
+#[cfg(test)]
+fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     let q = query.trim();
     if q.is_empty() {
         return Some(0);
     }
     let q_chars: Vec<char> = q.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let c_chars: Vec<char> = candidate.chars().collect();
-    if q_chars.len() > c_chars.len() {
-        return None;
-    }
+    fuzzy_score_chars(&q_chars, candidate.chars())
+}
 
+fn fuzzy_score_chars(q_chars: &[char], candidate: impl Iterator<Item = char>) -> Option<i32> {
+    if q_chars.is_empty() {
+        return Some(0);
+    }
     let mut score = 0i32;
     let mut qi = 0usize;
+    let mut prev_char: Option<char> = None;
     let mut prev_match: Option<usize> = None;
+    let mut ci = 0usize;
 
-    for (ci, &ch) in c_chars.iter().enumerate() {
-        let lower = ch.to_ascii_lowercase();
-        if lower == q_chars[qi] {
+    for ch in candidate {
+        if qi < q_chars.len() && ch.to_ascii_lowercase() == q_chars[qi] {
             score += 10;
-            if ci == 0 {
-                score += 15;
-            } else {
-                let prev = c_chars[ci - 1];
-                if matches!(prev, ' ' | '/' | '\\' | '-' | '_' | ':' | '.')
-                    || (prev.is_lowercase() && ch.is_uppercase())
-                {
-                    score += 12;
+            match prev_char {
+                None => score += 15,
+                Some(prev) => {
+                    if matches!(prev, ' ' | '/' | '\\' | '-' | '_' | ':' | '.')
+                        || (prev.is_lowercase() && ch.is_uppercase())
+                    {
+                        score += 12;
+                    }
                 }
             }
             if prev_match == Some(ci.saturating_sub(1)) {
@@ -49,14 +53,20 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
             }
             prev_match = Some(ci);
             qi += 1;
-            if qi == q_chars.len() {
-                // Prefer shorter / tighter matches when scores tie.
-                score -= (c_chars.len().saturating_sub(q_chars.len()) as i32).min(40);
-                return Some(score);
-            }
+        }
+        prev_char = Some(ch);
+        ci += 1;
+        if qi == q_chars.len() && ci >= q_chars.len() + 40 {
+            score -= 40;
+            return Some(score);
         }
     }
-    None
+    if qi == q_chars.len() {
+        score -= (ci.saturating_sub(q_chars.len()) as i32).min(40);
+        Some(score)
+    } else {
+        None
+    }
 }
 
 /// Generic picker row rendered in the native quick-picker listbox.
@@ -86,18 +96,26 @@ impl PickerItem {
 
 /// Filters and ranks `items` against `query` using fuzzy matching over title + detail.
 pub fn filter_picker_items(items: &[PickerItem], query: &str) -> Vec<usize> {
-    if query.trim().is_empty() {
+    let q = query.trim();
+    if q.is_empty() {
         return (0..items.len()).collect();
     }
+    let q_chars: Vec<char> = q.chars().map(|c| c.to_ascii_lowercase()).collect();
     let mut scored: Vec<(i32, usize)> = items
         .iter()
         .enumerate()
         .filter_map(|(idx, item)| {
-            let title_score = fuzzy_score(query, &item.title).map(|s| s + 20);
+            let title_score = fuzzy_score_chars(&q_chars, item.title.chars()).map(|s| s + 20);
             let combined_score = if item.detail.is_empty() {
                 None
             } else {
-                fuzzy_score(query, &format!("{} {}", item.title, item.detail))
+                fuzzy_score_chars(
+                    &q_chars,
+                    item.title
+                        .chars()
+                        .chain(std::iter::once(' '))
+                        .chain(item.detail.chars()),
+                )
             };
             let best = match (title_score, combined_score) {
                 (Some(a), Some(b)) => Some(a.max(b)),
@@ -125,17 +143,20 @@ pub struct OpenTabEntry<'a> {
 /// Builds picker items for open tabs, automatically adding parent-folder disambiguation
 /// whenever two or more open tabs share the same filename.
 pub fn build_tab_picker_items(entries: &[OpenTabEntry<'_>]) -> Vec<PickerItem> {
-    let mut name_counts: HashMap<String, usize> = HashMap::new();
-    for entry in entries {
-        *name_counts
-            .entry(entry.label.to_ascii_lowercase())
-            .or_insert(0) += 1;
+    let lowered: Vec<String> = entries
+        .iter()
+        .map(|entry| entry.label.to_ascii_lowercase())
+        .collect();
+    let mut name_counts: HashMap<&str, usize> = HashMap::with_capacity(entries.len());
+    for key in &lowered {
+        *name_counts.entry(key.as_str()).or_insert(0) += 1;
     }
 
     entries
         .iter()
+        .zip(&lowered)
         .enumerate()
-        .map(|(idx, entry)| {
+        .map(|(idx, (entry, key))| {
             let mut title = String::new();
             if entry.pinned {
                 title.push_str("📌 ");
@@ -145,31 +166,29 @@ pub fn build_tab_picker_items(entries: &[OpenTabEntry<'_>]) -> Vec<PickerItem> {
             }
             title.push_str(entry.label);
 
-            let dup = name_counts
-                .get(&entry.label.to_ascii_lowercase())
-                .copied()
-                .unwrap_or(0)
-                > 1;
-
-            let mut detail_parts = Vec::new();
+            let dup = name_counts.get(key.as_str()).copied().unwrap_or(0) > 1;
+            let mut detail = String::new();
             if let Some(path) = entry.path {
                 if dup {
-                    detail_parts.push(path.display().to_string());
+                    detail.push_str(&path.display().to_string());
                 } else if let Some(parent) = path.parent() {
                     let p_str = parent.display().to_string();
                     if !p_str.is_empty() {
-                        detail_parts.push(p_str);
+                        detail.push_str(&p_str);
                     }
                 }
             }
             if let Some(win_lbl) = entry.window_label {
-                detail_parts.push(win_lbl.to_owned());
+                if !detail.is_empty() {
+                    detail.push_str(" · ");
+                }
+                detail.push_str(win_lbl);
             }
 
             PickerItem {
                 id: idx,
                 title,
-                detail: detail_parts.join(" · "),
+                detail,
                 shortcut: String::new(),
             }
         })
@@ -182,18 +201,13 @@ pub struct OutlineEntry {
     pub label: String,
     pub line_1based: usize,
     pub byte_offset: usize,
-    pub depth: usize,
 }
 
-/// Extracts a bounded outline for Markdown (ATX & setext headings) or JSON/JSONC (object keys &
+/// Extracts a bounded outline for Markdown (ATX headings) or JSON/JSONC (object keys &
 /// top-level/nested structure). Returns `(entries, truncated)`.
 pub fn extract_outline(language: Language, text: &str) -> (Vec<OutlineEntry>, bool) {
     let slice = if text.len() > MAX_OUTLINE_BYTES {
-        let mut end = MAX_OUTLINE_BYTES;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        &text[..end]
+        &text[..crate::search::floor_char_boundary(text, MAX_OUTLINE_BYTES)]
     } else {
         text
     };
@@ -223,7 +237,7 @@ fn extract_markdown_outline(text: &str) -> (Vec<OutlineEntry>, bool) {
                 in_fence = true;
                 fence_char = fc;
                 fence_len = fl;
-            } else if fc == fence_char && fl >= fence_len {
+            } else if fc == fence_char && fl >= fence_len && trimmed[fl..].trim().is_empty() {
                 in_fence = false;
             }
         } else if !in_fence && trimmed.starts_with('#') {
@@ -231,7 +245,7 @@ fn extract_markdown_outline(text: &str) -> (Vec<OutlineEntry>, bool) {
             if (1..=6).contains(&hashes) {
                 let rest = &trimmed[hashes..];
                 if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
-                    let heading = rest.trim().trim_end_matches('#').trim();
+                    let heading = strip_atx_closing_hashes(rest.trim());
                     if !heading.is_empty() {
                         if out.len() >= MAX_OUTLINE_ITEMS {
                             return (out, true);
@@ -240,7 +254,6 @@ fn extract_markdown_outline(text: &str) -> (Vec<OutlineEntry>, bool) {
                             label: format!("{} {}", "#".repeat(hashes), heading),
                             line_1based: line_idx + 1,
                             byte_offset: offset,
-                            depth: hashes - 1,
                         });
                     }
                 }
@@ -249,6 +262,19 @@ fn extract_markdown_outline(text: &str) -> (Vec<OutlineEntry>, bool) {
         offset += raw_line.len() + 1;
     }
     (out, false)
+}
+
+fn strip_atx_closing_hashes(s: &str) -> &str {
+    let without = s.trim_end_matches('#');
+    if without.len() == s.len() {
+        s
+    } else if without.is_empty() {
+        ""
+    } else if without.ends_with([' ', '\t']) {
+        without.trim_end()
+    } else {
+        s
+    }
 }
 
 /// Bounded streaming JSON/JSONC key-path scanner (no full DOM allocation).
@@ -339,7 +365,6 @@ fn extract_json_outline(text: &str) -> (Vec<OutlineEntry>, bool) {
                         label: format!("{indent}{key}"),
                         line_1based: str_line,
                         byte_offset: str_start,
-                        depth: depth.saturating_sub(1),
                     });
                 }
             }
@@ -434,5 +459,13 @@ mod tests {
         assert!(entries[0].label.len() < 100);
         assert_eq!(entries[1].label, "z");
         extract_outline(Language::Json, "{\"a\\");
+    }
+
+    #[test]
+    fn audit_regression_markdown_outline_csharp_and_fence_info() {
+        let md = "## C#\n```md\n```rust\n# Not a heading\n```\n## Real ##\n";
+        let (entries, _) = extract_outline(Language::Markdown, md);
+        let labels: Vec<_> = entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["## C#", "## Real"]);
     }
 }

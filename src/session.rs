@@ -90,9 +90,18 @@ fn durable_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 fn replace_file(path: &Path, bytes: &[u8], flush: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
     }
-    let tmp = path.with_extension("tmp");
+    let pid = std::process::id();
+    let seq = NEXT_UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from("lightpad"));
+    tmp_name.push(format!(".{pid}.{seq}.tmp"));
+    let tmp = path.with_file_name(tmp_name);
     let write_res = (|| -> io::Result<()> {
         let mut file = File::create(&tmp)?;
         file.write_all(bytes)?;
@@ -130,14 +139,18 @@ pub fn is_safe_draft_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-static NEXT_DRAFT_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_UNIQUE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub fn new_draft_id(tab_id: u64) -> String {
+fn now_millis_and_seq() -> (u128, u64) {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
+    (ms, NEXT_UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+pub fn new_draft_id(tab_id: u64) -> String {
+    let (ms, seq) = now_millis_and_seq();
     let pid = std::process::id();
-    let seq = NEXT_DRAFT_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("d-{ms}-{pid}-{tab_id}-{seq}")
 }
 
@@ -149,24 +162,24 @@ fn draft_path(base_dir: &Path, draft_id: &str) -> Option<PathBuf> {
     is_safe_draft_id(draft_id).then(|| drafts_dir(base_dir).join(format!("{draft_id}.txt")))
 }
 
+fn require_draft_path(base_dir: &Path, draft_id: &str) -> io::Result<PathBuf> {
+    draft_path(base_dir, draft_id)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid draft identifier"))
+}
+
+fn draft_id_from_path(path: &Path) -> Option<&str> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".txt"))
+}
+
 pub fn write_draft(base_dir: &Path, draft_id: &str, text: &str) -> io::Result<()> {
-    let Some(path) = draft_path(base_dir, draft_id) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Invalid draft identifier",
-        ));
-    };
+    let path = require_draft_path(base_dir, draft_id)?;
     durable_write(&path, text.as_bytes())
 }
 
 pub fn read_draft(base_dir: &Path, draft_id: &str) -> io::Result<String> {
-    let Some(path) = draft_path(base_dir, draft_id) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Invalid draft identifier",
-        ));
-    };
-    fs::read_to_string(path)
+    fs::read_to_string(require_draft_path(base_dir, draft_id)?)
 }
 
 pub fn delete_draft(base_dir: &Path, draft_id: &str) {
@@ -209,14 +222,8 @@ pub fn list_draft_ids(base_dir: &Path) -> HashSet<String> {
     for entry in entries.flatten() {
         let entry_path = entry.path();
         if entry_path.is_file() {
-            if let Some(id) = entry_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|name| name.strip_suffix(".txt"))
-            {
-                if is_safe_draft_id(id) {
-                    ids.insert(id.to_string());
-                }
+            if let Some(id) = draft_id_from_path(&entry_path).filter(|id| is_safe_draft_id(id)) {
+                ids.insert(id.to_string());
             }
         }
     }
@@ -297,11 +304,7 @@ fn prune_drafts(base_dir: &Path, keep: &HashSet<String>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let kept = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".txt"))
-            .is_some_and(|id| keep.contains(id));
+        let kept = draft_id_from_path(&path).is_some_and(|id| keep.contains(id));
         if !kept && path.is_file() {
             let _ = fs::remove_file(path);
         }
@@ -342,12 +345,12 @@ pub fn load_session_status(base_dir: &Path) -> SessionLoad {
         }
     }
     match serde_json::from_value::<Session>(value) {
-        Ok(session) if session.version == SESSION_VERSION => SessionLoad::Loaded(session),
-        Ok(session) => SessionLoad::UnsupportedVersion(session.version),
+        Ok(session) => SessionLoad::Loaded(session),
         Err(err) => SessionLoad::Malformed(err.to_string()),
     }
 }
 
+#[cfg(test)]
 pub fn load_session(base_dir: &Path) -> Option<Session> {
     match load_session_status(base_dir) {
         SessionLoad::Loaded(session) => Some(session),
@@ -376,15 +379,14 @@ pub fn backup_manifest(base_dir: &Path) -> io::Result<Option<PathBuf>> {
         Err(err) => return Err(err),
     };
 
+    for existing in backup_paths(base_dir) {
+        if fs::read(&existing).ok().as_deref() == Some(bytes.as_slice()) {
+            return Ok(Some(existing));
+        }
+    }
     let primary = base_dir.join("session.recovered-backup.json");
     let dest = if primary.exists() {
-        if fs::read(&primary).ok().as_deref() == Some(bytes.as_slice()) {
-            return Ok(Some(primary));
-        }
-        let ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis());
-        let seq = NEXT_DRAFT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let (ms, seq) = now_millis_and_seq();
         base_dir.join(format!("session.recovered-backup-{ms}-{seq}.json"))
     } else {
         primary
@@ -397,7 +399,7 @@ fn backup_paths(base_dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(base_dir) else {
         return Vec::new();
     };
-    entries
+    let mut paths: Vec<PathBuf> = entries
         .flatten()
         .filter(|entry| {
             entry.file_name().to_str().is_some_and(|name| {
@@ -405,7 +407,15 @@ fn backup_paths(base_dir: &Path) -> Vec<PathBuf> {
             })
         })
         .map(|entry| entry.path())
-        .collect()
+        .collect();
+    paths.sort_by(|a, b| {
+        let a_name = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let b_name = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let a_primary = a_name == "session.recovered-backup.json";
+        let b_primary = b_name == "session.recovered-backup.json";
+        b_primary.cmp(&a_primary).then_with(|| a_name.cmp(b_name))
+    });
+    paths
 }
 
 pub fn delete_backups(base_dir: &Path) {
@@ -438,6 +448,7 @@ pub fn backup_tabs(base_dir: &Path) -> HashMap<String, SavedTab> {
 
 pub fn clear_session(base_dir: &Path, preserve_drafts: &HashSet<String>) {
     let _ = fs::remove_file(base_dir.join("session.json"));
+    // Legacy temp filename used by earlier builds before per-PID atomic temp names.
     let _ = fs::remove_file(base_dir.join("session.tmp"));
     prune_drafts(base_dir, preserve_drafts);
 }

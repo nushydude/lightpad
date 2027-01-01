@@ -53,16 +53,16 @@ fn group(hit: Hit) -> u64 {
 }
 
 impl App {
-    fn element_key(&self, index: usize, hit: Hit) -> Option<u64> {
+    fn element_key(&self, win_idx: usize, hit: Hit) -> Option<u64> {
         let tab = match hit {
-            Hit::Tab(pos) | Hit::Close(pos) => self.windows[index].tabs.get(pos)?.id,
+            Hit::Tab(pos) | Hit::Close(pos) => self.windows[win_idx].tabs.get(pos)?.id,
             _ => 0,
         };
         Some(kind(hit)? | tab << 8)
     }
 
-    fn element_name(&self, index: usize, hit: Hit, snap: &WindowChromeSnapshot) -> String {
-        let window = &self.windows[index];
+    fn element_name(&self, win_idx: usize, hit: Hit, snap: &WindowChromeSnapshot) -> String {
+        let window = &self.windows[win_idx];
         let tab = |pos: usize| {
             let tab = &window.tabs[pos];
             let mut name = tab.label.clone();
@@ -78,7 +78,7 @@ impl App {
         match hit {
             Hit::None | Hit::PreviewDivider => String::new(),
             Hit::Menu(menu) => menu.label().into(),
-            Hit::ParseBadge => snap.parse_text.clone().unwrap_or_default(),
+            Hit::ParseBadge => snap.parse_badge.text().unwrap_or_default().to_owned(),
             Hit::FormatBtn => "Format document".into(),
             Hit::LanguageBtn => format!("Language: {}", snap.language_label),
             Hit::Update => self
@@ -117,20 +117,30 @@ impl App {
         }
     }
 
-    pub(super) fn describe(&self, index: usize) -> Tree {
-        let window = &self.windows[index];
-        let snap = window.chrome_snapshot(self.installing_update);
-        let parts = self.hit_areas(index, &snap);
+    pub(super) fn describe(&self, win_idx: usize) -> Tree {
+        let snap = self.windows[win_idx].chrome_snapshot(self.installing_update);
+        self.describe_with_snapshot(win_idx, &snap)
+    }
+
+    pub(super) fn describe_with_snapshot(
+        &self,
+        win_idx: usize,
+        snap: &WindowChromeSnapshot,
+    ) -> Tree {
+        let window = &self.windows[win_idx];
+        let parts = self.hit_areas(win_idx, snap);
         let mut tree = Tree {
             focus: window
                 .banner_focus
-                .and_then(|hit| self.element_key(index, hit)),
+                .and_then(|hit| self.element_key(win_idx, hit)),
             news: [String::new(), window.notice.clone()],
             ..Tree::default()
         };
         let banner = snap.banner_label.clone().unwrap_or_default();
-        // Progress would be read out all the time.
-        if !matches!(snap.banner_kind, BannerKind::Progress(_)) {
+        let following_large = matches!(snap.banner_kind, BannerKind::LargeFile { .. })
+            && window.selected().is_some_and(|t| t.follow.is_some());
+        // Progress and live-following banners would be read out continuously.
+        if !matches!(snap.banner_kind, BannerKind::Progress(_)) && !following_large {
             tree.news[0].clone_from(&banner);
         }
         let groups = [
@@ -169,7 +179,7 @@ impl App {
                 selected: false,
             });
             for &&(hit, r) in &inside {
-                let Some(part) = self.element_key(index, hit) else {
+                let Some(part) = self.element_key(win_idx, hit) else {
                     continue;
                 };
                 tree.elements.push(Element {
@@ -180,7 +190,7 @@ impl App {
                         Hit::Tab(_) => Role::Tab,
                         _ => Role::Button,
                     },
-                    name: self.element_name(index, hit, &snap),
+                    name: self.element_name(win_idx, hit, snap),
                     area: [r.left, r.top, r.right, r.bottom],
                     selected: hit == Hit::Tab(window.active),
                 });
@@ -190,27 +200,30 @@ impl App {
     }
 
     /// Keeps the description up to date once somebody has asked for it.
-    pub(super) fn describe_if_wanted(&self, index: usize) {
-        let hwnd = self.windows[index].hwnd;
+    pub(super) fn describe_if_wanted(&self, win_idx: usize, snap: &WindowChromeSnapshot) {
+        let hwnd = self.windows[win_idx].hwnd;
         if accessibility::wanted(hwnd) {
-            accessibility::show(hwnd, self.describe(index));
+            accessibility::show(hwnd, self.describe_with_snapshot(win_idx, snap));
         }
     }
 
     /// Presses the part with this key, if it is still there.
-    pub(super) fn press_element(&mut self, index: usize, key: u64) {
-        let window = &self.windows[index];
+    pub(super) fn press_element(&mut self, win_idx: usize, key: u64) {
+        let hwnd = self.windows[win_idx].hwnd;
+        if unsafe { IsWindowEnabled(hwnd) } == 0 {
+            return;
+        }
+        let window = &self.windows[win_idx];
         let snap = window.chrome_snapshot(self.installing_update);
         let found = self
-            .hit_areas(index, &snap)
+            .hit_areas(win_idx, &snap)
             .into_iter()
-            .find(|&(hit, _)| self.element_key(index, hit) == Some(key));
-        let hwnd = window.hwnd;
+            .find(|&(hit, _)| self.element_key(win_idx, hit) == Some(key));
         match found {
-            Some((Hit::Tab(pos), _)) => self.windows[index].activate(pos),
+            Some((Hit::Tab(pos), _)) => self.windows[win_idx].activate(pos),
             Some((_, r)) => {
                 let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-                self.on_button(index, hwnd, WM_LBUTTONDOWN, x, y);
+                self.on_button(win_idx, hwnd, WM_LBUTTONDOWN, x, y);
             }
             None => {}
         }

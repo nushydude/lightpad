@@ -300,7 +300,7 @@ impl Action {
 }
 
 /// Every action once, in the order of the palette.
-pub static COMMANDS: [Command; Action::ExternalKeep as usize - Action::New as usize + 1] = {
+pub static COMMANDS: &[Command] = &{
     use Action::*;
     [
         command(New, "New tab", "File: New Tab").on("Ctrl+N", Anywhere),
@@ -636,7 +636,7 @@ mod tests {
             ids.into_iter()
                 .eq(Action::New as u32..=Action::ExternalKeep as u32)
         );
-        for command in &COMMANDS {
+        for command in COMMANDS {
             assert!(!command.menu.is_empty() || !command.palette.is_empty());
         }
     }
@@ -663,7 +663,7 @@ mod tests {
 
     #[test]
     fn chords_work_anywhere_and_are_in_the_hint() {
-        for command in &COMMANDS {
+        for command in COMMANDS {
             if let Some(second) = command.shortcut.strip_prefix("Ctrl+K ") {
                 assert_eq!(command.scope, Anywhere);
                 assert!(CHORD_HINT.contains(&format!("{second}: ")), "{second}");

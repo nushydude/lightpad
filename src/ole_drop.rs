@@ -5,7 +5,7 @@
 
 use std::{ffi::c_void, ptr::null_mut};
 use windows_sys::Win32::{
-    Foundation::{E_NOINTERFACE, E_NOTIMPL, HWND, S_FALSE, S_OK},
+    Foundation::{E_FAIL, E_NOINTERFACE, E_NOTIMPL, GlobalFree, HWND, S_FALSE, S_OK},
     System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
     UI::WindowsAndMessaging::{GetParent, PostMessageW, WM_DROPFILES, WM_USER},
 };
@@ -97,15 +97,15 @@ unsafe extern "system" {
 
 static VTABLE: Vtable = Vtable {
     query_interface,
-    add_ref,
-    release: add_ref,
+    add_ref: noop_refcount,
+    release: noop_refcount,
     get_new_storage,
     get_in_place_context,
-    show_container_ui,
+    show_container_ui: noop_ok_i32,
     query_insert_object,
     delete_object,
     query_accept_data,
-    context_sensitive_help: show_container_ui,
+    context_sensitive_help: noop_ok_i32,
     get_clipboard_data,
     get_drag_drop_effect,
     get_context_menu,
@@ -123,7 +123,7 @@ pub fn attach(control: HWND) -> Box<Callback> {
     callback
 }
 
-fn global(format: u16) -> Format {
+fn hglobal_format(format: u16) -> Format {
     Format {
         format,
         device: null_mut(),
@@ -134,59 +134,79 @@ fn global(format: u16) -> Format {
 }
 
 unsafe fn offers(data: *mut DataObject, format: u16) -> bool {
-    unsafe { ((*(*data).vtable).query_get_data)(data, &global(format)) == S_OK }
+    unsafe { ((*(*data).vtable).query_get_data)(data, &hglobal_format(format)) == S_OK }
 }
 
-/// Sends the dropped files on as if they had been dropped on the window around the control.
-unsafe fn forward_files(control: HWND, data: *mut DataObject) {
-    unsafe {
-        let mut medium = Medium {
-            kind: 0,
-            global: null_mut(),
-            owner: null_mut(),
-        };
-        if ((*(*data).vtable).get_data)(data, &global(CF_HDROP), &mut medium) != S_OK {
-            return;
-        }
-        if medium.kind == TYMED_HGLOBAL {
-            // The receiver frees what it gets, so it gets a copy.
-            let size = GlobalSize(medium.global);
-            let copy = GlobalAlloc(GMEM_MOVEABLE, size);
-            let (from, to) = (GlobalLock(medium.global), GlobalLock(copy));
-            if !from.is_null() && !to.is_null() {
-                std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, size);
-            }
-            GlobalUnlock(medium.global);
-            GlobalUnlock(copy);
-            if !to.is_null() {
-                PostMessageW(GetParent(control), WM_DROPFILES, copy as usize, 0);
-            }
-        }
-        ReleaseStgMedium(&mut medium);
+struct StgMediumGuard(Medium);
+
+impl Drop for StgMediumGuard {
+    fn drop(&mut self) {
+        unsafe { ReleaseStgMedium(&mut self.0) };
     }
 }
 
-/// The text that is about to be inserted.
-unsafe fn dropped_text(data: *mut DataObject) -> Vec<u16> {
+unsafe fn fetch_hglobal(data: *mut DataObject, format: u16) -> Option<StgMediumGuard> {
     let mut medium = Medium {
         kind: 0,
         global: null_mut(),
         owner: null_mut(),
     };
-    let mut units = Vec::new();
+    if unsafe { ((*(*data).vtable).get_data)(data, &hglobal_format(format), &mut medium) } != S_OK {
+        return None;
+    }
+    let guard = StgMediumGuard(medium);
+    (guard.0.kind == TYMED_HGLOBAL).then_some(guard)
+}
+
+/// Sends the dropped files on as if they had been dropped on the window around the control.
+unsafe fn forward_files(control: HWND, data: *mut DataObject) {
     unsafe {
-        if ((*(*data).vtable).get_data)(data, &global(CF_UNICODETEXT), &mut medium) != S_OK {
-            return units;
-        }
-        if medium.kind == TYMED_HGLOBAL {
-            let text = GlobalLock(medium.global) as *const u16;
-            if !text.is_null() {
-                let all = std::slice::from_raw_parts(text, GlobalSize(medium.global) / 2);
-                units.extend(all.iter().take_while(|&&unit| unit != 0));
-                GlobalUnlock(medium.global);
+        let Some(guard) = fetch_hglobal(data, CF_HDROP) else {
+            return;
+        };
+        let handle = guard.0.global;
+        // The receiver frees what it gets, so it gets a copy.
+        let size = GlobalSize(handle);
+        if size > 0 {
+            let copy = GlobalAlloc(GMEM_MOVEABLE, size);
+            if !copy.is_null() {
+                let from = GlobalLock(handle);
+                let to = GlobalLock(copy);
+                let copied = if !from.is_null() && !to.is_null() {
+                    std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, size);
+                    true
+                } else {
+                    false
+                };
+                if !from.is_null() {
+                    GlobalUnlock(handle);
+                }
+                if !to.is_null() {
+                    GlobalUnlock(copy);
+                }
+                if !copied || PostMessageW(GetParent(control), WM_DROPFILES, copy as usize, 0) == 0
+                {
+                    GlobalFree(copy);
+                }
             }
         }
-        ReleaseStgMedium(&mut medium);
+    }
+}
+
+/// The text that is about to be inserted.
+unsafe fn dropped_text(data: *mut DataObject) -> Vec<u16> {
+    let mut units = Vec::new();
+    unsafe {
+        let Some(guard) = fetch_hglobal(data, CF_UNICODETEXT) else {
+            return units;
+        };
+        let handle = guard.0.global;
+        let text = GlobalLock(handle) as *const u16;
+        if !text.is_null() {
+            let all = std::slice::from_raw_parts(text, GlobalSize(handle) / 2);
+            units.extend(all.iter().take_while(|&&unit| unit != 0));
+            GlobalUnlock(handle);
+        }
     }
     units
 }
@@ -196,16 +216,16 @@ unsafe extern "system" fn query_accept_data(
     data: *mut DataObject,
     format: *mut u16,
     operation: u32,
-    really: i32,
+    is_commit: i32,
     _picture: *mut c_void,
 ) -> i32 {
     unsafe {
         if data.is_null() || format.is_null() {
             return S_FALSE;
         }
-        if offers(data, CF_HDROP) {
+        if operation == RECO_DROP && offers(data, CF_HDROP) {
             *format = CF_HDROP;
-            if really == 0 {
+            if is_commit == 0 {
                 return S_OK;
             }
             forward_files((*this).control, data);
@@ -214,7 +234,7 @@ unsafe extern "system" fn query_accept_data(
         if offers(data, CF_UNICODETEXT) {
             *format = CF_UNICODETEXT;
             let control = (*this).control;
-            if really != 0 && operation == RECO_DROP && crate::editor::records_drops(control) {
+            if is_commit != 0 && operation == RECO_DROP && crate::editor::records_drops(control) {
                 // The selection is where the text would go by now.
                 if crate::editor::take_drop(control, dropped_text(data)) {
                     return S_FALSE;
@@ -223,7 +243,7 @@ unsafe extern "system" fn query_accept_data(
             return S_OK;
         }
         // Anything else has nothing that could go into a text file.
-        windows_sys::Win32::Foundation::E_FAIL
+        E_FAIL
     }
 }
 
@@ -246,7 +266,7 @@ unsafe extern "system" fn query_interface(
 }
 
 /// The control's state owns the callback, so references are not counted.
-unsafe extern "system" fn add_ref(_this: *mut Callback) -> u32 {
+unsafe extern "system" fn noop_refcount(_this: *mut Callback) -> u32 {
     1
 }
 
@@ -263,7 +283,7 @@ unsafe extern "system" fn get_in_place_context(
     E_NOTIMPL
 }
 
-unsafe extern "system" fn show_container_ui(_: *mut Callback, _: i32) -> i32 {
+unsafe extern "system" fn noop_ok_i32(_: *mut Callback, _: i32) -> i32 {
     S_OK
 }
 
@@ -428,21 +448,28 @@ mod tests {
             vtable: &VTABLE,
             control: null_mut(),
         };
-        let mut ask = |formats, wanted| {
+        let mut ask = |formats, wanted, operation| {
             let mut fake = Fake {
                 object: DataObject { vtable: &vtable },
                 formats,
             };
             let mut format = wanted;
             let data = &mut fake as *mut Fake as *mut DataObject;
-            let result =
-                unsafe { query_accept_data(&mut callback, data, &mut format, 0, 0, null_mut()) };
+            let result = unsafe {
+                query_accept_data(&mut callback, data, &mut format, operation, 0, null_mut())
+            };
             (result == S_OK, format)
         };
-        assert_eq!(ask(&[RTF, CF_UNICODETEXT], RTF), (true, CF_UNICODETEXT));
-        assert_eq!(ask(&[CF_UNICODETEXT], 0), (true, CF_UNICODETEXT));
-        assert_eq!(ask(&[CF_HDROP], 0), (true, CF_HDROP));
-        assert!(!ask(&[BITMAP], BITMAP).0);
-        assert!(!ask(&[RTF], RTF).0);
+        assert_eq!(ask(&[RTF, CF_UNICODETEXT], RTF, 0), (true, CF_UNICODETEXT));
+        assert_eq!(ask(&[CF_UNICODETEXT], 0, 0), (true, CF_UNICODETEXT));
+        assert_eq!(ask(&[CF_HDROP], 0, RECO_DROP), (true, CF_HDROP));
+        // Pasting clipboard content with both CF_HDROP and text must paste text, not open files.
+        assert_eq!(
+            ask(&[CF_HDROP, CF_UNICODETEXT], 0, 0),
+            (true, CF_UNICODETEXT)
+        );
+        assert!(!ask(&[CF_HDROP], 0, 0).0);
+        assert!(!ask(&[BITMAP], BITMAP, 0).0);
+        assert!(!ask(&[RTF], RTF, 0).0);
     }
 }
