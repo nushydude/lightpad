@@ -33,31 +33,50 @@ pub fn triple_click_range(
     if text.is_empty() {
         return (0, 0);
     }
-    let mut pos = byte_offset.min(text.len());
-    while pos > 0 && !text.is_char_boundary(pos) {
-        pos -= 1;
-    }
+    let pos = crate::search::floor_char_boundary(text, byte_offset);
     let (mut sel_s, mut sel_e) = (current_sel.0.min(text.len()), current_sel.1.min(text.len()));
     if sel_s > sel_e {
         std::mem::swap(&mut sel_s, &mut sel_e);
     }
-    while sel_s > 0 && !text.is_char_boundary(sel_s) {
-        sel_s -= 1;
-    }
+    sel_s = crate::search::floor_char_boundary(text, sel_s);
     while sel_e < text.len() && !text.is_char_boundary(sel_e) {
         sel_e += 1;
     }
     let normalized_sel = (sel_s, sel_e);
 
     let (line_start, line_end) = line_bounds(text, pos, pos);
-    let mut candidates: Vec<(usize, usize)> = Vec::new();
+    const BRACKET_WINDOW: usize = 65_536;
+    let mut win_start = pos.saturating_sub(BRACKET_WINDOW);
+    while win_start < text.len() && !text.is_char_boundary(win_start) {
+        win_start += 1;
+    }
+    let win_end = crate::search::floor_char_boundary(text, pos.saturating_add(BRACKET_WINDOW));
+
+    let mut candidates = Vec::new();
     let mut push = |s: usize, e: usize| {
         if s <= pos && pos <= e && s < e {
             candidates.push((s, e));
         }
     };
+    collect_quote_candidates(text, line_start, line_end, &mut push);
+    collect_bracket_candidates(text, win_start, win_end, &mut push);
+    collect_tag_inner_candidate(text, pos, win_start, win_end, &mut push);
+    collect_angle_bracket_candidate(text, pos, line_start, line_end, &mut push);
 
-    // 1. Quotes on the current logical line ("...", '...', `...`).
+    candidates.sort_by(|a, b| (a.1 - a.0).cmp(&(b.1 - b.0)).then_with(|| b.0.cmp(&a.0)));
+    candidates.dedup();
+    candidates
+        .into_iter()
+        .find(|&cand| cand != normalized_sel)
+        .unwrap_or((line_start, line_end))
+}
+
+fn collect_quote_candidates(
+    text: &str,
+    line_start: usize,
+    line_end: usize,
+    push: &mut impl FnMut(usize, usize),
+) {
     let line = &text[line_start..line_end];
     for quote in ['"', '\'', '`'] {
         let mut open: Option<usize> = None;
@@ -94,41 +113,46 @@ pub fn triple_click_range(
             }
         }
     }
+}
 
-    // 2. Balanced brackets (), [], {} in a +/- 64 KiB window around `pos`.
-    const BRACKET_WINDOW: usize = 65_536;
-    let mut win_start = pos.saturating_sub(BRACKET_WINDOW);
-    while win_start < text.len() && !text.is_char_boundary(win_start) {
-        win_start += 1;
+fn collect_bracket_candidates(
+    text: &str,
+    win_start: usize,
+    win_end: usize,
+    push: &mut impl FnMut(usize, usize),
+) {
+    if win_start >= win_end {
+        return;
     }
-    let mut win_end = pos.saturating_add(BRACKET_WINDOW).min(text.len());
-    while win_end > 0 && !text.is_char_boundary(win_end) {
-        win_end -= 1;
-    }
-    if win_start < win_end {
-        let mut stack: Vec<(u8, usize)> = Vec::new();
-        for (rel, b) in text[win_start..win_end].bytes().enumerate() {
-            let abs = win_start + rel;
-            match b {
-                b'(' | b'[' | b'{' => stack.push((b, abs)),
-                b')' | b']' | b'}' => {
-                    let expected = match b {
-                        b')' => b'(',
-                        b']' => b'[',
-                        _ => b'{',
-                    };
-                    if let Some(idx) = stack.iter().rposition(|&(op, _)| op == expected) {
-                        let (_, open_abs) = stack[idx];
-                        stack.truncate(idx);
-                        push(open_abs + 1, abs);
-                    }
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    for (rel, b) in text[win_start..win_end].bytes().enumerate() {
+        let abs = win_start + rel;
+        match b {
+            b'(' | b'[' | b'{' => stack.push((b, abs)),
+            b')' | b']' | b'}' => {
+                let expected = match b {
+                    b')' => b'(',
+                    b']' => b'[',
+                    _ => b'{',
+                };
+                if let Some(idx) = stack.iter().rposition(|&(op, _)| op == expected) {
+                    let (_, open_abs) = stack[idx];
+                    stack.truncate(idx);
+                    push(open_abs + 1, abs);
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
+}
 
-    // 3. XML/HTML tag inner content (>...</).
+fn collect_tag_inner_candidate(
+    text: &str,
+    pos: usize,
+    win_start: usize,
+    win_end: usize,
+    push: &mut impl FnMut(usize, usize),
+) {
     let bytes = text.as_bytes();
     let back_bytes = pos.saturating_sub(win_start);
     let back_gt = (0..back_bytes)
@@ -140,34 +164,42 @@ pub fn triple_click_range(
             _ => None,
         })
         .flatten();
-    if let Some(gt_idx) = back_gt {
-        let not_self_closing = gt_idx == 0 || bytes[gt_idx - 1] != b'/';
-        let tag_start_floor = gt_idx.saturating_sub(2_048);
-        let has_tag_open = (tag_start_floor..gt_idx)
-            .rev()
-            .find_map(|idx| match bytes[idx] {
-                b'<' => Some(true),
-                b'>' => Some(false),
-                _ => None,
-            })
-            .unwrap_or(false);
-        if not_self_closing && has_tag_open {
-            let fwd_lt = (pos..win_end)
-                .find_map(|idx| match bytes[idx] {
-                    b'<' => Some(Some(idx)),
-                    b'>' => Some(None),
-                    _ => None,
-                })
-                .flatten();
-            if let Some(lt_idx) = fwd_lt {
-                if text[lt_idx..].starts_with("</") {
-                    push(gt_idx + 1, lt_idx);
-                }
-            }
+    let Some(gt_idx) = back_gt else { return };
+    let not_self_closing = gt_idx == 0 || bytes[gt_idx - 1] != b'/';
+    let tag_start_floor = gt_idx.saturating_sub(2_048);
+    let has_tag_open = (tag_start_floor..gt_idx)
+        .rev()
+        .find_map(|idx| match bytes[idx] {
+            b'<' => Some(true),
+            b'>' => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
+    if !not_self_closing || !has_tag_open {
+        return;
+    }
+    let fwd_lt = (pos..win_end)
+        .find_map(|idx| match bytes[idx] {
+            b'<' => Some(Some(idx)),
+            b'>' => Some(None),
+            _ => None,
+        })
+        .flatten();
+    if let Some(lt_idx) = fwd_lt {
+        if text[lt_idx..].starts_with("</") {
+            push(gt_idx + 1, lt_idx);
         }
     }
+}
 
-    // 4. Single-line angle brackets (<...>).
+fn collect_angle_bracket_candidate(
+    text: &str,
+    pos: usize,
+    line_start: usize,
+    line_end: usize,
+    push: &mut impl FnMut(usize, usize),
+) {
+    let bytes = text.as_bytes();
     let line_pos = pos.clamp(line_start, line_end);
     let prev_lt = (line_start..line_pos)
         .rev()
@@ -186,14 +218,6 @@ pub fn triple_click_range(
             push(lt_idx + 1, gt_idx);
         }
     }
-
-    candidates.sort_by(|a, b| (a.1 - a.0).cmp(&(b.1 - b.0)).then_with(|| b.0.cmp(&a.0)));
-    candidates.dedup();
-
-    candidates
-        .into_iter()
-        .find(|&cand| cand != normalized_sel)
-        .unwrap_or((line_start, line_end))
 }
 
 /// Duplicates the selected text (if non-empty) or the current line below itself.
@@ -324,92 +348,119 @@ pub fn toggle_comment(
     let lines: Vec<&str> = slice.split('\n').collect();
     let has_non_empty = lines.iter().any(|line| !line.trim().is_empty());
 
-    let transformed: Vec<String> = match style {
-        CommentStyle::Line(prefix) => {
-            let all_commented = has_non_empty
-                && lines
-                    .iter()
-                    .filter(|l| !l.trim().is_empty())
-                    .all(|l| l.trim_start().starts_with(prefix));
-            if all_commented {
-                lines
-                    .iter()
-                    .map(|l| {
-                        let indent = l.len() - l.trim_start().len();
-                        let rest = &l[indent..];
-                        if let Some(after) = rest.strip_prefix(prefix) {
-                            let stripped = after.strip_prefix(' ').unwrap_or(after);
-                            format!("{}{}", &l[..indent], stripped)
-                        } else {
-                            (*l).to_owned()
-                        }
-                    })
-                    .collect()
-            } else {
-                let min_indent = lines
-                    .iter()
-                    .filter(|l| !l.trim().is_empty())
-                    .map(|l| l.len() - l.trim_start().len())
-                    .min()
-                    .unwrap_or(0);
-                lines
-                    .iter()
-                    .map(|l| {
-                        if l.trim().is_empty() && has_non_empty {
-                            (*l).to_owned()
-                        } else {
-                            // Lines may indent with different-width characters (space, NBSP).
-                            let mut split = min_indent;
-                            while !l.is_char_boundary(split) {
-                                split -= 1;
-                            }
-                            format!("{}{} {}", &l[..split], prefix, &l[split..])
-                        }
-                    })
-                    .collect()
-            }
-        }
+    let transformed = match style {
+        CommentStyle::Line(prefix) => toggle_line_comments(&lines, has_non_empty, prefix),
         CommentStyle::Block(open, close) => {
-            let all_commented = has_non_empty
-                && lines.iter().filter(|l| !l.trim().is_empty()).all(|l| {
-                    let t = l.trim();
-                    t.starts_with(open) && t.ends_with(close) && t.len() >= open.len() + close.len()
-                });
-            lines
-                .iter()
-                .map(|l| {
-                    if l.trim().is_empty() && has_non_empty {
-                        return (*l).to_owned();
-                    }
-                    let indent = l.len() - l.trim_start().len();
-                    let trimmed = l[indent..].trim_end();
-                    if all_commented {
-                        let inner = trimmed
-                            .strip_prefix(open)
-                            .and_then(|r| r.strip_suffix(close))
-                            .unwrap_or(trimmed);
-                        let inner = inner.strip_prefix(' ').unwrap_or(inner);
-                        let inner = inner.strip_suffix(' ').unwrap_or(inner);
-                        format!("{}{}", &l[..indent], inner)
-                    } else {
-                        format!("{}{} {} {}", &l[..indent], open, trimmed, close)
-                    }
-                })
-                .collect()
+            toggle_block_comments(&lines, has_non_empty, open, close)
         }
     };
 
     let joined = transformed.join("\n");
-    let mut out = String::with_capacity(text.len() + joined.len());
-    out.push_str(&text[..ls]);
-    out.push_str(&joined);
-    out.push_str(&text[le..]);
+    let out = splice_range(text, ls, le, &joined);
     if s == e {
         let caret = ls + caret_after_comment(slice, &joined, s - ls, style);
         return Some((out, caret, caret));
     }
     let new_end = ls + joined.len();
     Some((out, ls, new_end))
+}
+
+fn toggle_line_comments(lines: &[&str], has_non_empty: bool, prefix: &str) -> Vec<String> {
+    let all_commented = has_non_empty
+        && lines
+            .iter()
+            .filter(|l| !l.trim().is_empty())
+            .all(|l| l.trim_start().starts_with(prefix));
+    if all_commented {
+        lines
+            .iter()
+            .map(|l| {
+                let indent = l.len() - l.trim_start().len();
+                let rest = &l[indent..];
+                if let Some(after) = rest.strip_prefix(prefix) {
+                    let stripped = after.strip_prefix(' ').unwrap_or(after);
+                    format!("{}{}", &l[..indent], stripped)
+                } else {
+                    (*l).to_owned()
+                }
+            })
+            .collect()
+    } else {
+        let min_indent = lines
+            .iter()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.len() - l.trim_start().len())
+            .min()
+            .unwrap_or(0);
+        lines
+            .iter()
+            .map(|l| {
+                if l.trim().is_empty() && has_non_empty {
+                    (*l).to_owned()
+                } else {
+                    // Lines may indent with different-width characters (space, NBSP).
+                    let split = crate::search::floor_char_boundary(l, min_indent);
+                    format!("{}{} {}", &l[..split], prefix, &l[split..])
+                }
+            })
+            .collect()
+    }
+}
+
+fn toggle_block_comments(
+    lines: &[&str],
+    has_non_empty: bool,
+    open: &str,
+    close: &str,
+) -> Vec<String> {
+    let all_commented = has_non_empty
+        && lines.iter().filter(|l| !l.trim().is_empty()).all(|l| {
+            let t = l.trim();
+            t.starts_with(open) && t.ends_with(close) && t.len() >= open.len() + close.len()
+        });
+    lines
+        .iter()
+        .map(|l| {
+            if l.trim().is_empty() && has_non_empty {
+                return (*l).to_owned();
+            }
+            let indent = l.len() - l.trim_start().len();
+            let trimmed = l[indent..].trim_end();
+            if all_commented {
+                let inner = trimmed
+                    .strip_prefix(open)
+                    .and_then(|r| r.strip_suffix(close))
+                    .unwrap_or(trimmed);
+                let inner = inner.strip_prefix(' ').unwrap_or(inner);
+                let inner = inner.strip_suffix(' ').unwrap_or(inner);
+                format!("{}{}", &l[..indent], inner)
+            } else {
+                format!("{}{} {} {}", &l[..indent], open, trimmed, close)
+            }
+        })
+        .collect()
+}
+
+fn splice_range(text: &str, start: usize, end: usize, replacement: &str) -> String {
+    let mut out = String::with_capacity(text.len() - (end - start) + replacement.len());
+    out.push_str(&text[..start]);
+    out.push_str(replacement);
+    out.push_str(&text[end..]);
+    out
+}
+
+fn map_line_block(
+    text: &str,
+    start: usize,
+    end: usize,
+    transform: impl FnOnce(&mut Vec<&str>),
+) -> (String, usize, usize) {
+    let (ls, le) = target_line_block(text, start, end);
+    let mut lines: Vec<&str> = text[ls..le].split('\n').collect();
+    transform(&mut lines);
+    let joined = lines.join("\n");
+    let new_end = ls + joined.len();
+    (splice_range(text, ls, le, &joined), ls, new_end)
 }
 
 /// Sorts lines in the selected range (or whole document if single-line/empty selection).
@@ -419,59 +470,34 @@ pub fn sort_lines(
     end: usize,
     descending: bool,
 ) -> (String, usize, usize) {
-    let s = start.min(text.len());
-    let e = end.max(s).min(text.len());
-    let has_multiline_sel = s < e && text[s..e].contains('\n');
-    let (ls, le) = if has_multiline_sel {
-        line_bounds(text, s, e)
-    } else {
-        let trimmed_end = text.strip_suffix('\n').map_or(text.len(), str::len);
-        (0, trimmed_end)
-    };
-    let mut lines: Vec<&str> = text[ls..le].split('\n').collect();
-    lines.sort_by(|a, b| {
-        let ord = a
-            .to_ascii_lowercase()
-            .cmp(&b.to_ascii_lowercase())
-            .then_with(|| a.cmp(b));
-        if descending { ord.reverse() } else { ord }
-    });
-    let joined = lines.join("\n");
-    let mut out = String::with_capacity(text.len());
-    out.push_str(&text[..ls]);
-    out.push_str(&joined);
-    out.push_str(&text[le..]);
-    (out, ls, ls + joined.len())
+    map_line_block(text, start, end, |lines| {
+        lines.sort_by(|a, b| {
+            let ord = a
+                .bytes()
+                .map(|c| c.to_ascii_lowercase())
+                .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+                .then_with(|| a.cmp(b));
+            if descending { ord.reverse() } else { ord }
+        });
+    })
 }
 
 /// Removes duplicate lines in the selected range (or whole document), preserving first-seen order.
 /// Returns `(new_text, removed_count, new_sel_start, new_sel_end)`.
 pub fn deduplicate_lines(text: &str, start: usize, end: usize) -> (String, usize, usize, usize) {
-    let s = start.min(text.len());
-    let e = end.max(s).min(text.len());
-    let has_multiline_sel = s < e && text[s..e].contains('\n');
-    let (ls, le) = if has_multiline_sel {
-        line_bounds(text, s, e)
-    } else {
-        let trimmed_end = text.strip_suffix('\n').map_or(text.len(), str::len);
-        (0, trimmed_end)
-    };
-    let mut seen = HashSet::new();
-    let mut kept = Vec::new();
     let mut removed = 0usize;
-    for line in text[ls..le].split('\n') {
-        if seen.insert(line) {
-            kept.push(line);
-        } else {
-            removed += 1;
-        }
-    }
-    let joined = kept.join("\n");
-    let mut out = String::with_capacity(text.len());
-    out.push_str(&text[..ls]);
-    out.push_str(&joined);
-    out.push_str(&text[le..]);
-    (out, removed, ls, ls + joined.len())
+    let (out, ls, le) = map_line_block(text, start, end, |lines| {
+        let mut seen = HashSet::with_capacity(lines.len());
+        lines.retain(|line| {
+            if seen.insert(*line) {
+                true
+            } else {
+                removed += 1;
+                false
+            }
+        });
+    });
+    (out, removed, ls, le)
 }
 
 /// Trims trailing spaces and tabs from every line in `text`.
@@ -495,7 +521,7 @@ pub fn trim_trailing_whitespace(text: &str) -> (String, usize) {
 /// Deletes each logical line touched by `ranges` (each as a `(start, end)` byte span) once.
 /// Handles the last line without a trailing newline cleanly.
 /// Returns `(new_text, new_caret, new_caret)`.
-pub fn delete_lines_ranges(text: &str, ranges: &[(usize, usize)]) -> (String, usize, usize) {
+fn delete_lines_ranges(text: &str, ranges: &[(usize, usize)]) -> (String, usize, usize) {
     if text.is_empty() || ranges.is_empty() {
         return (text.to_owned(), 0, 0);
     }
@@ -616,6 +642,7 @@ pub fn indent_lines(
         if idx > 0 {
             out_block.push('\n');
         }
+        let new_line_start = ls + out_block.len();
         let delta: isize = if outdent {
             let remove = if line.starts_with('\t') {
                 1
@@ -641,11 +668,11 @@ pub fn indent_lines(
 
         let line_end_abs = line_start_abs + line.len();
         if delta != 0 {
-            if idx == 0 && s > line_start_abs {
-                new_s = (new_s as isize + delta).max(line_start_abs as isize) as usize;
+            if idx == 0 && (s > line_start_abs || s == e) {
+                new_s = (new_s as isize + delta).max(new_line_start as isize) as usize;
             }
             if e > line_start_abs || (e == line_start_abs && s == e) {
-                new_e = (new_e as isize + delta).max(line_start_abs as isize) as usize;
+                new_e = (new_e as isize + delta).max(new_line_start as isize) as usize;
             }
         }
         line_start_abs = line_end_abs + 1;
@@ -654,10 +681,7 @@ pub fn indent_lines(
     if !changed {
         return None;
     }
-    let mut out = String::with_capacity(text.len() + out_block.len());
-    out.push_str(&text[..ls]);
-    out.push_str(&out_block);
-    out.push_str(&text[le..]);
+    let out = splice_range(text, ls, le, &out_block);
     let max = out.len();
     let ns = new_s.min(max);
     let ne = new_e.max(ns).min(max);
@@ -684,17 +708,17 @@ pub fn select_expand_line(text: &str, start: usize, end: usize) -> (usize, usize
         let next_e = text[e..].find('\n').map_or(text.len(), |rel| e + rel + 1);
         return (ls, next_e);
     }
-    let probe = if e > s && text.as_bytes()[e - 1] == b'\n' {
+    let new_end = if e > s && text.as_bytes()[e - 1] == b'\n' {
         e
     } else {
         text[e..].find('\n').map_or(text.len(), |rel| e + rel + 1)
     };
-    (ls, probe)
+    (ls, new_end)
 }
 
 /// Natural order comparison: numeric runs compare by value (`item2` < `item10`),
 /// non-digits compare case-insensitively with exact tie-breaking.
-pub fn cmp_natural(a: &str, b: &str) -> std::cmp::Ordering {
+fn cmp_natural(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -745,8 +769,8 @@ pub fn cmp_natural(a: &str, b: &str) -> std::cmp::Ordering {
             bi += bc.len_utf8();
         }
     }
-    ab.len()
-        .cmp(&bb.len())
+    (ab.len() - ai)
+        .cmp(&(bb.len() - bi))
         .then(leading_zero_tie)
         .then_with(|| a.cmp(b))
 }
@@ -770,31 +794,17 @@ pub fn sort_lines_natural(
     end: usize,
     descending: bool,
 ) -> (String, usize, usize) {
-    let (ls, le) = target_line_block(text, start, end);
-    let mut lines: Vec<&str> = text[ls..le].split('\n').collect();
-    lines.sort_by(|a, b| {
-        let ord = cmp_natural(a, b);
-        if descending { ord.reverse() } else { ord }
-    });
-    let joined = lines.join("\n");
-    let mut out = String::with_capacity(text.len());
-    out.push_str(&text[..ls]);
-    out.push_str(&joined);
-    out.push_str(&text[le..]);
-    (out, ls, ls + joined.len())
+    map_line_block(text, start, end, |lines| {
+        lines.sort_by(|a, b| {
+            let ord = cmp_natural(a, b);
+            if descending { ord.reverse() } else { ord }
+        });
+    })
 }
 
 /// Reverses line order in the selected range (or whole document), preserving final newline state.
 pub fn reverse_lines(text: &str, start: usize, end: usize) -> (String, usize, usize) {
-    let (ls, le) = target_line_block(text, start, end);
-    let mut lines: Vec<&str> = text[ls..le].split('\n').collect();
-    lines.reverse();
-    let joined = lines.join("\n");
-    let mut out = String::with_capacity(text.len());
-    out.push_str(&text[..ls]);
-    out.push_str(&joined);
-    out.push_str(&text[le..]);
-    (out, ls, ls + joined.len())
+    map_line_block(text, start, end, |lines| lines.reverse())
 }
 
 /// Removes zero-length lines in the selected range (or whole document), preserving whitespace-only lines.
@@ -814,14 +824,8 @@ pub fn remove_empty_lines(text: &str, start: usize, end: usize) -> (String, usiz
         }
     }
     let joined = kept.join("\n");
-    let mut out = String::with_capacity(text.len());
-    out.push_str(&text[..ls]);
-    out.push_str(&joined);
-    if joined.is_empty() && ls == 0 && le < text.len() {
-        // Whole document was only empty lines + trailing newline -> don't leave a lone '\n'.
-    } else {
-        out.push_str(&text[le..]);
-    }
+    let drop_sep = joined.is_empty() && ls == 0 && text[le..].starts_with('\n');
+    let out = splice_range(text, ls, le + usize::from(drop_sep), &joined);
     (out, removed, ls, ls + joined.len())
 }
 
@@ -839,11 +843,12 @@ pub fn transform_case(text: &str, start: usize, end: usize, upper: bool) -> (Str
     } else {
         text[target_s..target_e].to_lowercase()
     };
-    let mut out = String::with_capacity(text.len());
-    out.push_str(&text[..target_s]);
-    out.push_str(&converted);
-    out.push_str(&text[target_e..]);
-    (out, target_s, target_s + converted.len())
+    let new_end = target_s + converted.len();
+    (
+        splice_range(text, target_s, target_e, &converted),
+        target_s,
+        new_end,
+    )
 }
 
 #[cfg(test)]
@@ -1095,5 +1100,35 @@ mod tests {
         assert_eq!((out.as_str(), start, end), ("  ab", 2, 2));
         let (out, start, end) = toggle_comment("/* a */", 7, 7, Language::Css).unwrap();
         assert_eq!((out.as_str(), start, end), ("a", 1, 1));
+    }
+
+    #[test]
+    fn audit_regression_remove_empty_cmp_natural_and_indent() {
+        // Leading empty-line selection must not delete the rest of the document.
+        let (out, removed, _, _) = remove_empty_lines("\n\nhello\nworld", 0, 2);
+        assert_eq!(out, "hello\nworld");
+        assert_eq!(removed, 2);
+
+        // cmp_natural must be a strict weak order (transitive across leading-zero pairs).
+        let mut items = ["1b", "01a", "01", "1", "01b", "1a"];
+        items.sort_by(|a, b| cmp_natural(a, b));
+        for i in 0..items.len() {
+            for j in i + 1..items.len() {
+                assert_eq!(
+                    cmp_natural(items[i], items[j]),
+                    std::cmp::Ordering::Less,
+                    "{} vs {}",
+                    items[i],
+                    items[j]
+                );
+                assert_eq!(cmp_natural(items[j], items[i]), std::cmp::Ordering::Greater);
+            }
+        }
+
+        // Indenting with collapsed caret at col 0 keeps caret collapsed; multi-line outdent clamps post-edit.
+        let (indented, s, e) = indent_lines("abc", 0, 0, "  ", false).unwrap();
+        assert_eq!((indented.as_str(), s, e), ("  abc", 2, 2));
+        let (outdented, s, e) = indent_lines("    aaa\n    bbb", 0, 10, "    ", true).unwrap();
+        assert_eq!((outdented.as_str(), s, e), ("aaa\nbbb", 0, 4));
     }
 }

@@ -7,12 +7,14 @@
 //! JSON output is capped at 32 MiB while it is being generated.
 
 use crate::document::Language;
+use serde::{Deserialize, Serialize};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     thread,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Indent {
     #[default]
     Spaces2,
@@ -162,10 +164,17 @@ pub fn validate_document(
     if input.trim().is_empty() {
         return Ok(());
     }
-    isolated(input, |input| {
-        validate_with_parser(language, extension, input)
-    })
-    .unwrap_or_else(|message| {
+    let result = if matches!(language, Language::Json | Language::Xml) {
+        catch_panic(input, |input| {
+            validate_with_parser(language, extension, input)
+        })
+        .ok_or_else(|| "The formatter failed on this document".to_owned())
+    } else {
+        isolated(input, |input| {
+            validate_with_parser(language, extension, input)
+        })
+    };
+    result.unwrap_or_else(|message| {
         Err(Diagnostic {
             line: None,
             column: None,
@@ -199,11 +208,8 @@ fn validate_with_parser(
             Ok(())
         }
         Language::Html => {
-            let opts = markup_options(Indent::Spaces2);
-            markup_fmt::format_text(input, markup_fmt::Language::Html, &opts, |code, _| {
-                Ok(code.into())
-            })
-            .map_err(|e| diagnostic_from_error(&e.to_string()))?;
+            format_parsed_markup(input, false, Indent::Spaces2)
+                .map_err(|e| diagnostic_from_error(&e))?;
             Ok(())
         }
         _ => Ok(()),
@@ -211,39 +217,52 @@ fn validate_with_parser(
 }
 
 fn validate_xml(input: &str) -> Result<(), Diagnostic> {
-    let mut reader = quick_xml::Reader::from_str(input);
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Eof) => return Ok(()),
-            Ok(quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e)) => {
-                for attr in e.attributes() {
-                    if let Err(err) = attr {
-                        let pos = reader.error_position() as usize;
-                        let (line, col) = byte_to_line_col(input, pos);
-                        return Err(Diagnostic {
-                            line: Some(line),
-                            column: Some(col),
-                            message: err.to_string(),
-                        });
-                    }
+    let diag_at = |pos: usize, message: String| {
+        let (line, column) = byte_to_line_col(input, pos);
+        Diagnostic {
+            line: Some(line),
+            column: Some(column),
+            message,
+        }
+    };
+    let check_attrs =
+        |e: &quick_xml::events::BytesStart<'_>, pos: usize| -> Result<(), Diagnostic> {
+            for attr in e.attributes() {
+                if let Err(err) = attr {
+                    return Err(diag_at(pos, err.to_string()));
                 }
             }
-            Ok(_) => {}
-            Err(err) => {
-                let pos = reader.error_position() as usize;
-                let (line, col) = byte_to_line_col(input, pos);
-                return Err(Diagnostic {
-                    line: Some(line),
-                    column: Some(col),
-                    message: err.to_string(),
-                });
+            Ok(())
+        };
+    let mut reader = quick_xml::Reader::from_str(input);
+    let mut open_tags: Vec<(String, usize)> = Vec::new();
+    loop {
+        let before = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Eof) => {
+                if let Some((tag, pos)) = open_tags.pop() {
+                    return Err(diag_at(pos, format!("Unclosed tag <{tag}>")));
+                }
+                return Ok(());
             }
+            Ok(quick_xml::events::Event::Start(e)) => {
+                check_attrs(&e, reader.error_position() as usize)?;
+                open_tags.push((e.name().0.to_owned(), before));
+            }
+            Ok(quick_xml::events::Event::Empty(e)) => {
+                check_attrs(&e, reader.error_position() as usize)?;
+            }
+            Ok(quick_xml::events::Event::End(_)) => {
+                open_tags.pop();
+            }
+            Ok(_) => {}
+            Err(err) => return Err(diag_at(reader.error_position() as usize, err.to_string())),
         }
     }
 }
 
 fn byte_to_line_col(input: &str, byte_offset: usize) -> (usize, usize) {
-    let clamped = byte_offset.min(input.len());
+    let clamped = crate::search::floor_char_boundary(input, byte_offset);
     let mut line = 1usize;
     let mut line_start = 0usize;
     for (idx, b) in input.as_bytes()[..clamped].iter().enumerate() {
@@ -274,27 +293,32 @@ fn diagnostic_from_error(raw: &str) -> Diagnostic {
     }
 }
 
+fn parse_leading_digits(s: &str) -> Option<usize> {
+    let end = s
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(s.len());
+    (end > 0).then(|| s[..end].parse().ok()).flatten()
+}
+
 fn extract_line_col(text: &str) -> (Option<usize>, Option<usize>) {
     // Handles patterns like "Line 3, column 5", "at line 3 column 5", "3:5"
-    let lower = text.to_ascii_lowercase();
-    if let Some(pos) = lower.find("line ") {
-        let rest = &lower[pos + 5..];
-        let line: Option<usize> = rest
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .parse()
-            .ok();
-        let col = rest.find("col").and_then(|cpos| {
-            let after = &rest[cpos..];
-            after
-                .chars()
-                .skip_while(|c| !c.is_ascii_digit())
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .parse()
-                .ok()
-        });
+    let bytes = text.as_bytes();
+    if let Some(pos) = bytes
+        .windows(5)
+        .position(|w| w.eq_ignore_ascii_case(b"line "))
+    {
+        let rest = &text[pos + 5..];
+        let line = parse_leading_digits(rest);
+        let col = rest
+            .as_bytes()
+            .windows(3)
+            .position(|w| w.eq_ignore_ascii_case(b"col"))
+            .and_then(|cpos| {
+                let after = &rest[cpos + 3..];
+                let digit_start = after.bytes().position(|b| b.is_ascii_digit())?;
+                parse_leading_digits(&after[digit_start..])
+            });
         if line.is_some() {
             return (line, col);
         }
@@ -303,9 +327,9 @@ fn extract_line_col(text: &str) -> (Option<usize>, Option<usize>) {
     for token in text.split_whitespace() {
         let cleaned =
             token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != ':' && c != '.');
-        let parts: Vec<_> = cleaned.rsplit(':').collect();
-        if parts.len() >= 2 {
-            if let (Ok(c), Ok(l)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>()) {
+        let mut parts = cleaned.rsplit(':');
+        if let (Some(col_s), Some(line_s)) = (parts.next(), parts.next()) {
+            if let (Ok(c), Ok(l)) = (col_s.parse::<usize>(), line_s.parse::<usize>()) {
                 if l > 0 {
                     return (Some(l), Some(c));
                 }
@@ -432,6 +456,44 @@ pub fn minify_json(input: &str) -> Result<String, String> {
     isolated(input, minify_json_tokens).and_then(|result| result)
 }
 
+fn scan_json_string(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b'"' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn next_non_ws(bytes: &[u8], start: usize) -> Option<u8> {
+    bytes[start..]
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace())
+}
+
+fn scan_quoted_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut j = start + 1;
+    let mut quote = 0u8;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'\'' || b == b'"' {
+            quote = b;
+        } else if b == b'>' {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
 fn minify_json_tokens(input: &str) -> Result<String, String> {
     serde_json::from_str::<serde::de::IgnoredAny>(input)
         .map_err(|e| format!("Invalid JSON: {e}"))?;
@@ -442,19 +504,9 @@ fn minify_json_tokens(input: &str) -> Result<String, String> {
         match bytes[i] {
             b' ' | b'\t' | b'\r' | b'\n' => i += 1,
             b'"' => {
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'\\' => i += 2,
-                        b'"' => {
-                            i += 1;
-                            break;
-                        }
-                        _ => i += 1,
-                    }
-                }
-                output.push_str(&input[start..i]);
+                let end = scan_json_string(bytes, i);
+                output.push_str(&input[i..end]);
+                i = end;
             }
             b'{' | b'}' | b'[' | b']' | b',' | b':' => {
                 output.push(bytes[i] as char);
@@ -479,95 +531,126 @@ fn format_json(input: &str, indent: Indent) -> Result<String, String> {
     // Validate without building a Value DOM; original tokens drive the output.
     serde_json::from_str::<serde::de::IgnoredAny>(input)
         .map_err(|e| format!("Invalid JSON: {e}"))?;
-    let unit = indent.unit();
+    layout_json(input, indent.unit(), false, Some(JSON_OUTPUT_LIMIT), None)
+}
+
+const JSON_OUTPUT_LIMIT: usize = 32 * 1024 * 1024;
+
+fn layout_json(
+    input: &str,
+    unit: &str,
+    allow_comments: bool,
+    limit: Option<usize>,
+    max_depth: Option<usize>,
+) -> Result<String, String> {
     let bytes = input.as_bytes();
-    let mut output = String::with_capacity(input.len().min(JSON_OUTPUT_LIMIT));
+    let cap = match limit {
+        Some(lim) => input.len().min(lim),
+        None => input.len() + input.len() / 8,
+    };
+    let mut output = String::with_capacity(cap);
+    let append = |out: &mut String, value: &str| -> Result<(), String> {
+        if let Some(lim) = limit {
+            if value.len() > lim.saturating_sub(out.len()) {
+                return Err("Formatted JSON exceeds the 32 MiB output limit".into());
+            }
+        }
+        out.push_str(value);
+        Ok(())
+    };
+    let push_nl = |out: &mut String, depth: usize| -> Result<(), String> {
+        let count = max_depth.map_or(depth, |cap| depth.min(cap));
+        if let Some(lim) = limit {
+            if count.saturating_mul(unit.len()).saturating_add(1) > lim.saturating_sub(out.len()) {
+                return Err("Formatted JSON exceeds the 32 MiB output limit".into());
+            }
+        }
+        out.push('\n');
+        for _ in 0..count {
+            out.push_str(unit);
+        }
+        Ok(())
+    };
+
     let mut i = 0;
     let mut depth = 0usize;
     while i < bytes.len() {
         match bytes[i] {
             b' ' | b'\t' | b'\r' | b'\n' => i += 1,
             b'"' => {
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'\\' => i += 2,
-                        b'"' => {
-                            i += 1;
-                            break;
-                        }
-                        _ => i += 1,
-                    }
-                }
-                json_append(&mut output, &input[start..i])?;
+                let end = scan_json_string(bytes, i);
+                append(&mut output, &input[i..end])?;
+                i = end;
             }
             b'{' | b'[' => {
                 let open = bytes[i];
-                json_append(&mut output, if open == b'{' { "{" } else { "[" })?;
+                append(&mut output, if open == b'{' { "{" } else { "[" })?;
                 i += 1;
-                let next = bytes[i..]
-                    .iter()
-                    .position(|b| !b.is_ascii_whitespace())
-                    .map(|n| bytes[i + n]);
-                if next != Some(if open == b'{' { b'}' } else { b']' }) {
+                if next_non_ws(bytes, i) != Some(if open == b'{' { b'}' } else { b']' }) {
                     depth += 1;
-                    newline_indent(&mut output, depth, unit)?;
+                    push_nl(&mut output, depth)?;
                 }
             }
             b'}' | b']' => {
                 if !matches!(output.as_bytes().last(), Some(b'{' | b'[')) {
                     depth = depth.saturating_sub(1);
-                    newline_indent(&mut output, depth, unit)?;
+                    push_nl(&mut output, depth)?;
                 }
-                json_append(&mut output, if bytes[i] == b'}' { "}" } else { "]" })?;
+                append(&mut output, if bytes[i] == b'}' { "}" } else { "]" })?;
                 i += 1;
             }
             b',' => {
-                json_append(&mut output, ",")?;
+                append(&mut output, ",")?;
                 i += 1;
-                newline_indent(&mut output, depth, unit)?;
+                push_nl(&mut output, depth)?;
             }
             b':' => {
-                json_append(&mut output, ": ")?;
+                append(&mut output, ": ")?;
                 i += 1;
+            }
+            b'/' if allow_comments && bytes.get(i + 1) == Some(&b'/') => {
+                let end = memchr::memchr(b'\n', &bytes[i..]).map_or(bytes.len(), |rel| i + rel);
+                append(&mut output, input[i..end].trim_end_matches('\r'))?;
+                i = (end + 1).min(bytes.len());
+                if !matches!(next_non_ws(bytes, i), None | Some(b'}' | b']')) {
+                    push_nl(&mut output, depth)?;
+                }
+            }
+            b'/' if allow_comments && bytes.get(i + 1) == Some(&b'*') => {
+                let end = memchr::memmem::find(&bytes[i + 2..], b"*/")
+                    .map_or(bytes.len(), |rel| i + 2 + rel + 2);
+                append(&mut output, &input[i..end])?;
+                i = end;
+                let has_nl = bytes[i..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_whitespace())
+                    .any(|&b| b == b'\n');
+                let next = next_non_ws(bytes, i);
+                if has_nl && !matches!(next, None | Some(b'}' | b']')) {
+                    push_nl(&mut output, depth)?;
+                } else if !matches!(next, None | Some(b',' | b'}' | b']' | b':')) {
+                    append(&mut output, " ")?;
+                }
             }
             _ => {
                 let start = i;
+                i += 1;
+                let stop: &[u8] = if allow_comments {
+                    b"{}[],:\"/"
+                } else {
+                    b"{}[],:"
+                };
                 while i < bytes.len()
                     && !bytes[i].is_ascii_whitespace()
-                    && !b"{}[],:".contains(&bytes[i])
+                    && !stop.contains(&bytes[i])
                 {
                     i += 1;
                 }
-                json_append(&mut output, &input[start..i])?;
+                append(&mut output, &input[start..i])?;
             }
         }
     }
     Ok(output)
-}
-
-const JSON_OUTPUT_LIMIT: usize = 32 * 1024 * 1024;
-
-fn json_append(output: &mut String, value: &str) -> Result<(), String> {
-    if value.len() > JSON_OUTPUT_LIMIT.saturating_sub(output.len()) {
-        return Err("Formatted JSON exceeds the 32 MiB output limit".into());
-    }
-    output.push_str(value);
-    Ok(())
-}
-
-fn newline_indent(output: &mut String, depth: usize, unit: &str) -> Result<(), String> {
-    if depth.saturating_mul(unit.len()).saturating_add(1)
-        > JSON_OUTPUT_LIMIT.saturating_sub(output.len())
-    {
-        return Err("Formatted JSON exceeds the 32 MiB output limit".into());
-    }
-    output.push('\n');
-    for _ in 0..depth {
-        output.push_str(unit);
-    }
-    Ok(())
 }
 
 fn format_xml_tags_only(input: &str) -> Result<String, String> {
@@ -611,24 +694,8 @@ fn format_xml_tags_only(input: &str) -> Result<String, String> {
             i += 1;
             continue;
         }
-        let mut j = i + 1;
-        let mut quote = 0;
-        while j < bytes.len() {
-            let b = bytes[j];
-            if quote != 0 {
-                if b == quote {
-                    quote = 0;
-                }
-            } else if b == b'\'' || b == b'"' {
-                quote = b;
-            } else if b == b'>' {
-                break;
-            }
-            j += 1;
-        }
-        if j == bytes.len() {
-            return Err("Unterminated markup tag; formatting cancelled".into());
-        }
+        let j =
+            scan_quoted_tag_end(bytes, i).ok_or("Unterminated markup tag; formatting cancelled")?;
         let mut end = j;
         while end > i && matches!(bytes[end - 1], b' ' | b'\t' | b'\r' | b'\n') {
             end -= 1;
@@ -654,7 +721,9 @@ pub fn can_pretty_slice(language: Language) -> bool {
 pub fn pretty_slice(language: Language, input: &str, indent: Indent) -> String {
     catch_panic(input, |input| match language {
         Language::Xml | Language::Html => pretty_markup_slice(input, indent.unit()),
-        Language::Json | Language::Jsonc => pretty_json_slice(input, indent.unit()),
+        Language::Json | Language::Jsonc => {
+            layout_json(input, indent.unit(), true, None, Some(64)).unwrap_or_else(|_| input.into())
+        }
         _ => input.to_owned(),
     })
     .unwrap_or_else(|| input.to_owned())
@@ -687,23 +756,7 @@ fn pretty_markup_slice(input: &str, unit: &str) -> String {
                     .map(|p| i + p + 3)
                     .unwrap_or(bytes.len())
             } else {
-                let mut j = i + 1;
-                let mut quote = 0u8;
-                while j < bytes.len() {
-                    let b = bytes[j];
-                    if quote != 0 {
-                        if b == quote {
-                            quote = 0;
-                        }
-                    } else if b == b'"' || b == b'\'' {
-                        quote = b;
-                    } else if b == b'>' {
-                        j += 1;
-                        break;
-                    }
-                    j += 1;
-                }
-                j
+                scan_quoted_tag_end(bytes, i).map_or(bytes.len(), |j| j + 1)
             };
 
             let tag = &input[i..end];
@@ -747,77 +800,6 @@ fn pretty_markup_slice(input: &str, unit: &str) -> String {
                 out.push_str(text);
                 // Keep `<tag>short text</tag>` inline if a closing tag follows immediately
                 prev_was_open = prev_was_open && input[i..].starts_with("</");
-            }
-        }
-    }
-    out
-}
-
-fn pretty_json_slice(input: &str, unit: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len() + input.len() / 8);
-    let mut depth = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
-            b'"' => {
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'\\' if i + 1 < bytes.len() => i += 2,
-                        b'"' => {
-                            i += 1;
-                            break;
-                        }
-                        _ => i += 1,
-                    }
-                }
-                out.push_str(&input[start..i]);
-            }
-            b'{' | b'[' => {
-                let open = bytes[i];
-                out.push(open as char);
-                i += 1;
-                let next = bytes[i..]
-                    .iter()
-                    .position(|b| !b.is_ascii_whitespace())
-                    .map(|n| bytes[i + n]);
-                if next != Some(if open == b'{' { b'}' } else { b']' }) {
-                    depth += 1;
-                    out.push('\n');
-                    push_indent(&mut out, depth, unit);
-                }
-            }
-            b'}' | b']' => {
-                if !matches!(out.as_bytes().last(), Some(b'{' | b'[')) {
-                    depth = depth.saturating_sub(1);
-                    out.push('\n');
-                    push_indent(&mut out, depth, unit);
-                }
-                out.push(bytes[i] as char);
-                i += 1;
-            }
-            b',' => {
-                out.push(',');
-                i += 1;
-                out.push('\n');
-                push_indent(&mut out, depth, unit);
-            }
-            b':' => {
-                out.push_str(": ");
-                i += 1;
-            }
-            _ => {
-                let start = i;
-                while i < bytes.len()
-                    && !bytes[i].is_ascii_whitespace()
-                    && !b"{}[],:\"".contains(&bytes[i])
-                {
-                    i += 1;
-                }
-                out.push_str(&input[start..i]);
             }
         }
     }
@@ -993,47 +975,6 @@ mod tests {
     }
 
     #[test]
-    fn auto_detects_languages_from_content() {
-        assert_eq!(
-            Language::detect_content(r#"{ "hello": "world" }"#),
-            Some(Language::Json)
-        );
-        assert_eq!(
-            Language::detect_content(r#"{ "broken": }"#),
-            Some(Language::Json)
-        );
-        assert_eq!(
-            Language::detect_content("<!DOCTYPE html><html><body>hi</body></html>"),
-            Some(Language::Html)
-        );
-        assert_eq!(
-            Language::detect_content("<root><item/></root>"),
-            Some(Language::Xml)
-        );
-        assert_eq!(
-            Language::detect_content("body { color: red; }"),
-            Some(Language::Css)
-        );
-        assert_eq!(
-            Language::detect_content("export const x: number = 1;"),
-            Some(Language::TypeScript)
-        );
-        assert_eq!(
-            Language::detect_content("const x = () => console.log(1);"),
-            Some(Language::JavaScript)
-        );
-        assert_eq!(
-            Language::detect_content("SELECT id FROM users WHERE active = 1;"),
-            Some(Language::Sql)
-        );
-        assert_eq!(
-            Language::detect_content("# Heading\nSome text"),
-            Some(Language::Markdown)
-        );
-        assert_eq!(Language::detect_content("just a normal sentence"), None);
-    }
-
-    #[test]
     fn pretty_slice_handles_truncated_xml_and_json_slices() {
         let xml_slice = "d>foo</item><item><g:id>123</g:id><title>Test</title></item><item><trun";
         let out = pretty_slice(Language::Xml, xml_slice, Indent::Spaces2);
@@ -1045,5 +986,17 @@ mod tests {
         let out_json = pretty_slice(Language::Json, json_slice, Indent::Spaces2);
         assert!(out_json.contains("\"a\": 1,"));
         assert!(out_json.contains("\"c\": 2"));
+    }
+
+    #[test]
+    fn audit_regression_xml_unclosed_and_jsonc_pretty_comments() {
+        let diag = validate_document(Language::Xml, None, "<root><item>hello").unwrap_err();
+        assert!(diag.message.contains("item"));
+
+        let jsonc = "{\n  // hello world, keep {spaces}\n  \"a\": /* block comment */ 1\n}";
+        let pretty = pretty_slice(Language::Jsonc, jsonc, Indent::Spaces2);
+        assert!(pretty.contains("// hello world, keep {spaces}"));
+        assert!(pretty.contains("/* block comment */"));
+        assert!(pretty.contains("\"a\": /* block comment */ 1"));
     }
 }

@@ -242,13 +242,13 @@ fn myers(a: &[u64], b: &[u64], steps: &mut usize, ops: &mut Vec<EditOp>) -> bool
 
 /// Compares the text between lines that occur exactly once on each side and in the same order.
 fn solve_between_anchors(a: &[u64], b: &[u64], steps: &mut usize, ops: &mut Vec<EditOp>) {
-    let anchors = anchors(a, b);
-    if anchors.is_empty() {
+    let pairs = anchors(a, b);
+    if pairs.is_empty() {
         // Trying the whole again cannot help.
         *steps = 0;
     }
     let (mut from_a, mut from_b) = (0, 0);
-    for (to_a, to_b) in anchors.into_iter().chain([(a.len(), b.len())]) {
+    for (to_a, to_b) in pairs.into_iter().chain([(a.len(), b.len())]) {
         let (gap_a, gap_b) = (&a[from_a..to_a], &b[from_b..to_b]);
         let done = ops.len();
         if !solve(gap_a, gap_b, steps, ops) {
@@ -264,13 +264,17 @@ fn solve_between_anchors(a: &[u64], b: &[u64], steps: &mut usize, ops: &mut Vec<
 }
 
 fn anchors(a: &[u64], b: &[u64]) -> Vec<(usize, usize)> {
-    // How often each line occurs on each side, and where last.
-    let mut lines: HashMap<u64, ([u32; 2], [u32; 2])> = HashMap::new();
+    #[derive(Default)]
+    struct LineStats {
+        count: [u32; 2],
+        last: [u32; 2],
+    }
+    let mut lines: HashMap<u64, LineStats> = HashMap::new();
     for (side, text) in [a, b].into_iter().enumerate() {
         for (at, line) in text.iter().enumerate() {
             let seen = lines.entry(*line).or_default();
-            seen.0[side] = seen.0[side].saturating_add(1);
-            seen.1[side] = at as u32;
+            seen.count[side] = seen.count[side].saturating_add(1);
+            seen.last[side] = at as u32;
         }
     }
     let pairs: Vec<(u32, u32)> = a
@@ -278,7 +282,7 @@ fn anchors(a: &[u64], b: &[u64]) -> Vec<(usize, usize)> {
         .enumerate()
         .filter_map(|(at, line)| {
             let seen = &lines[line];
-            (seen.0 == [1, 1]).then_some((at as u32, seen.1[1]))
+            (seen.count == [1, 1]).then_some((at as u32, seen.last[1]))
         })
         .collect();
     // Longest run of pairs that is in order on both sides (patience sorting).

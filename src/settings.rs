@@ -27,61 +27,6 @@ impl ThemeMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum IndentSetting {
-    #[default]
-    Spaces2,
-    Spaces4,
-    Tabs,
-}
-
-impl From<Indent> for IndentSetting {
-    fn from(value: Indent) -> Self {
-        match value {
-            Indent::Spaces2 => Self::Spaces2,
-            Indent::Spaces4 => Self::Spaces4,
-            Indent::Tabs => Self::Tabs,
-        }
-    }
-}
-
-impl From<IndentSetting> for Indent {
-    fn from(value: IndentSetting) -> Self {
-        match value {
-            IndentSetting::Spaces2 => Self::Spaces2,
-            IndentSetting::Spaces4 => Self::Spaces4,
-            IndentSetting::Tabs => Self::Tabs,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ChannelSetting {
-    #[default]
-    Stable,
-    Preview,
-}
-
-impl From<UpdateChannel> for ChannelSetting {
-    fn from(value: UpdateChannel) -> Self {
-        match value {
-            UpdateChannel::Stable => Self::Stable,
-            UpdateChannel::Preview => Self::Preview,
-        }
-    }
-}
-
-impl From<ChannelSetting> for UpdateChannel {
-    fn from(value: ChannelSetting) -> Self {
-        match value {
-            ChannelSetting::Stable => Self::Stable,
-            ChannelSetting::Preview => Self::Preview,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -92,11 +37,11 @@ pub struct Settings {
     pub syntax_highlight: bool,
     pub always_on_top: bool,
     pub markdown_preview: bool,
-    pub indent: IndentSetting,
+    pub indent: Indent,
     pub format_on_save: bool,
     pub restore_session: bool,
     pub live_diagnostics: bool,
-    pub update_channel: ChannelSetting,
+    pub update_channel: UpdateChannel,
     pub window_width: i32,
     pub window_height: i32,
     pub window_maximized: bool,
@@ -113,11 +58,11 @@ impl Default for Settings {
             syntax_highlight: true,
             always_on_top: false,
             markdown_preview: false,
-            indent: IndentSetting::Spaces2,
+            indent: Indent::Spaces2,
             format_on_save: false,
             restore_session: true,
             live_diagnostics: false,
-            update_channel: ChannelSetting::Stable,
+            update_channel: UpdateChannel::Stable,
             window_width: 980,
             window_height: 680,
             window_maximized: false,
@@ -189,7 +134,7 @@ fn settings_path() -> Option<std::path::PathBuf> {
     data_dir().map(|dir| dir.join("settings.json"))
 }
 
-pub fn system_prefers_dark() -> bool {
+fn system_prefers_dark() -> bool {
     let mut value: u32 = 1;
     let mut size: u32 = std::mem::size_of::<u32>() as u32;
     let status = unsafe {

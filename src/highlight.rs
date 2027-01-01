@@ -4,34 +4,43 @@ use crate::{chrome::rgb, document::Language, format::catch_panic};
 /// Large-file viewer pages (~256 KiB, ~350 KiB when pretty-printed) still fit comfortably.
 pub const MAX_HIGHLIGHT_BYTES: usize = 512 * 1024;
 
+#[cfg(test)]
 pub const COLOR_DEFAULT: u32 = crate::chrome::INK;
-pub const COLOR_DEFAULT_DARK: u32 = rgb(228, 232, 226);
-pub const COLOR_COMMENT: u32 = rgb(115, 126, 117);
-pub const COLOR_KEYWORD: u32 = rgb(142, 46, 112);
-pub const COLOR_STRING: u32 = rgb(42, 118, 68);
-pub const COLOR_NUMBER: u32 = rgb(176, 86, 18);
-pub const COLOR_PROPERTY: u32 = rgb(30, 92, 148);
-pub const COLOR_TAG: u32 = rgb(23, 112, 102);
-pub const COLOR_PUNCT: u32 = rgb(112, 118, 112);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum TokenKind {
+    Comment = 0,
+    Keyword = 1,
+    String = 2,
+    Number = 3,
+    Property = 4,
+    Tag = 5,
+    Punct = 6,
+}
+
+const LIGHT_PALETTE: [u32; 7] = [
+    rgb(115, 126, 117), // Comment
+    rgb(142, 46, 112),  // Keyword
+    rgb(42, 118, 68),   // String
+    rgb(176, 86, 18),   // Number
+    rgb(30, 92, 148),   // Property
+    rgb(23, 112, 102),  // Tag
+    rgb(112, 118, 112), // Punct
+];
+
+const DARK_PALETTE: [u32; 7] = [
+    rgb(122, 138, 126), // Comment
+    rgb(214, 148, 206), // Keyword
+    rgb(138, 206, 152), // String
+    rgb(236, 178, 108), // Number
+    rgb(126, 186, 238), // Property
+    rgb(104, 204, 190), // Tag
+    rgb(154, 164, 156), // Punct
+];
 
 pub fn default_color(dark: bool) -> u32 {
     crate::chrome::Palette::for_theme(dark).ink
-}
-
-fn themed_color(color: u32, dark: bool) -> u32 {
-    if !dark {
-        return color;
-    }
-    match color {
-        COLOR_COMMENT => rgb(122, 138, 126),
-        COLOR_KEYWORD => rgb(214, 148, 206),
-        COLOR_STRING => rgb(138, 206, 152),
-        COLOR_NUMBER => rgb(236, 178, 108),
-        COLOR_PROPERTY => rgb(126, 186, 238),
-        COLOR_TAG => rgb(104, 204, 190),
-        COLOR_PUNCT => rgb(154, 164, 156),
-        _ => COLOR_DEFAULT_DARK,
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +54,7 @@ pub struct HighlightSpan {
 struct ByteSpan {
     start: usize,
     end: usize,
-    color: u32,
+    kind: TokenKind,
 }
 
 /// Tokenizes `text` for `language` and returns merged UTF-16 color spans.
@@ -58,73 +67,68 @@ pub fn tokenize(language: Language, text: &str, dark: bool) -> Vec<HighlightSpan
 }
 
 fn lex(language: Language, text: &str, dark: bool) -> Vec<HighlightSpan> {
-    let mut raw = Vec::new();
+    let mut spans = Vec::new();
     match language {
         Language::Plain => return Vec::new(),
-        Language::Json => lex_json(text, false, &mut raw),
-        Language::Jsonc => lex_json(text, true, &mut raw),
-        Language::Xml | Language::Html => lex_markup(text, &mut raw),
-        Language::Css => lex_css(text, &mut raw),
-        Language::JavaScript | Language::TypeScript => lex_code(text, CodeDialect::JsTs, &mut raw),
-        Language::Rust => lex_code(text, CodeDialect::Rust, &mut raw),
-        Language::Python => lex_code(text, CodeDialect::Python, &mut raw),
-        Language::Shell => lex_code(text, CodeDialect::Shell, &mut raw),
-        Language::Sql => lex_code(text, CodeDialect::Sql, &mut raw),
-        Language::Toml => lex_toml(text, &mut raw),
-        Language::Yaml => lex_yaml(text, &mut raw),
-        Language::Markdown => lex_markdown(text, &mut raw),
+        Language::Json => lex_json(text, false, &mut spans),
+        Language::Jsonc => lex_json(text, true, &mut spans),
+        Language::Xml | Language::Html => lex_markup(text, &mut spans),
+        Language::Css => lex_css(text, &mut spans),
+        Language::JavaScript | Language::TypeScript => {
+            lex_code(text, CodeDialect::JsTs, &mut spans)
+        }
+        Language::Rust => lex_code(text, CodeDialect::Rust, &mut spans),
+        Language::Python => lex_code(text, CodeDialect::Python, &mut spans),
+        Language::Shell => lex_code(text, CodeDialect::Shell, &mut spans),
+        Language::Sql => lex_code(text, CodeDialect::Sql, &mut spans),
+        Language::Toml => lex_toml(text, &mut spans),
+        Language::Yaml => lex_yaml(text, &mut spans),
+        Language::Markdown => lex_markdown(text, &mut spans),
     }
-    if raw.is_empty() {
+    if spans.is_empty() {
         return Vec::new();
     }
 
-    // Merge contiguous spans with the same color and convert byte ranges to UTF-16 in one O(N) pass.
-    let mut merged: Vec<ByteSpan> = Vec::with_capacity(raw.len());
-    for span in raw {
-        if span.start >= span.end || span.color == COLOR_DEFAULT {
-            continue;
-        }
-        if let Some(last) = merged.last_mut() {
-            if last.color == span.color && last.end == span.start {
-                last.end = span.end;
-                continue;
-            }
-        }
-        merged.push(span);
-    }
-
-    let mut out = Vec::with_capacity(merged.len());
-    let mut byte_cursor = 0usize;
-    let mut u16_cursor = 0i32;
-    let advance = |target: usize, byte_cursor: &mut usize, u16_cursor: &mut i32| {
-        let clamped = target.min(text.len());
-        if clamped > *byte_cursor {
-            *u16_cursor += text[*byte_cursor..clamped].encode_utf16().count() as i32;
-            *byte_cursor = clamped;
-        }
-        *u16_cursor
-    };
-    for span in merged {
+    let palette = if dark { &DARK_PALETTE } else { &LIGHT_PALETTE };
+    let mut out = Vec::with_capacity(spans.len());
+    let mut cursor = crate::search::Utf16Cursor::new(text);
+    for span in spans {
         if !text.is_char_boundary(span.start) || !text.is_char_boundary(span.end) {
             continue;
         }
-        let start_u16 = advance(span.start, &mut byte_cursor, &mut u16_cursor);
-        let end_u16 = advance(span.end, &mut byte_cursor, &mut u16_cursor);
+        let start_u16 = cursor.advance_to(span.start);
+        let end_u16 = cursor.advance_to(span.end);
         if end_u16 > start_u16 {
             out.push(HighlightSpan {
                 start_u16,
                 end_u16,
-                color: themed_color(span.color, dark),
+                color: palette[span.kind as usize],
             });
         }
     }
     out
 }
 
-fn push(out: &mut Vec<ByteSpan>, start: usize, end: usize, color: u32) {
-    if end > start {
-        out.push(ByteSpan { start, end, color });
+fn push(out: &mut Vec<ByteSpan>, start: usize, end: usize, kind: TokenKind) {
+    if end <= start {
+        return;
     }
+    if let Some(last) = out.last_mut() {
+        if last.kind == kind && last.end == start {
+            last.end = end;
+            return;
+        }
+    }
+    out.push(ByteSpan { start, end, kind });
+}
+
+fn step_char(text: &str, i: usize) -> usize {
+    i + text[i..].chars().next().map_or(1, char::len_utf8)
+}
+
+fn is_number_start(bytes: &[u8], i: usize) -> bool {
+    bytes[i].is_ascii_digit()
+        || (bytes[i] == b'-' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
 }
 
 fn scan_quoted(bytes: &[u8], start: usize, quote: u8, allow_newlines: bool) -> usize {
@@ -151,14 +155,7 @@ fn scan_line_end(bytes: &[u8], start: usize) -> usize {
 }
 
 fn scan_block_comment(bytes: &[u8], start: usize) -> usize {
-    let mut i = start + 2;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-            return i + 2;
-        }
-        i += 1;
-    }
-    bytes.len()
+    memchr::memmem::find(&bytes[start + 2..], b"*/").map_or(bytes.len(), |rel| start + 2 + rel + 2)
 }
 
 fn scan_number(bytes: &[u8], start: usize) -> usize {
@@ -218,13 +215,13 @@ fn lex_json(text: &str, comments: bool, out: &mut Vec<ByteSpan>) {
         if comments && b == b'/' && i + 1 < bytes.len() {
             if bytes[i + 1] == b'/' {
                 let end = scan_line_end(bytes, i);
-                push(out, i, end, COLOR_COMMENT);
+                push(out, i, end, TokenKind::Comment);
                 i = end;
                 continue;
             }
             if bytes[i + 1] == b'*' {
                 let end = scan_block_comment(bytes, i);
-                push(out, i, end, COLOR_COMMENT);
+                push(out, i, end, TokenKind::Comment);
                 i = end;
                 continue;
             }
@@ -236,18 +233,18 @@ fn lex_json(text: &str, comments: bool, out: &mut Vec<ByteSpan>) {
             while look < bytes.len() && bytes[look].is_ascii_whitespace() {
                 look += 1;
             }
-            let color = if look < bytes.len() && bytes[look] == b':' {
-                COLOR_PROPERTY
+            let kind = if look < bytes.len() && bytes[look] == b':' {
+                TokenKind::Property
             } else {
-                COLOR_STRING
+                TokenKind::String
             };
-            push(out, i, end, color);
+            push(out, i, end, kind);
             i = end;
             continue;
         }
-        if b.is_ascii_digit() || (b == b'-' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+        if is_number_start(bytes, i) {
             let end = scan_number(bytes, i);
-            push(out, i, end, COLOR_NUMBER);
+            push(out, i, end, TokenKind::Number);
             i = end;
             continue;
         }
@@ -258,16 +255,16 @@ fn lex_json(text: &str, comments: bool, out: &mut Vec<ByteSpan>) {
                 i += 1;
             }
             if matches!(&text[start..i], "true" | "false" | "null") {
-                push(out, start, i, COLOR_NUMBER);
+                push(out, start, i, TokenKind::Number);
             }
             continue;
         }
         if matches!(b, b'{' | b'}' | b'[' | b']' | b':' | b',') {
-            push(out, i, i + 1, COLOR_PUNCT);
+            push(out, i, i + 1, TokenKind::Punct);
             i += 1;
             continue;
         }
-        i += text[i..].chars().next().map_or(1, char::len_utf8);
+        i = step_char(text, i);
     }
 }
 
@@ -281,7 +278,7 @@ fn lex_markup(text: &str, out: &mut Vec<ByteSpan>) {
             if bytes[i..].starts_with(b"<!--") {
                 let end = memchr::memmem::find(&bytes[i + 4..], b"-->")
                     .map_or(bytes.len(), |rel| i + 4 + rel + 3);
-                push(out, i, end, COLOR_COMMENT);
+                push(out, i, end, TokenKind::Comment);
                 i = end;
                 continue;
             }
@@ -289,9 +286,9 @@ fn lex_markup(text: &str, out: &mut Vec<ByteSpan>) {
             if bytes[i..].starts_with(b"<![CDATA[") {
                 let end = memchr::memmem::find(&bytes[i + 9..], b"]]>")
                     .map_or(bytes.len(), |rel| i + 9 + rel + 3);
-                push(out, i, i + 9, COLOR_KEYWORD);
-                if end > i + 9 + 3 && bytes[end - 3..end] == *b"]]>" {
-                    push(out, end - 3, end, COLOR_KEYWORD);
+                push(out, i, i + 9, TokenKind::Keyword);
+                if end >= i + 12 && bytes[end - 3..end] == *b"]]>" {
+                    push(out, end - 3, end, TokenKind::Keyword);
                 }
                 i = end;
                 continue;
@@ -306,7 +303,7 @@ fn lex_markup(text: &str, out: &mut Vec<ByteSpan>) {
             }
             if bytes.get(i + 1) == Some(&b'!') {
                 let end = scan_tag_end(bytes, i + 2);
-                push(out, i, end, COLOR_KEYWORD);
+                push(out, i, end, TokenKind::Keyword);
                 i = end;
                 continue;
             }
@@ -331,12 +328,12 @@ fn lex_markup(text: &str, out: &mut Vec<ByteSpan>) {
                 j += 1;
             }
             if j > i + 1 && j < bytes.len() && bytes[j] == b';' {
-                push(out, i, j + 1, COLOR_NUMBER);
+                push(out, i, j + 1, TokenKind::Number);
                 i = j + 1;
                 continue;
             }
         }
-        i += text[i..].chars().next().map_or(1, char::len_utf8);
+        i = step_char(text, i);
     }
 }
 
@@ -367,7 +364,7 @@ fn lex_tag_body(text: &str, start: usize, end: usize, out: &mut Vec<ByteSpan>) {
     } else {
         (i + 1).min(end)
     };
-    push(out, i, open_end, COLOR_PUNCT);
+    push(out, i, open_end, TokenKind::Punct);
     i = open_end;
 
     // Tag name (allows namespace prefixes like g:price, xml-stylesheet)
@@ -378,7 +375,7 @@ fn lex_tag_body(text: &str, start: usize, end: usize, out: &mut Vec<ByteSpan>) {
         i += 1;
     }
     if i > name_start {
-        push(out, name_start, i, COLOR_TAG);
+        push(out, name_start, i, TokenKind::Tag);
     }
 
     // Attributes inside tag
@@ -393,17 +390,17 @@ fn lex_tag_body(text: &str, start: usize, end: usize, out: &mut Vec<ByteSpan>) {
             while i < end && matches!(bytes[i], b'/' | b'?' | b'>') {
                 i += 1;
             }
-            push(out, p_start, i, COLOR_PUNCT);
+            push(out, p_start, i, TokenKind::Punct);
             continue;
         }
         if b == b'"' || b == b'\'' {
             let val_end = scan_quoted_no_escape(bytes, i, end, b);
-            push(out, i, val_end, COLOR_STRING);
+            push(out, i, val_end, TokenKind::String);
             i = val_end;
             continue;
         }
         if b == b'=' {
-            push(out, i, i + 1, COLOR_PUNCT);
+            push(out, i, i + 1, TokenKind::Punct);
             i += 1;
             continue;
         }
@@ -415,22 +412,15 @@ fn lex_tag_body(text: &str, start: usize, end: usize, out: &mut Vec<ByteSpan>) {
             {
                 i += 1;
             }
-            push(out, attr_start, i, COLOR_PROPERTY);
+            push(out, attr_start, i, TokenKind::Property);
             continue;
         }
-        i += text[i..end].chars().next().map_or(1, char::len_utf8);
+        i = step_char(text, i);
     }
 }
 
 fn scan_quoted_no_escape(bytes: &[u8], start: usize, limit: usize, quote: u8) -> usize {
-    let mut i = start + 1;
-    while i < limit {
-        if bytes[i] == quote {
-            return i + 1;
-        }
-        i += 1;
-    }
-    limit
+    memchr::memchr(quote, &bytes[start + 1..limit]).map_or(limit, |rel| start + 1 + rel + 1)
 }
 
 fn lex_css(text: &str, out: &mut Vec<ByteSpan>) {
@@ -441,25 +431,25 @@ fn lex_css(text: &str, out: &mut Vec<ByteSpan>) {
         let b = bytes[i];
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             let end = scan_block_comment(bytes, i);
-            push(out, i, end, COLOR_COMMENT);
+            push(out, i, end, TokenKind::Comment);
             i = end;
             continue;
         }
         if b == b'"' || b == b'\'' {
             let end = scan_quoted(bytes, i, b, false);
-            push(out, i, end, COLOR_STRING);
+            push(out, i, end, TokenKind::String);
             i = end;
             continue;
         }
         if b == b'{' {
             brace_depth += 1;
-            push(out, i, i + 1, COLOR_PUNCT);
+            push(out, i, i + 1, TokenKind::Punct);
             i += 1;
             continue;
         }
         if b == b'}' {
             brace_depth = brace_depth.saturating_sub(1);
-            push(out, i, i + 1, COLOR_PUNCT);
+            push(out, i, i + 1, TokenKind::Punct);
             i += 1;
             continue;
         }
@@ -469,7 +459,7 @@ fn lex_css(text: &str, out: &mut Vec<ByteSpan>) {
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
                 i += 1;
             }
-            push(out, start, i, COLOR_KEYWORD);
+            push(out, start, i, TokenKind::Keyword);
             continue;
         }
         if b == b'#' && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit) {
@@ -483,19 +473,19 @@ fn lex_css(text: &str, out: &mut Vec<ByteSpan>) {
                 start,
                 i,
                 if brace_depth > 0 {
-                    COLOR_NUMBER
+                    TokenKind::Number
                 } else {
-                    COLOR_TAG
+                    TokenKind::Tag
                 },
             );
             continue;
         }
-        if b.is_ascii_digit() || (b == b'-' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+        if is_number_start(bytes, i) {
             let mut end = scan_number(bytes, i);
             while end < bytes.len() && (bytes[end].is_ascii_alphabetic() || bytes[end] == b'%') {
                 end += 1;
             }
-            push(out, i, end, COLOR_NUMBER);
+            push(out, i, end, TokenKind::Number);
             i = end;
             continue;
         }
@@ -512,13 +502,13 @@ fn lex_css(text: &str, out: &mut Vec<ByteSpan>) {
                 look += 1;
             }
             if brace_depth > 0 && bytes.get(look) == Some(&b':') {
-                push(out, start, i, COLOR_PROPERTY);
+                push(out, start, i, TokenKind::Property);
             } else if brace_depth == 0 {
-                push(out, start, i, COLOR_TAG);
+                push(out, start, i, TokenKind::Tag);
             }
             continue;
         }
-        i += text[i..].chars().next().map_or(1, char::len_utf8);
+        i = step_char(text, i);
     }
 }
 
@@ -538,43 +528,27 @@ fn lex_code(text: &str, dialect: CodeDialect, out: &mut Vec<ByteSpan>) {
         let b = bytes[i];
 
         // Comments
-        match dialect {
-            CodeDialect::JsTs | CodeDialect::Rust => {
-                if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-                    let end = scan_line_end(bytes, i);
-                    push(out, i, end, COLOR_COMMENT);
-                    i = end;
-                    continue;
-                }
-                if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    let end = scan_block_comment(bytes, i);
-                    push(out, i, end, COLOR_COMMENT);
-                    i = end;
-                    continue;
-                }
-            }
-            CodeDialect::Python | CodeDialect::Shell => {
-                if b == b'#' {
-                    let end = scan_line_end(bytes, i);
-                    push(out, i, end, COLOR_COMMENT);
-                    i = end;
-                    continue;
-                }
-            }
-            CodeDialect::Sql => {
-                if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
-                    let end = scan_line_end(bytes, i);
-                    push(out, i, end, COLOR_COMMENT);
-                    i = end;
-                    continue;
-                }
-                if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    let end = scan_block_comment(bytes, i);
-                    push(out, i, end, COLOR_COMMENT);
-                    i = end;
-                    continue;
-                }
-            }
+        let is_line_comment = match dialect {
+            CodeDialect::JsTs | CodeDialect::Rust => b == b'/' && bytes.get(i + 1) == Some(&b'/'),
+            CodeDialect::Python | CodeDialect::Shell => b == b'#',
+            CodeDialect::Sql => b == b'-' && bytes.get(i + 1) == Some(&b'-'),
+        };
+        if is_line_comment {
+            let end = scan_line_end(bytes, i);
+            push(out, i, end, TokenKind::Comment);
+            i = end;
+            continue;
+        }
+        if matches!(
+            dialect,
+            CodeDialect::JsTs | CodeDialect::Rust | CodeDialect::Sql
+        ) && b == b'/'
+            && bytes.get(i + 1) == Some(&b'*')
+        {
+            let end = scan_block_comment(bytes, i);
+            push(out, i, end, TokenKind::Comment);
+            i = end;
+            continue;
         }
 
         // Python triple-quoted strings
@@ -584,18 +558,17 @@ fn lex_code(text: &str, dialect: CodeDialect, out: &mut Vec<ByteSpan>) {
             let delim = &bytes[i..i + 3];
             let end = memchr::memmem::find(&bytes[i + 3..], delim)
                 .map_or(bytes.len(), |rel| i + 3 + rel + 3);
-            push(out, i, end, COLOR_STRING);
+            push(out, i, end, TokenKind::String);
             i = end;
             continue;
         }
 
-        // Rust attributes #[...]
+        // Rust attributes #[...] / #![...]
         if dialect == CodeDialect::Rust
-            && b == b'#'
-            && matches!(bytes.get(i + 1), Some(b'[' | b'!'))
+            && (bytes[i..].starts_with(b"#[") || bytes[i..].starts_with(b"#!["))
         {
             let end = memchr::memchr(b']', &bytes[i..]).map_or(bytes.len(), |rel| i + rel + 1);
-            push(out, i, end, COLOR_PROPERTY);
+            push(out, i, end, TokenKind::Property);
             i = end;
             continue;
         }
@@ -607,22 +580,22 @@ fn lex_code(text: &str, dialect: CodeDialect, out: &mut Vec<ByteSpan>) {
         {
             let multiline = b == b'`';
             let end = scan_quoted(bytes, i, b, multiline);
-            push(out, i, end, COLOR_STRING);
+            push(out, i, end, TokenKind::String);
             i = end;
             continue;
         }
         // Rust char literal vs lifetime
         if dialect == CodeDialect::Rust && b == b'\'' {
-            if let Some(end) = scan_rust_char_or_lifetime(bytes, i) {
+            if let Some(end) = scan_rust_char_or_lifetime(text, i) {
                 let is_char = end >= i + 2 && bytes[end - 1] == b'\'';
                 push(
                     out,
                     i,
                     end,
                     if is_char {
-                        COLOR_STRING
+                        TokenKind::String
                     } else {
-                        COLOR_PROPERTY
+                        TokenKind::Property
                     },
                 );
                 i = end;
@@ -642,7 +615,7 @@ fn lex_code(text: &str, dialect: CodeDialect, out: &mut Vec<ByteSpan>) {
                 }
             }
             if i > start + 1 {
-                push(out, start, i, COLOR_PROPERTY);
+                push(out, start, i, TokenKind::Property);
             }
             continue;
         }
@@ -650,7 +623,7 @@ fn lex_code(text: &str, dialect: CodeDialect, out: &mut Vec<ByteSpan>) {
         // Numbers
         if b.is_ascii_digit() {
             let end = scan_number(bytes, i);
-            push(out, i, end, COLOR_NUMBER);
+            push(out, i, end, TokenKind::Number);
             i = end;
             continue;
         }
@@ -664,46 +637,62 @@ fn lex_code(text: &str, dialect: CodeDialect, out: &mut Vec<ByteSpan>) {
             }
             let word = &text[start..i];
             if is_keyword(dialect, word) {
-                push(out, start, i, COLOR_KEYWORD);
+                push(out, start, i, TokenKind::Keyword);
             } else if is_constant(dialect, word) {
-                push(out, start, i, COLOR_NUMBER);
+                push(out, start, i, TokenKind::Number);
             } else if matches!(
                 dialect,
                 CodeDialect::Rust | CodeDialect::JsTs | CodeDialect::Python
             ) && word.as_bytes()[0].is_ascii_uppercase()
                 && word.bytes().any(|c| c.is_ascii_lowercase())
             {
-                push(out, start, i, COLOR_TAG);
+                push(out, start, i, TokenKind::Tag);
             } else if bytes.get(i) == Some(&b'(')
                 || (dialect == CodeDialect::Rust && bytes.get(i) == Some(&b'!'))
             {
-                push(out, start, i, COLOR_PROPERTY);
+                push(out, start, i, TokenKind::Property);
             }
             continue;
         }
 
-        i += text[i..].chars().next().map_or(1, char::len_utf8);
+        i = step_char(text, i);
     }
 }
 
-fn scan_rust_char_or_lifetime(bytes: &[u8], start: usize) -> Option<usize> {
+fn scan_rust_char_or_lifetime(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
     if start + 1 >= bytes.len() {
         return None;
     }
-    // Escaped char literal like '\n' or '\x7f'
+    // Escaped char literal like '\n', '\'', '\x7f', '\u{1F600}'
     if bytes[start + 1] == b'\\' {
-        let mut i = start + 2;
-        while i < bytes.len() && i - start <= 10 && bytes[i] != b'\n' {
-            if bytes[i] == b'\'' {
-                return Some(i + 1);
-            }
-            i += 1;
+        if start + 2 >= bytes.len() {
+            return None;
         }
-        return None;
+        let next = bytes[start + 2];
+        if next == b'u' && bytes.get(start + 3) == Some(&b'{') {
+            let mut i = start + 4;
+            while i < bytes.len() && i - start <= 14 && bytes[i] != b'\n' {
+                if bytes[i] == b'}' {
+                    return (bytes.get(i + 1) == Some(&b'\'')).then_some(i + 2);
+                }
+                i += 1;
+            }
+            return None;
+        }
+        if next == b'x' {
+            return (bytes.get(start + 5) == Some(&b'\'')).then_some(start + 6);
+        }
+        return (bytes.get(start + 3) == Some(&b'\'')).then_some(start + 4);
     }
-    // Single-byte char literal like 'a'
-    if start + 2 < bytes.len() && bytes[start + 2] == b'\'' {
-        return Some(start + 3);
+    // Single scalar char literal (ASCII or multi-byte UTF-8) like 'a' or 'é'
+    if let Some(ch) = text[start + 1..].chars().next() {
+        if ch != '\n' && ch != '\'' {
+            let after = start + 1 + ch.len_utf8();
+            if bytes.get(after) == Some(&b'\'') {
+                return Some(after + 1);
+            }
+        }
     }
     // Lifetime like 'a or 'static
     if bytes[start + 1].is_ascii_alphabetic() || bytes[start + 1] == b'_' {
@@ -716,215 +705,154 @@ fn scan_rust_char_or_lifetime(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+const JS_TS_KEYWORDS: &[&str] = &[
+    "as",
+    "async",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "finally",
+    "for",
+    "from",
+    "function",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "interface",
+    "let",
+    "new",
+    "of",
+    "private",
+    "protected",
+    "public",
+    "readonly",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "try",
+    "type",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "yield",
+];
+
+const RUST_KEYWORDS: &[&str] = &[
+    "Self", "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+    "extern", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "self", "static", "struct", "super", "trait", "type", "unsafe", "use",
+    "where", "while",
+];
+
+const PYTHON_KEYWORDS: &[&str] = &[
+    "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif",
+    "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda",
+    "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
+];
+
+const SHELL_KEYWORDS: &[&str] = &[
+    "case", "do", "done", "echo", "elif", "else", "esac", "exit", "export", "fi", "for",
+    "function", "if", "in", "local", "return", "set", "then", "unset", "until", "while",
+];
+
+const SQL_KEYWORDS: &[&[u8]] = &[
+    b"ALL",
+    b"ALTER",
+    b"AND",
+    b"AS",
+    b"ASC",
+    b"BEGIN",
+    b"BETWEEN",
+    b"BY",
+    b"CASE",
+    b"COMMIT",
+    b"CREATE",
+    b"CROSS",
+    b"DELETE",
+    b"DESC",
+    b"DISTINCT",
+    b"DROP",
+    b"ELSE",
+    b"END",
+    b"FOREIGN",
+    b"FROM",
+    b"FULL",
+    b"GROUP",
+    b"HAVING",
+    b"IN",
+    b"INDEX",
+    b"INNER",
+    b"INSERT",
+    b"INTO",
+    b"IS",
+    b"JOIN",
+    b"KEY",
+    b"LEFT",
+    b"LIKE",
+    b"LIMIT",
+    b"NOT",
+    b"OFFSET",
+    b"ON",
+    b"OR",
+    b"ORDER",
+    b"OUTER",
+    b"PRIMARY",
+    b"REFERENCES",
+    b"RIGHT",
+    b"ROLLBACK",
+    b"SELECT",
+    b"SET",
+    b"TABLE",
+    b"THEN",
+    b"UNION",
+    b"UPDATE",
+    b"VALUES",
+    b"VIEW",
+    b"WHEN",
+    b"WHERE",
+    b"WITH",
+];
+
 fn is_keyword(dialect: CodeDialect, word: &str) -> bool {
     match dialect {
-        CodeDialect::JsTs => matches!(
-            word,
-            "async"
-                | "await"
-                | "break"
-                | "case"
-                | "catch"
-                | "class"
-                | "const"
-                | "continue"
-                | "default"
-                | "delete"
-                | "do"
-                | "else"
-                | "enum"
-                | "export"
-                | "extends"
-                | "finally"
-                | "for"
-                | "from"
-                | "function"
-                | "if"
-                | "implements"
-                | "import"
-                | "in"
-                | "instanceof"
-                | "interface"
-                | "let"
-                | "new"
-                | "of"
-                | "private"
-                | "protected"
-                | "public"
-                | "readonly"
-                | "return"
-                | "static"
-                | "super"
-                | "switch"
-                | "this"
-                | "throw"
-                | "try"
-                | "type"
-                | "typeof"
-                | "var"
-                | "void"
-                | "while"
-                | "yield"
-                | "as"
-        ),
-        CodeDialect::Rust => matches!(
-            word,
-            "as" | "async"
-                | "await"
-                | "break"
-                | "const"
-                | "continue"
-                | "crate"
-                | "dyn"
-                | "else"
-                | "enum"
-                | "extern"
-                | "fn"
-                | "for"
-                | "if"
-                | "impl"
-                | "in"
-                | "let"
-                | "loop"
-                | "match"
-                | "mod"
-                | "move"
-                | "mut"
-                | "pub"
-                | "ref"
-                | "return"
-                | "self"
-                | "Self"
-                | "static"
-                | "struct"
-                | "super"
-                | "trait"
-                | "type"
-                | "unsafe"
-                | "use"
-                | "where"
-                | "while"
-        ),
-        CodeDialect::Python => matches!(
-            word,
-            "and"
-                | "as"
-                | "assert"
-                | "async"
-                | "await"
-                | "break"
-                | "class"
-                | "continue"
-                | "def"
-                | "del"
-                | "elif"
-                | "else"
-                | "except"
-                | "finally"
-                | "for"
-                | "from"
-                | "global"
-                | "if"
-                | "import"
-                | "in"
-                | "is"
-                | "lambda"
-                | "nonlocal"
-                | "not"
-                | "or"
-                | "pass"
-                | "raise"
-                | "return"
-                | "try"
-                | "while"
-                | "with"
-                | "yield"
-        ),
-        CodeDialect::Shell => matches!(
-            word,
-            "if" | "then"
-                | "else"
-                | "elif"
-                | "fi"
-                | "for"
-                | "in"
-                | "do"
-                | "done"
-                | "while"
-                | "until"
-                | "case"
-                | "esac"
-                | "function"
-                | "local"
-                | "export"
-                | "return"
-                | "exit"
-                | "echo"
-                | "set"
-                | "unset"
-        ),
+        CodeDialect::JsTs => JS_TS_KEYWORDS.binary_search(&word).is_ok(),
+        CodeDialect::Rust => RUST_KEYWORDS.binary_search(&word).is_ok(),
+        CodeDialect::Python => PYTHON_KEYWORDS.binary_search(&word).is_ok(),
+        CodeDialect::Shell => SHELL_KEYWORDS.binary_search(&word).is_ok(),
         CodeDialect::Sql => {
-            let up = word.to_ascii_uppercase();
-            matches!(
-                up.as_str(),
-                "SELECT"
-                    | "FROM"
-                    | "WHERE"
-                    | "JOIN"
-                    | "INNER"
-                    | "LEFT"
-                    | "RIGHT"
-                    | "OUTER"
-                    | "FULL"
-                    | "CROSS"
-                    | "ON"
-                    | "AS"
-                    | "AND"
-                    | "OR"
-                    | "NOT"
-                    | "IN"
-                    | "IS"
-                    | "LIKE"
-                    | "BETWEEN"
-                    | "ORDER"
-                    | "GROUP"
-                    | "BY"
-                    | "HAVING"
-                    | "LIMIT"
-                    | "OFFSET"
-                    | "DISTINCT"
-                    | "INSERT"
-                    | "INTO"
-                    | "VALUES"
-                    | "UPDATE"
-                    | "SET"
-                    | "DELETE"
-                    | "CREATE"
-                    | "ALTER"
-                    | "DROP"
-                    | "TABLE"
-                    | "INDEX"
-                    | "VIEW"
-                    | "UNION"
-                    | "ALL"
-                    | "CASE"
-                    | "WHEN"
-                    | "THEN"
-                    | "ELSE"
-                    | "END"
-                    | "ASC"
-                    | "DESC"
-                    | "WITH"
-                    | "PRIMARY"
-                    | "KEY"
-                    | "FOREIGN"
-                    | "REFERENCES"
-                    | "BEGIN"
-                    | "COMMIT"
-                    | "ROLLBACK"
-            )
+            let mut buf = [0u8; 16];
+            uppercase_ascii_stack(word, &mut buf)
+                .is_some_and(|up| SQL_KEYWORDS.binary_search(&up).is_ok())
         }
     }
+}
+
+fn uppercase_ascii_stack<'a>(word: &str, buf: &'a mut [u8; 16]) -> Option<&'a [u8]> {
+    let bytes = word.as_bytes();
+    if bytes.len() > buf.len() {
+        return None;
+    }
+    for (dst, &src) in buf.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_uppercase();
+    }
+    Some(&buf[..bytes.len()])
 }
 
 fn is_constant(dialect: CodeDialect, word: &str) -> bool {
@@ -934,8 +862,9 @@ fn is_constant(dialect: CodeDialect, word: &str) -> bool {
         CodeDialect::Python => matches!(word, "True" | "False" | "None"),
         CodeDialect::Shell => matches!(word, "true" | "false"),
         CodeDialect::Sql => {
-            let up = word.to_ascii_uppercase();
-            matches!(up.as_str(), "TRUE" | "FALSE" | "NULL")
+            word.eq_ignore_ascii_case("TRUE")
+                || word.eq_ignore_ascii_case("FALSE")
+                || word.eq_ignore_ascii_case("NULL")
         }
     }
 }
@@ -951,7 +880,7 @@ fn lex_toml(text: &str, out: &mut Vec<ByteSpan>) {
         }
         if i < line_end {
             if bytes[i] == b'#' {
-                push(out, i, line_end, COLOR_COMMENT);
+                push(out, i, line_end, TokenKind::Comment);
             } else if bytes[i] == b'[' {
                 let close = memchr::memchr(b']', &bytes[i..line_end]).map_or(line_end, |rel| {
                     let mut c = i + rel + 1;
@@ -960,9 +889,9 @@ fn lex_toml(text: &str, out: &mut Vec<ByteSpan>) {
                     }
                     c
                 });
-                push(out, i, close, COLOR_TAG);
+                push(out, i, close, TokenKind::Tag);
                 if let Some(hash) = memchr::memchr(b'#', &bytes[close..line_end]) {
-                    push(out, close + hash, line_end, COLOR_COMMENT);
+                    push(out, close + hash, line_end, TokenKind::Comment);
                 }
             } else if let Some(eq) = memchr::memchr(b'=', &bytes[i..line_end]) {
                 let eq_pos = i + eq;
@@ -970,8 +899,8 @@ fn lex_toml(text: &str, out: &mut Vec<ByteSpan>) {
                 while key_end > i && matches!(bytes[key_end - 1], b' ' | b'\t') {
                     key_end -= 1;
                 }
-                push(out, i, key_end, COLOR_PROPERTY);
-                push(out, eq_pos, eq_pos + 1, COLOR_PUNCT);
+                push(out, i, key_end, TokenKind::Property);
+                push(out, eq_pos, eq_pos + 1, TokenKind::Punct);
                 lex_kv_value(text, eq_pos + 1, line_end, out);
             }
         }
@@ -990,14 +919,14 @@ fn lex_yaml(text: &str, out: &mut Vec<ByteSpan>) {
         }
         if i < line_end {
             if bytes[i] == b'#' {
-                push(out, i, line_end, COLOR_COMMENT);
+                push(out, i, line_end, TokenKind::Comment);
             } else if bytes[i..line_end].starts_with(b"---")
                 || bytes[i..line_end].starts_with(b"...")
             {
-                push(out, i, i + 3, COLOR_KEYWORD);
+                push(out, i, i + 3, TokenKind::Keyword);
             } else {
                 if bytes[i] == b'-' && bytes.get(i + 1).is_some_and(|&c| c == b' ' || c == b'\t') {
-                    push(out, i, i + 1, COLOR_PUNCT);
+                    push(out, i, i + 1, TokenKind::Punct);
                     i += 1;
                     while i < line_end && matches!(bytes[i], b' ' | b'\t') {
                         i += 1;
@@ -1006,8 +935,8 @@ fn lex_yaml(text: &str, out: &mut Vec<ByteSpan>) {
                 // Key: value
                 if let Some(colon) = find_yaml_colon(&bytes[i..line_end]) {
                     let colon_pos = i + colon;
-                    push(out, i, colon_pos, COLOR_PROPERTY);
-                    push(out, colon_pos, colon_pos + 1, COLOR_PUNCT);
+                    push(out, i, colon_pos, TokenKind::Property);
+                    push(out, colon_pos, colon_pos + 1, TokenKind::Punct);
                     lex_kv_value(text, colon_pos + 1, line_end, out);
                 } else {
                     lex_kv_value(text, i, line_end, out);
@@ -1039,18 +968,18 @@ fn lex_kv_value(text: &str, start: usize, end: usize, out: &mut Vec<ByteSpan>) {
     while i < end {
         let b = bytes[i];
         if b == b'#' {
-            push(out, i, end, COLOR_COMMENT);
+            push(out, i, end, TokenKind::Comment);
             return;
         }
         if b == b'"' || b == b'\'' {
             let q_end = scan_quoted(bytes, i, b, false).min(end);
-            push(out, i, q_end, COLOR_STRING);
+            push(out, i, q_end, TokenKind::String);
             i = q_end;
             continue;
         }
-        if b.is_ascii_digit() || (b == b'-' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+        if is_number_start(bytes, i) {
             let n_end = scan_number(bytes, i).min(end);
-            push(out, i, n_end, COLOR_NUMBER);
+            push(out, i, n_end, TokenKind::Number);
             i = n_end;
             continue;
         }
@@ -1064,11 +993,11 @@ fn lex_kv_value(text: &str, start: usize, end: usize, out: &mut Vec<ByteSpan>) {
                 &text[w_start..i],
                 "true" | "false" | "null" | "True" | "False" | "None" | "yes" | "no"
             ) {
-                push(out, w_start, i, COLOR_NUMBER);
+                push(out, w_start, i, TokenKind::Number);
             }
             continue;
         }
-        i += text[i..end].chars().next().map_or(1, char::len_utf8);
+        i = step_char(text, i);
     }
 }
 
@@ -1087,13 +1016,13 @@ fn lex_markdown(text: &str, out: &mut Vec<ByteSpan>) {
         if bytes[first..line_end].starts_with(b"```") || bytes[first..line_end].starts_with(b"~~~")
         {
             in_fence = !in_fence;
-            push(out, first, line_end, COLOR_COMMENT);
+            push(out, first, line_end, TokenKind::Comment);
         } else if in_fence {
-            push(out, line_start, line_end, COLOR_PROPERTY);
+            push(out, line_start, line_end, TokenKind::Property);
         } else if bytes[first..line_end].starts_with(b"#") {
-            push(out, first, line_end, COLOR_TAG);
+            push(out, first, line_end, TokenKind::Tag);
         } else if bytes[first..line_end].starts_with(b">") {
-            push(out, first, line_end, COLOR_COMMENT);
+            push(out, first, line_end, TokenKind::Comment);
         } else {
             // Inline `code`, **bold**, and [links](url)
             let mut i = line_start;
@@ -1101,7 +1030,7 @@ fn lex_markdown(text: &str, out: &mut Vec<ByteSpan>) {
                 if bytes[i] == b'`' {
                     if let Some(rel) = memchr::memchr(b'`', &bytes[i + 1..line_end]) {
                         let end = i + 1 + rel + 1;
-                        push(out, i, end, COLOR_PROPERTY);
+                        push(out, i, end, TokenKind::Property);
                         i = end;
                         continue;
                     }
@@ -1109,7 +1038,7 @@ fn lex_markdown(text: &str, out: &mut Vec<ByteSpan>) {
                 if bytes[i..line_end].starts_with(b"**") {
                     if let Some(rel) = memchr::memmem::find(&bytes[i + 2..line_end], b"**") {
                         let end = i + 2 + rel + 2;
-                        push(out, i, end, COLOR_KEYWORD);
+                        push(out, i, end, TokenKind::Keyword);
                         i = end;
                         continue;
                     }
@@ -1122,15 +1051,15 @@ fn lex_markdown(text: &str, out: &mut Vec<ByteSpan>) {
                                 memchr::memchr(b')', &bytes[bracket_end + 1..line_end])
                             {
                                 let url_end = bracket_end + 1 + paren + 1;
-                                push(out, i, bracket_end, COLOR_TAG);
-                                push(out, bracket_end, url_end, COLOR_STRING);
+                                push(out, i, bracket_end, TokenKind::Tag);
+                                push(out, bracket_end, url_end, TokenKind::String);
                                 i = url_end;
                                 continue;
                             }
                         }
                     }
                 }
-                i += text[i..line_end].chars().next().map_or(1, char::len_utf8);
+                i = step_char(text, i);
             }
         }
         line_start = (line_end + 1).min(bytes.len());
@@ -1140,6 +1069,26 @@ fn lex_markdown(text: &str, out: &mut Vec<ByteSpan>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const COLOR_COMMENT: u32 = LIGHT_PALETTE[TokenKind::Comment as usize];
+    const COLOR_KEYWORD: u32 = LIGHT_PALETTE[TokenKind::Keyword as usize];
+    const COLOR_STRING: u32 = LIGHT_PALETTE[TokenKind::String as usize];
+    const COLOR_NUMBER: u32 = LIGHT_PALETTE[TokenKind::Number as usize];
+    const COLOR_PROPERTY: u32 = LIGHT_PALETTE[TokenKind::Property as usize];
+    const COLOR_TAG: u32 = LIGHT_PALETTE[TokenKind::Tag as usize];
+
+    #[test]
+    fn keyword_tables_are_strictly_sorted() {
+        for table in [
+            JS_TS_KEYWORDS,
+            RUST_KEYWORDS,
+            PYTHON_KEYWORDS,
+            SHELL_KEYWORDS,
+        ] {
+            assert!(table.windows(2).all(|w| w[0] < w[1]));
+        }
+        assert!(SQL_KEYWORDS.windows(2).all(|w| w[0] < w[1]));
+    }
 
     #[test]
     fn highlights_json_keys_strings_numbers_and_booleans() {
@@ -1199,5 +1148,34 @@ mod tests {
         assert!(tokenize(Language::Plain, "hello world", false).is_empty());
         let big = "a".repeat(MAX_HIGHLIGHT_BYTES + 1);
         assert!(tokenize(Language::Json, &big, false).is_empty());
+    }
+
+    #[test]
+    fn audit_regression_rust_chars_shebang_cdata_and_sql() {
+        // Escaped quote char literal '\'' and multi-byte char literal 'é'
+        let rust_doc = "#!/usr/bin/env rust-script\nlet q = '\\''; let e = 'é'; fn ok() {}\n";
+        let spans = tokenize(Language::Rust, rust_doc, false);
+        assert!(spans.iter().any(|s| s.color == COLOR_KEYWORD));
+        let quote_start = rust_doc.find("'\\''").unwrap();
+        let quote_span = spans
+            .iter()
+            .find(|s| s.start_u16 == quote_start as i32)
+            .expect("char literal span");
+        assert_eq!(quote_span.end_u16, (quote_start + 4) as i32);
+        assert_eq!(quote_span.color, COLOR_STRING);
+
+        // Empty CDATA highlights both opening and closing delimiters.
+        let xml_spans = tokenize(Language::Xml, "<![CDATA[]]>", false);
+        assert_eq!(xml_spans.len(), 1); // merged contiguous COLOR_KEYWORD spans 0..12
+        assert_eq!((xml_spans[0].start_u16, xml_spans[0].end_u16), (0, 12));
+
+        // SQL case-insensitive keywords and constants.
+        let sql_spans = tokenize(
+            Language::Sql,
+            "select true from users where id is null",
+            false,
+        );
+        assert!(sql_spans.iter().any(|s| s.color == COLOR_KEYWORD));
+        assert!(sql_spans.iter().any(|s| s.color == COLOR_NUMBER));
     }
 }

@@ -17,107 +17,99 @@ impl App {
         if req_cancelled {
             return;
         }
-        let mut reload_error: Option<(HWND, String)> = None;
-        let mut revalidate_win: Option<usize> = None;
-        let mut autosave_win: Option<usize> = None;
-        let mut reloaded_tab_id: Option<u64> = None;
-        let mut restore: Option<(HWND, (i32, i32, i32))> = None;
-        let indent = self.format_options.indent;
+        let Some((win_idx, tab_pos)) = self.find_tab(spec.tab_id) else {
+            return;
+        };
         if data.is_ok() {
             self.settle_autosave();
         }
-        let preserved = &self.preserved_draft_ids;
-        let session_dir = self.session_dir.clone();
-        for (win_idx, win) in self.windows.iter_mut().enumerate() {
-            let Some(tab_pos) = win.tabs.iter().position(|tab| tab.id == spec.tab_id) else {
-                continue;
-            };
-            let followed_end = tab_pos == win.active && win.follows_end();
-            let tab = &mut win.tabs[tab_pos];
-            if tab.reload_token != spec.reload_token {
-                break;
+        let indent = self.format_options.indent;
+        let followed_end =
+            tab_pos == self.windows[win_idx].active && self.windows[win_idx].follows_end();
+        let tab = &self.windows[win_idx].tabs[tab_pos];
+        if tab.reload_token != spec.reload_token {
+            return;
+        }
+        if tab.edit_seq != spec.expected_edit_seq {
+            let conflict_msg = tab.disk_conflict.then(|| {
+                format!(
+                    "{} was edited while reloading from disk; keeping your latest edits.",
+                    tab.label
+                )
+            });
+            let win = &mut self.windows[win_idx];
+            let hwnd = win.hwnd;
+            win.notice = "Reload skipped because the document was edited".into();
+            win.update_title();
+            win.layout();
+            if let Some(msg) = conflict_msg {
+                self.push_alert(hwnd, msg);
             }
-            if tab.edit_seq != spec.expected_edit_seq {
-                win.notice = "Reload skipped because the document was edited".into();
-                if tab.disk_conflict {
-                    reload_error = Some((
-                        win.hwnd,
-                        format!(
-                            "{} was edited while reloading from disk; keeping your latest edits.",
-                            tab.label
-                        ),
-                    ));
+            return;
+        }
+        let mut restore: Option<(HWND, (i32, i32, i32))> = None;
+        match data {
+            Ok(loaded) => {
+                if let Some(draft_id) = self.windows[win_idx].tabs[tab_pos].draft_id.take() {
+                    self.retire_draft(&draft_id);
+                }
+                let win = &mut self.windows[win_idx];
+                let tab = &mut win.tabs[tab_pos];
+                let auto_wrap = fill_tab(tab, path, loaded, indent);
+                tab.small_view = spec.paged;
+                if let Some(follow) = spec.follow {
+                    tab.follow = follow.then(Follow::from_end);
+                }
+                restore = spec.restore_pos.map(|pos| (tab.edit, pos));
+                if let Some(follow) = &mut tab.follow {
+                    if followed_end {
+                        follow.jump = true;
+                        follow.jump_from = None;
+                    }
+                }
+                tab.saved_draft_seq = tab.draft_seq;
+                let reloaded_tab_id = tab.id;
+                win.notice = match spec.follow {
+                    Some(true) => format!("Following {} (read-only)", tab.label),
+                    Some(false) => format!("{} can be edited again", tab.label),
+                    None => format!("Reloaded {}", tab.label),
+                };
+                win.sync_follow_timer();
+                win.wrap_for(auto_wrap);
+                let is_active = win.active == tab_pos;
+                if is_active {
+                    win.sync_panel_for_mode();
+                } else {
+                    win.schedule_stale_pane();
                 }
                 win.update_title();
                 win.layout();
-                break;
-            }
-            match data {
-                Ok(loaded) => {
-                    let old_draft = tab.draft_id.take();
-                    if let (Some(draft_id), Some(dir)) = (old_draft, &session_dir) {
-                        if !preserved.contains(&draft_id) {
-                            session::retire_draft(dir, &draft_id);
-                        }
-                    }
-                    let auto_wrap = fill_tab(tab, path, loaded, indent);
-                    tab.small_view = spec.paged;
-                    if let Some(follow) = spec.follow {
-                        tab.follow = follow.then(Follow::from_end);
-                    }
-                    restore = spec.restore_pos.map(|pos| (tab.edit, pos));
-                    if let Some(follow) = &mut tab.follow {
-                        if followed_end {
-                            follow.jump = true;
-                            follow.jump_from = None;
-                        }
-                    }
-                    tab.saved_draft_seq = tab.draft_seq;
-                    reloaded_tab_id = Some(tab.id);
-                    win.notice = match spec.follow {
-                        Some(true) => {
-                            format!("Following {} (read-only)", tab.label)
-                        }
-                        Some(false) => {
-                            format!("{} can be edited again", tab.label)
-                        }
-                        None => format!("Reloaded {}", tab.label),
-                    };
-                    win.sync_follow_timer();
-                    win.wrap_for(auto_wrap);
-                    if win.active == tab_pos {
-                        win.sync_panel_for_mode();
-                        win.layout();
-                        revalidate_win = Some(win_idx);
-                    }
-                    autosave_win = Some(win_idx);
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    win.notice = "Reload cancelled".into();
-                }
-                Err(error) => {
-                    win.notice = format!(
-                        "Couldn't reload {} — keeping current buffer",
-                        path.display()
-                    );
-                    reload_error = Some((
-                        win.hwnd,
-                        format!("Couldn't reload {}.\n\n{error}", path.display()),
-                    ));
+                self.mark_search_results_stale(reloaded_tab_id);
+                self.schedule_autosave(win_idx);
+                if is_active {
+                    self.run_validation_for_active(win_idx);
                 }
             }
-            win.update_title();
-            win.layout();
-            break;
-        }
-        if let Some(tab_id) = reloaded_tab_id {
-            self.mark_search_results_stale(tab_id);
-        }
-        if let Some(win_idx) = autosave_win {
-            self.schedule_autosave(win_idx);
-        }
-        if let Some(win_idx) = revalidate_win {
-            self.run_validation_for_active(win_idx);
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                let win = &mut self.windows[win_idx];
+                win.notice = "Reload cancelled".into();
+                win.update_title();
+                win.layout();
+            }
+            Err(error) => {
+                let win = &mut self.windows[win_idx];
+                let hwnd = win.hwnd;
+                win.notice = format!(
+                    "Couldn't reload {} — keeping current buffer",
+                    path.display()
+                );
+                win.update_title();
+                win.layout();
+                self.push_alert(
+                    hwnd,
+                    format!("Couldn't reload {}.\n\n{error}", path.display()),
+                );
+            }
         }
         // Colouring a page scrolls to the caret, so this comes after it.
         if let Some((edit, (sel_start, sel_end, first_vis))) = restore {
@@ -128,9 +120,6 @@ impl App {
             if delta != 0 {
                 message(edit, EM_LINESCROLL, 0, delta as isize);
             }
-        }
-        if let Some((hwnd, msg)) = reload_error {
-            self.push_alert(hwnd, msg);
         }
     }
 
@@ -156,15 +145,15 @@ impl App {
             Ok(loaded) => {
                 if let Some((win_idx, tab_idx)) = self.find_open_path(&path, loaded.canonical()) {
                     let hwnd = self.windows[win_idx].hwnd;
-                    self.windows[win_idx].reopen_tab(tab_idx);
+                    self.windows[win_idx].focus_or_retry_tab(tab_idx);
                     unsafe { SetForegroundWindow(hwnd) };
                     self.windows[index].layout();
                     return;
                 }
                 let reuse_blank = self.windows[index].tabs.len() == 1
-                    && self.windows[index].selected().is_some_and(|tab| {
-                        tab.path.is_none() && !tab.dirty() && editor::length(tab.edit) == 0
-                    });
+                    && self.windows[index]
+                        .selected()
+                        .is_some_and(Tab::is_blank_untitled);
                 if reuse_blank {
                     let indent = self.format_options.indent;
                     self.settings.push_recent(&path);
@@ -211,90 +200,54 @@ impl App {
         query: String,
         options: SearchOptions,
     ) {
-        let mut search_err: Option<(HWND, String)> = None;
-        let mut found = None;
-        for (index, window) in self.windows.iter_mut().enumerate() {
-            let Some(pos) = window.tabs.iter().position(|tab| tab.id == id) else {
-                continue;
-            };
-            let tab = &mut window.tabs[pos];
-            let returned_handle = if let Mode::View { file: slot, .. } = &mut tab.mode {
-                if slot.is_none() {
-                    *slot = Some(file);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            let req = window.active_requests.remove(&request_id);
-            let is_cancelled = req
-                .as_ref()
-                .is_none_or(|r| r.cancelled.load(Ordering::Relaxed));
-            if !returned_handle || is_cancelled {
-                window.stop_progress_timer_if_idle();
-                window.layout();
-                break;
-            }
-            if let Mode::View { cancelled, .. } = &mut tab.mode {
-                cancelled.store(false, Ordering::Relaxed);
-            }
-            match result {
-                Ok(Some((offset, matched_bytes))) => {
-                    found = Some((
-                        index,
-                        pos,
-                        PageMatch {
-                            offset,
-                            matched_bytes: Some(matched_bytes),
-                            query,
-                            options,
-                        },
-                    ));
-                }
-                Ok(None) => {
-                    window.notice = if !options.regex
-                        && document::count_unrepresentable_chars(&query, tab.format.encoding()) > 0
-                    {
-                        format!(
-                            "No matches — query cannot be encoded in {}",
-                            tab.format.label()
-                        )
-                    } else {
-                        "No matches".into()
-                    };
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    window.notice = "Search cancelled".into();
-                }
-                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
-                    window.notice = error.to_string();
-                }
-                Err(error) => {
-                    search_err = Some((window.hwnd, error.to_string()));
-                }
-            }
-            window.stop_progress_timer_if_idle();
-            window.layout();
-            break;
+        let Some((index, pos)) = self.find_tab(id) else {
+            return;
+        };
+        let window = &mut self.windows[index];
+        if !complete_large_search_slot(window, pos, request_id, file) {
+            return;
         }
-        if let Some((index, pos, found)) = found {
+        let hwnd = window.hwnd;
+        let format = window.tabs[pos].format;
+        let mut found = None;
+        let mut search_err = None;
+        match result {
+            Ok(Some((offset, matched_bytes))) => {
+                found = Some(PageMatch {
+                    offset,
+                    matched_bytes: Some(matched_bytes),
+                    query,
+                    options,
+                });
+            }
+            Ok(None) => {
+                window.notice = unencodable_query_notice(&query, options, format)
+                    .unwrap_or_else(|| "No matches".into());
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                window.notice = "Search cancelled".into();
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                window.notice = error.to_string();
+            }
+            Err(error) => search_err = Some(error.to_string()),
+        }
+        window.stop_progress_timer_if_idle();
+        window.layout();
+        if let Some(found) = found {
             self.open_match(index, pos, found);
         }
-        if let Some((hwnd, msg)) = search_err {
+        if let Some(msg) = search_err {
             self.push_alert(hwnd, msg);
         }
     }
 
     pub(super) fn finish_reveal_failed(&mut self, window: u64, path: PathBuf) {
         if let Some(index) = self.index_by_id(window) {
-            let window = &mut self.windows[index];
-            window.notice = format!(
+            self.windows[index].set_notice(format!(
                 "Couldn't show {} in Explorer; it may have been moved or deleted",
                 file_label(&path)
-            );
-            refresh(window.hwnd);
+            ));
         }
     }
 
@@ -306,6 +259,9 @@ impl App {
             refresh(window.hwnd);
             // The tab may have been moved to another window.
             save.window_id = window.id;
+            if let AfterSave::CloseTab { window_id, .. } = &mut save.then {
+                *window_id = window.id;
+            }
         }
         self.deferred
             .push_front(ModalTask::FinishSave { save, staged });
@@ -343,133 +299,103 @@ impl App {
         query: String,
         options: SearchOptions,
     ) {
-        let mut search_err: Option<(HWND, String)> = None;
-        for window in &mut self.windows {
-            let is_active = window.selected().is_some_and(|tab| tab.id == id);
-            let Some(tab) = window.tabs.iter_mut().find(|tab| tab.id == id) else {
-                continue;
-            };
-            let returned_handle = if let Mode::View { file: slot, .. } = &mut tab.mode {
-                if slot.is_none() {
-                    *slot = Some(file);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            let req = window.active_requests.remove(&request_id);
-            let is_cancelled = req
-                .as_ref()
-                .is_none_or(|r| r.cancelled.load(Ordering::Relaxed));
-            if !returned_handle || is_cancelled {
-                window.stop_progress_timer_if_idle();
-                window.layout();
-                break;
-            }
-            let doc_revision = tab.edit_seq;
-            let Mode::View {
-                total: file_total,
-                cancelled,
-                ..
-            } = &mut tab.mode
-            else {
-                break;
-            };
-            cancelled.store(false, Ordering::Relaxed);
-            let file_len = *file_total;
-            let query_preview = search::compact_preview(&query, 60);
-            let mut refresh_active_results = false;
-            match result {
-                Ok(all) => {
-                    if all.matches.is_empty() {
-                        tab.search.results = None;
-                        refresh_active_results = is_active;
-                        window.notice = if !options.regex
-                            && document::count_unrepresentable_chars(&query, tab.format.encoding())
-                                > 0
-                        {
-                            format!(
-                                "No matches — query cannot be encoded in {}",
-                                tab.format.label()
-                            )
-                        } else {
-                            format!("No matches for \"{query_preview}\"")
-                        };
-                    } else {
-                        let mut rows = Vec::with_capacity(all.matches.len());
-                        let mut hits = Vec::with_capacity(all.matches.len());
-                        for m in all.matches {
-                            let pct = if file_len > 0 {
-                                (m.offset as f64 / file_len as f64) * 100.0
-                            } else {
-                                0.0
-                            };
-                            rows.push(format!(
-                                "{:>5.1}%  @{}  |  {}",
-                                pct,
-                                byte_size(m.offset),
-                                m.snippet
-                            ));
-                            hits.push(SearchHit {
-                                tab_id: id,
-                                doc_revision,
-                                target: MatchTarget::Large { offset: m.offset },
-                            });
-                        }
-                        let mode_tag = if options.regex { " (regex)" } else { "" };
-                        let header = if all.truncated {
-                            format!(
-                                "Find all{mode_tag}: \"{query_preview}\" — {} matches (showing first {}) · click a result to jump",
-                                all.total,
-                                hits.len()
-                            )
-                        } else {
-                            format!(
-                                "Find all{mode_tag}: \"{query_preview}\" — {} match{} · click a result to jump",
-                                all.total,
-                                if all.total == 1 { "" } else { "es" }
-                            )
-                        };
-                        window.notice = format!(
-                            "Found {} match{}",
-                            all.total,
-                            if all.total == 1 { "" } else { "es" }
-                        );
-                        tab.search.results = Some(SearchResults {
-                            query,
-                            options,
-                            cross_tab: false,
-                            stale: false,
-                            hits,
-                            header,
-                            rows,
-                        });
-                        refresh_active_results = is_active;
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    window.notice = "Search cancelled".into();
-                }
-                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+        let Some((index, pos)) = self.find_tab(id) else {
+            return;
+        };
+        let window = &mut self.windows[index];
+        let is_active = window.active == pos;
+        if !complete_large_search_slot(window, pos, request_id, file) {
+            return;
+        }
+        let hwnd = window.hwnd;
+        let tab = &mut window.tabs[pos];
+        let doc_revision = tab.edit_seq;
+        let Mode::View {
+            total: file_total, ..
+        } = &tab.mode
+        else {
+            return;
+        };
+        let file_len = *file_total;
+        let query_preview = search::compact_preview(&query, 60);
+        let mut refresh_active_results = false;
+        let mut search_err = None;
+        match result {
+            Ok(all) => {
+                if all.matches.is_empty() {
                     tab.search.results = None;
                     refresh_active_results = is_active;
-                    window.notice = error.to_string();
-                }
-                Err(error) => {
-                    search_err = Some((window.hwnd, error.to_string()));
+                    window.notice = unencodable_query_notice(&query, options, tab.format)
+                        .unwrap_or_else(|| format!("No matches for \"{query_preview}\""));
+                } else {
+                    let mut rows = Vec::with_capacity(all.matches.len());
+                    let mut hits = Vec::with_capacity(all.matches.len());
+                    for m in all.matches {
+                        let pct = if file_len > 0 {
+                            (m.offset as f64 / file_len as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        rows.push(format!(
+                            "{:>5.1}%  @{}  |  {}",
+                            pct,
+                            byte_size(m.offset),
+                            m.snippet
+                        ));
+                        hits.push(SearchHit {
+                            tab_id: id,
+                            doc_revision,
+                            target: MatchTarget::Large { offset: m.offset },
+                        });
+                    }
+                    let mode_tag = if options.regex { " (regex)" } else { "" };
+                    let header = if all.truncated {
+                        format!(
+                            "Find all{mode_tag}: \"{query_preview}\" — {} matches (showing first {}) · click a result to jump",
+                            all.total,
+                            hits.len()
+                        )
+                    } else {
+                        format!(
+                            "Find all{mode_tag}: \"{query_preview}\" — {} match{} · click a result to jump",
+                            all.total,
+                            if all.total == 1 { "" } else { "es" }
+                        )
+                    };
+                    window.notice = format!(
+                        "Found {} match{}",
+                        all.total,
+                        if all.total == 1 { "" } else { "es" }
+                    );
+                    tab.search.results = Some(SearchResults {
+                        query,
+                        options,
+                        cross_tab: false,
+                        stale: false,
+                        hits,
+                        header,
+                        rows,
+                    });
+                    refresh_active_results = is_active;
                 }
             }
-            if refresh_active_results {
-                window.cross_tab_results = None;
-                window.refresh_results_controls();
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                window.notice = "Search cancelled".into();
             }
-            window.stop_progress_timer_if_idle();
-            window.layout();
-            break;
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                tab.search.results = None;
+                refresh_active_results = is_active;
+                window.notice = error.to_string();
+            }
+            Err(error) => search_err = Some(error.to_string()),
         }
-        if let Some((hwnd, msg)) = search_err {
+        if refresh_active_results {
+            window.cross_tab_results = None;
+            window.refresh_results_controls();
+        }
+        window.stop_progress_timer_if_idle();
+        window.layout();
+        if let Some(msg) = search_err {
             self.push_alert(hwnd, msg);
         }
     }
@@ -482,68 +408,67 @@ impl App {
         label: &'static str,
         result: Result<String, String>,
     ) {
-        let mut format_err: Option<(HWND, String)> = None;
-        let mut revalidate_win: Option<usize> = None;
-        let mut formatted: Option<(usize, HWND)> = None;
-        for (win_idx, window) in self.windows.iter_mut().enumerate() {
-            let Some(tab_pos) = window.tabs.iter().position(|tab| tab.id == id) else {
-                continue;
-            };
-            let tab = &mut window.tabs[tab_pos];
-            tab.formatting = false;
-            let edit = tab.edit;
-            if tab.viewing() || tab.language != language || editor::text(edit) != before {
-                window.notice = "The document changed while formatting".into();
-            } else {
-                match result {
-                    Ok(after) if before == after => {
-                        window.notice = "Document already formatted".into();
-                        tab.validation = ValidationState::Valid;
-                    }
-                    Ok(after) => {
-                        editor::replace_text(edit, &after);
-                        editor::collapse_selection(edit);
-                        formatted = Some((win_idx, edit));
-                        window.notice = label.into();
-                        if window.active == tab_pos {
-                            revalidate_win = Some(win_idx);
-                        }
-                    }
-                    Err(error) => {
-                        format_err = Some((window.hwnd, error));
-                    }
+        let Some((win_idx, tab_pos)) = self.find_tab(id) else {
+            return;
+        };
+        let window = &mut self.windows[win_idx];
+        let hwnd = window.hwnd;
+        let is_active = window.active == tab_pos;
+        let tab = &mut window.tabs[tab_pos];
+        tab.formatting = false;
+        let edit = tab.edit;
+        if tab.is_read_only() || tab.language != language || editor::text(edit) != before {
+            window.notice = "The document changed while formatting".into();
+            window.update_title();
+            return;
+        }
+        match result {
+            Ok(after) if before == after => {
+                window.notice = "Document already formatted".into();
+                if tab.language.can_validate() {
+                    tab.validation = ValidationState::Valid;
+                }
+                window.update_title();
+            }
+            Ok(after) => {
+                editor::replace_text(edit, &after);
+                editor::collapse_selection(edit);
+                window.notice = label.into();
+                window.update_title();
+                self.text_changed(win_idx, edit);
+                if is_active {
+                    self.run_validation_for_active(win_idx);
                 }
             }
-            window.update_title();
-            break;
-        }
-        if let Some((win_idx, edit)) = formatted {
-            self.text_changed(win_idx, edit);
-        }
-        if let Some(win_idx) = revalidate_win {
-            self.run_validation_for_active(win_idx);
-        }
-        if let Some((hwnd, msg)) = format_err {
-            self.push_alert(hwnd, msg);
+            Err(error) => {
+                window.update_title();
+                self.push_alert(hwnd, error);
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn finish_validated(
         &mut self,
         id: u64,
         seq: u64,
         language: Language,
+        dark: bool,
         result: Option<Result<(), Diagnostic>>,
         spans: Vec<HighlightSpan>,
         explicit: bool,
     ) {
         let live_diagnostics = self.settings.live_diagnostics;
-        for window in &mut self.windows {
+        if let Some((win_idx, tab_pos)) = self.find_tab(id) {
+            let window = &mut self.windows[win_idx];
             let syntax_highlight = window.syntax_highlight;
-            let Some(tab) = window.tabs.iter_mut().find(|tab| tab.id == id) else {
-                continue;
-            };
-            if tab.validation_seq == seq && tab.language == language && !tab.viewing() {
+            let win_dark = window.dark;
+            let tab = &mut window.tabs[tab_pos];
+            if tab.validation_seq == seq
+                && tab.language == language
+                && !tab.is_read_only()
+                && (explicit || win_dark == dark)
+            {
                 if let Some(res) = result {
                     tab.validation = match res {
                         Ok(()) => ValidationState::Valid,
@@ -554,9 +479,7 @@ impl App {
                             ValidationState::Valid => {
                                 format!("✓ Valid {}", tab.language.label())
                             }
-                            ValidationState::Error(diag) => {
-                                format!("⚠ {}", diag.detail())
-                            }
+                            ValidationState::Error(diag) => format!("⚠ {}", diag.detail()),
                             ValidationState::Idle => String::new(),
                         };
                     }
@@ -571,20 +494,21 @@ impl App {
                 }
                 refresh(window.hwnd);
             }
-            break;
         }
-        for window in &self.windows {
-            window.schedule_stale_pane();
-        }
+        self.schedule_all_stale_panes();
     }
 
     pub(super) fn finish_update_checked(
         &mut self,
+        check_id: u64,
         window: Option<u64>,
         manual: bool,
         channel: UpdateChannel,
         result: Result<Option<UpdateInfo>, String>,
     ) {
+        if check_id != self.update_check_id || channel != self.update_channel {
+            return;
+        }
         self.checking_update = false;
         let target = window
             .and_then(|id| self.index_by_id(id))
@@ -653,5 +577,277 @@ impl App {
             }
         }
         self.refresh_all();
+    }
+}
+
+fn complete_large_search_slot(
+    window: &mut Window,
+    tab_idx: usize,
+    request_id: u64,
+    file: LargeFile,
+) -> bool {
+    let tab = &mut window.tabs[tab_idx];
+    let returned_handle = if let Mode::View { file: slot, .. } = &mut tab.mode {
+        if slot.is_none() {
+            *slot = Some(file);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let req = window.active_requests.remove(&request_id);
+    let is_cancelled = req
+        .as_ref()
+        .is_none_or(|r| r.cancelled.load(Ordering::Relaxed));
+    if !returned_handle || is_cancelled {
+        if returned_handle && is_cancelled {
+            window.notice = "Search cancelled".into();
+        }
+        window.stop_progress_timer_if_idle();
+        window.layout();
+        return false;
+    }
+    if let Mode::View { cancelled, .. } = &mut tab.mode {
+        cancelled.store(false, Ordering::Relaxed);
+    }
+    true
+}
+
+fn unencodable_query_notice(
+    query: &str,
+    options: SearchOptions,
+    format: FileFormat,
+) -> Option<String> {
+    (!options.regex && document::count_unrepresentable_chars(query, format.encoding()) > 0)
+        .then(|| format!("No matches — query cannot be encoded in {}", format.label()))
+}
+
+pub(super) enum Job {
+    Opened {
+        window: u64,
+        request_id: u64,
+        path: PathBuf,
+        data: io::Result<Loaded>,
+        replace: Option<ReloadSpec>,
+    },
+    Searched {
+        tab: u64,
+        request_id: u64,
+        file: LargeFile,
+        result: io::Result<Option<(u64, usize)>>,
+        query: String,
+        options: SearchOptions,
+    },
+    SearchedAll {
+        tab: u64,
+        request_id: u64,
+        file: LargeFile,
+        result: io::Result<document::LargeSearchAll>,
+        query: String,
+        options: SearchOptions,
+    },
+    Formatted {
+        tab: u64,
+        language: Language,
+        before: String,
+        label: &'static str,
+        result: Result<String, String>,
+    },
+    Validated {
+        tab: u64,
+        seq: u64,
+        language: Language,
+        dark: bool,
+        result: Option<Result<(), Diagnostic>>,
+        spans: Vec<HighlightSpan>,
+        explicit: bool,
+    },
+    UpdateChecked {
+        check_id: u64,
+        window: Option<u64>,
+        manual: bool,
+        channel: UpdateChannel,
+        result: Result<Option<UpdateInfo>, String>,
+    },
+    UpdateInstalled {
+        window: u64,
+        result: Result<PathBuf, String>,
+    },
+    Followed {
+        tab: u64,
+        rev: TextRev,
+        to_end: bool,
+        result: io::Result<Followed>,
+    },
+    Compared {
+        window: u64,
+        text: ComparedText,
+        summary: DiffSummary,
+    },
+    RevealFailed {
+        window: u64,
+        path: PathBuf,
+    },
+    TabRead {
+        tab: u64,
+        read: io::Result<Restored>,
+    },
+    PageRead(Box<PageRead>),
+    DiskChecked(DiskCheck),
+    SaveFormatted {
+        save: PendingSave,
+        staged: StagedSave,
+    },
+}
+
+impl App {
+    pub(super) fn spawn_startup_update_check(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        self.update_check_id += 1;
+        let check_id = self.update_check_id;
+        let worker = self.worker();
+        let channel = self.update_channel;
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(update::INITIAL_CHECK_DELAY_MS));
+            let result = update::check_for_update(channel);
+            worker.send(Job::UpdateChecked {
+                check_id,
+                window: None,
+                manual: false,
+                channel,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn check_updates(&mut self, window_id: u64) {
+        if self.checking_update || self.installing_update {
+            return;
+        }
+        self.start_update_check(window_id, true);
+    }
+
+    pub(super) fn start_update_check(&mut self, window_id: u64, manual: bool) {
+        if self.installing_update {
+            return;
+        }
+        self.update_check_id += 1;
+        let check_id = self.update_check_id;
+        self.checking_update = true;
+        if manual {
+            if let Some(idx) = self.index_by_id(window_id) {
+                self.windows[idx].notice = "Checking for updates…".into();
+                refresh(self.windows[idx].hwnd);
+            }
+        }
+        let worker = self.worker();
+        let channel = self.update_channel;
+        thread::spawn(move || {
+            let result = update::check_for_update(channel);
+            worker.send(Job::UpdateChecked {
+                check_id,
+                window: Some(window_id),
+                manual,
+                channel,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn start_update_install(&mut self, window_id: u64, info: UpdateInfo) {
+        if self.installing_update {
+            return;
+        }
+        self.installing_update = true;
+        self.refresh_all();
+        let worker = self.worker();
+        thread::spawn(move || {
+            let result = update::install_update(&info);
+            worker.send(Job::UpdateInstalled {
+                window: window_id,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn finish_jobs(&mut self) {
+        let queued_handoffs = PENDING_HANDOFFS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+        for paths in queued_handoffs {
+            self.handle_handoff(paths);
+        }
+        self.poll_autosave();
+        while let Ok(job) = self.receive.try_recv() {
+            match job {
+                Job::Opened {
+                    window,
+                    request_id,
+                    path,
+                    data,
+                    replace,
+                } => self.finish_opened(window, request_id, path, data, replace),
+                Job::Searched {
+                    tab: id,
+                    request_id,
+                    file,
+                    result,
+                    query,
+                    options,
+                } => self.finish_searched(id, request_id, file, result, query, options),
+                Job::RevealFailed { window, path } => self.finish_reveal_failed(window, path),
+                Job::TabRead { tab, read } => self.finish_tab_read(tab, read),
+                Job::PageRead(read) => self.finish_page(*read),
+                Job::DiskChecked(check) => self.finish_disk_check(check),
+                Job::SaveFormatted { save, staged } => self.finish_save_formatted(save, staged),
+                Job::Followed {
+                    tab,
+                    rev,
+                    to_end,
+                    result,
+                } => self.finish_poll(tab, rev, to_end, result),
+                Job::Compared {
+                    window,
+                    text,
+                    summary,
+                } => self.finish_compared(window, text, summary),
+                Job::SearchedAll {
+                    tab: id,
+                    request_id,
+                    file,
+                    result,
+                    query,
+                    options,
+                } => self.finish_searched_all(id, request_id, file, result, query, options),
+                Job::Formatted {
+                    tab: id,
+                    language,
+                    before,
+                    label,
+                    result,
+                } => self.finish_formatted(id, language, before, label, result),
+                Job::Validated {
+                    tab: id,
+                    seq,
+                    language,
+                    dark,
+                    result,
+                    spans,
+                    explicit,
+                } => self.finish_validated(id, seq, language, dark, result, spans, explicit),
+                Job::UpdateChecked {
+                    check_id,
+                    window,
+                    manual,
+                    channel,
+                    result,
+                } => self.finish_update_checked(check_id, window, manual, channel, result),
+                Job::UpdateInstalled { window, result } => {
+                    self.finish_update_installed(window, result)
+                }
+            }
+        }
     }
 }

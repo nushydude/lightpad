@@ -7,7 +7,7 @@
 
 use std::{
     mem::size_of,
-    path::{Path, PathBuf},
+    path::Path,
     ptr::{null, null_mut},
 };
 
@@ -40,121 +40,97 @@ const APP_DESCRIPTION: &str = "Lightpad — Native Windows Text Editor";
 const CONTEXT_MENU_LABEL: &str = "Open with Lightpad";
 
 #[derive(Clone, Copy, Debug)]
-pub struct FileTypeSpec {
+struct FileTypeSpec {
     #[cfg_attr(not(test), allow(dead_code))]
-    pub language: Language,
-    pub icon_id: u16,
-    pub prog_id: &'static str,
-    pub friendly_name: &'static str,
-    pub extensions: &'static [&'static str],
+    language: Language,
+    icon_id: u16,
+    prog_id: &'static str,
+    friendly_name: &'static str,
+    extensions: &'static [&'static str],
 }
 
-pub const FILE_TYPES: &[FileTypeSpec] = &[
-    FileTypeSpec {
-        language: Language::Plain,
-        icon_id: 101,
-        prog_id: "Lightpad.txt",
-        friendly_name: "Text Document",
-        extensions: &[".txt", ".log", ".ini", ".cfg", ".conf", ".env", ".csv"],
-    },
-    FileTypeSpec {
-        language: Language::Markdown,
-        icon_id: 102,
-        prog_id: "Lightpad.md",
-        friendly_name: "Markdown Document",
-        extensions: &[".md", ".markdown"],
-    },
-    FileTypeSpec {
-        language: Language::Json,
-        icon_id: 103,
-        prog_id: "Lightpad.json",
-        friendly_name: "JSON File",
-        extensions: &[".json"],
-    },
-    FileTypeSpec {
-        language: Language::Jsonc,
-        icon_id: 104,
-        prog_id: "Lightpad.jsonc",
-        friendly_name: "JSON with Comments File",
-        extensions: &[".jsonc"],
-    },
-    FileTypeSpec {
-        language: Language::Xml,
-        icon_id: 105,
-        prog_id: "Lightpad.xml",
-        friendly_name: "XML Document",
-        extensions: &[".xml", ".svg"],
-    },
-    FileTypeSpec {
-        language: Language::Html,
-        icon_id: 106,
-        prog_id: "Lightpad.html",
-        friendly_name: "HTML Document",
-        extensions: &[".html", ".htm"],
-    },
-    FileTypeSpec {
-        language: Language::Css,
-        icon_id: 107,
-        prog_id: "Lightpad.css",
-        friendly_name: "CSS Stylesheet",
-        extensions: &[".css"],
-    },
-    FileTypeSpec {
-        language: Language::JavaScript,
-        icon_id: 108,
-        prog_id: "Lightpad.js",
-        friendly_name: "JavaScript File",
-        extensions: &[".js", ".jsx", ".mjs", ".cjs"],
-    },
-    FileTypeSpec {
-        language: Language::TypeScript,
-        icon_id: 109,
-        prog_id: "Lightpad.ts",
-        friendly_name: "TypeScript File",
-        extensions: &[".ts", ".tsx", ".mts", ".cts"],
-    },
-    FileTypeSpec {
-        language: Language::Rust,
-        icon_id: 110,
-        prog_id: "Lightpad.rs",
-        friendly_name: "Rust Source File",
-        extensions: &[".rs"],
-    },
-    FileTypeSpec {
-        language: Language::Python,
-        icon_id: 111,
-        prog_id: "Lightpad.py",
-        friendly_name: "Python Script",
-        extensions: &[".py"],
-    },
-    FileTypeSpec {
-        language: Language::Toml,
-        icon_id: 112,
-        prog_id: "Lightpad.toml",
-        friendly_name: "TOML Configuration File",
-        extensions: &[".toml"],
-    },
-    FileTypeSpec {
-        language: Language::Yaml,
-        icon_id: 113,
-        prog_id: "Lightpad.yaml",
-        friendly_name: "YAML Document",
-        extensions: &[".yaml", ".yml"],
-    },
-    FileTypeSpec {
-        language: Language::Shell,
-        icon_id: 114,
-        prog_id: "Lightpad.sh",
-        friendly_name: "Shell Script",
-        extensions: &[".sh", ".bash", ".zsh"],
-    },
-    FileTypeSpec {
-        language: Language::Sql,
-        icon_id: 115,
-        prog_id: "Lightpad.sql",
-        friendly_name: "SQL Script",
-        extensions: &[".sql"],
-    },
+macro_rules! file_type {
+    ($lang:ident, $icon:expr, $prog:expr, $name:expr, [$($ext:expr),+ $(,)?]) => {
+        FileTypeSpec {
+            language: Language::$lang,
+            icon_id: $icon,
+            prog_id: $prog,
+            friendly_name: $name,
+            extensions: &[$($ext),+],
+        }
+    };
+}
+
+const FILE_TYPES: &[FileTypeSpec] = &[
+    file_type!(
+        Plain,
+        101,
+        "Lightpad.txt",
+        "Text Document",
+        [".txt", ".log", ".ini", ".cfg", ".conf", ".env", ".csv"]
+    ),
+    file_type!(
+        Markdown,
+        102,
+        "Lightpad.md",
+        "Markdown Document",
+        [".md", ".markdown"]
+    ),
+    file_type!(Json, 103, "Lightpad.json", "JSON File", [".json"]),
+    file_type!(
+        Jsonc,
+        104,
+        "Lightpad.jsonc",
+        "JSON with Comments File",
+        [".jsonc"]
+    ),
+    file_type!(Xml, 105, "Lightpad.xml", "XML Document", [".xml", ".svg"]),
+    file_type!(
+        Html,
+        106,
+        "Lightpad.html",
+        "HTML Document",
+        [".html", ".htm"]
+    ),
+    file_type!(Css, 107, "Lightpad.css", "CSS Stylesheet", [".css"]),
+    file_type!(
+        JavaScript,
+        108,
+        "Lightpad.js",
+        "JavaScript File",
+        [".js", ".jsx", ".mjs", ".cjs"]
+    ),
+    file_type!(
+        TypeScript,
+        109,
+        "Lightpad.ts",
+        "TypeScript File",
+        [".ts", ".tsx", ".mts", ".cts"]
+    ),
+    file_type!(Rust, 110, "Lightpad.rs", "Rust Source File", [".rs"]),
+    file_type!(Python, 111, "Lightpad.py", "Python Script", [".py"]),
+    file_type!(
+        Toml,
+        112,
+        "Lightpad.toml",
+        "TOML Configuration File",
+        [".toml"]
+    ),
+    file_type!(
+        Yaml,
+        113,
+        "Lightpad.yaml",
+        "YAML Document",
+        [".yaml", ".yml"]
+    ),
+    file_type!(
+        Shell,
+        114,
+        "Lightpad.sh",
+        "Shell Script",
+        [".sh", ".bash", ".zsh"]
+    ),
+    file_type!(Sql, 115, "Lightpad.sql", "SQL Script", [".sql"]),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,7 +156,7 @@ const LIVE_ROOTS: RegRoots<'static> = RegRoots {
 };
 
 #[cfg(test)]
-pub fn spec_for(language: Language) -> &'static FileTypeSpec {
+fn spec_for(language: Language) -> &'static FileTypeSpec {
     FILE_TYPES
         .iter()
         .find(|spec| spec.language == language)
@@ -226,49 +202,46 @@ pub fn reveal_in_explorer(path: &Path) -> bool {
     }
 }
 
+/// Strips Windows verbatim path prefixes (`\\?\UNC\` -> `\\`, `\\?\` -> ``).
+fn strip_verbatim_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    }
+}
+
 /// The shell's name for an existing file, or null. Free it with `ILFree`.
 fn shell_item(path: &Path) -> *mut ITEMIDLIST {
-    // The shell does not accept forward slashes.
+    // The shell does not accept forward slashes or `\\?\` verbatim prefixes.
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    // Nor the `\\?\` form of a path.
-    let text = path.to_string_lossy();
-    let path = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path
-    };
-    unsafe { ILCreateFromPathW(wide(path).as_ptr()) }
+    let cleaned = strip_verbatim_prefix(&path);
+    unsafe { ILCreateFromPathW(wide(&cleaned).as_ptr()) }
 }
 
 pub fn open_default_apps_settings(hwnd: HWND) -> bool {
-    let deep_uri = wide("ms-settings:defaultapps?registeredAppUser=Lightpad");
-    let res = unsafe {
-        ShellExecuteW(
-            hwnd,
-            w!("open"),
-            deep_uri.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        )
-    } as isize;
-    if res > 32 {
-        return true;
-    }
-    let fallback_uri = wide("ms-settings:defaultapps");
-    let fallback_res = unsafe {
-        ShellExecuteW(
-            hwnd,
-            w!("open"),
-            fallback_uri.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        )
-    } as isize;
-    fallback_res > 32
+    [
+        "ms-settings:defaultapps?registeredAppUser=Lightpad",
+        "ms-settings:defaultapps",
+    ]
+    .into_iter()
+    .any(|uri| {
+        let uri_w = wide(uri);
+        (unsafe {
+            ShellExecuteW(
+                hwnd,
+                w!("open"),
+                uri_w.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        } as usize)
+            > 32
+    })
 }
 
 #[cfg_attr(any(test, debug_assertions), allow(dead_code))]
@@ -277,34 +250,45 @@ pub fn heal_registration_if_moved(current_exe: &Path) {
 }
 
 fn heal_registration_if_moved_in(roots: RegRoots<'_>, current_exe: &Path) {
+    let silent = RegRoots {
+        notify_shell: false,
+        ..roots
+    };
+    let mut healed = false;
     if let RegistrationState::RegisteredElsewhere(old_exe) =
         registration_state_in(roots, current_exe)
     {
-        if !Path::new(&old_exe).exists() {
-            let _ = register_file_types_in(roots, current_exe);
+        if !Path::new(&old_exe).exists() && register_file_types_in(silent, current_exe).is_ok() {
+            healed = true;
         }
     }
     if let Some(old_ctx_exe) = context_menu_exe_in(roots) {
-        let current = clean_exe_path(current_exe);
-        if !old_ctx_exe.eq_ignore_ascii_case(&current) && !Path::new(&old_ctx_exe).exists() {
-            let _ = set_context_menu_in(roots, true, current_exe);
+        let current = strip_verbatim_prefix(current_exe);
+        if !old_ctx_exe.eq_ignore_ascii_case(&current)
+            && !Path::new(&old_ctx_exe).exists()
+            && set_context_menu_in(silent, true, current_exe).is_ok()
+        {
+            healed = true;
         }
+    }
+    if healed && roots.notify_shell {
+        notify_assoc_changed();
     }
 }
 
 fn registration_state_in(roots: RegRoots<'_>, current_exe: &Path) -> RegistrationState {
-    let reg_cap = read_sz(HKEY_CURRENT_USER, roots.registered_apps_key, Some(APP_NAME));
+    let reg_cap = read_sz(roots.registered_apps_key, Some(APP_NAME));
     if reg_cap.as_deref() != Some(roots.capabilities_key) {
         return RegistrationState::Unregistered;
     }
     let cmd_key = format!(r"{}\Lightpad.txt\shell\open\command", roots.classes_root);
-    let Some(cmd) = read_sz(HKEY_CURRENT_USER, &cmd_key, None) else {
+    let Some(cmd) = read_sz(&cmd_key, None) else {
         return RegistrationState::Unregistered;
     };
     let Some(registered_exe) = extract_exe_from_command(&cmd) else {
         return RegistrationState::Unregistered;
     };
-    let current = clean_exe_path(current_exe);
+    let current = strip_verbatim_prefix(current_exe);
     if registered_exe.eq_ignore_ascii_case(&current) {
         RegistrationState::RegisteredCurrent
     } else {
@@ -314,103 +298,68 @@ fn registration_state_in(roots: RegRoots<'_>, current_exe: &Path) -> Registratio
 
 fn context_menu_exe_in(roots: RegRoots<'_>) -> Option<String> {
     let cmd_key = format!(r"{}\*\shell\OpenWithLightpad\command", roots.classes_root);
-    let cmd = read_sz(HKEY_CURRENT_USER, &cmd_key, None)?;
+    let cmd = read_sz(&cmd_key, None)?;
     extract_exe_from_command(&cmd)
 }
 
 fn register_file_types_in(roots: RegRoots<'_>, exe_path: &Path) -> Result<(), String> {
-    let exe = clean_exe_path(exe_path);
+    let exe = strip_verbatim_prefix(exe_path);
     let open_command = open_command_for(&exe);
     let app_icon = icon_ref(&exe, APP_ICON_ID);
 
     for spec in FILE_TYPES {
         let prog_key = format!(r"{}\{}", roots.classes_root, spec.prog_id);
-        write_sz(HKEY_CURRENT_USER, &prog_key, None, spec.friendly_name)?;
+        write_sz(&prog_key, None, spec.friendly_name)?;
         write_sz(
-            HKEY_CURRENT_USER,
             &format!(r"{prog_key}\DefaultIcon"),
             None,
             &icon_ref(&exe, spec.icon_id),
         )?;
         write_sz(
-            HKEY_CURRENT_USER,
             &format!(r"{prog_key}\shell\open\command"),
             None,
             &open_command,
         )?;
         let app_subkey = format!(r"{prog_key}\Application");
-        write_sz(
-            HKEY_CURRENT_USER,
-            &app_subkey,
-            Some("ApplicationName"),
-            APP_NAME,
-        )?;
-        write_sz(
-            HKEY_CURRENT_USER,
-            &app_subkey,
-            Some("ApplicationIcon"),
-            &app_icon,
-        )?;
+        let app_key = create_key(&app_subkey)?;
+        app_key.set_sz(Some("ApplicationName"), APP_NAME)?;
+        app_key.set_sz(Some("ApplicationIcon"), &app_icon)?;
 
         for ext in spec.extensions {
             let open_with_key = format!(r"{}\{ext}\OpenWithProgids", roots.classes_root);
-            write_none(HKEY_CURRENT_USER, &open_with_key, Some(spec.prog_id))?;
+            write_none(&open_with_key, Some(spec.prog_id))?;
         }
     }
 
     let app_exe_key = format!(r"{}\Applications\lightpad.exe", roots.classes_root);
+    write_sz(&app_exe_key, Some("FriendlyAppName"), APP_NAME)?;
+    write_sz(&format!(r"{app_exe_key}\DefaultIcon"), None, &app_icon)?;
     write_sz(
-        HKEY_CURRENT_USER,
-        &app_exe_key,
-        Some("FriendlyAppName"),
-        APP_NAME,
-    )?;
-    write_sz(
-        HKEY_CURRENT_USER,
-        &format!(r"{app_exe_key}\DefaultIcon"),
-        None,
-        &app_icon,
-    )?;
-    write_sz(
-        HKEY_CURRENT_USER,
         &format!(r"{app_exe_key}\shell\open\command"),
         None,
         &open_command,
     )?;
     let supported_types_key = format!(r"{app_exe_key}\SupportedTypes");
+    let supported_types = create_key(&supported_types_key)?;
     for spec in FILE_TYPES {
         for ext in spec.extensions {
-            write_sz(HKEY_CURRENT_USER, &supported_types_key, Some(ext), "")?;
+            supported_types.set_sz(Some(ext), "")?;
         }
     }
 
-    write_sz(
-        HKEY_CURRENT_USER,
-        roots.capabilities_key,
-        Some("ApplicationName"),
-        APP_NAME,
-    )?;
-    write_sz(
-        HKEY_CURRENT_USER,
-        roots.capabilities_key,
-        Some("ApplicationDescription"),
-        APP_DESCRIPTION,
-    )?;
-    write_sz(
-        HKEY_CURRENT_USER,
-        roots.capabilities_key,
-        Some("ApplicationIcon"),
-        &app_icon,
-    )?;
+    let capabilities = create_key(roots.capabilities_key)?;
+    capabilities.set_sz(Some("ApplicationName"), APP_NAME)?;
+    capabilities.set_sz(Some("ApplicationDescription"), APP_DESCRIPTION)?;
+    capabilities.set_sz(Some("ApplicationIcon"), &app_icon)?;
     let file_assocs_key = format!(r"{}\FileAssociations", roots.capabilities_key);
+    let file_assocs = create_key(&file_assocs_key)?;
     for spec in FILE_TYPES {
         for ext in spec.extensions {
-            write_sz(HKEY_CURRENT_USER, &file_assocs_key, Some(ext), spec.prog_id)?;
+            file_assocs.set_sz(Some(ext), spec.prog_id)?;
         }
     }
 
     write_sz(
-        HKEY_CURRENT_USER,
         roots.registered_apps_key,
         Some(APP_NAME),
         roots.capabilities_key,
@@ -423,20 +372,20 @@ fn register_file_types_in(roots: RegRoots<'_>, exe_path: &Path) -> Result<(), St
 }
 
 fn unregister_file_types_in(roots: RegRoots<'_>) -> Result<(), String> {
-    delete_value_if_exists(HKEY_CURRENT_USER, roots.registered_apps_key, Some(APP_NAME))?;
-    delete_tree_if_exists(HKEY_CURRENT_USER, roots.capabilities_key)?;
-    delete_tree_if_exists(
-        HKEY_CURRENT_USER,
-        &format!(r"{}\Applications\lightpad.exe", roots.classes_root),
-    )?;
+    delete_value_if_exists(roots.registered_apps_key, Some(APP_NAME))?;
+    delete_tree_if_exists(roots.capabilities_key)?;
+    delete_tree_if_exists(&format!(
+        r"{}\Applications\lightpad.exe",
+        roots.classes_root
+    ))?;
 
     for spec in FILE_TYPES {
         for ext in spec.extensions {
             let open_with_key = format!(r"{}\{ext}\OpenWithProgids", roots.classes_root);
-            delete_value_if_exists(HKEY_CURRENT_USER, &open_with_key, Some(spec.prog_id))?;
+            delete_value_if_exists(&open_with_key, Some(spec.prog_id))?;
         }
         let prog_key = format!(r"{}\{}", roots.classes_root, spec.prog_id);
-        delete_tree_if_exists(HKEY_CURRENT_USER, &prog_key)?;
+        delete_tree_if_exists(&prog_key)?;
     }
 
     if roots.notify_shell {
@@ -448,22 +397,17 @@ fn unregister_file_types_in(roots: RegRoots<'_>) -> Result<(), String> {
 fn set_context_menu_in(roots: RegRoots<'_>, enabled: bool, exe_path: &Path) -> Result<(), String> {
     let verb_key = format!(r"{}\*\shell\OpenWithLightpad", roots.classes_root);
     if enabled {
-        let exe = clean_exe_path(exe_path);
-        write_sz(HKEY_CURRENT_USER, &verb_key, None, CONTEXT_MENU_LABEL)?;
+        let exe = strip_verbatim_prefix(exe_path);
+        let verb = create_key(&verb_key)?;
+        verb.set_sz(None, CONTEXT_MENU_LABEL)?;
+        verb.set_sz(Some("Icon"), &icon_ref(&exe, APP_ICON_ID))?;
         write_sz(
-            HKEY_CURRENT_USER,
-            &verb_key,
-            Some("Icon"),
-            &icon_ref(&exe, APP_ICON_ID),
-        )?;
-        write_sz(
-            HKEY_CURRENT_USER,
             &format!(r"{verb_key}\command"),
             None,
             &open_command_for(&exe),
         )?;
     } else {
-        delete_tree_if_exists(HKEY_CURRENT_USER, &verb_key)?;
+        delete_tree_if_exists(&verb_key)?;
     }
     if roots.notify_shell {
         notify_assoc_changed();
@@ -475,11 +419,6 @@ fn notify_assoc_changed() {
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null());
     }
-}
-
-fn clean_exe_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
 }
 
 fn open_command_for(exe: &str) -> String {
@@ -505,24 +444,27 @@ fn extract_exe_from_command(cmd: &str) -> Option<String> {
     }
 }
 
-struct RegKeyGuard(HKEY);
+struct RegKey<'a> {
+    handle: HKEY,
+    subkey: &'a str,
+}
 
-impl Drop for RegKeyGuard {
+impl Drop for RegKey<'_> {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if !self.handle.is_null() {
             unsafe {
-                RegCloseKey(self.0);
+                RegCloseKey(self.handle);
             }
         }
     }
 }
 
-fn create_key(root: HKEY, subkey: &str) -> Result<RegKeyGuard, String> {
+fn create_key(subkey: &str) -> Result<RegKey<'_>, String> {
     let subkey_w = wide(subkey);
     let mut handle: HKEY = null_mut();
     let status = unsafe {
         RegCreateKeyExW(
-            root,
+            HKEY_CURRENT_USER,
             subkey_w.as_ptr(),
             0,
             null(),
@@ -538,54 +480,67 @@ fn create_key(root: HKEY, subkey: &str) -> Result<RegKeyGuard, String> {
             "Failed to open or create registry key '{subkey}' (error {status})."
         ));
     }
-    Ok(RegKeyGuard(handle))
+    Ok(RegKey { handle, subkey })
 }
 
-fn write_sz(root: HKEY, subkey: &str, value_name: Option<&str>, data: &str) -> Result<(), String> {
-    let key = create_key(root, subkey)?;
-    let name_w = value_name.map(wide);
-    let name_ptr = name_w.as_ref().map_or(null(), |w| w.as_ptr());
-    let data_w = wide(data);
-    let byte_len = (data_w.len() * size_of::<u16>()) as u32;
-    let status = unsafe {
-        RegSetValueExW(
-            key.0,
-            name_ptr,
-            0,
-            REG_SZ,
-            data_w.as_ptr().cast::<u8>(),
-            byte_len,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(format!(
-            "Failed to write registry value in '{subkey}' (error {status})."
-        ));
+impl RegKey<'_> {
+    fn set_raw(
+        &self,
+        value_name: Option<&str>,
+        kind: u32,
+        bytes: &[u8],
+        noun: &str,
+    ) -> Result<(), String> {
+        let name_w = value_name.map(wide);
+        let name_ptr = name_w.as_ref().map_or(null(), |w| w.as_ptr());
+        let data_ptr = if bytes.is_empty() {
+            null()
+        } else {
+            bytes.as_ptr()
+        };
+        let status =
+            unsafe { RegSetValueExW(self.handle, name_ptr, 0, kind, data_ptr, bytes.len() as u32) };
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "Failed to write registry {noun} in '{}' (error {status}).",
+                self.subkey
+            ));
+        }
+        Ok(())
     }
-    Ok(())
-}
 
-fn write_none(root: HKEY, subkey: &str, value_name: Option<&str>) -> Result<(), String> {
-    let key = create_key(root, subkey)?;
-    let name_w = value_name.map(wide);
-    let name_ptr = name_w.as_ref().map_or(null(), |w| w.as_ptr());
-    let status = unsafe { RegSetValueExW(key.0, name_ptr, 0, REG_NONE, null(), 0) };
-    if status != ERROR_SUCCESS {
-        return Err(format!(
-            "Failed to write registry marker in '{subkey}' (error {status})."
-        ));
+    fn set_sz(&self, value_name: Option<&str>, data: &str) -> Result<(), String> {
+        let data_w = wide(data);
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                data_w.as_ptr().cast::<u8>(),
+                data_w.len() * size_of::<u16>(),
+            )
+        };
+        self.set_raw(value_name, REG_SZ, bytes, "value")
     }
-    Ok(())
+
+    fn set_none(&self, value_name: Option<&str>) -> Result<(), String> {
+        self.set_raw(value_name, REG_NONE, &[], "marker")
+    }
 }
 
-fn read_sz(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
+fn write_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<(), String> {
+    create_key(subkey)?.set_sz(value_name, data)
+}
+
+fn write_none(subkey: &str, value_name: Option<&str>) -> Result<(), String> {
+    create_key(subkey)?.set_none(value_name)
+}
+
+fn read_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
     let subkey_w = wide(subkey);
     let name_w = value_name.map(wide);
     let name_ptr = name_w.as_ref().map_or(null(), |w| w.as_ptr());
     let mut size: u32 = 0;
     let status = unsafe {
         RegGetValueW(
-            root,
+            HKEY_CURRENT_USER,
             subkey_w.as_ptr(),
             name_ptr,
             RRF_RT_REG_SZ,
@@ -602,7 +557,7 @@ fn read_sz(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String>
     let mut actual_size = (buf.len() * size_of::<u16>()) as u32;
     let status = unsafe {
         RegGetValueW(
-            root,
+            HKEY_CURRENT_USER,
             subkey_w.as_ptr(),
             name_ptr,
             RRF_RT_REG_SZ,
@@ -622,14 +577,18 @@ fn read_sz(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String>
     Some(String::from_utf16_lossy(&buf[..end]))
 }
 
-fn delete_value_if_exists(
-    root: HKEY,
-    subkey: &str,
-    value_name: Option<&str>,
-) -> Result<(), String> {
+fn delete_value_if_exists(subkey: &str, value_name: Option<&str>) -> Result<(), String> {
     let subkey_w = wide(subkey);
     let mut handle: HKEY = null_mut();
-    let status = unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_SET_VALUE, &mut handle) };
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut handle,
+        )
+    };
     if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
         return Ok(());
     }
@@ -638,10 +597,10 @@ fn delete_value_if_exists(
             "Failed to open registry key '{subkey}' for cleanup (error {status})."
         ));
     }
-    let guard = RegKeyGuard(handle);
+    let guard = RegKey { handle, subkey };
     let name_w = value_name.map(wide);
     let name_ptr = name_w.as_ref().map_or(null(), |w| w.as_ptr());
-    let del_status = unsafe { RegDeleteValueW(guard.0, name_ptr) };
+    let del_status = unsafe { RegDeleteValueW(guard.handle, name_ptr) };
     if del_status != ERROR_SUCCESS && del_status != ERROR_FILE_NOT_FOUND {
         return Err(format!(
             "Failed to remove registry value in '{subkey}' (error {del_status})."
@@ -650,9 +609,9 @@ fn delete_value_if_exists(
     Ok(())
 }
 
-fn delete_tree_if_exists(root: HKEY, subkey: &str) -> Result<(), String> {
+fn delete_tree_if_exists(subkey: &str) -> Result<(), String> {
     let subkey_w = wide(subkey);
-    let status = unsafe { RegDeleteTreeW(root, subkey_w.as_ptr()) };
+    let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, subkey_w.as_ptr()) };
     if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
         return Ok(());
     }
@@ -679,7 +638,7 @@ mod tests {
         fn new(name: &str) -> Self {
             let pid = std::process::id();
             let base = format!(r"Software\Lightpad_UnitTest_{pid}_{name}");
-            let _ = delete_tree_if_exists(HKEY_CURRENT_USER, &base);
+            let _ = delete_tree_if_exists(&base);
             Self {
                 classes_root: format!(r"{base}\Classes"),
                 capabilities_key: format!(r"{base}\Lightpad\Capabilities"),
@@ -700,7 +659,7 @@ mod tests {
 
     impl Drop for TestSubtree {
         fn drop(&mut self) {
-            let _ = delete_tree_if_exists(HKEY_CURRENT_USER, &self.base);
+            let _ = delete_tree_if_exists(&self.base);
         }
     }
 
@@ -746,7 +705,7 @@ mod tests {
     #[test]
     fn path_and_command_helpers_handle_unc_prefix_and_spaces() {
         let real = Path::new(r"\\?\C:\Program Files\Lightpad App\lightpad.exe");
-        let clean = clean_exe_path(real);
+        let clean = strip_verbatim_prefix(real);
         assert_eq!(clean, r"C:\Program Files\Lightpad App\lightpad.exe");
 
         let cmd = open_command_for(&clean);
@@ -782,11 +741,10 @@ mod tests {
         );
         assert_eq!(
             registration_state_in(roots, &exe2),
-            RegistrationState::RegisteredElsewhere(clean_exe_path(&exe1))
+            RegistrationState::RegisteredElsewhere(strip_verbatim_prefix(&exe1))
         );
 
         let json_icon = read_sz(
-            HKEY_CURRENT_USER,
             &format!(r"{}\Lightpad.json\DefaultIcon", roots.classes_root),
             None,
         );
@@ -795,7 +753,6 @@ mod tests {
             Some(r#""C:\NonExistent_Lightpad_Old\lightpad.exe",-103"#)
         );
         let json_cap = read_sz(
-            HKEY_CURRENT_USER,
             &format!(r"{}\FileAssociations", roots.capabilities_key),
             Some(".json"),
         );
@@ -874,5 +831,13 @@ mod tests {
         }
         assert_eq!(bad, []);
         assert_eq!(missing, None);
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\lightpad.exe")),
+            r"\\server\share\lightpad.exe"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Apps\lightpad.exe")),
+            r"C:\Apps\lightpad.exe"
+        );
     }
 }

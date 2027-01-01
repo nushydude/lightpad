@@ -12,7 +12,7 @@ const MAX_UNITS: usize = 32 * 1024 * 1024;
 const CR: u16 = b'\r' as u16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
+pub enum EditKind {
     /// Typed or erased text, which joins the step before it if that is next to it.
     Typing,
     /// Part of an input method's composition, which is one step.
@@ -28,11 +28,11 @@ struct Step {
     new: Vec<u16>,
     before: i32,
     after: i32,
-    kind: Kind,
+    kind: EditKind,
 }
 
 /// The text to go to, what differs from the current one, and where the caret goes.
-pub struct Target {
+pub struct RestoreSnapshot {
     pub text: Vec<u16>,
     pub change: Change,
     pub caret: i32,
@@ -58,7 +58,7 @@ impl History {
 
     /// Adds a step before all others. It turned `old` into `new`, the text that the others start at.
     pub fn prepend(&mut self, old: &[u16], new: &[u16], before: i32, after: i32) {
-        if let Some(step) = step_between(old, new, before, after, Kind::Command) {
+        if let Some(step) = step_between(old, new, before, after, EditKind::Command) {
             self.undo.insert(0, step);
         }
     }
@@ -80,7 +80,7 @@ impl History {
     }
 
     /// Records the edit that turned the text into `now`, if any.
-    pub fn record(&mut self, now: Vec<u16>, before: i32, after: i32, kind: Kind) {
+    pub fn record(&mut self, now: Vec<u16>, before: i32, after: i32, kind: EditKind) {
         let Some(step) = step_between(&self.text, &now, before, after, kind) else {
             return;
         };
@@ -107,24 +107,30 @@ impl History {
         self.undo.drain(..excess);
     }
 
-    pub fn undo(&mut self) -> Option<Target> {
+    pub fn undo(&mut self) -> Option<RestoreSnapshot> {
         let step = self.undo.pop()?;
-        let target = self.go(step.start, step.new.len(), &step.old, step.before);
+        let snapshot = self.apply_step(step.start, step.new.len(), &step.old, step.before);
         self.redo.push(step);
-        Some(target)
+        Some(snapshot)
     }
 
-    pub fn redo(&mut self) -> Option<Target> {
+    pub fn redo(&mut self) -> Option<RestoreSnapshot> {
         let step = self.redo.pop()?;
-        let target = self.go(step.start, step.old.len(), &step.new, step.after);
+        let snapshot = self.apply_step(step.start, step.old.len(), &step.new, step.after);
         self.undo.push(step);
-        Some(target)
+        Some(snapshot)
     }
 
-    fn go(&mut self, start: usize, len: usize, units: &[u16], caret: i32) -> Target {
+    fn apply_step(
+        &mut self,
+        start: usize,
+        len: usize,
+        units: &[u16],
+        caret: i32,
+    ) -> RestoreSnapshot {
         self.sealed = true;
         self.text.splice(start..start + len, units.iter().copied());
-        Target {
+        RestoreSnapshot {
             text: self.text.clone(),
             change: Change {
                 start: start as i32,
@@ -138,7 +144,7 @@ impl History {
 
 /// The step from `old` to `new`, if they differ. It can start or end inside a character, as those
 /// outside the first 64K are typed in two halves.
-fn step_between(old: &[u16], new: &[u16], before: i32, after: i32, kind: Kind) -> Option<Step> {
+fn step_between(old: &[u16], new: &[u16], before: i32, after: i32, kind: EditKind) -> Option<Step> {
     if old == new {
         return None;
     }
@@ -191,9 +197,9 @@ fn joins(last: &Step, step: &Step) -> bool {
         return false;
     }
     match step.kind {
-        Kind::Command => false,
-        Kind::Composing => true,
-        Kind::Typing => {
+        EditKind::Command => false,
+        EditKind::Composing => true,
+        EditKind::Typing => {
             let inserts = step.old.is_empty() && !step.new.contains(&CR);
             let erases = step.new.is_empty() && !step.old.contains(&CR);
             last.after == step.before
@@ -242,7 +248,10 @@ mod tests {
         text.encode_utf16().collect()
     }
 
-    fn walk(history: &mut History, step: fn(&mut History) -> Option<Target>) -> Vec<(String, i32)> {
+    fn walk(
+        history: &mut History,
+        step: fn(&mut History) -> Option<RestoreSnapshot>,
+    ) -> Vec<(String, i32)> {
         std::iter::from_fn(|| step(history))
             .map(|target| (String::from_utf16(&target.text).unwrap(), target.caret))
             .collect()
@@ -257,12 +266,12 @@ mod tests {
     fn typing_is_grouped_until_the_caret_moves_or_the_line_ends() {
         let mut history = History::new(units("aab"));
         // Typed before the same letter, then on, then elsewhere, then a new line.
-        history.record(units("aaab"), 0, 1, Kind::Typing);
-        history.record(units("axaab"), 1, 2, Kind::Typing);
-        history.record(units("axaabq"), 5, 6, Kind::Typing);
-        history.record(units("axaabq\r"), 6, 7, Kind::Typing);
-        history.record(units("axaabq\rz"), 7, 8, Kind::Typing);
-        history.record(units("axaabq\r"), 8, 7, Kind::Typing);
+        history.record(units("aaab"), 0, 1, EditKind::Typing);
+        history.record(units("axaab"), 1, 2, EditKind::Typing);
+        history.record(units("axaabq"), 5, 6, EditKind::Typing);
+        history.record(units("axaabq\r"), 6, 7, EditKind::Typing);
+        history.record(units("axaabq\rz"), 7, 8, EditKind::Typing);
+        history.record(units("axaabq\r"), 8, 7, EditKind::Typing);
         let undone = walk(&mut history, History::undo);
         let undone: Vec<&str> = undone.iter().map(|(text, _)| text.as_str()).collect();
         assert_eq!(undone, ["axaabq\rz", "axaabq\r", "axaabq", "axaab", "aab"]);
@@ -273,12 +282,12 @@ mod tests {
     #[test]
     fn erasing_and_composing_are_one_step_each() {
         let mut history = History::new(units("one two"));
-        history.record(units("one tw"), 7, 6, Kind::Typing);
-        history.record(units("one t"), 6, 5, Kind::Typing);
-        history.record(units("one tk"), 5, 6, Kind::Composing);
-        history.record(units("one tか"), 6, 6, Kind::Composing);
+        history.record(units("one tw"), 7, 6, EditKind::Typing);
+        history.record(units("one t"), 6, 5, EditKind::Typing);
+        history.record(units("one tk"), 5, 6, EditKind::Composing);
+        history.record(units("one tか"), 6, 6, EditKind::Composing);
         history.seal();
-        history.record(units("one tかn"), 6, 7, Kind::Composing);
+        history.record(units("one tかn"), 6, 7, EditKind::Composing);
         assert_eq!(
             walk(&mut history, History::undo),
             owned(&[("one tか", 6), ("one t", 5), ("one two", 7)])
@@ -289,17 +298,17 @@ mod tests {
     fn a_new_edit_drops_redo_and_old_steps_go_first() {
         let mut history = History::new(units("0"));
         for step in 1..=MAX_STEPS {
-            history.record(units(&step.to_string()), 0, 0, Kind::Command);
+            history.record(units(&step.to_string()), 0, 0, EditKind::Command);
         }
         history.undo();
         assert!(history.has_redo());
-        history.record(units("x"), 0, 0, Kind::Command);
+        history.record(units("x"), 0, 0, EditKind::Command);
         assert!(!history.has_redo());
-        history.record(units("y"), 0, 0, Kind::Command);
+        history.record(units("y"), 0, 0, EditKind::Command);
         let undone = walk(&mut history, History::undo);
         assert_eq!(undone.len(), MAX_STEPS);
         assert_eq!(undone.last().unwrap().0, "1");
-        history.record(units("1"), 0, 0, Kind::Command);
+        history.record(units("1"), 0, 0, EditKind::Command);
         assert!(!history.has_undo(), "nothing changed");
     }
 
@@ -311,7 +320,7 @@ mod tests {
         let mut now = units("ab😀");
         for (at, unit) in units("😁🏽").into_iter().enumerate() {
             now.insert(2 + at, unit);
-            history.record(now.clone(), 2 + at as i32, 3 + at as i32, Kind::Typing);
+            history.record(now.clone(), 2 + at as i32, 3 + at as i32, EditKind::Typing);
         }
         assert_eq!(
             walk(&mut history, History::undo),

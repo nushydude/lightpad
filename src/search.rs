@@ -15,7 +15,7 @@ fn is_word_char(c: char) -> bool {
 }
 
 #[inline]
-fn is_whole_word_match(text: &str, byte_start: usize, byte_end: usize) -> bool {
+pub(crate) fn is_whole_word_match(text: &str, byte_start: usize, byte_end: usize) -> bool {
     if byte_start >= byte_end || byte_end > text.len() {
         return false;
     }
@@ -41,7 +41,6 @@ pub struct TextMatch {
     pub byte_end: usize,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundedMatches {
     pub matches: Vec<TextMatch>,
@@ -80,7 +79,11 @@ pub enum CompiledQuery {
         whole_word: bool,
         ci_regex: Option<Regex>,
     },
-    Regex(Regex),
+    Regex {
+        re: Regex,
+        word_re: Option<Regex>,
+        whole_word: bool,
+    },
 }
 
 impl CompiledQuery {
@@ -89,18 +92,27 @@ impl CompiledQuery {
             return Err("Search pattern is empty".into());
         }
         if options.regex {
-            let source: std::borrow::Cow<'_, str> = if options.whole_word {
-                std::borrow::Cow::Owned(format!(r"(?:\b(?:{pattern})\b)"))
-            } else {
-                std::borrow::Cow::Borrowed(pattern)
-            };
-            let re = RegexBuilder::new(&source)
+            let re = RegexBuilder::new(pattern)
                 .case_insensitive(!options.match_case)
                 .multi_line(true)
                 .size_limit(REGEX_SIZE_LIMIT)
                 .build()
                 .map_err(|err| format_regex_error(&err))?;
-            Ok(Self::Regex(re))
+            let word_re = if options.whole_word {
+                RegexBuilder::new(&format!(r"(?:\b(?:{pattern})\b)"))
+                    .case_insensitive(!options.match_case)
+                    .multi_line(true)
+                    .size_limit(REGEX_SIZE_LIMIT)
+                    .build()
+                    .ok()
+            } else {
+                None
+            };
+            Ok(Self::Regex {
+                re,
+                word_re,
+                whole_word: options.whole_word,
+            })
         } else {
             let ci_regex = if options.match_case {
                 None
@@ -121,25 +133,49 @@ impl CompiledQuery {
     }
 
     pub fn is_regex(&self) -> bool {
-        matches!(self, Self::Regex(_))
+        matches!(self, Self::Regex { .. })
     }
 
     /// Streams all non-overlapping matches in `text` without allocating a match vector.
     /// Stops early if `on_match` returns `false`.
-    pub fn for_each_match(&self, text: &str, mut on_match: impl FnMut(TextMatch) -> bool) {
+    fn for_each_match(&self, text: &str, on_match: impl FnMut(TextMatch) -> bool) {
+        self.for_each_match_in_range(text, 0, text.len(), on_match);
+    }
+
+    /// Streams all non-overlapping matches contained within `range_start..range_end`.
+    /// Lookbehind context before `range_start` and the `whole_word` check inspect the full
+    /// `text`, while regex matching stops at `range_end` so greedy patterns stay bounded.
+    pub fn for_each_match_in_range(
+        &self,
+        text: &str,
+        range_start: usize,
+        range_end: usize,
+        mut on_match: impl FnMut(TextMatch) -> bool,
+    ) {
+        let s = range_start.min(text.len());
+        let e = range_end.max(s).min(text.len());
+        if !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+            return;
+        }
         match self {
-            Self::Regex(re) => regex_for_each(re, text, &mut on_match),
+            Self::Regex {
+                re,
+                word_re,
+                whole_word,
+            } => regex_for_each_in_range(
+                re,
+                word_re.as_ref(),
+                text,
+                s,
+                e,
+                *whole_word,
+                &mut on_match,
+            ),
             Self::Literal {
                 ci_regex: Some(re),
                 whole_word,
                 ..
-            } => regex_for_each(re, text, &mut |m| {
-                if !whole_word || is_whole_word_match(text, m.byte_start, m.byte_end) {
-                    on_match(m)
-                } else {
-                    true
-                }
-            }),
+            } => regex_for_each_in_range(re, None, text, s, e, *whole_word, &mut on_match),
             Self::Literal {
                 needle,
                 match_case: true,
@@ -151,9 +187,9 @@ impl CompiledQuery {
                 }
                 let finder = memchr::memmem::Finder::new(needle.as_bytes());
                 let bytes = text.as_bytes();
-                let mut pos = 0usize;
-                while pos + needle.len() <= bytes.len() {
-                    let Some(found) = finder.find(&bytes[pos..]) else {
+                let mut pos = s;
+                while pos + needle.len() <= e {
+                    let Some(found) = finder.find(&bytes[pos..e]) else {
                         break;
                     };
                     let start = pos + found;
@@ -177,13 +213,7 @@ impl CompiledQuery {
                 match_case: false,
                 whole_word,
                 ci_regex: None,
-            } => ascii_ci_for_each(text, needle, &mut |m| {
-                if !whole_word || is_whole_word_match(text, m.byte_start, m.byte_end) {
-                    on_match(m)
-                } else {
-                    true
-                }
-            }),
+            } => ascii_ci_for_each_in_range(text, needle, s, e, *whole_word, &mut on_match),
         }
     }
 
@@ -198,11 +228,21 @@ impl CompiledQuery {
 
     /// Streams `text` in O(1) extra memory, retaining at most `max_retained` hits
     /// while counting the exact `total` number of matches across the full document.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn find_all_bounded(&self, text: &str, max_retained: usize) -> BoundedMatches {
+        self.find_all_bounded_in_range(text, 0, text.len(), max_retained)
+    }
+
+    /// Streams matches restricted to `byte_range = (range_start, range_end)`.
+    pub fn find_all_bounded_in_range(
+        &self,
+        text: &str,
+        range_start: usize,
+        range_end: usize,
+        max_retained: usize,
+    ) -> BoundedMatches {
         let mut matches = Vec::with_capacity(max_retained.min(2048));
         let mut total = 0usize;
-        self.for_each_match(text, |m| {
+        self.for_each_match_in_range(text, range_start, range_end, |m| {
             total += 1;
             if matches.len() < max_retained {
                 matches.push(m);
@@ -217,31 +257,6 @@ impl CompiledQuery {
         }
     }
 
-    /// Streams matches restricted to `byte_range = (range_start, range_end)`.
-    pub fn find_all_bounded_in_range(
-        &self,
-        text: &str,
-        range_start: usize,
-        range_end: usize,
-        max_retained: usize,
-    ) -> BoundedMatches {
-        let s = range_start.min(text.len());
-        let e = range_end.max(s).min(text.len());
-        if !text.is_char_boundary(s) || !text.is_char_boundary(e) {
-            return BoundedMatches {
-                matches: Vec::new(),
-                total: 0,
-                truncated: false,
-            };
-        }
-        let mut res = self.find_all_bounded(&text[s..e], max_retained);
-        for m in &mut res.matches {
-            m.byte_start += s;
-            m.byte_end += s;
-        }
-        res
-    }
-
     /// Finds the first match at or after `from_byte` within `range_start..range_end`, wrapping inside the range.
     pub fn find_from_in_range(
         &self,
@@ -252,21 +267,23 @@ impl CompiledQuery {
     ) -> Option<(TextMatch, usize, usize)> {
         let s = range_start.min(text.len());
         let e = range_end.max(s).min(text.len());
-        if !text.is_char_boundary(s) || !text.is_char_boundary(e) {
-            return None;
-        }
-        let rel_from = from_byte.clamp(s, e) - s;
-        self.find_from(&text[s..e], rel_from)
-            .map(|(m, idx, total)| {
-                (
-                    TextMatch {
-                        byte_start: m.byte_start + s,
-                        byte_end: m.byte_end + s,
-                    },
-                    idx,
-                    total,
-                )
-            })
+        let from = from_byte.clamp(s, e);
+        let mut total = 0usize;
+        let mut first: Option<TextMatch> = None;
+        let mut chosen: Option<(TextMatch, usize)> = None;
+        self.for_each_match_in_range(text, s, e, |m| {
+            total += 1;
+            if first.is_none() {
+                first = Some(m);
+            }
+            if chosen.is_none() && m.byte_start >= from {
+                chosen = Some((m, total));
+            }
+            true
+        });
+        chosen
+            .or_else(|| first.map(|m| (m, 1)))
+            .map(|(m, idx)| (m, idx, total))
     }
 
     /// Finds the next or previous match relative to `caret_start..caret_end` within `range_start..range_end`.
@@ -281,22 +298,37 @@ impl CompiledQuery {
     ) -> Option<(TextMatch, usize, usize)> {
         let s = range_start.min(text.len());
         let e = range_end.max(s).min(text.len());
-        if !text.is_char_boundary(s) || !text.is_char_boundary(e) {
-            return None;
+        let c_start = caret_start.clamp(s, e);
+        let c_end = caret_end.clamp(s, e);
+        let mut total = 0usize;
+        let mut first: Option<TextMatch> = None;
+        let mut last: Option<TextMatch> = None;
+        let mut chosen: Option<(TextMatch, usize)> = None;
+        self.for_each_match_in_range(text, s, e, |m| {
+            total += 1;
+            if first.is_none() {
+                first = Some(m);
+            }
+            last = Some(m);
+            if forward {
+                if chosen.is_none()
+                    && m.byte_start >= c_end
+                    && !(m.byte_start == m.byte_end && m.byte_start == c_start)
+                {
+                    chosen = Some((m, total));
+                }
+            } else if m.byte_start < c_start {
+                chosen = Some((m, total));
+            }
+            true
+        });
+        if let Some((m, idx)) = chosen {
+            Some((m, idx, total))
+        } else if forward {
+            first.map(|m| (m, 1, total))
+        } else {
+            last.map(|m| (m, total, total))
         }
-        let rel_s = caret_start.clamp(s, e) - s;
-        let rel_e = caret_end.clamp(s, e) - s;
-        self.find_relative(&text[s..e], rel_s, rel_e, forward)
-            .map(|(m, idx, total)| {
-                (
-                    TextMatch {
-                        byte_start: m.byte_start + s,
-                        byte_end: m.byte_end + s,
-                    },
-                    idx,
-                    total,
-                )
-            })
     }
 
     /// Replaces all matches strictly within `range_start..range_end`, returning
@@ -314,40 +346,13 @@ impl CompiledQuery {
         if !text.is_char_boundary(s) || !text.is_char_boundary(e) {
             return Ok((0, text.to_owned(), e));
         }
-        let outer_u16 = text[..s].encode_utf16().count() + text[e..].encode_utf16().count();
-        let inner_limit = max_utf16_units.saturating_sub(outer_u16);
-        let (count, replaced_slice) =
-            self.replace_all_bounded(&text[s..e], replacement, inner_limit)?;
-        if count == 0 {
-            return Ok((0, text.to_owned(), e));
-        }
-        let mut out = String::with_capacity(s + replaced_slice.len() + (text.len() - e));
-        out.push_str(&text[..s]);
-        out.push_str(&replaced_slice);
-        let new_end = out.len();
-        out.push_str(&text[e..]);
-        Ok((count, out, new_end))
+        self.replace_all_impl(text, s, e, replacement, Some(max_utf16_units))
     }
 
     /// Finds the first match at or after `from_byte`, wrapping to the start of `text`.
     /// Returns `(matched_range, 1_based_match_index, total_match_count)`.
     pub fn find_from(&self, text: &str, from_byte: usize) -> Option<(TextMatch, usize, usize)> {
-        let mut total = 0usize;
-        let mut first: Option<TextMatch> = None;
-        let mut chosen: Option<(TextMatch, usize)> = None;
-        self.for_each_match(text, |m| {
-            total += 1;
-            if first.is_none() {
-                first = Some(m);
-            }
-            if chosen.is_none() && m.byte_start >= from_byte {
-                chosen = Some((m, total));
-            }
-            true
-        });
-        chosen
-            .or_else(|| first.map(|m| (m, 1)))
-            .map(|(m, idx)| (m, idx, total))
+        self.find_from_in_range(text, 0, text.len(), from_byte)
     }
 
     /// Finds the next (or previous) match relative to `caret_start..caret_end`.
@@ -359,88 +364,101 @@ impl CompiledQuery {
         caret_end: usize,
         forward: bool,
     ) -> Option<(TextMatch, usize, usize)> {
-        let mut total = 0usize;
-        let mut first: Option<TextMatch> = None;
-        let mut last: Option<TextMatch> = None;
-        let mut chosen: Option<(TextMatch, usize)> = None;
-        self.for_each_match(text, |m| {
-            total += 1;
-            if first.is_none() {
-                first = Some(m);
-            }
-            last = Some(m);
-            if forward {
-                if chosen.is_none()
-                    && m.byte_start >= caret_end
-                    && !(m.byte_start == m.byte_end && m.byte_start == caret_start)
-                {
-                    chosen = Some((m, total));
-                }
-            } else if m.byte_start < caret_start {
-                chosen = Some((m, total));
-            }
-            true
-        });
-        if let Some((m, idx)) = chosen {
-            Some((m, idx, total))
-        } else if forward {
-            first.map(|m| (m, 1, total))
-        } else {
-            last.map(|m| (m, total, total))
-        }
+        self.find_relative_in_range(text, 0, text.len(), caret_start, caret_end, forward)
     }
 
     /// Returns true if `range` is an exact match for this query in `text`.
+    #[cfg(test)]
     pub fn matches_range(&self, text: &str, range: TextMatch) -> bool {
-        if range.byte_start > range.byte_end || range.byte_end > text.len() {
+        self.matches_range_in_bounds(text, text.len(), range)
+    }
+
+    /// Returns true if `range` is an exact match for this query when regex scanning stops at
+    /// `range_end` (matching `for_each_match_in_range`), while `whole_word` still checks full `text`.
+    pub fn matches_range_in_bounds(&self, text: &str, range_end: usize, range: TextMatch) -> bool {
+        let bound = range_end.min(text.len());
+        if range.byte_start > range.byte_end || range.byte_end > bound {
             return false;
         }
-        if !text.is_char_boundary(range.byte_start) || !text.is_char_boundary(range.byte_end) {
+        if !text.is_char_boundary(range.byte_start)
+            || !text.is_char_boundary(range.byte_end)
+            || !text.is_char_boundary(bound)
+        {
             return false;
         }
+        let whole_word = match self {
+            Self::Regex { whole_word, .. } | Self::Literal { whole_word, .. } => *whole_word,
+        };
+        if whole_word && !is_whole_word_match(text, range.byte_start, range.byte_end) {
+            return false;
+        }
+        let haystack = &text[..bound];
         match self {
-            Self::Regex(re) => re
-                .find_at(text, range.byte_start)
-                .is_some_and(|m| m.start() == range.byte_start && m.end() == range.byte_end),
-            Self::Literal {
-                ci_regex: Some(re),
-                whole_word,
-                ..
-            } => {
-                (!whole_word || is_whole_word_match(text, range.byte_start, range.byte_end))
-                    && re
-                        .find_at(text, range.byte_start)
+            Self::Regex { re, word_re, .. } => {
+                let exact = |regex: &Regex| {
+                    regex
+                        .find_at(haystack, range.byte_start)
                         .is_some_and(|m| m.start() == range.byte_start && m.end() == range.byte_end)
+                };
+                exact(re) || word_re.as_ref().is_some_and(exact)
             }
+            Self::Literal {
+                ci_regex: Some(re), ..
+            } => re
+                .find_at(haystack, range.byte_start)
+                .is_some_and(|m| m.start() == range.byte_start && m.end() == range.byte_end),
             Self::Literal {
                 needle,
                 match_case: true,
-                whole_word,
                 ..
-            } => {
-                (!whole_word || is_whole_word_match(text, range.byte_start, range.byte_end))
-                    && &text[range.byte_start..range.byte_end] == needle
-            }
+            } => &text[range.byte_start..range.byte_end] == needle,
             Self::Literal {
                 needle,
                 match_case: false,
-                whole_word,
                 ci_regex: None,
-            } => {
-                (!whole_word || is_whole_word_match(text, range.byte_start, range.byte_end))
-                    && text[range.byte_start..range.byte_end].eq_ignore_ascii_case(needle)
-            }
+                ..
+            } => text[range.byte_start..range.byte_end].eq_ignore_ascii_case(needle),
         }
     }
 
     /// Expands `replacement` for a single match at `range` in `text`.
     /// In regex mode, supports `$0`, `$1`, `${name}`, `$$`, and escape sequences `\n`, `\r`, `\t`, `\\`, `\$`.
+    #[cfg(test)]
     pub fn expand_replacement(&self, text: &str, range: TextMatch, replacement: &str) -> String {
+        self.expand_replacement_in_bounds(text, text.len(), range, replacement)
+    }
+
+    /// Like `expand_replacement`, with regex capturing bounded to `&text[..range_end]`.
+    pub fn expand_replacement_in_bounds(
+        &self,
+        text: &str,
+        range_end: usize,
+        range: TextMatch,
+        replacement: &str,
+    ) -> String {
+        let bound = range_end.min(text.len());
+        let haystack = if text.is_char_boundary(bound) {
+            &text[..bound]
+        } else {
+            text
+        };
         match self {
             Self::Literal { .. } => replacement.to_owned(),
-            Self::Regex(re) => {
+            Self::Regex { re, word_re, .. } => {
                 let template = prepare_regex_replacement(replacement);
-                if let Some(caps) = re.captures_at(text, range.byte_start) {
+                let exact_caps = |regex: &Regex| {
+                    regex
+                        .captures_at(haystack, range.byte_start)
+                        .filter(|caps| {
+                            caps.get(0).is_some_and(|m| {
+                                m.start() == range.byte_start && m.end() == range.byte_end
+                            })
+                        })
+                };
+                let caps = exact_caps(re)
+                    .or_else(|| word_re.as_ref().and_then(exact_caps))
+                    .or_else(|| re.captures_at(haystack, range.byte_start));
+                if let Some(caps) = caps {
                     let mut out = String::new();
                     caps.expand(&template, &mut out);
                     out
@@ -454,29 +472,34 @@ impl CompiledQuery {
     /// Replaces all non-overlapping occurrences in `text`, returning `(count, output)`.
     #[cfg(test)]
     pub fn replace_all(&self, text: &str, replacement: &str) -> (usize, String) {
-        self.replace_all_impl(text, replacement, None)
-            .expect("unbounded replace_all cannot exceed UTF-16 limit")
+        let (count, out, _) = self
+            .replace_all_impl(text, 0, text.len(), replacement, None)
+            .expect("unbounded replace_all cannot exceed UTF-16 limit");
+        (count, out)
     }
 
     /// Replaces all non-overlapping occurrences in `text`, checking cumulative UTF-16 code
     /// units before appending each segment/expansion so oversized outputs fail fast without
     /// allocating past `max_utf16_units`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn replace_all_bounded(
         &self,
         text: &str,
         replacement: &str,
         max_utf16_units: usize,
     ) -> Result<(usize, String), ReplaceLimitError> {
-        self.replace_all_impl(text, replacement, Some(max_utf16_units))
+        let (count, out, _) =
+            self.replace_all_impl(text, 0, text.len(), replacement, Some(max_utf16_units))?;
+        Ok((count, out))
     }
 
     fn replace_all_impl(
         &self,
         text: &str,
+        range_start: usize,
+        range_end: usize,
         replacement: &str,
         max_utf16_units: Option<usize>,
-    ) -> Result<(usize, String), ReplaceLimitError> {
+    ) -> Result<(usize, String, usize), ReplaceLimitError> {
         let initial_cap = match max_utf16_units {
             Some(limit) => text.len().min(limit.saturating_mul(3)),
             None => text.len(),
@@ -487,12 +510,57 @@ impl CompiledQuery {
         let mut last_end = 0usize;
 
         match self {
-            Self::Regex(re) => {
+            Self::Regex {
+                re,
+                word_re,
+                whole_word,
+            } => {
+                let haystack = &text[..range_end];
                 let mut parsed_template: Option<(String, Vec<ReplSegment>)> = None;
-                for caps in re.captures_iter(text) {
-                    let Some(m) = caps.get(0) else {
-                        continue;
+                let mut cached_word: Option<Option<regex::Captures<'_>>> = None;
+                let mut pos = range_start;
+                while pos <= range_end {
+                    let Some(mut caps) = re.captures_at(haystack, pos) else {
+                        break;
                     };
+                    let Some(mut m) = caps.get(0) else {
+                        break;
+                    };
+                    if *whole_word && !is_whole_word_match(text, m.start(), m.end()) {
+                        let word_hit = word_re.as_ref().and_then(|wre| {
+                            let stale = match &cached_word {
+                                None => true,
+                                Some(Some(wc)) => wc.get(0).is_none_or(|wm| wm.start() < m.start()),
+                                Some(None) => false,
+                            };
+                            if stale {
+                                cached_word = Some(wre.captures_at(haystack, m.start()));
+                            }
+                            let matches_here = cached_word
+                                .as_ref()
+                                .and_then(Option::as_ref)
+                                .and_then(|wc| wc.get(0))
+                                .is_some_and(|wm| {
+                                    wm.start() == m.start()
+                                        && is_whole_word_match(text, wm.start(), wm.end())
+                                });
+                            if matches_here {
+                                cached_word.take().flatten()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(wc) = word_hit {
+                            m = wc.get(0).unwrap();
+                            caps = wc;
+                        } else if m.start() < range_end {
+                            let step = text[m.start()..].chars().next().map_or(1, char::len_utf8);
+                            pos = m.start() + step;
+                            continue;
+                        } else {
+                            break;
+                        }
+                    }
                     let prefix = &text[last_end..m.start()];
                     count += 1;
                     if let Some(limit) = max_utf16_units {
@@ -525,11 +593,16 @@ impl CompiledQuery {
                         }
                     }
                     last_end = m.end();
+                    let Some(next_pos) = advance_regex_pos(text, m.start(), m.end(), range_end)
+                    else {
+                        break;
+                    };
+                    pos = next_pos;
                 }
             }
             Self::Literal { .. } => {
                 let mut limit_err: Option<ReplaceLimitError> = None;
-                self.for_each_match(text, |m| {
+                self.for_each_match_in_range(text, range_start, range_end, |m| {
                     let prefix = &text[last_end..m.byte_start];
                     if let Some(limit) = max_utf16_units {
                         if let Err(err) = check_piece_u16(prefix, &mut used_u16, limit)
@@ -552,15 +625,21 @@ impl CompiledQuery {
             }
         }
 
-        let tail = &text[last_end..];
+        let in_range_tail = &text[last_end..range_end];
         if let Some(limit) = max_utf16_units {
-            check_piece_u16(tail, &mut used_u16, limit)?;
+            check_piece_u16(in_range_tail, &mut used_u16, limit)?;
+        }
+        let after_range = &text[range_end..];
+        if let Some(limit) = max_utf16_units {
+            check_piece_u16(after_range, &mut used_u16, limit)?;
         }
         let Some(mut buf) = out else {
-            return Ok((0, text.to_owned()));
+            return Ok((0, text.to_owned(), range_end));
         };
-        buf.push_str(tail);
-        Ok((count, buf))
+        buf.push_str(in_range_tail);
+        let new_range_end = buf.len();
+        buf.push_str(after_range);
+        Ok((count, buf, new_range_end))
     }
 }
 
@@ -665,42 +744,102 @@ fn resolve_capture_ref(re: &Regex, cap: &str) -> Option<usize> {
     }
 }
 
-fn regex_for_each(re: &Regex, text: &str, on_match: &mut impl FnMut(TextMatch) -> bool) {
-    let mut pos = 0usize;
-    while pos <= text.len() {
-        let Some(m) = re.find_at(text, pos) else {
+fn advance_regex_pos(text: &str, start: usize, end: usize, range_end: usize) -> Option<usize> {
+    if end > start {
+        Some(end)
+    } else if end < range_end {
+        let next = text[end..].chars().next().map_or(1, char::len_utf8);
+        Some(end + next)
+    } else {
+        None
+    }
+}
+
+/// Advances a monotonic `word_re` cache to `at` and returns the match if it starts at `at`
+/// and passes `is_whole_word_match` against `full_text`.
+pub(crate) fn cached_word_match<'t>(
+    word_re: Option<&Regex>,
+    haystack: &'t str,
+    full_text: &str,
+    at: usize,
+    cached: &mut Option<Option<regex::Match<'t>>>,
+) -> Option<regex::Match<'t>> {
+    let wre = word_re?;
+    let stale = match *cached {
+        None => true,
+        Some(Some(wm)) => wm.start() < at,
+        Some(None) => false,
+    };
+    if stale {
+        *cached = Some(wre.find_at(haystack, at));
+    }
+    cached
+        .flatten()
+        .filter(|wm| wm.start() == at && is_whole_word_match(full_text, wm.start(), wm.end()))
+}
+
+fn regex_for_each_in_range(
+    re: &Regex,
+    word_re: Option<&Regex>,
+    text: &str,
+    range_start: usize,
+    range_end: usize,
+    whole_word: bool,
+    on_match: &mut impl FnMut(TextMatch) -> bool,
+) {
+    let haystack = &text[..range_end];
+    let mut cached_word: Option<Option<regex::Match<'_>>> = None;
+    let mut pos = range_start;
+    while pos <= range_end {
+        let Some(mut m) = re.find_at(haystack, pos) else {
             break;
         };
+        if whole_word && !is_whole_word_match(text, m.start(), m.end()) {
+            if let Some(wm) =
+                cached_word_match(word_re, haystack, text, m.start(), &mut cached_word)
+            {
+                m = wm;
+            } else if m.start() < range_end {
+                let step = text[m.start()..].chars().next().map_or(1, char::len_utf8);
+                pos = m.start() + step;
+                continue;
+            } else {
+                break;
+            }
+        }
         if !on_match(TextMatch {
             byte_start: m.start(),
             byte_end: m.end(),
         }) {
             break;
         }
-        if m.end() > m.start() {
-            pos = m.end();
-        } else if m.end() < text.len() {
-            let next = text[m.end()..].chars().next().map_or(1, char::len_utf8);
-            pos = m.end() + next;
-        } else {
+        let Some(next_pos) = advance_regex_pos(text, m.start(), m.end(), range_end) else {
             break;
-        }
+        };
+        pos = next_pos;
     }
 }
 
-fn ascii_ci_for_each(text: &str, needle: &str, on_match: &mut impl FnMut(TextMatch) -> bool) {
+fn ascii_ci_for_each_in_range(
+    text: &str,
+    needle: &str,
+    range_start: usize,
+    range_end: usize,
+    whole_word: bool,
+    on_match: &mut impl FnMut(TextMatch) -> bool,
+) {
     let needle_bytes = needle.as_bytes();
     let bytes = text.as_bytes();
-    if needle_bytes.is_empty() || bytes.len() < needle_bytes.len() {
+    if needle_bytes.is_empty() || range_end.saturating_sub(range_start) < needle_bytes.len() {
         return;
     }
     let first = needle_bytes[0];
     let first_is_alpha = first.is_ascii_alphabetic();
     let lower = first.to_ascii_lowercase();
     let upper = first.to_ascii_uppercase();
-    let mut pos = 0usize;
-    while pos + needle_bytes.len() <= bytes.len() {
-        let search_limit = bytes.len() - needle_bytes.len() + 1;
+    let mut pos = range_start;
+    while pos + needle_bytes.len() <= range_end {
+        let search_limit = range_end - needle_bytes.len() + 1;
         let found = if first_is_alpha {
             memchr::memchr2(lower, upper, &bytes[pos..search_limit])
         } else {
@@ -715,6 +854,11 @@ fn ascii_ci_for_each(text: &str, needle: &str, on_match: &mut impl FnMut(TextMat
             && text.is_char_boundary(start)
             && text.is_char_boundary(end)
         {
+            if whole_word && !is_whole_word_match(text, start, end) {
+                let step = text[start..].chars().next().map_or(1, char::len_utf8);
+                pos = start + step;
+                continue;
+            }
             if !on_match(TextMatch {
                 byte_start: start,
                 byte_end: end,
@@ -730,7 +874,7 @@ fn ascii_ci_for_each(text: &str, needle: &str, on_match: &mut impl FnMut(TextMat
 
 /// Converts `\n`, `\r`, `\t`, `\\`, and `\$` escapes in a regex replacement string
 /// into characters understood by `regex::Captures::expand`.
-pub fn prepare_regex_replacement(raw: &str) -> String {
+fn prepare_regex_replacement(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars();
     while let Some(ch) = chars.next() {
@@ -771,35 +915,59 @@ fn format_regex_error(err: &regex::Error) -> String {
 
 /// Normalizes CRLF and CR line endings to LF (`\n`).
 pub fn normalize_newlines(input: &str) -> String {
-    if !input.contains('\r') {
+    let mut breaks = memchr::memchr_iter(b'\r', input.as_bytes()).peekable();
+    if breaks.peek().is_none() {
         return input.to_owned();
     }
     let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' {
-            out.push('\n');
-            i += 1 + usize::from(bytes.get(i + 1) == Some(&b'\n'));
-        } else {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && bytes[i] != b'\r' {
-                i += 1;
-            }
-            out.push_str(&input[start..i]);
-        }
+    let mut start = 0;
+    for end in breaks {
+        out.push_str(&input[start..end]);
+        out.push('\n');
+        start = end + 1 + usize::from(input.as_bytes().get(end + 1) == Some(&b'\n'));
     }
+    out.push_str(&input[start..]);
     out
 }
 
-/// Converts line endings to CRLF (`\r\n`) for Win32 multi-line EDIT controls.
-pub fn to_crlf(input: &str) -> String {
-    let normalized = normalize_newlines(input);
-    if !normalized.contains('\n') {
-        return normalized;
+/// Normalizes CRLF and CR line endings in an owned `String` without reallocating when no `\r` exists.
+pub fn normalize_newlines_owned(text: String) -> String {
+    if memchr::memchr(b'\r', text.as_bytes()).is_none() {
+        return text;
     }
-    normalized.replace('\n', "\r\n")
+    normalize_newlines(&text)
+}
+
+/// Converts line endings to CRLF (`\r\n`) for Win32 multi-line EDIT controls in a single pass.
+pub fn to_crlf(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut pos = 0;
+    let mut out: Option<String> = None;
+    while let Some(rel) = memchr::memchr2(b'\r', b'\n', &bytes[pos..]) {
+        let at = pos + rel;
+        if bytes[at] == b'\r' && bytes.get(at + 1) == Some(&b'\n') {
+            if let Some(buf) = out.as_mut() {
+                buf.push_str(&input[pos..at + 2]);
+            }
+            pos = at + 2;
+        } else {
+            let buf = out.get_or_insert_with(|| {
+                let mut s = String::with_capacity(input.len() + 16);
+                s.push_str(&input[..pos]);
+                s
+            });
+            buf.push_str(&input[pos..at]);
+            buf.push_str("\r\n");
+            pos = at + 1;
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[pos..]);
+            buf
+        }
+        None => input.to_owned(),
+    }
 }
 
 /// Converts a UTF-16 code unit offset (as used by RichEdit) to a UTF-8 byte offset in `text`.
@@ -815,12 +983,13 @@ pub fn utf16_to_byte(text: &str, utf16_pos: i32) -> usize {
     text.len()
 }
 
-fn floor_char_boundary(text: &str, idx: usize) -> usize {
-    let mut pos = idx.min(text.len());
-    while pos > 0 && !text.is_char_boundary(pos) {
-        pos -= 1;
+/// Returns the greatest UTF-8 char boundary in `text` at or before `byte_pos`.
+pub fn floor_char_boundary(text: &str, byte_pos: usize) -> usize {
+    let mut boundary = byte_pos.min(text.len());
+    while boundary > 0 && !text.is_char_boundary(boundary) {
+        boundary -= 1;
     }
-    pos
+    boundary
 }
 
 /// Converts a UTF-8 byte offset in `text` to a UTF-16 code unit offset (as used by RichEdit).
@@ -829,22 +998,56 @@ pub fn byte_to_utf16(text: &str, byte_pos: usize) -> i32 {
     text[..boundary].encode_utf16().count() as i32
 }
 
+/// Monotonic UTF-8 byte offset to UTF-16 code unit cursor (O(N) across sorted offsets).
+pub struct Utf16Cursor<'a> {
+    text: &'a str,
+    byte: usize,
+    u16_pos: i32,
+    #[cfg(test)]
+    scanned: usize,
+}
+
+impl<'a> Utf16Cursor<'a> {
+    pub const fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            byte: 0,
+            u16_pos: 0,
+            #[cfg(test)]
+            scanned: 0,
+        }
+    }
+
+    pub fn advance_to(&mut self, byte_pos: usize) -> i32 {
+        let clamped = floor_char_boundary(self.text, byte_pos);
+        if clamped < self.byte {
+            self.byte = 0;
+            self.u16_pos = 0;
+        }
+        if clamped > self.byte {
+            #[cfg(test)]
+            {
+                self.scanned += clamped - self.byte;
+            }
+            self.u16_pos += self.text[self.byte..clamped].encode_utf16().count() as i32;
+            self.byte = clamped;
+        }
+        self.u16_pos
+    }
+
+    #[cfg(test)]
+    pub fn scanned_bytes(&self) -> usize {
+        self.scanned
+    }
+}
+
 /// Batch-converts sorted `TextMatch` byte ranges into `(start_u16, end_u16)` pairs in O(N) time.
 pub fn matches_to_utf16(text: &str, matches: &[TextMatch]) -> Vec<(i32, i32)> {
     let mut out = Vec::with_capacity(matches.len());
-    let mut byte_cursor = 0usize;
-    let mut u16_cursor = 0i32;
-    let advance = |target: usize, byte_cursor: &mut usize, u16_cursor: &mut i32| {
-        let clamped = target.min(text.len());
-        if clamped > *byte_cursor {
-            *u16_cursor += text[*byte_cursor..clamped].encode_utf16().count() as i32;
-            *byte_cursor = clamped;
-        }
-        *u16_cursor
-    };
+    let mut cursor = Utf16Cursor::new(text);
     for m in matches {
-        let start = advance(m.byte_start, &mut byte_cursor, &mut u16_cursor);
-        let end = advance(m.byte_end, &mut byte_cursor, &mut u16_cursor);
+        let start = cursor.advance_to(m.byte_start);
+        let end = cursor.advance_to(m.byte_end);
         out.push((start, end));
     }
     out
@@ -852,7 +1055,6 @@ pub fn matches_to_utf16(text: &str, matches: &[TextMatch]) -> Vec<(i32, i32)> {
 
 /// Extracts 1-based line numbers and trimmed snippets for sorted `matches` in a single
 /// monotonic O(text.len()) pass without allocating a per-line `Vec` for the whole file.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn extract_match_line_infos(
     text: &str,
     matches: &[TextMatch],
@@ -950,648 +1152,5 @@ pub fn compact_preview(text: &str, max_chars: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn literal_multiline_block_search_and_replace() {
-        let doc = "[\n  {\n    \"a\": 1\n  }\n]\n\n[\n  {\n    \"b\": 2\n  }\n]\n\n[\n  {\n    \"c\": 3\n  }\n]\n";
-        let block = "  }\n]\n\n[\n  {";
-        let replacement = "  },\n  {";
-        let query = CompiledQuery::compile(
-            block,
-            SearchOptions {
-                match_case: true,
-                regex: false,
-                whole_word: false,
-            },
-        )
-        .unwrap();
-
-        let hits = query.find_all(doc);
-        assert_eq!(hits.len(), 2);
-        assert_eq!(&doc[hits[0].byte_start..hits[0].byte_end], block);
-        assert_eq!(&doc[hits[1].byte_start..hits[1].byte_end], block);
-
-        let (count, replaced) = query.replace_all(doc, replacement);
-        assert_eq!(count, 2);
-        assert_eq!(
-            replaced,
-            "[\n  {\n    \"a\": 1\n  },\n  {\n    \"b\": 2\n  },\n  {\n    \"c\": 3\n  }\n]\n"
-        );
-    }
-
-    #[test]
-    fn regex_search_multiline_and_capture_replace() {
-        let doc = "item_1 = 100\nITEM_2 = 200\nitem_3 = 300\n";
-        let query = CompiledQuery::compile(
-            r"^(item)_(\d+)\s*=\s*(\d+)$",
-            SearchOptions {
-                match_case: false,
-                regex: true,
-                whole_word: false,
-            },
-        )
-        .unwrap();
-
-        let hits = query.find_all(doc);
-        assert_eq!(hits.len(), 3);
-        assert!(query.matches_range(doc, hits[1]));
-        assert_eq!(
-            query.expand_replacement(doc, hits[1], "$1[$2]: $3"),
-            "ITEM[2]: 200"
-        );
-
-        let (count, replaced) = query.replace_all(doc, r"$1#$2\t->\t$3");
-        assert_eq!(count, 3);
-        assert_eq!(
-            replaced,
-            "item#1\t->\t100\nITEM#2\t->\t200\nitem#3\t->\t300\n"
-        );
-    }
-
-    #[test]
-    fn regex_zero_length_and_invalid_pattern_are_safe() {
-        let err = CompiledQuery::compile(
-            r"(unclosed",
-            SearchOptions {
-                match_case: true,
-                regex: true,
-                whole_word: false,
-            },
-        );
-        assert!(err.is_err());
-
-        let q = CompiledQuery::compile(
-            r"^",
-            SearchOptions {
-                match_case: true,
-                regex: true,
-                whole_word: false,
-            },
-        )
-        .unwrap();
-        let hits = q.find_all("a\nb\nc");
-        assert_eq!(hits.len(), 3);
-    }
-
-    #[test]
-    fn utf16_conversion_handles_emojis_and_newlines() {
-        let text = "a😀\nb";
-        assert_eq!(byte_to_utf16(text, 0), 0);
-        assert_eq!(byte_to_utf16(text, 1), 1);
-        assert_eq!(byte_to_utf16(text, 5), 3); // 😀 is 4 UTF-8 bytes, 2 UTF-16 units
-        assert_eq!(byte_to_utf16(text, 6), 4);
-        assert_eq!(utf16_to_byte(text, 3), 5);
-        assert_eq!(utf16_to_byte(text, 4), 6);
-    }
-
-    #[test]
-    fn newline_normalization_and_crlf_roundtrip() {
-        assert_eq!(normalize_newlines("a\r\nb\rc\nd"), "a\nb\nc\nd");
-        assert_eq!(to_crlf("a\nb\r\nc"), "a\r\nb\r\nc");
-    }
-
-    #[test]
-    fn find_from_stays_anchored_and_wraps() {
-        let doc = "alpha f fo foo bar";
-        let opts = SearchOptions {
-            match_case: true,
-            regex: false,
-            whole_word: false,
-        };
-        let anchor = 6; // byte index of "f" in "f fo foo"
-        let q1 = CompiledQuery::compile("f", opts).unwrap();
-        assert_eq!(
-            q1.find_from(doc, anchor),
-            Some((
-                TextMatch {
-                    byte_start: 6,
-                    byte_end: 7
-                },
-                1,
-                3
-            ))
-        );
-
-        let q2 = CompiledQuery::compile("fo", opts).unwrap();
-        assert_eq!(
-            q2.find_from(doc, anchor),
-            Some((
-                TextMatch {
-                    byte_start: 8,
-                    byte_end: 10
-                },
-                1,
-                2
-            ))
-        );
-
-        let q3 = CompiledQuery::compile("foo", opts).unwrap();
-        assert_eq!(
-            q3.find_from(doc, anchor),
-            Some((
-                TextMatch {
-                    byte_start: 11,
-                    byte_end: 14
-                },
-                1,
-                1
-            ))
-        );
-
-        // Past the last match wraps around to the first match.
-        assert_eq!(
-            q1.find_from(doc, 15),
-            Some((
-                TextMatch {
-                    byte_start: 6,
-                    byte_end: 7
-                },
-                1,
-                3
-            ))
-        );
-    }
-
-    #[test]
-    fn find_all_bounded_1mib_and_8mib_dense_matches() {
-        let q = CompiledQuery::compile(
-            "a",
-            SearchOptions {
-                match_case: true,
-                regex: false,
-                whole_word: false,
-            },
-        )
-        .unwrap();
-
-        let one_mib = "a".repeat(1024 * 1024);
-        let bounded_1m = q.find_all_bounded(&one_mib, 2000);
-        assert_eq!(bounded_1m.matches.len(), 2000);
-        assert!(bounded_1m.matches.capacity() <= 2048);
-        assert_eq!(bounded_1m.total, 1_048_576);
-        assert!(bounded_1m.truncated);
-        assert_eq!(
-            bounded_1m.matches[0],
-            TextMatch {
-                byte_start: 0,
-                byte_end: 1
-            }
-        );
-        assert_eq!(
-            bounded_1m.matches[1999],
-            TextMatch {
-                byte_start: 1999,
-                byte_end: 2000
-            }
-        );
-
-        let eight_mib = "a".repeat(8 * 1024 * 1024);
-        let bounded_8m = q.find_all_bounded(&eight_mib, 2000);
-        assert_eq!(bounded_8m.matches.len(), 2000);
-        assert!(bounded_8m.matches.capacity() <= 2048);
-        assert_eq!(bounded_8m.total, 8_388_608);
-        assert!(bounded_8m.truncated);
-
-        // Zero retention still counts exact total without allocation.
-        let bounded_zero = q.find_all_bounded(&one_mib, 0);
-        assert!(bounded_zero.matches.is_empty());
-        assert_eq!(bounded_zero.matches.capacity(), 0);
-        assert_eq!(bounded_zero.total, 1_048_576);
-        assert!(bounded_zero.truncated);
-
-        // Non-truncated case.
-        let small = q.find_all_bounded("aba", 2000);
-        assert_eq!(small.matches.len(), 2);
-        assert_eq!(small.total, 2);
-        assert!(!small.truncated);
-    }
-
-    #[test]
-    fn for_each_match_covers_all_modes_and_ascii_ci_fallback() {
-        let text = "Alpha café ALPHA 😀 alpha";
-        // Explicit ASCII CI fallback (ci_regex: None)
-        let ascii_ci = CompiledQuery::Literal {
-            needle: "alpha".to_owned(),
-            match_case: false,
-            whole_word: false,
-            ci_regex: None,
-        };
-        let mut collected = Vec::new();
-        ascii_ci.for_each_match(text, |m| {
-            collected.push(m);
-            true
-        });
-        assert_eq!(collected.len(), 3);
-        assert_eq!(
-            &text[collected[0].byte_start..collected[0].byte_end],
-            "Alpha"
-        );
-        assert_eq!(
-            &text[collected[1].byte_start..collected[1].byte_end],
-            "ALPHA"
-        );
-        assert_eq!(
-            &text[collected[2].byte_start..collected[2].byte_end],
-            "alpha"
-        );
-
-        // Early stop after 2 matches
-        let mut early = Vec::new();
-        ascii_ci.for_each_match(text, |m| {
-            early.push(m);
-            early.len() < 2
-        });
-        assert_eq!(early.len(), 2);
-
-        // Non-alpha first byte in ASCII CI fallback & multi-byte boundary safety
-        let punct_ci = CompiledQuery::Literal {
-            needle: "1a".to_owned(),
-            match_case: false,
-            whole_word: false,
-            ci_regex: None,
-        };
-        assert_eq!(punct_ci.find_all("1A 1a 2a").len(), 2);
-
-        // Compiled CI regex mode
-        let ci_re = CompiledQuery::compile(
-            "alpha",
-            SearchOptions {
-                match_case: false,
-                regex: false,
-                whole_word: false,
-            },
-        )
-        .unwrap();
-        assert_eq!(ci_re.find_all(text), collected);
-    }
-
-    #[test]
-    fn find_from_and_find_relative_wraparound_zero_length_and_unicode() {
-        // Unicode + wraparound forward & backward
-        let doc = "😀 alpha βeta 😀 alpha";
-        let q = CompiledQuery::compile(
-            "alpha",
-            SearchOptions {
-                match_case: true,
-                regex: false,
-                whole_word: false,
-            },
-        )
-        .unwrap();
-        let first_alpha = doc.find("alpha").unwrap();
-        let second_alpha = doc.rfind("alpha").unwrap();
-
-        assert_eq!(
-            q.find_relative(doc, 0, 0, true),
-            Some((
-                TextMatch {
-                    byte_start: first_alpha,
-                    byte_end: first_alpha + 5,
-                },
-                1,
-                2
-            ))
-        );
-        // Forward from end of first match finds second match.
-        assert_eq!(
-            q.find_relative(doc, first_alpha, first_alpha + 5, true),
-            Some((
-                TextMatch {
-                    byte_start: second_alpha,
-                    byte_end: second_alpha + 5,
-                },
-                2,
-                2
-            ))
-        );
-        // Forward from end of second match wraps to first match.
-        assert_eq!(
-            q.find_relative(doc, second_alpha, second_alpha + 5, true),
-            Some((
-                TextMatch {
-                    byte_start: first_alpha,
-                    byte_end: first_alpha + 5,
-                },
-                1,
-                2
-            ))
-        );
-        // Backward from start wraps to last match.
-        assert_eq!(
-            q.find_relative(doc, first_alpha, first_alpha, false),
-            Some((
-                TextMatch {
-                    byte_start: second_alpha,
-                    byte_end: second_alpha + 5,
-                },
-                2,
-                2
-            ))
-        );
-        // Backward from second match finds first match.
-        assert_eq!(
-            q.find_relative(doc, second_alpha, second_alpha + 5, false),
-            Some((
-                TextMatch {
-                    byte_start: first_alpha,
-                    byte_end: first_alpha + 5,
-                },
-                1,
-                2
-            ))
-        );
-
-        // Zero-length regex (`^`) with Unicode lines
-        let zq = CompiledQuery::compile(
-            r"^",
-            SearchOptions {
-                match_case: true,
-                regex: true,
-                whole_word: false,
-            },
-        )
-        .unwrap();
-        let zdoc = "😀\nβ\nc";
-        let line2 = zdoc.find('β').unwrap();
-        let line3 = zdoc.find('c').unwrap();
-        assert_eq!(
-            zq.find_from(zdoc, line2),
-            Some((
-                TextMatch {
-                    byte_start: line2,
-                    byte_end: line2,
-                },
-                2,
-                3
-            ))
-        );
-        // Forward relative at zero-length match skips current position and advances to line 3.
-        assert_eq!(
-            zq.find_relative(zdoc, line2, line2, true),
-            Some((
-                TextMatch {
-                    byte_start: line3,
-                    byte_end: line3,
-                },
-                3,
-                3
-            ))
-        );
-        // Forward relative from last zero-length match wraps to match 1.
-        assert_eq!(
-            zq.find_relative(zdoc, line3, line3, true),
-            Some((
-                TextMatch {
-                    byte_start: 0,
-                    byte_end: 0,
-                },
-                1,
-                3
-            ))
-        );
-    }
-
-    #[test]
-    fn replace_all_bounded_enforces_limit_and_expands_regex_captures() {
-        // Literal expansion exceeding small limit
-        let lit = CompiledQuery::compile(
-            "x",
-            SearchOptions {
-                match_case: true,
-                regex: false,
-                whole_word: false,
-            },
-        )
-        .unwrap();
-        let huge_rep = "y".repeat(1000);
-        assert_eq!(
-            lit.replace_all_bounded("x x", &huge_rep, 64),
-            Err(ReplaceLimitError { limit_utf16: 64 })
-        );
-        // Surrogate pairs count 2 UTF-16 code units each: "😀😀" = 4 units.
-        assert_eq!(
-            lit.replace_all_bounded("x", "😀😀", 3),
-            Err(ReplaceLimitError { limit_utf16: 3 })
-        );
-        assert_eq!(
-            lit.replace_all_bounded("x", "😀😀", 4),
-            Ok((1, "😀😀".to_owned()))
-        );
-        // Zero matches still respects output UTF-16 limit.
-        assert_eq!(
-            lit.replace_all_bounded("abcdef", "z", 5),
-            Err(ReplaceLimitError { limit_utf16: 5 })
-        );
-        assert_eq!(
-            lit.replace_all_bounded("abcdef", "z", 6),
-            Ok((0, "abcdef".to_owned()))
-        );
-
-        // Regex captures: $0, $1, ${name}, $$, escapes \n \r \t \\ \$
-        let re = CompiledQuery::compile(
-            r"(?P<key>\w+)=(\d+)",
-            SearchOptions {
-                match_case: true,
-                regex: true,
-                whole_word: false,
-            },
-        )
-        .unwrap();
-        let src = "foo=12 bar=34";
-        let tpl = r"$0 -> ${key}:$2\t$$\n\\\$";
-        let hits = re.find_all(src);
-        let expected_first = re.expand_replacement(src, hits[0], tpl);
-        assert_eq!(expected_first, "foo=12 -> foo:12\t$\n\\$");
-
-        let (count, out) = re.replace_all_bounded(src, tpl, 200).unwrap();
-        assert_eq!(count, 2);
-        assert_eq!(out, "foo=12 -> foo:12\t$\n\\$ bar=34 -> bar:34\t$\n\\$");
-        assert_eq!(re.replace_all(src, tpl), (count, out.clone()));
-
-        // Oversized regex capture expansion rejected before exceeding limit.
-        let out_u16 = out.encode_utf16().count();
-        assert_eq!(
-            re.replace_all_bounded(src, tpl, out_u16 - 1),
-            Err(ReplaceLimitError {
-                limit_utf16: out_u16 - 1
-            })
-        );
-        // Huge $0 capture rejected even with tiny template
-        let big_src = "a".repeat(5000);
-        let big_re = CompiledQuery::compile(
-            r"a+",
-            SearchOptions {
-                match_case: true,
-                regex: true,
-                whole_word: false,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            big_re.replace_all_bounded(&big_src, "$0", 100),
-            Err(ReplaceLimitError { limit_utf16: 100 })
-        );
-    }
-
-    #[test]
-    fn extract_match_line_infos_handles_lf_crlf_and_multiline_matches() {
-        assert!(extract_match_line_infos("hello", &[], 120).is_empty());
-
-        let crlf_doc = "  first line  \r\nsecond hit one hit two\r\n  third 😀 line\r\n";
-        let q = CompiledQuery::compile(
-            "hit",
-            SearchOptions {
-                match_case: true,
-                regex: false,
-                whole_word: false,
-            },
-        )
-        .unwrap();
-        let hits = q.find_all(crlf_doc);
-        assert_eq!(hits.len(), 2);
-        let infos = extract_match_line_infos(crlf_doc, &hits, 140);
-        assert_eq!(
-            infos,
-            vec![
-                MatchLineInfo {
-                    line: 2,
-                    snippet: "second hit one hit two".to_owned(),
-                },
-                MatchLineInfo {
-                    line: 2,
-                    snippet: "second hit one hit two".to_owned(),
-                },
-            ]
-        );
-
-        // Multi-line LF doc with trimming, truncation, multi-line match, and trailing EOF match.
-        let lf_doc = "   alpha   \n  beta match\n  gamma match  \n";
-        let multi_q = CompiledQuery::compile(
-            r"match\n  gamma",
-            SearchOptions {
-                match_case: true,
-                regex: true,
-                whole_word: false,
-            },
-        )
-        .unwrap();
-        let multi_hits = multi_q.find_all(lf_doc);
-        assert_eq!(multi_hits.len(), 1);
-        let multi_infos = extract_match_line_infos(lf_doc, &multi_hits, 40);
-        assert_eq!(
-            multi_infos,
-            vec![MatchLineInfo {
-                line: 2,
-                snippet: "match ↵   gamma".to_owned(),
-            }]
-        );
-
-        let line_q = CompiledQuery::compile(
-            r"(alpha|gamma|^\z)",
-            SearchOptions {
-                match_case: true,
-                regex: true,
-                whole_word: false,
-            },
-        )
-        .unwrap();
-        let line_hits = line_q.find_all(lf_doc);
-        let trunc_infos = extract_match_line_infos(lf_doc, &line_hits, 5);
-        assert_eq!(
-            trunc_infos,
-            vec![
-                MatchLineInfo {
-                    line: 1,
-                    snippet: "alpha".to_owned(),
-                },
-                MatchLineInfo {
-                    line: 3,
-                    snippet: "gamma".to_owned(),
-                },
-                MatchLineInfo {
-                    line: 4,
-                    snippet: String::new(),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn bl014_whole_word_matching_unicode_literal_regex_and_replace() {
-        let doc = "foo foobar bar_foo (foo) café cafés café!";
-        let q_cs = CompiledQuery::compile(
-            "foo",
-            SearchOptions {
-                match_case: true,
-                regex: false,
-                whole_word: true,
-            },
-        )
-        .unwrap();
-        let hits = q_cs.find_all(doc);
-        assert_eq!(hits.len(), 2);
-        assert_eq!(&doc[hits[0].byte_start..hits[0].byte_end], "foo");
-        assert_eq!(hits[0].byte_start, 0);
-        assert_eq!(&doc[hits[1].byte_start..hits[1].byte_end], "foo");
-        assert!(q_cs.matches_range(doc, hits[0]));
-        assert!(!q_cs.matches_range(
-            doc,
-            TextMatch {
-                byte_start: 4,
-                byte_end: 7,
-            }
-        ));
-
-        let (count, replaced) = q_cs.replace_all(doc, "qux");
-        assert_eq!(count, 2);
-        assert_eq!(replaced, "qux foobar bar_foo (qux) café cafés café!");
-
-        // Unicode whole-word matching (case-insensitive)
-        let q_uni = CompiledQuery::compile(
-            "CAFÉ",
-            SearchOptions {
-                match_case: false,
-                regex: false,
-                whole_word: true,
-            },
-        )
-        .unwrap();
-        let uni_hits = q_uni.find_all(doc);
-        assert_eq!(uni_hits.len(), 2); // "café" and "café!", NOT "cafés"
-
-        // Regex whole-word matching
-        let q_re = CompiledQuery::compile(
-            "foo|café",
-            SearchOptions {
-                match_case: true,
-                regex: true,
-                whole_word: true,
-            },
-        )
-        .unwrap();
-        assert_eq!(q_re.find_all(doc).len(), 4);
-    }
-
-    #[test]
-    fn bl023_find_and_replace_in_selection_range() {
-        let doc = "foo bar foo baz foo";
-        let q = CompiledQuery::compile("foo", SearchOptions::default()).unwrap();
-        // Restrict to "bar foo baz" (bytes 4..15)
-        let (m, idx, total) = q.find_relative_in_range(doc, 4, 15, 4, 4, true).unwrap();
-        assert_eq!((idx, total), (1, 1));
-        assert_eq!((m.byte_start, m.byte_end), (8, 11));
-
-        let all = q.find_all_bounded_in_range(doc, 4, 15, 100);
-        assert_eq!(all.total, 1);
-        assert_eq!(all.matches[0].byte_start, 8);
-
-        let (count, replaced, new_end) = q
-            .replace_all_bounded_in_range(doc, 4, 15, "QUUX", 10_000)
-            .unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(replaced, "foo bar QUUX baz foo");
-        assert_eq!(&replaced[4..new_end], "bar QUUX baz");
-    }
-}
+#[path = "search_tests.rs"]
+mod tests;

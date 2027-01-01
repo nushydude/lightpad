@@ -27,7 +27,7 @@ fn main() {
     #[cfg(windows)]
     {
         let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".into());
-        let core = version.split('-').next().unwrap_or("0.1.0");
+        let core = version.split(['-', '+']).next().unwrap_or("0.1.0");
         let manifest_version = format!("{core}.0");
         let manifest = std::fs::read_to_string("assets/lightpad.manifest")
             .expect("failed to read assets/lightpad.manifest")

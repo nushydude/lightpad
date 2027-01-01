@@ -6,11 +6,17 @@
 //! construct advances an exact UTF-16 character position (`cp`) matching RichEdit's internal buffer
 //! so `EN_LINK` ranges, scroll anchors, and `#heading` targets stay exact.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt::Write};
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use crate::format::catch_panic;
+
+mod table;
+#[cfg(test)]
+mod tests;
+
+use table::Table;
 
 /// Larger documents show a notice instead of re-rendering on every keystroke.
 pub const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
@@ -91,7 +97,7 @@ impl Rendered {
     }
 
     /// A single muted line, used for empty or oversized documents.
-    pub fn notice(message: &str, opts: RenderOptions) -> Self {
+    fn notice(message: &str, opts: RenderOptions) -> Self {
         let mut writer = Writer::new(opts);
         writer.open_paragraph(0, 0, 140, None);
         writer.push_styled(
@@ -214,7 +220,6 @@ impl PreviewPalette {
             &self.accent,
             &self.paper,
         ] {
-            use std::fmt::Write;
             let _ = write!(out, "\\red{}\\green{}\\blue{};", c.0, c.1, c.2);
         }
         out.push('}');
@@ -224,30 +229,6 @@ impl PreviewPalette {
 #[cfg(test)]
 thread_local! {
     static SCANNED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-struct Utf16Index<'a> {
-    source: &'a str,
-    byte: usize,
-    unit: u32,
-}
-
-impl Utf16Index<'_> {
-    fn at(&mut self, byte: usize) -> u32 {
-        let mut byte = byte.min(self.source.len());
-        while !self.source.is_char_boundary(byte) {
-            byte -= 1;
-        }
-        if byte < self.byte {
-            self.byte = 0;
-            self.unit = 0;
-        }
-        #[cfg(test)]
-        SCANNED_BYTES.with(|n| n.set(n.get() + byte - self.byte));
-        self.unit += self.source[self.byte..byte].encode_utf16().count() as u32;
-        self.byte = byte;
-        self.unit
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -260,41 +241,6 @@ struct InlineStyle {
     muted: bool,
     accent: bool,
     heading: u8,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CellStyle {
-    bold: bool,
-    italic: bool,
-    strike: bool,
-    code: bool,
-    link: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-enum CellAtom {
-    Text { text: String, style: CellStyle },
-    LineBreak,
-}
-
-#[derive(Default)]
-struct TableRow {
-    is_header: bool,
-    cells: Vec<Vec<CellAtom>>,
-}
-
-#[derive(Default)]
-struct Table {
-    aligns: Vec<Alignment>,
-    rows: Vec<TableRow>,
-    row: Vec<Vec<CellAtom>>,
-    cell: Vec<CellAtom>,
-    in_header: bool,
-    bold: u32,
-    italic: u32,
-    strike: u32,
-    link_stack: Vec<String>,
-    source: u32,
 }
 
 #[derive(Default)]
@@ -458,7 +404,6 @@ impl Writer {
                 _ => {
                     let mut buf = [0u16; 2];
                     for unit in ch.encode_utf16(&mut buf) {
-                        use std::fmt::Write;
                         let _ = write!(self.rtf, "\\u{}?", *unit as i16);
                         self.cp += 1;
                     }
@@ -467,27 +412,10 @@ impl Writer {
         }
     }
 
-    fn push_styled(&mut self, text: &str, style: InlineStyle) {
-        if text.is_empty() {
-            return;
-        }
-        if let Some(heading) = self.heading.as_mut() {
-            heading.raw_text.push_str(text);
-        }
-        use std::fmt::Write;
+    fn write_rtf_run(&mut self, text: &str, fs: i32, style: InlineStyle) {
         self.rtf.push('{');
-        if style.code {
-            let fs = if style.heading > 0 {
-                (self.fs_for_heading(style.heading) * 86 / 100).max(16)
-            } else {
-                self.fs_code()
-            };
-            let _ = write!(self.rtf, "\\f1\\fs{fs}");
-        } else if style.heading > 0 {
-            let _ = write!(self.rtf, "\\f0\\fs{}", self.fs_for_heading(style.heading));
-        } else {
-            let _ = write!(self.rtf, "\\f0\\fs{}", self.base_fs());
-        }
+        let font = if style.code { 1 } else { 0 };
+        let _ = write!(self.rtf, "\\f{font}\\fs{fs}");
         if style.bold {
             self.rtf.push_str("\\b");
         }
@@ -520,6 +448,48 @@ impl Writer {
         self.rtf.push('}');
     }
 
+    fn push_styled(&mut self, text: &str, style: InlineStyle) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(heading) = self.heading.as_mut() {
+            heading.raw_text.push_str(text);
+        }
+        let fs = if style.code {
+            if style.heading > 0 {
+                (self.fs_for_heading(style.heading) * 86 / 100).max(16)
+            } else {
+                self.fs_code()
+            }
+        } else if style.heading > 0 {
+            self.fs_for_heading(style.heading)
+        } else {
+            self.base_fs()
+        };
+        self.write_rtf_run(text, fs, style);
+    }
+
+    fn push_link(&mut self, start: u32, url: String) {
+        if self.cp > start && !url.is_empty() {
+            self.links.push(Link {
+                start,
+                end: self.cp,
+                url,
+            });
+        }
+    }
+
+    fn card_right(&self, left: i32) -> i32 {
+        left + (self.opts.content_twips - left).max(2400)
+    }
+
+    fn close_row_cell(&mut self, gap: i32) {
+        self.rtf.push_str("\\cell\\row");
+        self.cp += CELL_END_CP + ROW_END_CP;
+        self.has_content = true;
+        self.pending_gap = self.pending_gap.max(gap);
+    }
+
     fn push_line_break(&mut self) {
         self.rtf.push_str("\\line ");
         self.cp += 1;
@@ -542,7 +512,6 @@ impl Writer {
         let gap = std::mem::take(&mut self.pending_gap);
         if gap > 0 && self.has_content && !self.in_quote_card {
             self.close_open_para();
-            use std::fmt::Write;
             let _ = write!(self.rtf, "\\pard\\sb0\\sa{gap}\\sl-20\\slmult0\\fs2\\par");
             self.cp += CR_CP;
         }
@@ -565,11 +534,9 @@ impl Writer {
             return;
         }
         self.open_para = false;
-        self.rtf.push_str("\\cell\\row");
-        self.cp += CELL_END_CP + ROW_END_CP;
         self.in_quote_card = false;
         self.quote_card_has_para = false;
-        self.pending_gap = self.pending_gap.max(120);
+        self.close_row_cell(120);
     }
 
     fn ensure_quote_card(&mut self, source: u32) {
@@ -580,8 +547,7 @@ impl Writer {
         self.close_open_para();
         self.anchor(source);
         let left = (self.quote_depth - 1).max(0) * 280 + self.list_indent();
-        let right = (left + (self.opts.content_twips - left).max(2400)).max(left + 2400);
-        use std::fmt::Write;
+        let right = self.card_right(left);
         let _ = write!(
             self.rtf,
             "\\trowd\\trgaph160\\trleft{left}\
@@ -611,42 +577,35 @@ impl Writer {
         space_after: i32,
         source: Option<u32>,
     ) {
-        if self.quote_depth > 0 {
+        let in_quote = self.quote_depth > 0;
+        if in_quote {
             self.ensure_quote_card(source.unwrap_or(0));
             if self.quote_card_has_para {
                 self.rtf.push_str("\\par");
                 self.cp += CR_CP;
             }
-            if let Some(src) = source {
-                self.anchor(src);
-            }
-            use std::fmt::Write;
-            let _ = write!(
-                self.rtf,
-                "\\pard\\intbl\\li{left}\\fi{first_offset}\\sb0\\sa{space_after}\\sl276\\slmult1"
-            );
-            if first_offset < 0 {
-                let _ = write!(self.rtf, "\\tx{left}");
-            }
-            self.quote_card_has_para = true;
-            self.open_para = false;
-            return;
+        } else {
+            self.flush_pending_gap();
+            self.close_open_para();
         }
-        self.flush_pending_gap();
-        self.close_open_para();
         if let Some(src) = source {
             self.anchor(src);
         }
-        use std::fmt::Write;
+        let intbl = if in_quote { "\\intbl" } else { "" };
         let _ = write!(
             self.rtf,
-            "\\pard\\li{left}\\fi{first_offset}\\sb0\\sa{space_after}\\sl276\\slmult1"
+            "\\pard{intbl}\\li{left}\\fi{first_offset}\\sb0\\sa{space_after}\\sl276\\slmult1"
         );
         if first_offset < 0 {
             let _ = write!(self.rtf, "\\tx{left}");
         }
-        self.has_content = true;
-        self.open_para = true;
+        if in_quote {
+            self.quote_card_has_para = true;
+            self.open_para = false;
+        } else {
+            self.has_content = true;
+            self.open_para = true;
+        }
     }
 
     fn flush_pending_marker(&mut self) {
@@ -685,152 +644,43 @@ impl Writer {
     }
 
     fn start_tag(&mut self, tag: Tag<'_>, source: u32) {
-        if let Some(table) = self.table.as_mut() {
-            match tag {
-                Tag::TableHead => {
-                    table.row.clear();
-                    table.in_header = true;
-                }
-                Tag::TableRow => {
-                    table.row.clear();
-                    table.in_header = false;
-                }
-                Tag::TableCell => table.cell.clear(),
-                Tag::Strong => table.bold += 1,
-                Tag::Emphasis => table.italic += 1,
-                Tag::Strikethrough => table.strike += 1,
-                Tag::Link { dest_url, .. } => table.link_stack.push(dest_url.into_string()),
-                Tag::Image { dest_url, .. } => {
-                    let url = dest_url.into_string();
-                    table.link_stack.push(url.clone());
-                    table.push_text("🖼 ", Some(url));
-                }
-                _ => {}
-            }
+        if self.table.is_some() {
+            self.start_table_tag(tag);
             return;
         }
-
         match tag {
-            Tag::Paragraph => {
-                if std::mem::take(&mut self.item_fresh) {
-                    return;
-                }
-                let indent = self.list_indent();
-                let sa = if self.lists.is_empty() { 140 } else { 80 };
-                self.open_paragraph(indent, 0, sa, Some(source));
-            }
-            Tag::Heading { level, .. } => {
-                self.item_fresh = false;
-                let level = level as u8;
-                if level == 1 {
-                    self.close_quote_card();
-                    if self.has_content {
-                        self.pending_gap = self.pending_gap.max(160);
-                    }
-                    self.flush_pending_gap();
-                    self.close_open_para();
-                    self.anchor(source);
-                    let start_cp = self.cp + ROW_START_CP;
-                    let left = self.list_indent();
-                    let right =
-                        (left + (self.opts.content_twips - left).max(2400)).max(left + 2400);
-                    use std::fmt::Write;
-                    let _ = write!(
-                        self.rtf,
-                        "\\trowd\\trgaph0\\trleft{left}\
-                         \\clbrdrt\\brdrs\\brdrw0\\brdrcf{CF_PAPER}\
-                         \\clbrdrl\\brdrs\\brdrw0\\brdrcf{CF_PAPER}\
-                         \\clbrdrr\\brdrs\\brdrw0\\brdrcf{CF_PAPER}\
-                         \\clbrdrb\\brdrs\\brdrw15\\brdrcf{CF_BORDER}\\cellx{right}\
-                         \\pard\\intbl\\sb0\\sa110\\sl260\\slmult1"
-                    );
-                    self.cp += ROW_START_CP;
-                    self.has_content = true;
-                    self.heading = Some(HeadingBuffer {
-                        level,
-                        start_cp,
-                        raw_text: String::new(),
-                    });
-                } else {
-                    if self.has_content && !self.in_quote_card {
-                        let extra = if level <= 2 { 140 } else { 100 };
-                        self.pending_gap = self.pending_gap.max(extra);
-                    }
-                    let indent = self.list_indent();
-                    self.open_paragraph(indent, 0, 110, Some(source));
-                    let start_cp = self.cp;
-                    self.heading = Some(HeadingBuffer {
-                        level,
-                        start_cp,
-                        raw_text: String::new(),
-                    });
-                }
-            }
+            Tag::Paragraph => self.start_paragraph(source),
+            Tag::Heading { level, .. } => self.start_heading(level as u8, source),
             Tag::BlockQuote(_) => {
                 self.item_fresh = false;
                 self.flush_pending_marker();
                 self.quote_depth += 1;
             }
             Tag::CodeBlock(kind) => {
-                self.item_fresh = false;
-                self.flush_pending_marker();
-                self.close_quote_card();
                 let lang = match kind {
                     CodeBlockKind::Fenced(info) => {
                         info.split_whitespace().next().unwrap_or("").to_owned()
                     }
                     CodeBlockKind::Indented => String::new(),
                 };
-                self.code = Some(CodeBlock {
-                    lang,
-                    start: source,
-                    ..CodeBlock::default()
-                });
+                self.start_code_block(lang, source);
             }
-            Tag::MetadataBlock(_) => {
-                self.item_fresh = false;
-                self.flush_pending_marker();
-                self.close_quote_card();
-                self.code = Some(CodeBlock {
-                    lang: "yaml".to_owned(),
-                    start: source,
-                    ..CodeBlock::default()
-                });
-            }
+            Tag::MetadataBlock(_) => self.start_code_block("yaml".to_owned(), source),
             Tag::HtmlBlock => {
                 self.item_fresh = false;
-                let indent = self.list_indent();
-                self.open_paragraph(indent, 0, 120, Some(source));
+                self.flush_pending_marker();
             }
             Tag::List(first) => {
                 self.item_fresh = false;
                 self.flush_pending_marker();
                 self.lists.push(first);
             }
-            Tag::Item => {
-                let depth = self.lists.len().max(1);
-                let li = self.list_indent();
-                self.open_paragraph(li, -320, 70, Some(source));
-                let marker = match self.lists.last_mut() {
-                    Some(Some(number)) => {
-                        let m = ListMarker::Ordered(*number);
-                        *number += 1;
-                        m
-                    }
-                    _ => ListMarker::Bullet(depth),
-                };
-                self.pending_marker = Some(marker);
-                self.item_fresh = true;
-            }
+            Tag::Item => self.start_list_item(source),
             Tag::Table(aligns) => {
                 self.item_fresh = false;
                 self.flush_pending_marker();
                 self.close_quote_card();
-                self.table = Some(Table {
-                    aligns,
-                    source,
-                    ..Table::default()
-                });
+                self.table = Some(Table::new(aligns, source));
             }
             Tag::Emphasis => self.italic += 1,
             Tag::Strong => self.bold += 1,
@@ -839,16 +689,100 @@ impl Writer {
                 self.flush_pending_marker();
                 self.link_stack.push((self.cp, dest_url.into_string()));
             }
-            Tag::Image { dest_url, .. } => {
-                self.flush_pending_marker();
-                let url = dest_url.into_string();
-                let start = self.cp;
-                self.link_stack.push((start, url));
-                let style = self.inline_style();
-                self.push_styled("🖼 ", style);
-            }
+            Tag::Image { dest_url, .. } => self.start_image(dest_url.into_string()),
             _ => {}
         }
+    }
+
+    fn start_paragraph(&mut self, source: u32) {
+        if std::mem::take(&mut self.item_fresh) {
+            return;
+        }
+        let indent = self.list_indent();
+        let sa = if self.lists.is_empty() { 140 } else { 80 };
+        self.open_paragraph(indent, 0, sa, Some(source));
+    }
+
+    fn start_heading(&mut self, level: u8, source: u32) {
+        self.item_fresh = false;
+        self.flush_pending_marker();
+        let start_cp = if level == 1 {
+            self.close_quote_card();
+            if self.has_content {
+                self.pending_gap = self.pending_gap.max(160);
+            }
+            self.flush_pending_gap();
+            self.close_open_para();
+            self.anchor(source);
+            let start_cp = self.cp + ROW_START_CP;
+            let left = self.list_indent();
+            let right = self.card_right(left);
+            let _ = write!(
+                self.rtf,
+                "\\trowd\\trgaph0\\trleft{left}\
+                 \\clbrdrt\\brdrs\\brdrw0\\brdrcf{CF_PAPER}\
+                 \\clbrdrl\\brdrs\\brdrw0\\brdrcf{CF_PAPER}\
+                 \\clbrdrr\\brdrs\\brdrw0\\brdrcf{CF_PAPER}\
+                 \\clbrdrb\\brdrs\\brdrw15\\brdrcf{CF_BORDER}\\cellx{right}\
+                 \\pard\\intbl\\sb0\\sa110\\sl260\\slmult1"
+            );
+            self.cp += ROW_START_CP;
+            self.has_content = true;
+            start_cp
+        } else {
+            if self.has_content && !self.in_quote_card {
+                let extra = if level <= 2 { 140 } else { 100 };
+                self.pending_gap = self.pending_gap.max(extra);
+            }
+            let indent = self.list_indent();
+            self.open_paragraph(indent, 0, 110, Some(source));
+            self.cp
+        };
+        self.heading = Some(HeadingBuffer {
+            level,
+            start_cp,
+            raw_text: String::new(),
+        });
+    }
+
+    fn start_code_block(&mut self, lang: String, source: u32) {
+        self.item_fresh = false;
+        self.flush_pending_marker();
+        self.close_quote_card();
+        self.code = Some(CodeBlock {
+            lang,
+            start: source,
+            ..CodeBlock::default()
+        });
+    }
+
+    fn start_list_item(&mut self, source: u32) {
+        let depth = self.lists.len().max(1);
+        let li = self.list_indent();
+        self.open_paragraph(li, -320, 70, Some(source));
+        let marker = match self.lists.last_mut() {
+            Some(Some(number)) => {
+                let m = ListMarker::Ordered(*number);
+                *number += 1;
+                m
+            }
+            _ => ListMarker::Bullet(depth),
+        };
+        self.pending_marker = Some(marker);
+        self.item_fresh = true;
+    }
+
+    fn start_image(&mut self, dest_url: String) {
+        self.flush_pending_marker();
+        let url = if self.link_stack.is_empty() {
+            dest_url
+        } else {
+            String::new()
+        };
+        let start = self.cp;
+        self.link_stack.push((start, url));
+        let style = self.inline_style();
+        self.push_styled("🖼 ", style);
     }
 
     fn end_tag(&mut self, tag: TagEnd) {
@@ -893,54 +827,8 @@ impl Writer {
             TagEnd::Strikethrough => self.strike = self.strike.saturating_sub(1),
             TagEnd::Link | TagEnd::Image => {
                 if let Some((start, url)) = self.link_stack.pop() {
-                    if self.cp > start && !url.is_empty() {
-                        self.links.push(Link {
-                            start,
-                            end: self.cp,
-                            url,
-                        });
-                    }
+                    self.push_link(start, url);
                 }
-            }
-            _ => {}
-        }
-    }
-
-    fn end_table_tag(&mut self, tag: TagEnd) {
-        let Some(table) = self.table.as_mut() else {
-            return;
-        };
-        match tag {
-            TagEnd::TableCell => {
-                let mut cell = std::mem::take(&mut table.cell);
-                trim_cell_atoms(&mut cell);
-                table.row.push(cell);
-            }
-            TagEnd::TableHead => {
-                let cells = std::mem::take(&mut table.row);
-                table.rows.push(TableRow {
-                    is_header: true,
-                    cells,
-                });
-                table.in_header = false;
-            }
-            TagEnd::TableRow => {
-                let cells = std::mem::take(&mut table.row);
-                table.rows.push(TableRow {
-                    is_header: false,
-                    cells,
-                });
-            }
-            TagEnd::Table => {
-                if let Some(table) = self.table.take() {
-                    self.flush_table(table);
-                }
-            }
-            TagEnd::Strong => table.bold = table.bold.saturating_sub(1),
-            TagEnd::Emphasis => table.italic = table.italic.saturating_sub(1),
-            TagEnd::Strikethrough => table.strike = table.strike.saturating_sub(1),
-            TagEnd::Link | TagEnd::Image => {
-                table.link_stack.pop();
             }
             _ => {}
         }
@@ -992,7 +880,7 @@ impl Writer {
 
     fn line_break(&mut self) {
         if let Some(table) = self.table.as_mut() {
-            table.cell.push(CellAtom::LineBreak);
+            table.push_line_break();
             return;
         }
         if self.code.is_none() {
@@ -1046,8 +934,7 @@ impl Writer {
         self.close_open_para();
         self.anchor(source);
         let left = self.card_indent();
-        let right = (left + (self.opts.content_twips - left).max(2400)).max(left + 2400);
-        use std::fmt::Write;
+        let right = self.card_right(left);
         let _ = write!(
             self.rtf,
             "\\trowd\\trgaph0\\trleft{left}\\trrh40\
@@ -1055,11 +942,10 @@ impl Writer {
              \\clbrdrl\\brdrs\\brdrw0\\brdrcf{CF_PAPER}\
              \\clbrdrr\\brdrs\\brdrw0\\brdrcf{CF_PAPER}\
              \\clbrdrb\\brdrs\\brdrw15\\brdrcf{CF_BORDER}\\cellx{right}\
-             \\pard\\intbl\\sb0\\sa0\\fs2\\cell\\row"
+             \\pard\\intbl\\sb0\\sa0\\fs2"
         );
-        self.cp += ROW_START_CP + CELL_END_CP + ROW_END_CP;
-        self.has_content = true;
-        self.pending_gap = 140;
+        self.cp += ROW_START_CP;
+        self.close_row_cell(140);
     }
 
     fn flush_code(&mut self) {
@@ -1070,13 +956,11 @@ impl Writer {
         self.close_open_para();
         self.anchor(code.start);
 
-        let body = code.text.replace('\t', "    ");
-        let body = body.trim_end_matches(['\r', '\n']);
-        let lines: Vec<&str> = body.split('\n').collect();
+        let raw_body = code.text.trim_end_matches(['\r', '\n']);
+        let lines: Vec<&str> = raw_body.split('\n').collect();
 
         let left = self.card_indent();
-        let right = (left + (self.opts.content_twips - left).max(2400)).max(left + 2400);
-        use std::fmt::Write;
+        let right = self.card_right(left);
         let _ = write!(
             self.rtf,
             "\\trowd\\trgaph160\\trleft{left}\
@@ -1106,8 +990,8 @@ impl Writer {
         );
         let content_source = code.source.unwrap_or(code.start);
         let mut line_offset = 0u32;
-        for (index, line) in lines.iter().enumerate() {
-            let line = line.trim_end_matches('\r');
+        for (index, raw_line) in lines.iter().enumerate() {
+            let raw_line = raw_line.trim_end_matches('\r');
             if index > 0 {
                 self.push_line_break();
             }
@@ -1117,153 +1001,15 @@ impl Writer {
                 content_source + line_offset
             };
             self.anchor(src);
-            self.push_escaped(line);
-            line_offset += line.encode_utf16().count() as u32 + 1;
-        }
-        self.rtf.push_str("\\cell\\row");
-        self.cp += CELL_END_CP + ROW_END_CP;
-        self.has_content = true;
-        self.pending_gap = 140;
-    }
-
-    fn flush_table(&mut self, table: Table) {
-        let columns = table.rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
-        if columns == 0 {
-            return;
-        }
-        self.flush_pending_gap();
-        self.close_open_para();
-        self.anchor(table.source);
-
-        let left = self.card_indent();
-        let avail = (self.opts.content_twips - left).max(2400);
-        let col_rights = compute_column_rights(&table.rows, columns, left, avail);
-        let table_fs = self.fs_table();
-
-        let mut body_index = 0usize;
-        for row in &table.rows {
-            use std::fmt::Write;
-            let _ = write!(self.rtf, "\\trowd\\trgaph120\\trleft{left}");
-            let is_header = row.is_header;
-            let striped = !is_header && body_index % 2 == 1;
-            if !is_header {
-                body_index += 1;
+            if raw_line.contains('\t') {
+                let expanded = raw_line.replace('\t', "    ");
+                self.push_escaped(&expanded);
+            } else {
+                self.push_escaped(raw_line);
             }
-            for &cell_right in &col_rights {
-                let bottom_w = if is_header { 18 } else { 10 };
-                let bottom_cf = if is_header {
-                    CF_HEADER_BORDER
-                } else {
-                    CF_BORDER
-                };
-                let _ = write!(
-                    self.rtf,
-                    "\\clbrdrt\\brdrs\\brdrw10\\brdrcf{CF_BORDER}\
-                     \\clbrdrb\\brdrs\\brdrw{bottom_w}\\brdrcf{bottom_cf}\
-                     \\clbrdrl\\brdrs\\brdrw10\\brdrcf{CF_BORDER}\
-                     \\clbrdrr\\brdrs\\brdrw10\\brdrcf{CF_BORDER}"
-                );
-                if is_header {
-                    let _ = write!(self.rtf, "\\clcbpat{CF_TABLE_HEADER_BG}");
-                } else if striped {
-                    let _ = write!(self.rtf, "\\clcbpat{CF_TABLE_STRIPE_BG}");
-                }
-                let _ = write!(self.rtf, "\\cellx{cell_right}");
-            }
-            self.cp += ROW_START_CP;
-
-            for col in 0..columns {
-                let align_cmd = match table.aligns.get(col) {
-                    Some(Alignment::Right) => "\\qr",
-                    Some(Alignment::Center) => "\\qc",
-                    _ => "\\ql",
-                };
-                let _ = write!(
-                    self.rtf,
-                    "\\pard\\intbl{align_cmd}\\sb70\\sa70\\sl250\\slmult1"
-                );
-                if let Some(cell) = row.cells.get(col) {
-                    self.emit_cell(cell, is_header, table_fs);
-                }
-                self.rtf.push_str("\\cell");
-                self.cp += CELL_END_CP;
-            }
-            self.rtf.push_str("\\row");
-            self.cp += ROW_END_CP;
+            line_offset += raw_line.encode_utf16().count() as u32 + 1;
         }
-
-        self.has_content = true;
-        self.pending_gap = 140;
-    }
-
-    fn emit_cell(&mut self, atoms: &[CellAtom], is_header: bool, table_fs: i32) {
-        let mut active_link: Option<(u32, String)> = None;
-        for atom in atoms {
-            match atom {
-                CellAtom::LineBreak => {
-                    self.push_line_break();
-                }
-                CellAtom::Text { text, style } => {
-                    if active_link.as_ref().map(|(_, u)| u) != style.link.as_ref() {
-                        if let Some((start, url)) = active_link.take() {
-                            if self.cp > start && !url.is_empty() {
-                                self.links.push(Link {
-                                    start,
-                                    end: self.cp,
-                                    url,
-                                });
-                            }
-                        }
-                        if let Some(url) = &style.link {
-                            active_link = Some((self.cp, url.clone()));
-                        }
-                    }
-                    use std::fmt::Write;
-                    self.rtf.push('{');
-                    if style.code {
-                        let _ = write!(self.rtf, "\\f1\\fs{}", (table_fs - 1).max(15));
-                    } else {
-                        let _ = write!(self.rtf, "\\f0\\fs{table_fs}");
-                    }
-                    if is_header || style.bold {
-                        self.rtf.push_str("\\b");
-                    }
-                    if style.italic {
-                        self.rtf.push_str("\\i");
-                    }
-                    if style.strike {
-                        self.rtf.push_str("\\strike");
-                    }
-                    let is_link = style.link.is_some();
-                    if is_link {
-                        self.rtf.push_str("\\ul");
-                    }
-                    let color = if is_link {
-                        CF_LINK
-                    } else if style.code {
-                        CF_CODE_INK
-                    } else {
-                        CF_INK
-                    };
-                    let _ = write!(self.rtf, "\\cf{color}");
-                    if style.code {
-                        let _ = write!(self.rtf, "\\highlight{CF_INLINE_CODE_BG}");
-                    }
-                    self.rtf.push(' ');
-                    self.push_escaped(text);
-                    self.rtf.push('}');
-                }
-            }
-        }
-        if let Some((start, url)) = active_link {
-            if self.cp > start && !url.is_empty() {
-                self.links.push(Link {
-                    start,
-                    end: self.cp,
-                    url,
-                });
-            }
-        }
+        self.close_row_cell(140);
     }
 
     fn finish(mut self, source_len: u32) -> Rendered {
@@ -1275,17 +1021,7 @@ impl Writer {
         self.close_quote_card();
         self.close_open_para();
         self.rtf.push('}');
-        let preview_len = self.cp;
-        if self
-            .anchors
-            .last()
-            .is_none_or(|last| source_len > last.source && preview_len >= last.preview)
-        {
-            self.anchors.push(Anchor {
-                source: source_len,
-                preview: preview_len,
-            });
-        }
+        self.anchor(source_len);
         Rendered {
             rtf: self.rtf,
             links: self.links,
@@ -1293,136 +1029,6 @@ impl Writer {
             headings: self.headings,
         }
     }
-}
-
-impl Table {
-    fn style(&self, link_override: Option<String>) -> CellStyle {
-        CellStyle {
-            bold: self.bold > 0,
-            italic: self.italic > 0,
-            strike: self.strike > 0,
-            code: false,
-            link: link_override.or_else(|| self.link_stack.last().cloned()),
-        }
-    }
-
-    fn push_text(&mut self, text: &str, link_override: Option<String>) {
-        if text.is_empty() {
-            return;
-        }
-        let style = self.style(link_override);
-        if let Some(CellAtom::Text {
-            text: prev,
-            style: prev_style,
-        }) = self.cell.last_mut()
-        {
-            if *prev_style == style {
-                prev.push_str(text);
-                return;
-            }
-        }
-        self.cell.push(CellAtom::Text {
-            text: text.to_owned(),
-            style,
-        });
-    }
-
-    fn push_inline_code(&mut self, code: &str) {
-        let style = CellStyle {
-            code: true,
-            ..self.style(None)
-        };
-        self.cell.push(CellAtom::Text {
-            text: format!("\u{00A0}{code}\u{00A0}"),
-            style,
-        });
-    }
-}
-
-fn trim_cell_atoms(cell: &mut Vec<CellAtom>) {
-    let blank = cell
-        .iter()
-        .take_while(|atom| matches!(atom, CellAtom::Text { text, .. } if text.trim().is_empty()))
-        .count();
-    cell.drain(..blank);
-    if let Some(CellAtom::Text { text, .. }) = cell.first_mut() {
-        let trimmed = text.trim_start();
-        if trimmed.len() != text.len() {
-            *text = trimmed.to_owned();
-        }
-    }
-    while let Some(CellAtom::Text { text, .. }) = cell.last_mut() {
-        let trimmed = text.trim_end();
-        if trimmed.is_empty() {
-            cell.pop();
-        } else {
-            if trimmed.len() != text.len() {
-                *text = trimmed.to_owned();
-            }
-            break;
-        }
-    }
-}
-
-fn compute_column_rights(rows: &[TableRow], columns: usize, left: i32, avail: i32) -> Vec<i32> {
-    let mut weights = vec![5usize; columns];
-    for row in rows {
-        for (col, cell) in row.cells.iter().enumerate() {
-            let mut line_len = 0usize;
-            let mut max_line = 0usize;
-            for atom in cell {
-                match atom {
-                    CellAtom::Text { text, .. } => line_len += text.chars().count(),
-                    CellAtom::LineBreak => {
-                        max_line = max_line.max(line_len);
-                        line_len = 0;
-                    }
-                }
-            }
-            max_line = max_line.max(line_len);
-            let weighted = if row.is_header {
-                max_line + 2
-            } else {
-                max_line
-            };
-            weights[col] = weights[col].max(weighted.clamp(5, 42));
-        }
-    }
-
-    let total_weight: usize = weights.iter().sum::<usize>().max(1);
-    let min_col = (avail / columns as i32).clamp(360, 900);
-    let mut widths: Vec<i32> = weights
-        .iter()
-        .map(|&w| ((avail as i64 * w as i64) / total_weight as i64) as i32)
-        .collect();
-    for width in &mut widths {
-        if *width < min_col {
-            *width = min_col;
-        }
-    }
-    let sum: i32 = widths.iter().sum();
-    if sum != avail {
-        // Proportionally rescale back into `avail` while keeping positive widths.
-        let mut acc = 0i32;
-        for (i, width) in widths.iter_mut().enumerate() {
-            if i + 1 == columns {
-                *width = (avail - acc).max(240);
-            } else {
-                *width = ((*width as i64 * avail as i64) / sum.max(1) as i64).max(240) as i32;
-                acc += *width;
-            }
-        }
-    }
-    let mut rights = Vec::with_capacity(columns);
-    let mut x = left;
-    for width in widths {
-        x += width;
-        rights.push(x);
-    }
-    if let Some(last) = rights.last_mut() {
-        *last = left + avail;
-    }
-    rights
 }
 
 fn github_slug(raw: &str) -> String {
@@ -1460,17 +1066,13 @@ fn render_events(source: &str, opts: RenderOptions) -> Rendered {
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-    let mut index = Utf16Index {
-        source,
-        byte: 0,
-        unit: 0,
-    };
+    let mut index = crate::search::Utf16Cursor::new(source);
     let mut writer = Writer::new(opts);
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
         // These can point back before the previous event; resolving them would rescan the document.
         let at = match event {
             Event::End(_) | Event::TaskListMarker(_) => 0,
-            _ => index.at(range.start),
+            _ => index.advance_to(range.start) as u32,
         };
         match event {
             Event::Start(tag) => writer.start_tag(tag, at),
@@ -1509,202 +1111,8 @@ fn render_events(source: &str, opts: RenderOptions) -> Rendered {
             }
         }
     }
-    let source_len = index.at(source.len());
+    let source_len = index.advance_to(source.len()) as u32;
+    #[cfg(test)]
+    SCANNED_BYTES.with(|n| n.set(n.get() + index.scanned_bytes()));
     writer.finish(source_len)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Mixed blocks whose End events point far behind the current position.
-    fn varied_source(blocks: usize) -> String {
-        let mut source = String::new();
-        for n in 0..blocks {
-            source.push_str(&format!(
-                "## Část {n} 🔄\n\nZażółć **gęślą** [odkaz][r] and `kód` 日本.\n\n\
-                 1. první\n   - vnořený 🚀 *x*\n     - třetí\n2. druhý\n\n\
-                 > citát\n>\n> > hlouběji [a](https://é.example/{n})\n\n\
-                 | Ž | 🖼 |\n|---|:-:|\n| ř | [q][r] |\n\n\
-                 - [ ] úkol\n\n- [x] hotovo\n\n\
-                 ```rs\nlet ž = \"😀\";\nend\n```\n\n---\n\n"
-            ));
-        }
-        source.push_str("[r]: https://example.com/ř\n");
-        source
-    }
-
-    #[test]
-    fn source_offsets_are_scanned_once() {
-        let source = varied_source(200);
-        SCANNED_BYTES.with(|n| n.set(0));
-        render(&source, RenderOptions::default());
-        let scanned = SCANNED_BYTES.with(|n| n.get());
-        assert!(
-            scanned <= source.len() * 2,
-            "scanned {scanned} bytes of a {}-byte document",
-            source.len()
-        );
-    }
-
-    #[test]
-    fn anchors_stay_exact_after_nested_non_ascii_blocks() {
-        let source = varied_source(3);
-        let out = render(&source, RenderOptions::default());
-        for marker in [
-            "## Část",
-            "Zażółć",
-            "1. první",
-            "- vnořený",
-            "- třetí",
-            "2. druhý",
-            "| Ž",
-            "```rs",
-            "end\n",
-            "---\n\n",
-        ] {
-            let mut count = 0;
-            for (byte, _) in source.match_indices(marker) {
-                let unit = source[..byte].encode_utf16().count() as u32;
-                assert!(
-                    out.anchors.iter().any(|a| a.source == unit),
-                    "no anchor at {marker:?} (UTF-16 offset {unit})"
-                );
-                count += 1;
-            }
-            assert_eq!(count, 3, "{marker:?}");
-        }
-    }
-
-    #[test]
-    fn emits_valid_rtf_header_and_theme_colors() {
-        let light = render("Hello", RenderOptions::default());
-        let dark = render(
-            "Hello",
-            RenderOptions {
-                dark: true,
-                ..RenderOptions::default()
-            },
-        );
-        assert!(
-            light
-                .rtf
-                .starts_with("{\\rtf1\\ansi\\ansicpg1252\\deff0\\uc1")
-        );
-        assert!(light.rtf.ends_with('}'));
-        assert!(light.rtf.contains("\\fcharset1 Segoe UI;"));
-        assert!(light.rtf.contains("\\fcharset1 Consolas;"));
-        assert!(light.rtf.contains("\\red250\\green249\\blue245;"));
-        assert!(dark.rtf.contains("\\red26\\green29\\blue27;"));
-    }
-
-    #[test]
-    fn escapes_rtf_specials_and_encodes_surrogate_pair_emojis() {
-        let out = render("## 🔄 Income \\ {a}\n", RenderOptions::default());
-        assert!(out.rtf.contains("\\u-10179?\\u-8956?"));
-        assert!(out.rtf.contains("\\\\ \\{a\\}"));
-        assert_eq!(out.heading_offset("#income--a"), Some(0));
-    }
-
-    #[test]
-    fn records_heading_slugs_and_deduplicates_repeats() {
-        let out = render(
-            "# Overview\n\n## Section\n\n### Section\n",
-            RenderOptions::default(),
-        );
-        assert_eq!(out.headings.len(), 3);
-        assert_eq!(out.headings[0].slug, "overview");
-        assert_eq!(out.headings[1].slug, "section");
-        assert_eq!(out.headings[2].slug, "section-1");
-        assert_eq!(
-            out.heading_offset("#OVERVIEW"),
-            Some(out.headings[0].preview)
-        );
-        assert_eq!(
-            out.heading_offset("#section-1"),
-            Some(out.headings[2].preview)
-        );
-        assert_eq!(out.heading_offset("#missing"), None);
-    }
-
-    #[test]
-    fn task_lists_replace_bullet_instead_of_doubling() {
-        let out = render(
-            "- normal\n- [x] done\n- [ ] todo\n",
-            RenderOptions::default(),
-        );
-        assert!(out.rtf.contains("\\u8226?}\\tab "));
-        assert!(out.rtf.contains("\\u9745?}\\tab "));
-        assert!(out.rtf.contains("\\u9744?}\\tab "));
-        // Only the first item has a bullet; task items do not emit `•` before `☑` or `☐`.
-        assert_eq!(out.rtf.matches("\\u8226?").count(), 1);
-    }
-
-    #[test]
-    fn renders_native_tables_with_inline_formatting_and_no_ascii_boxes() {
-        let out = render(
-            "| Source | Amount | Link |\n|---|---:|:---:|\n| Salary | **$8,600** | [NAB](https://nab.com.au) |\n| Extra | `~900` |  |\n",
-            RenderOptions {
-                content_twips: 7200,
-                ..RenderOptions::default()
-            },
-        );
-        assert!(!out.rtf.contains('┌'));
-        assert!(!out.rtf.contains('─'));
-        assert!(out.rtf.contains("\\trowd\\trgaph120"));
-        assert!(out.rtf.contains("\\clcbpat6"));
-        assert!(out.rtf.contains("\\clcbpat7"));
-        assert!(out.rtf.contains("\\qr"));
-        assert!(out.rtf.contains("\\qc"));
-        assert!(out.rtf.contains("\\cellx7200"));
-        assert_eq!(out.links.len(), 1);
-        assert_eq!(out.links[0].url, "https://nab.com.au");
-    }
-
-    #[test]
-    fn horizontal_rules_and_blockquotes_avoid_box_drawing_glyphs() {
-        let out = render(
-            "> quote line 1\n>\n> quote line 2\n\n---\n\n```rust\nfn a() {}\n```\n",
-            RenderOptions::default(),
-        );
-        assert!(!out.rtf.contains('─'));
-        assert!(!out.rtf.contains('┃'));
-        assert!(out.rtf.contains("\\clbrdrl\\brdrs\\brdrw45\\brdrcf12"));
-        assert!(out.rtf.contains("rust\\par"));
-        assert!(out.rtf.contains("\\f1\\fs"));
-    }
-
-    #[test]
-    fn nested_table_inside_blockquote_closes_quote_card_first() {
-        let out = render(
-            "> intro\n>\n> | A | B |\n> |---|---|\n> | 1 | 2 |\n",
-            RenderOptions::default(),
-        );
-        let first_close = out.rtf.find("\\cell\\row").expect("quote closed");
-        let second_trowd = out.rtf[first_close..].find("\\trowd").expect("table row");
-        assert!(second_trowd > 0);
-    }
-
-    #[test]
-    fn anchors_are_monotonic_and_cover_the_document() {
-        let source = "# A\n\npara\n\n## B\n\n- x\n- y\n";
-        let out = render(source, RenderOptions::default());
-        assert_eq!(out.anchors.first().map(|a| a.source), Some(0));
-        assert_eq!(
-            out.anchors.last().map(|a| a.source),
-            Some(source.encode_utf16().count() as u32)
-        );
-        assert!(
-            out.anchors
-                .windows(2)
-                .all(|w| w[0].source < w[1].source && w[0].preview <= w[1].preview)
-        );
-    }
-
-    #[test]
-    fn empty_documents_show_a_notice() {
-        let out = render("  \n", RenderOptions::default());
-        assert!(out.rtf.contains("Nothing to preview"));
-        assert!(out.rtf.contains("\\i"));
-    }
 }

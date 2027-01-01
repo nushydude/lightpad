@@ -1,0 +1,605 @@
+//! Custom modal dialogs built on `ModalDialog`: update preview, recovery failure, and quick picker.
+
+use super::*;
+use crate::window::dialogs::{ModalDialog, erase_dialog_bkgnd, paint_ctl_color};
+
+const UPDATE_DLG_SUBTITLE_ID: i32 = 902;
+const UPDATE_DLG_GITHUB_ID: u16 = 903;
+
+struct UpdateDialogState {
+    palette: Palette,
+    paper_brush: HBRUSH,
+    input_brush: HBRUSH,
+    notes_edit: HWND,
+    compare_url: String,
+    done: Cell<bool>,
+    accepted: Cell<bool>,
+}
+
+unsafe extern "system" fn update_dialog_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const UpdateDialogState;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+    }
+    let state = unsafe { &*ptr };
+    match msg {
+        WM_ERASEBKGND => erase_dialog_bkgnd(hwnd, w as HDC, state.paper_brush),
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            let hdc = w as HDC;
+            let ctrl = l as HWND;
+            if ctrl == state.notes_edit {
+                paint_ctl_color(
+                    hdc,
+                    state.palette.ink,
+                    state.palette.input_bg,
+                    state.input_brush,
+                )
+            } else {
+                let color = if unsafe { GetDlgCtrlID(ctrl) } == UPDATE_DLG_SUBTITLE_ID {
+                    state.palette.muted
+                } else {
+                    state.palette.ink
+                };
+                paint_ctl_color(hdc, color, state.palette.paper, state.paper_brush)
+            }
+        }
+        WM_CTLCOLORBTN => {
+            unsafe { SetBkColor(w as HDC, state.palette.paper) };
+            state.paper_brush as LRESULT
+        }
+        WM_COMMAND => {
+            let id = w as u16;
+            if id == IDOK as u16 {
+                state.accepted.set(true);
+                state.done.set(true);
+                return 0;
+            } else if id == IDCANCEL as u16 {
+                state.accepted.set(false);
+                state.done.set(true);
+                return 0;
+            } else if id == UPDATE_DLG_GITHUB_ID && !state.compare_url.is_empty() {
+                unsafe {
+                    ShellExecuteW(
+                        hwnd,
+                        w!("open"),
+                        wide(&state.compare_url).as_ptr(),
+                        null(),
+                        null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+        WM_CLOSE => {
+            state.accepted.set(false);
+            state.done.set(true);
+            0
+        }
+        WM_DESTROY => {
+            state.done.set(true);
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+}
+
+fn build_update_dialog_controls(dlg: &mut ModalDialog, info: &UpdateInfo) -> (HWND, HWND) {
+    let title_font = dlg.font(18, FW_SEMIBOLD as i32);
+    let body_font = dlg.font(13, FW_NORMAL as i32);
+    let margin = dlg.scale(18);
+    let inner_w = (dlg.client_w - margin * 2).max(1);
+
+    let title_text = format!("Lightpad v{} is available", info.version);
+    let subtitle_text = format!(
+        "You are running v{} · {} channel · SHA-256 verified",
+        update::CURRENT_VERSION,
+        info.channel.label()
+    );
+    let title_lbl = dlg.label(
+        wide(&title_text).as_ptr(),
+        margin,
+        dlg.scale(14),
+        inner_w,
+        dlg.scale(24),
+        901,
+    );
+    let subtitle_lbl = dlg.label(
+        wide(&subtitle_text).as_ptr(),
+        margin,
+        dlg.scale(40),
+        inner_w,
+        dlg.scale(20),
+        UPDATE_DLG_SUBTITLE_ID as usize,
+    );
+    let notes_top = dlg.scale(68);
+    let notes_h = (dlg.client_h - notes_top - dlg.scale(56)).max(dlg.scale(80));
+    let body_crlf = crate::search::to_crlf(&info.changelog);
+    let notes_edit = dlg.child(
+        0,
+        w!("EDIT"),
+        wide(&body_crlf).as_ptr(),
+        WS_VSCROLL
+            | WS_TABSTOP
+            | WS_BORDER
+            | ES_MULTILINE as u32
+            | ES_AUTOVSCROLL as u32
+            | ES_READONLY as u32,
+        margin,
+        notes_top,
+        inner_w,
+        notes_h,
+        904,
+    );
+    let btn_y = dlg.client_h - dlg.scale(42);
+    let btn_h = dlg.scale(28);
+    let github_w = dlg.scale(126);
+    let later_w = dlg.scale(86);
+    let update_w = dlg.scale(152);
+    let gap = dlg.scale(8);
+    let update_x = dlg.client_w - margin - update_w;
+    let later_x = update_x - gap - later_w;
+
+    let github_btn = dlg.button(
+        w!("View on GitHub"),
+        false,
+        margin,
+        btn_y,
+        github_w,
+        btn_h,
+        UPDATE_DLG_GITHUB_ID as usize,
+    );
+    let later_btn = dlg.button(
+        w!("Later"),
+        false,
+        later_x,
+        btn_y,
+        later_w,
+        btn_h,
+        IDCANCEL as usize,
+    );
+    let accept_btn = dlg.button(
+        w!("Update && Relaunch"),
+        true,
+        update_x,
+        btn_y,
+        update_w,
+        btn_h,
+        IDOK as usize,
+    );
+
+    dlg.style_controls(&[title_lbl], title_font);
+    dlg.style_controls(
+        &[subtitle_lbl, notes_edit, github_btn, later_btn, accept_btn],
+        body_font,
+    );
+    let h_pad = dlg.scale(8) & 0xFFFF;
+    message(
+        notes_edit,
+        EM_SETMARGINS,
+        (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize,
+        ((h_pad << 16) | h_pad) as isize,
+    );
+    message(notes_edit, EM_SETSEL, 0, 0);
+    (notes_edit, accept_btn)
+}
+
+pub(super) fn show_update_dialog(owner: HWND, info: &UpdateInfo, dark: bool) -> bool {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    let Some(mut dlg) = ModalDialog::open(
+        owner,
+        &REGISTER,
+        w!("LightpadUpdateDialog"),
+        Some(update_dialog_proc),
+        w!("Update Lightpad"),
+        540,
+        440,
+        dark,
+    ) else {
+        return false;
+    };
+
+    let input_brush = dlg.brush(dlg.palette.input_bg);
+    let (notes_edit, accept_btn) = build_update_dialog_controls(&mut dlg, info);
+    let state = UpdateDialogState {
+        palette: dlg.palette,
+        paper_brush: dlg.paper_brush,
+        input_brush,
+        notes_edit,
+        compare_url: info.compare_url.clone(),
+        done: Cell::new(false),
+        accepted: Cell::new(false),
+    };
+    dlg.run(
+        &state,
+        |s| s.done.get(),
+        accept_btn,
+        |hwnd, msg| unsafe { IsDialogMessageW(hwnd, msg) != 0 },
+    );
+    state.accepted.get()
+}
+
+const RECOVERY_DLG_RETRY_ID: u16 = 951;
+const RECOVERY_DLG_SAVE_AS_ID: u16 = 952;
+const RECOVERY_DLG_DISCARD_ID: u16 = 953;
+
+struct RecoveryDialogState {
+    palette: Palette,
+    paper_brush: HBRUSH,
+    done: Cell<bool>,
+    choice: Cell<Option<RecoveryCloseChoice>>,
+}
+
+unsafe extern "system" fn recovery_dialog_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RecoveryDialogState;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+    }
+    let state = unsafe { &*ptr };
+    match msg {
+        WM_ERASEBKGND => erase_dialog_bkgnd(hwnd, w as HDC, state.paper_brush),
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => paint_ctl_color(
+            w as HDC,
+            state.palette.ink,
+            state.palette.paper,
+            state.paper_brush,
+        ),
+        WM_COMMAND => {
+            let id = w as u16;
+            match id {
+                RECOVERY_DLG_RETRY_ID => {
+                    state.choice.set(Some(RecoveryCloseChoice::Retry));
+                    state.done.set(true);
+                    return 0;
+                }
+                RECOVERY_DLG_SAVE_AS_ID => {
+                    state.choice.set(Some(RecoveryCloseChoice::SaveAs));
+                    state.done.set(true);
+                    return 0;
+                }
+                RECOVERY_DLG_DISCARD_ID => {
+                    state.choice.set(Some(RecoveryCloseChoice::Discard));
+                    state.done.set(true);
+                    return 0;
+                }
+                _ if id == IDCANCEL as u16 => {
+                    state.choice.set(None);
+                    state.done.set(true);
+                    return 0;
+                }
+                _ => {}
+            }
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+        WM_CLOSE => {
+            state.choice.set(None);
+            state.done.set(true);
+            0
+        }
+        WM_DESTROY => {
+            state.done.set(true);
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+}
+
+pub(super) fn show_recovery_close_dialog(
+    owner: HWND,
+    reason: &str,
+    dark: bool,
+) -> Option<RecoveryCloseChoice> {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    let mut dlg = ModalDialog::open(
+        owner,
+        &REGISTER,
+        w!("LightpadRecoveryCloseDialog"),
+        Some(recovery_dialog_proc),
+        w!("Unsaved Recovery Failed"),
+        500,
+        220,
+        dark,
+    )?;
+
+    let title_font = dlg.font(16, FW_SEMIBOLD as i32);
+    let body_font = dlg.font(13, FW_NORMAL as i32);
+
+    let margin = dlg.scale(18);
+    let inner_w = (dlg.client_w - margin * 2).max(1);
+
+    let heading_lbl = dlg.label(
+        w!("Lightpad couldn't save your session recovery data"),
+        margin,
+        dlg.scale(16),
+        inner_w,
+        dlg.scale(22),
+        954,
+    );
+    let msg_text = format!(
+        "{reason}\n\nRetry saving recovery data, Save As to a file, or Discard unsaved changes."
+    );
+    let body_lbl = dlg.label(
+        wide(&msg_text).as_ptr(),
+        margin,
+        dlg.scale(46),
+        inner_w,
+        (dlg.client_h - dlg.scale(106)).max(dlg.scale(48)),
+        955,
+    );
+
+    let btn_y = dlg.client_h - dlg.scale(44);
+    let btn_h = dlg.scale(28);
+    let gap = dlg.scale(8);
+    let cancel_w = dlg.scale(80);
+    let discard_w = dlg.scale(84);
+    let save_w = dlg.scale(92);
+    let retry_w = dlg.scale(84);
+    let cancel_x = dlg.client_w - margin - cancel_w;
+    let discard_x = cancel_x - gap - discard_w;
+    let save_x = discard_x - gap - save_w;
+    let retry_x = save_x - gap - retry_w;
+
+    let retry_btn = dlg.button(
+        w!("Retry"),
+        true,
+        retry_x,
+        btn_y,
+        retry_w,
+        btn_h,
+        RECOVERY_DLG_RETRY_ID as usize,
+    );
+    let save_btn = dlg.button(
+        w!("Save As…"),
+        false,
+        save_x,
+        btn_y,
+        save_w,
+        btn_h,
+        RECOVERY_DLG_SAVE_AS_ID as usize,
+    );
+    let discard_btn = dlg.button(
+        w!("Discard"),
+        false,
+        discard_x,
+        btn_y,
+        discard_w,
+        btn_h,
+        RECOVERY_DLG_DISCARD_ID as usize,
+    );
+    let cancel_btn = dlg.button(
+        w!("Cancel"),
+        false,
+        cancel_x,
+        btn_y,
+        cancel_w,
+        btn_h,
+        IDCANCEL as usize,
+    );
+
+    dlg.style_controls(&[heading_lbl], title_font);
+    dlg.style_controls(
+        &[body_lbl, retry_btn, save_btn, discard_btn, cancel_btn],
+        body_font,
+    );
+
+    let state = RecoveryDialogState {
+        palette: dlg.palette,
+        paper_brush: dlg.paper_brush,
+        done: Cell::new(false),
+        choice: Cell::new(None),
+    };
+    dlg.run(
+        &state,
+        |s| s.done.get(),
+        retry_btn,
+        |hwnd, msg| unsafe { IsDialogMessageW(hwnd, msg) != 0 },
+    );
+    state.choice.get()
+}
+
+struct PickerDialogState<'a> {
+    items: &'a [PickerItem],
+    filtered: RefCell<Vec<usize>>,
+    edit: HWND,
+    list: HWND,
+    chosen: Cell<Option<usize>>,
+    done: Cell<bool>,
+    bg_brush: HBRUSH,
+    bg_color: u32,
+    fg_color: u32,
+}
+
+impl PickerDialogState<'_> {
+    fn select_current(&self) -> bool {
+        let sel = message(self.list, LB_GETCURSEL, 0, 0);
+        if sel < 0 {
+            return false;
+        }
+        let Some(&idx) = self.filtered.borrow().get(sel as usize) else {
+            return false;
+        };
+        self.chosen.set(Some(self.items[idx].id));
+        true
+    }
+}
+
+const PICKER_EDIT_ID: u32 = 9101;
+const PICKER_LIST_ID: u32 = 9102;
+
+fn populate_picker_list(list: HWND, items: &[PickerItem], filtered: &[usize]) {
+    message(list, WM_SETREDRAW, 0, 0);
+    message(list, LB_RESETCONTENT, 0, 0);
+    if !filtered.is_empty() {
+        message(
+            list,
+            LB_INITSTORAGE,
+            filtered.len(),
+            (filtered.len() * 96) as isize,
+        );
+        for &idx in filtered {
+            let row = items[idx].display_row();
+            message(list, LB_ADDSTRING, 0, wide(&row).as_ptr() as isize);
+        }
+        message(list, LB_SETCURSEL, 0, 0);
+    }
+    message(list, WM_SETREDRAW, 1, 0);
+    unsafe { InvalidateRect(list, null(), 1) };
+}
+
+unsafe extern "system" fn picker_dialog_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
+    let state_ptr =
+        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PickerDialogState<'_>;
+    if state_ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+    }
+    let state = unsafe { &*state_ptr };
+    match msg {
+        WM_ERASEBKGND => return erase_dialog_bkgnd(hwnd, w as HDC, state.bg_brush),
+        WM_COMMAND => {
+            let id = (w & 0xffff) as u32;
+            let code = ((w >> 16) & 0xffff) as u32;
+            if id == PICKER_EDIT_ID && code == EN_CHANGE {
+                let query = ui_text(state.edit);
+                let filtered = picker::filter_picker_items(state.items, &query);
+                *state.filtered.borrow_mut() = filtered.clone();
+                populate_picker_list(state.list, state.items, &filtered);
+                return 0;
+            }
+            if id == PICKER_LIST_ID && code == LBN_DBLCLK {
+                if state.select_current() {
+                    state.done.set(true);
+                    unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
+                }
+                return 0;
+            }
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC => {
+            return paint_ctl_color(w as HDC, state.fg_color, state.bg_color, state.bg_brush);
+        }
+        WM_CLOSE | WM_DESTROY => {
+            state.done.set(true);
+            unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
+            return 0;
+        }
+        _ => {}
+    }
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
+pub(super) fn show_picker_dialog(
+    owner: HWND,
+    title: &str,
+    items: &[PickerItem],
+    dark: bool,
+) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    let title_w = wide(title);
+    let mut dlg = ModalDialog::open(
+        owner,
+        &REGISTER,
+        w!("Lightpad.PickerDialog"),
+        Some(picker_dialog_proc),
+        title_w.as_ptr(),
+        560,
+        380,
+        dark,
+    )?;
+
+    let pad = dlg.scale(10);
+    let edit_h = dlg.scale(28);
+    let inner_w = (dlg.client_w - pad * 2).max(1);
+    let edit = dlg.child(
+        WS_EX_CLIENTEDGE,
+        w!("EDIT"),
+        w!(""),
+        WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        pad,
+        pad,
+        inner_w,
+        edit_h,
+        PICKER_EDIT_ID as usize,
+    );
+    let list_top = pad + edit_h + dlg.scale(8);
+    let list = dlg.child(
+        WS_EX_CLIENTEDGE,
+        w!("LISTBOX"),
+        w!(""),
+        WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32,
+        pad,
+        list_top,
+        inner_w,
+        (dlg.client_h - list_top - pad).max(1),
+        PICKER_LIST_ID as usize,
+    );
+    let font = dlg.font(13, FW_NORMAL as i32);
+    dlg.style_controls(&[edit, list], font);
+
+    let initial: Vec<usize> = (0..items.len()).collect();
+    populate_picker_list(list, items, &initial);
+    let state = PickerDialogState {
+        items,
+        filtered: RefCell::new(initial),
+        edit,
+        list,
+        chosen: Cell::new(None),
+        done: Cell::new(false),
+        bg_brush: dlg.paper_brush,
+        bg_color: dlg.palette.paper,
+        fg_color: dlg.palette.ink,
+    };
+
+    dlg.run(
+        &state,
+        |s| s.done.get(),
+        edit,
+        |_, msg| {
+            if msg.message != WM_KEYDOWN {
+                return false;
+            }
+            let key = msg.wParam as u16;
+            if key == VK_ESCAPE {
+                state.done.set(true);
+                return true;
+            }
+            if key == VK_RETURN {
+                state.select_current();
+                state.done.set(true);
+                return true;
+            }
+            if key == VK_UP || key == VK_DOWN {
+                let count = state.filtered.borrow().len() as isize;
+                if count > 0 {
+                    let cur = message(list, LB_GETCURSEL, 0, 0).max(0);
+                    let next = if key == VK_DOWN {
+                        (cur + 1).min(count - 1)
+                    } else {
+                        (cur - 1).max(0)
+                    };
+                    message(list, LB_SETCURSEL, next as usize, 0);
+                }
+                return true;
+            }
+            false
+        },
+    );
+    state.chosen.get()
+}
