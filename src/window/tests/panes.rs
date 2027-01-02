@@ -1139,3 +1139,162 @@ fn bl142_same_window_move_tab_preserves_split_and_compare_state() {
         }
     );
 }
+
+#[test]
+fn bl149_hibernate_rehydrates_clean_and_dirty_tabs_and_preserves_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let clean_path = dir.path().join("clean.txt");
+    let dirty_path = dir.path().join("dirty.txt");
+    let body = (0..120)
+        .map(|i| format!("line {i} payload\n"))
+        .collect::<String>();
+    std::fs::write(&clean_path, &body).unwrap();
+    std::fs::write(&dirty_path, "disk original\n").unwrap();
+
+    let mut app = TestApp::new();
+    let win = app.new_window(true, None).unwrap();
+    assert!(app.new_tab(win, Some((clean_path.clone(), load(&clean_path).unwrap()))));
+    assert!(app.new_tab(win, Some((dirty_path.clone(), load(&dirty_path).unwrap()))));
+
+    // Set caret, scroll top, and search query on clean tab (index 1).
+    app.windows[win].show_tab(1, None);
+    let clean_edit = app.windows[win].tabs[1].edit;
+    let caret = 300;
+    editor::select(clean_edit, caret, caret, true);
+    message(clean_edit, EM_LINESCROLL, 0, 20);
+    let scroll_before = message(clean_edit, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32;
+    assert!(scroll_before > 0);
+    app.windows[win].show_panel(Panel::Find);
+    unsafe {
+        SetWindowTextW(app.windows[win].controls.query, w!("payload"));
+    }
+    app.windows[win].tabs[1].search.query = "payload".into();
+
+    // Dirty tab (index 2) without a flushed session draft must stay dirty across hibernation
+    // and serialize a draft during checkpoint.
+    app.windows[win].show_tab(2, None);
+    let dirty_edit = app.windows[win].tabs[2].edit;
+    editor::load(dirty_edit, "unsaved edit needle\n", false);
+    message(dirty_edit, EM_SETMODIFY, 1, 0);
+    app.windows[win].tabs[2].draft_seq += 1;
+
+    // Make untitled tab (index 0) active and age tabs 1 & 2 past idle duration.
+    app.windows[win].show_tab(0, None);
+    let old = Instant::now() - Duration::from_secs(120);
+    app.windows[win].tabs[1].last_active_at = old;
+    app.windows[win].tabs[2].last_active_at = old;
+
+    // Hot limit 1 keeps only the active tab live; tabs 1 and 2 hibernate.
+    let evicted = app.hibernate_idle_tabs_at(win, Instant::now(), 1, Duration::from_secs(60));
+    assert_eq!(evicted, 2);
+    assert!(app.windows[win].tabs[1].unloaded().is_some());
+    assert!(app.windows[win].tabs[1].edit.is_null());
+    assert!(!app.windows[win].tabs[1].dirty());
+    assert!(app.windows[win].tabs[2].unloaded().is_some());
+    assert!(app.windows[win].tabs[2].edit.is_null());
+    assert!(app.windows[win].tabs[2].dirty());
+
+    // Snapshot must flush a real draft file for the in-memory hibernated dirty tab instead of
+    // writing `dirty: true, draft_id: None`.
+    let session_dir = dir.path().join("session");
+    app.session_dir = Some(session_dir.clone());
+    app.settings.restore_session = true;
+    assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+    let loaded_session = match session::load_session_status(&session_dir) {
+        session::SessionLoad::Loaded(s) => s,
+        other => panic!("expected saved session, got {other:?}"),
+    };
+    let saved_dirty = loaded_session.windows[0]
+        .tabs
+        .iter()
+        .find(|t| t.path.as_deref() == Some(dirty_path.to_string_lossy().as_ref()))
+        .unwrap();
+    assert!(saved_dirty.dirty);
+    let draft_id = saved_dirty
+        .draft_id
+        .as_deref()
+        .expect("draft_id must be flushed")
+        .to_owned();
+    assert_eq!(
+        session::read_draft(&session_dir, &draft_id).unwrap(),
+        "unsaved edit needle\n"
+    );
+
+    // A second checkpoint (e.g. next autosave/exit) must preserve the draft_id and never prune
+    // the draft file of an in-memory hibernated dirty tab.
+    assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+    let loaded_session_2 = match session::load_session_status(&session_dir) {
+        session::SessionLoad::Loaded(s) => s,
+        other => panic!("expected second saved session, got {other:?}"),
+    };
+    let saved_dirty_2 = loaded_session_2.windows[0]
+        .tabs
+        .iter()
+        .find(|t| t.path.as_deref() == Some(dirty_path.to_string_lossy().as_ref()))
+        .unwrap();
+    assert!(saved_dirty_2.dirty);
+    assert_eq!(saved_dirty_2.draft_id.as_deref(), Some(draft_id.as_str()));
+    assert_eq!(
+        session::read_draft(&session_dir, &draft_id).unwrap(),
+        "unsaved edit needle\n"
+    );
+
+    // Rehydrating clean tab preserves path, caret, scroll top, and search state.
+    app.windows[win].show_tab(1, None);
+    assert!(app.windows[win].tabs[1].unloaded().is_none());
+    let rehydrated = app.windows[win].tabs[1].edit;
+    assert!(!rehydrated.is_null());
+    assert_eq!(editor::selection(rehydrated).start, caret);
+    assert_eq!(
+        app.windows[win].tabs[1].path.as_deref(),
+        Some(clean_path.as_path())
+    );
+    assert_eq!(app.windows[win].tabs[1].search.query, "payload");
+    assert!(message(rehydrated, EM_GETFIRSTVISIBLELINE, 0, 0) > 0);
+
+    // Rehydrating dirty tab restores unsaved text and dirty flag.
+    app.windows[win].show_tab(2, None);
+    assert!(app.windows[win].tabs[2].unloaded().is_none());
+    assert!(app.windows[win].tabs[2].dirty());
+    assert_eq!(
+        editor::text(app.windows[win].tabs[2].edit),
+        "unsaved edit needle\n"
+    );
+}
+
+#[test]
+fn bl149_find_all_tabs_streams_unloaded_without_hydrating_zero_match_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let miss_path = dir.path().join("miss.txt");
+    let hit_path = dir.path().join("hit.txt");
+    std::fs::write(&miss_path, "nothing relevant here\n").unwrap();
+    std::fs::write(&hit_path, "unique_needle_xyz\n").unwrap();
+
+    let mut app = TestApp::new();
+    let win = app.new_window(true, None).unwrap();
+    assert!(app.new_tab(win, Some((miss_path.clone(), load(&miss_path).unwrap()))));
+    assert!(app.new_tab(win, Some((hit_path.clone(), load(&hit_path).unwrap()))));
+    app.windows[win].show_tab(0, None);
+    let old = Instant::now() - Duration::from_secs(120);
+    app.windows[win].tabs[1].last_active_at = old;
+    app.windows[win].tabs[2].last_active_at = old;
+    assert_eq!(
+        app.hibernate_idle_tabs_at(win, Instant::now(), 1, Duration::from_secs(60)),
+        2
+    );
+    assert!(app.windows[win].tabs[1].edit.is_null());
+    assert!(app.windows[win].tabs[2].edit.is_null());
+
+    app.windows[win].show_panel(Panel::Find);
+    unsafe {
+        SetWindowTextW(app.windows[win].controls.query, w!("unique_needle_xyz"));
+    }
+    app.find_all_tabs(win);
+
+    // 0-match unloaded tab stays unloaded with null HWND; matching tab hydrates with hits.
+    assert!(app.windows[win].tabs[1].unloaded().is_some());
+    assert!(app.windows[win].tabs[1].edit.is_null());
+    assert!(app.windows[win].tabs[2].unloaded().is_none());
+    assert!(!app.windows[win].tabs[2].edit.is_null());
+    assert_eq!(app.windows[win].active_results().unwrap().hits.len(), 1);
+}

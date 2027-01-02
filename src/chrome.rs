@@ -172,6 +172,7 @@ pub struct View<'a> {
 pub struct Tab<'a> {
     pub label: &'a str,
     pub dirty: bool,
+    pub pinned: bool,
     pub language: Language,
 }
 

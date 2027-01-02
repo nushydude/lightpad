@@ -387,14 +387,162 @@ impl App {
         let mut unavailable = 0usize;
         let mut loading = 0usize;
 
-        // A tab that could not be read is tried again when it is shown, not on each search.
-        let untried = |tab: &Tab| tab.unloaded().is_some_and(|held| held.error.is_none());
-        let unread: Vec<usize> = (0..window.tabs.len())
-            .filter(|&pos| untried(&window.tabs[pos]))
+        // Stream untried unloaded tabs from disk without allocating RichEdit HWNDs or calling
+        // `ensure_loaded_by` on tabs that have zero matches.
+        let until = soon();
+        let untried: Vec<usize> = (0..window.tabs.len())
+            .filter(|&pos| {
+                window.tabs[pos]
+                    .unloaded()
+                    .is_some_and(|held| held.error.is_none() && !held.loading)
+            })
             .collect();
-        window.ensure_loaded_by(&unread, soon());
-        for tab in &window.tabs {
-            if let Some(held) = tab.unloaded() {
+        let mut pending_reads: HashMap<usize, Pending<io::Result<Restored>>> = untried
+            .into_iter()
+            .filter_map(|pos| Some((pos, window.start_unloaded_read(pos)?)))
+            .collect();
+
+        for pos in 0..window.tabs.len() {
+            if let Some(pending) = pending_reads.remove(&pos) {
+                let Some(read) = pending.wait(until) else {
+                    loading += 1;
+                    continue;
+                };
+                let restored = match read {
+                    Ok(restored) => restored,
+                    Err(error) => {
+                        if let Some(unloaded) = window.tabs[pos].unloaded_mut() {
+                            unloaded.loading = false;
+                            unloaded.error = Some(error.to_string());
+                        }
+                        unavailable += 1;
+                        continue;
+                    }
+                };
+                let Some(text) = restored_text(&restored) else {
+                    if let Some(unloaded) = window.tabs[pos].unloaded_mut() {
+                        unloaded.loading = false;
+                    }
+                    skipped_large += 1;
+                    continue;
+                };
+                let remaining = MAX_SEARCH_ALL_HITS.saturating_sub(hits.len());
+                let bounded = compiled.find_all_bounded(text, remaining);
+                if bounded.total == 0 {
+                    // Drop the streamed buffer and leave the tab unloaded (no HWND allocated).
+                    if let Some(unloaded) = window.tabs[pos].unloaded_mut() {
+                        unloaded.loading = false;
+                    }
+                    continue;
+                }
+                let tab_id = window.tabs[pos].id;
+                let tab_label = window.tabs[pos].label.clone();
+                let hits_before = hits.len();
+                let rows_before = rows.len();
+                if !bounded.matches.is_empty() {
+                    append_edit_search_rows(
+                        tab_id,
+                        0,
+                        Some(&tab_label),
+                        text,
+                        &bounded.matches,
+                        120,
+                        &mut hits,
+                        &mut rows,
+                    );
+                    // Hydrate only tabs with returned clickable hits, avoiding a second disk read.
+                    if window.finish_load(pos, Ok(restored)) {
+                        let rev = window.tabs[pos].edit_seq;
+                        for hit in &mut hits[hits_before..] {
+                            hit.doc_revision = rev;
+                        }
+                    } else {
+                        hits.truncate(hits_before);
+                        rows.truncate(rows_before);
+                        unavailable += 1;
+                        continue;
+                    }
+                } else if let Some(unloaded) = window.tabs[pos].unloaded_mut() {
+                    unloaded.loading = false;
+                }
+                tabs_with_hits += 1;
+                total += bounded.total;
+                continue;
+            }
+            if let Some(held) = window.tabs[pos].unloaded() {
+                if let Some(text) = held.hibernated_text.as_deref() {
+                    let remaining = MAX_SEARCH_ALL_HITS.saturating_sub(hits.len());
+                    let bounded = compiled.find_all_bounded(text, remaining);
+                    if bounded.total == 0 {
+                        continue;
+                    }
+                    let tab_id = window.tabs[pos].id;
+                    let tab_label = window.tabs[pos].label.clone();
+                    let hits_before = hits.len();
+                    let rows_before = rows.len();
+                    let has_rows = !bounded.matches.is_empty();
+                    if has_rows {
+                        let text_owned = text.to_owned();
+                        append_edit_search_rows(
+                            tab_id,
+                            0,
+                            Some(&tab_label),
+                            &text_owned,
+                            &bounded.matches,
+                            120,
+                            &mut hits,
+                            &mut rows,
+                        );
+                        if !window.ensure_editor(pos) {
+                            hits.truncate(hits_before);
+                            rows.truncate(rows_before);
+                            unavailable += 1;
+                            continue;
+                        }
+                        let path = window.tabs[pos].path.clone();
+                        let restored = if let Some(path) = path {
+                            let worker_text = text_owned.clone();
+                            let pending = window.worker.start(
+                                move || {
+                                    Ok(Restored::Draft {
+                                        text: worker_text,
+                                        file: Some(DraftFile::read(&path)),
+                                    })
+                                },
+                                move |read| Job::TabRead { tab: tab_id, read },
+                            );
+                            let Some(read) = pending.wait(until) else {
+                                if let Some(unloaded) = window.tabs[pos].unloaded_mut() {
+                                    unloaded.loading = true;
+                                }
+                                loading += 1;
+                                hits.truncate(hits_before);
+                                rows.truncate(rows_before);
+                                continue;
+                            };
+                            read
+                        } else {
+                            Ok(Restored::Draft {
+                                text: text_owned,
+                                file: None,
+                            })
+                        };
+                        if window.finish_load(pos, restored) {
+                            let rev = window.tabs[pos].edit_seq;
+                            for hit in &mut hits[hits_before..] {
+                                hit.doc_revision = rev;
+                            }
+                        } else {
+                            hits.truncate(hits_before);
+                            rows.truncate(rows_before);
+                            unavailable += 1;
+                            continue;
+                        }
+                    }
+                    tabs_with_hits += 1;
+                    total += bounded.total;
+                    continue;
+                }
                 if held.loading {
                     loading += 1;
                 } else {
@@ -402,6 +550,7 @@ impl App {
                 }
                 continue;
             }
+            let tab = &window.tabs[pos];
             if tab.is_read_only() {
                 skipped_large += 1;
                 continue;
@@ -539,12 +688,20 @@ pub(super) fn select_match(
                 "Match at raw offset {offset} is outside the loaded page"
             ));
         };
-        let raw_byte_start = search::utf16_to_byte(raw_text, u16_start);
+        let raw_owned;
+        let raw = match raw_text.as_deref() {
+            Some(s) => s,
+            None => {
+                raw_owned = editor::text(tab.edit);
+                raw_owned.as_str()
+            }
+        };
+        let raw_byte_start = search::utf16_to_byte(raw, u16_start);
         if matched_bytes.is_none() {
             if let Some(ref c) = compiled {
-                if let Some((m, _, _)) = c.find_from(raw_text, raw_byte_start) {
+                if let Some((m, _, _)) = c.find_from(raw, raw_byte_start) {
                     if m.byte_start == raw_byte_start {
-                        u16_end = search::byte_to_utf16(raw_text, m.byte_end);
+                        u16_end = search::byte_to_utf16(raw, m.byte_end);
                     }
                 }
             }
@@ -569,7 +726,7 @@ pub(super) fn select_match(
         let Mode::View { raw_text, .. } = &tab.mode else {
             return None;
         };
-        let raw_hits = c.find_all(raw_text);
+        let raw_hits = c.find_all(raw_text.as_deref()?);
         let nth = raw_hits
             .iter()
             .position(|m| m.byte_start == raw_start_byte)?;
@@ -596,7 +753,9 @@ pub(super) fn select_match(
     } = &mut tab.mode
     {
         *pretty = false;
-        editor::load(tab.edit, raw_text, true);
+        if let Some(raw) = raw_text.take() {
+            editor::load(tab.edit, &raw, true);
+        }
     }
     highlight_tab_now(tab, syntax_highlight, dark);
     select_and_focus(tab.edit, raw_u16_range.0, raw_u16_range.1);

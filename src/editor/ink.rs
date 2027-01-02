@@ -16,8 +16,34 @@ use super::{
     overlays::char_pos,
     scroll_pos, set_scroll_pos,
     tom::{InvalidateOnDrop, RedrawEventGuard, TomFreezeUndoGuard},
-    with_state,
+    with_state, zoom,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ViewportKey {
+    pub(super) width: i32,
+    pub(super) height: i32,
+    pub(super) first_line: i32,
+    pub(super) scroll_x: i32,
+    pub(super) scroll_y: i32,
+    pub(super) doc_len: i32,
+    pub(super) zoom: i32,
+}
+
+fn viewport_key(control: HWND) -> ViewportKey {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(control, &mut client) };
+    let scroll = scroll_pos(control);
+    ViewportKey {
+        width: client.right,
+        height: client.bottom,
+        first_line: message(control, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32,
+        scroll_x: scroll.x,
+        scroll_y: scroll.y,
+        doc_len: length(control),
+        zoom: zoom(control).unwrap_or(100) as i32,
+    }
+}
 
 /// Syntax colors of a document. RichEdit slows down with the number of colored spans it holds,
 /// so only the text on screen and some around it has them; painting asks for more.
@@ -25,6 +51,8 @@ pub(super) struct Ink {
     pub(super) spans: Vec<HighlightSpan>,
     pub(super) default_color: u32,
     pub(super) colored: Vec<(i32, i32)>,
+    /// Cached viewport bounds for which `colored` already covers the visible text.
+    pub(super) last_view: Option<ViewportKey>,
     /// The text changed in an unknown way, so `spans` must be replaced before they are used.
     pub(super) stale: bool,
     pub(super) queued: bool,
@@ -32,6 +60,7 @@ pub(super) struct Ink {
 
 impl Ink {
     pub(super) fn follow(&mut self, change: Change) {
+        self.last_view = None;
         let from = self
             .spans
             .partition_point(|span| span.end_u16 <= change.start);
@@ -51,6 +80,14 @@ impl Ink {
     }
 }
 
+pub(super) fn invalidate_ink_view(control: HWND) {
+    with_state(control, |state| {
+        if let Some(ink) = state.overlay.ink.as_mut() {
+            ink.last_view = None;
+        }
+    });
+}
+
 /// Colors `spans`, which are in order, and gives everything else the default color.
 pub fn apply_highlights(control: HWND, spans: &[HighlightSpan], default_color: u32) {
     // Syntax colors are not chosen to be readable on a contrast theme's background.
@@ -63,6 +100,7 @@ pub fn apply_highlights(control: HWND, spans: &[HighlightSpan], default_color: u
         spans: spans.to_vec(),
         default_color,
         colored: Vec::new(),
+        last_view: None,
         stale: false,
         queued: false,
     });
@@ -147,11 +185,16 @@ pub(super) fn covers(outer: &[(i32, i32)], inner: &[(i32, i32)]) -> bool {
 /// right away because RichEdit can paint in the middle of its own work.
 pub(super) fn queue_colors(control: HWND) {
     let waiting = |ink: &Ink| !ink.stale && !ink.queued;
-    if !with_state(control, |state| {
-        state.overlay.ink.as_ref().is_some_and(waiting)
+    let cached = with_state(control, |state| {
+        let ink = state.overlay.ink.as_ref()?;
+        waiting(ink).then_some(ink.last_view)
     })
-    .unwrap_or(false)
-    {
+    .flatten();
+    let Some(cached) = cached else {
+        return;
+    };
+    let key = viewport_key(control);
+    if cached == Some(key) {
         return;
     }
     let view = text_in_view(control, false);
@@ -160,9 +203,11 @@ pub(super) fn queue_colors(control: HWND) {
             return false;
         };
         if !covers(&ink.colored, &view) {
+            ink.last_view = None;
             ink.queued = true;
             true
         } else {
+            ink.last_view = Some(key);
             false
         }
     })
@@ -203,6 +248,7 @@ pub(super) fn color_visible(control: HWND) {
     }
     let view = text_in_view(control, false);
     let ranges = text_in_view(control, true);
+    let key = viewport_key(control);
     let Some((default_color, parts)) = with_state(control, |state| {
         let ink = state.overlay.ink.as_mut()?;
         if ink.stale {
@@ -216,6 +262,7 @@ pub(super) fn color_visible(control: HWND) {
         }
         let default_color = ink.default_color;
         ink.colored = ranges;
+        ink.last_view = Some(key);
         Some((default_color, parts))
     })
     .flatten() else {
@@ -277,6 +324,7 @@ pub(super) fn expire_colors(control: HWND) {
     with_state(control, |state| {
         if let Some(ink) = state.overlay.ink.as_mut() {
             ink.stale = true;
+            ink.last_view = None;
         }
     });
 }
@@ -363,4 +411,36 @@ pub fn ink(control: HWND, start: i32, end: i32) -> Option<u32> {
     );
     select(control, saved.start, saved.end, false);
     (cf.dw_mask & CFM_COLOR != 0).then_some(cf.cr_text_color)
+}
+
+#[cfg(test)]
+mod bl148_tests {
+    use super::*;
+
+    #[test]
+    fn bl148_ink_follow_clears_cached_viewport_key() {
+        let mut ink = Ink {
+            spans: Vec::new(),
+            default_color: 0,
+            colored: vec![(0, 100)],
+            last_view: Some(ViewportKey {
+                width: 800,
+                height: 600,
+                first_line: 0,
+                scroll_x: 0,
+                scroll_y: 0,
+                doc_len: 100,
+                zoom: 100,
+            }),
+            stale: false,
+            queued: false,
+        };
+        ink.follow(Change {
+            start: 10,
+            old_end: 10,
+            new_end: 11,
+        });
+        assert_eq!(ink.last_view, None);
+        assert_eq!(ink.colored, vec![(0, 101)]);
+    }
 }

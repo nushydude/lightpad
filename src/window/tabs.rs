@@ -12,7 +12,7 @@ pub(super) enum Mode {
         start: u64,
         end: u64,
         total: u64,
-        raw_text: String,
+        raw_text: Option<String>,
         pretty: bool,
         back: VecDeque<u64>,
         match_end: Option<(String, SearchOptions, u64)>,
@@ -23,8 +23,9 @@ pub(super) enum Mode {
     Unloaded(Box<Unloaded>),
 }
 
-/// A tab of the last session that has not been read yet, or could not be. Its editor is null until
-/// the first attempt, then empty and read-only; see `Window::ensure_loaded`.
+/// A tab of the last session that has not been read yet, or could not be, or an idle tab that
+/// was hibernated to release its RichEdit HWND. Its editor is null until the first load attempt,
+/// then empty and read-only until filled; see `Window::ensure_loaded`.
 pub(super) struct Unloaded {
     pub(super) saved: SavedTab,
     session_dir: PathBuf,
@@ -33,6 +34,52 @@ pub(super) struct Unloaded {
     pub(super) error: Option<String>,
     /// A thread is reading it.
     pub(super) loading: bool,
+    /// Top visible line saved when hibernating an idle tab so scroll position is restored.
+    pub(super) scroll_top_line: Option<i32>,
+    /// Compact UTF-8 payload retained only for dirty tabs without a flushed Hot Exit draft.
+    pub(super) hibernated_text: Option<String>,
+}
+
+/// Returns the in-memory UTF-8 text of a read tab if it is an editable text document or draft.
+pub(super) fn restored_text(restored: &Restored) -> Option<&str> {
+    match restored {
+        Restored::Draft { text, .. } => Some(text.as_str()),
+        Restored::File(Loaded::Text { text, .. }) => Some(text.as_str()),
+        Restored::File(Loaded::View { .. }) => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HibernateCandidate {
+    pub(super) index: usize,
+    pub(super) last_active_at: Instant,
+    pub(super) eligible: bool,
+    pub(super) hydrated: bool,
+}
+
+/// Selects indices of hydrated, eligible tabs to hibernate so at most `hot_limit`
+/// most recently used hydrated tabs stay live, and only tabs idle for at least
+/// `idle_after` are evicted.
+pub(super) fn select_tabs_to_hibernate(
+    candidates: &[HibernateCandidate],
+    now: Instant,
+    hot_limit: usize,
+    idle_after: Duration,
+) -> Vec<usize> {
+    let mut hydrated: Vec<&HibernateCandidate> = candidates.iter().filter(|c| c.hydrated).collect();
+    if hydrated.len() <= hot_limit {
+        return Vec::new();
+    }
+    hydrated.sort_by(|a, b| {
+        b.last_active_at
+            .cmp(&a.last_active_at)
+            .then(b.index.cmp(&a.index))
+    });
+    hydrated[hot_limit..]
+        .iter()
+        .filter(|c| c.eligible && now.saturating_duration_since(c.last_active_at) >= idle_after)
+        .map(|c| c.index)
+        .collect()
 }
 
 /// What a restored tab stands for, read from the disk.
@@ -168,6 +215,10 @@ pub(super) struct Tab {
     pub(super) checking: bool,
     /// A thread is formatting the text to be saved.
     pub(super) saving: bool,
+    /// Monotonic timestamp of when the tab was last shown/activated (for LRU hibernation).
+    pub(super) last_active_at: Instant,
+    /// Scroll top line restored after `layout()` sizes a freshly rehydrated editor HWND.
+    pub(super) pending_scroll_top: Option<i32>,
     pub(super) search: TabSearchState,
 }
 
@@ -205,6 +256,8 @@ impl Tab {
             page_token: 0,
             checking: false,
             saving: false,
+            last_active_at: Instant::now(),
+            pending_scroll_top: None,
             search: TabSearchState::default(),
         }
     }
@@ -227,6 +280,8 @@ impl Tab {
             indent,
             error: None,
             loading: false,
+            scroll_top_line: None,
+            hibernated_text: None,
         }));
         tab
     }
@@ -358,6 +413,142 @@ impl Tab {
         }
     }
 
+    pub(super) fn unloaded_mut(&mut self) -> Option<&mut Unloaded> {
+        match &mut self.mode {
+            Mode::Unloaded(unloaded) => Some(unloaded),
+            _ => None,
+        }
+    }
+
+    /// Whether this tab is eligible to be hibernated right now (excluding LRU/idle checks).
+    fn can_hibernate(&self) -> bool {
+        if self.edit.is_null()
+            || self.unloaded().is_some()
+            || self.formatting
+            || self.polling
+            || self.paging
+            || self.checking
+            || self.saving
+            || self.follow.is_some()
+            || self.disk_conflict
+            || self.external_changed
+            || self.is_paged_searching()
+        {
+            return false;
+        }
+        match &self.mode {
+            Mode::Edit { .. } => self.path.is_some() || self.dirty(),
+            Mode::View { .. } => self.path.is_some() && !self.small_view,
+            Mode::Unloaded(_) => false,
+        }
+    }
+
+    /// Drops this tab's RichEdit HWND/LineIndex/highlights and moves it into `Mode::Unloaded`.
+    /// Returns `true` if hibernated, or `false` if skipped (e.g. dirty without flushed draft).
+    fn hibernate(
+        &mut self,
+        session_dir: Option<&Path>,
+        indent: Indent,
+        allow_in_memory_dirty: bool,
+    ) -> bool {
+        if !self.can_hibernate() {
+            return false;
+        }
+        let path_str = self.path.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let canonical = self
+            .canonical
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .map(str::to_owned);
+        let (saved, scroll_top_line, hibernated_text) = match &self.mode {
+            Mode::Edit { stamp } => {
+                let dirty = self.dirty();
+                let sel = editor::selection(self.edit);
+                let top_line = message(self.edit, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32;
+                let (draft_id, in_mem_text) = if dirty {
+                    let flushed = self.draft_id.as_deref().is_some_and(|id| {
+                        self.saved_draft_seq == self.draft_seq
+                            && session_dir.is_some_and(|dir| session::draft_exists(dir, id))
+                    });
+                    if flushed {
+                        (self.draft_id.clone(), None)
+                    } else if allow_in_memory_dirty {
+                        (None, Some(editor::text(self.edit)))
+                    } else {
+                        return false;
+                    }
+                } else {
+                    (None, None)
+                };
+                let saved = SavedTab {
+                    draft_id,
+                    path: path_str,
+                    canonical,
+                    label: self.label.clone(),
+                    language: self.language,
+                    language_locked: self.language_locked,
+                    format: self.format,
+                    disk_encoding: self.disk_encoding.or(Some(self.format.encoding())),
+                    dirty,
+                    caret_start: sel.start,
+                    caret_end: sel.end,
+                    stamp: stamp.as_ref().map(SavedStamp::from),
+                    large_offset: None,
+                    large_pretty: false,
+                    pinned: self.pinned,
+                };
+                (saved, Some(top_line), in_mem_text)
+            }
+            Mode::View {
+                start,
+                pretty,
+                cancelled,
+                ..
+            } => {
+                cancelled.store(true, Ordering::Relaxed);
+                let saved = SavedTab {
+                    draft_id: None,
+                    path: path_str,
+                    canonical,
+                    label: self.label.clone(),
+                    language: self.language,
+                    language_locked: self.language_locked,
+                    format: self.format,
+                    disk_encoding: self.disk_encoding.or(Some(self.format.encoding())),
+                    dirty: false,
+                    caret_start: 0,
+                    caret_end: 0,
+                    stamp: None,
+                    large_offset: Some(*start),
+                    large_pretty: *pretty,
+                    pinned: self.pinned,
+                };
+                (saved, None, None)
+            }
+            Mode::Unloaded(_) => return false,
+        };
+        unregister_dirty_tab(self.id);
+        let old_edit = std::mem::replace(&mut self.edit, null_mut());
+        if !old_edit.is_null() {
+            unsafe { DestroyWindow(old_edit) };
+        }
+        self.has_highlights = false;
+        self.validation = ValidationState::Idle;
+        self.validation_seq += 1;
+        self.needs_validation = false;
+        self.draft_id = saved.draft_id.clone();
+        self.mode = Mode::Unloaded(Box::new(Unloaded {
+            saved,
+            session_dir: session_dir.map(Path::to_path_buf).unwrap_or_default(),
+            indent,
+            error: None,
+            loading: false,
+            scroll_top_line,
+            hibernated_text,
+        }));
+        true
+    }
+
     /// Fills an unloaded tab. An error leaves the tab as it was. Returns whether the text needs
     /// word wrap.
     fn load(
@@ -370,12 +561,14 @@ impl Tab {
             return Ok(false);
         };
         let indent = unloaded.indent;
+        let scroll_top_line = unloaded.scroll_top_line;
         let mut saved = unloaded.saved.clone();
         saved.language = self.language;
         saved.language_locked = self.language_locked;
         let loaded = match read? {
             Restored::Draft { text, file } => {
                 fill_draft_tab(self, saved, file, &text, syntax_highlight, dark);
+                self.pending_scroll_top = scroll_top_line;
                 return Ok(false);
             }
             Restored::File(loaded) => loaded,
@@ -395,13 +588,16 @@ impl Tab {
             put_page(self, page, indent, syntax_highlight, dark);
         } else if !self.is_read_only() {
             restore_caret(self.edit, &saved);
+            self.pending_scroll_top = scroll_top_line;
         }
         Ok(auto_wrap)
     }
 
     pub(super) fn dirty(&self) -> bool {
-        if self.unloaded().is_some() {
-            return self.draft_id.is_some();
+        if let Some(unloaded) = self.unloaded() {
+            return self.draft_id.is_some()
+                || unloaded.hibernated_text.is_some()
+                || unloaded.saved.dirty;
         }
         if self.is_read_only() {
             return false;
@@ -427,14 +623,20 @@ impl Tab {
             && editor::length(self.edit) == 0
     }
 
-    /// Reloads the paged view's editor from `raw_text` using its current `pretty` flag.
+    /// Reloads the paged view's editor from `raw_text` (or the live editor when raw) using its current `pretty` flag.
     pub(super) fn reload_view_display(&mut self, indent: Indent) {
         if let Mode::View {
             raw_text, pretty, ..
         } = &self.mode
         {
-            let display = format_view_slice(self.language, raw_text, *pretty, indent);
-            editor::load(self.edit, &display, true);
+            if let Some(raw) = raw_text.as_deref() {
+                let display = format_view_slice(self.language, raw, *pretty, indent);
+                editor::load(self.edit, &display, true);
+            } else if *pretty {
+                let current = editor::text(self.edit);
+                let display = format_view_slice(self.language, &current, true, indent);
+                editor::load(self.edit, &display, true);
+            }
         }
     }
 
@@ -448,11 +650,20 @@ impl Tab {
 
     pub(super) fn memory_bytes(&self) -> u64 {
         // RichEdit stores text internally as UTF-16 (2 bytes per code unit).
-        let edit_utf16_bytes = (editor::length(self.edit).max(0) as u64) * 2;
+        let edit_utf16_bytes = if self.edit.is_null() {
+            0
+        } else {
+            (editor::length(self.edit).max(0) as u64) * 2
+        };
         let mode_bytes = match &self.mode {
-            Mode::Edit { .. } | Mode::Unloaded(_) => 0,
+            Mode::Edit { .. } => 0,
+            Mode::Unloaded(unloaded) => unloaded
+                .hibernated_text
+                .as_ref()
+                .map_or(0, |text| text.len() as u64),
             Mode::View { raw_text, back, .. } => {
-                raw_text.capacity() as u64 + (back.capacity() * size_of::<u64>()) as u64
+                raw_text.as_ref().map_or(0, |s| s.capacity() as u64)
+                    + (back.capacity() * size_of::<u64>()) as u64
             }
         };
         edit_utf16_bytes + mode_bytes
@@ -498,12 +709,46 @@ impl Loaded {
     }
 }
 
+pub(super) const CLOSED_TAB_MAX_ENTRIES: usize = 16;
+pub(super) const CLOSED_TAB_MAX_ENTRY_BYTES: usize = 512 * 1024;
+pub(super) const CLOSED_TAB_MAX_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
 pub(super) struct ClosedTab {
     path: Option<PathBuf>,
     label: String,
     text: Option<String>,
     language: Language,
     language_locked: bool,
+}
+
+fn closed_tab_retained_bytes(entry: &ClosedTab) -> usize {
+    entry.text.as_ref().map_or(0, String::len)
+        + entry.label.len()
+        + entry
+            .path
+            .as_ref()
+            .map_or(0, |p| p.as_os_str().as_encoded_bytes().len())
+}
+
+/// Pushes a closed tab entry while enforcing per-entry and per-window total byte caps.
+pub(super) fn push_closed_tab(closed: &mut Vec<ClosedTab>, entry: ClosedTab) -> bool {
+    if entry.path.is_none() && entry.text.is_none() {
+        return false;
+    }
+    if entry
+        .text
+        .as_ref()
+        .is_some_and(|t| t.len() > CLOSED_TAB_MAX_ENTRY_BYTES)
+    {
+        return false;
+    }
+    closed.push(entry);
+    while closed.len() > CLOSED_TAB_MAX_ENTRIES
+        || closed.iter().map(closed_tab_retained_bytes).sum::<usize>() > CLOSED_TAB_MAX_TOTAL_BYTES
+    {
+        closed.remove(0);
+    }
+    true
 }
 
 impl Window {
@@ -557,7 +802,7 @@ impl Window {
     }
 
     /// Makes the editor of a restored tab that has none yet.
-    fn ensure_editor(&mut self, tab_idx: usize) -> bool {
+    pub(super) fn ensure_editor(&mut self, tab_idx: usize) -> bool {
         if self.tabs[tab_idx].edit.is_null() {
             let edit = self.create_editor(unsafe { GetModuleHandleW(null()) });
             if edit.is_null() {
@@ -592,18 +837,66 @@ impl Window {
         }
     }
 
-    /// Starts to read a restored tab, unless it has been read or that is already going on.
-    fn start_load(&mut self, tab_idx: usize) -> Option<Pending<io::Result<Restored>>> {
-        if self.tabs.get(tab_idx)?.unloaded()?.loading || !self.ensure_editor(tab_idx) {
+    /// Starts reading a disk/draft-backed unloaded tab without allocating a RichEdit HWND yet.
+    /// Used by `find_all_tabs` so 0-match tabs never allocate a control.
+    /// Tabs holding an in-memory `hibernated_text` are searched directly by borrow instead.
+    pub(super) fn start_unloaded_read(
+        &mut self,
+        tab_idx: usize,
+    ) -> Option<Pending<io::Result<Restored>>> {
+        let unloaded = self.tabs.get(tab_idx)?.unloaded()?;
+        if unloaded.loading || unloaded.hibernated_text.is_some() {
             return None;
         }
-        #[cfg(test)]
-        LOAD_ATTEMPTS.with(|count| count.set(count.get() + 1));
         let tab = &mut self.tabs[tab_idx];
         let (id, path) = (tab.id, tab.path.clone());
         let Mode::Unloaded(unloaded) = &mut tab.mode else {
             return None;
         };
+        #[cfg(test)]
+        LOAD_ATTEMPTS.with(|count| count.set(count.get() + 1));
+        unloaded.loading = true;
+        let (saved, dir) = (unloaded.saved.clone(), unloaded.session_dir.clone());
+        Some(self.worker.start(
+            move || read_restored(&saved, path, &dir),
+            move |read| Job::TabRead { tab: id, read },
+        ))
+    }
+
+    /// Starts to read a restored tab, unless it has been read or that is already going on.
+    fn start_load(&mut self, tab_idx: usize) -> Option<Pending<io::Result<Restored>>> {
+        if self.tabs.get(tab_idx)?.unloaded()?.loading || !self.ensure_editor(tab_idx) {
+            return None;
+        }
+        // In-memory hibernated dirty untitled drafts rehydrate instantaneously without disk I/O.
+        if self.tabs[tab_idx].path.is_none() {
+            if let Some(text) = self.tabs[tab_idx]
+                .unloaded_mut()
+                .and_then(|u| u.hibernated_text.take())
+            {
+                self.finish_load(tab_idx, Ok(Restored::Draft { text, file: None }));
+                return None;
+            }
+        }
+        let tab = &mut self.tabs[tab_idx];
+        let (id, path) = (tab.id, tab.path.clone());
+        let Mode::Unloaded(unloaded) = &mut tab.mode else {
+            return None;
+        };
+        if let Some(text) = unloaded.hibernated_text.take() {
+            unloaded.loading = true;
+            return Some(self.worker.start(
+                move || {
+                    Ok(Restored::Draft {
+                        text,
+                        file: path.as_deref().map(DraftFile::read),
+                    })
+                },
+                move |read| Job::TabRead { tab: id, read },
+            ));
+        }
+        #[cfg(test)]
+        LOAD_ATTEMPTS.with(|count| count.set(count.get() + 1));
         unloaded.loading = true;
         let (saved, dir) = (unloaded.saved.clone(), unloaded.session_dir.clone());
         Some(self.worker.start(
@@ -614,6 +907,13 @@ impl Window {
 
     /// Fills a tab with what `start_load` read. Returns whether it holds its text now.
     pub(super) fn finish_load(&mut self, tab_idx: usize, read: io::Result<Restored>) -> bool {
+        if read.is_ok() && !self.ensure_editor(tab_idx) {
+            if let Some(unloaded) = self.tabs[tab_idx].unloaded_mut() {
+                unloaded.loading = false;
+                unloaded.error = Some("Lightpad couldn't create a text buffer.".into());
+            }
+            return false;
+        }
         let (syntax_highlight, dark) = (self.syntax_highlight, self.dark);
         let tab = &mut self.tabs[tab_idx];
         let loaded = tab.load(read, syntax_highlight, dark);
@@ -624,6 +924,7 @@ impl Window {
             (Ok(auto_wrap), _) => {
                 tab.needs_validation = true;
                 self.wrap_for(auto_wrap);
+                self.sync_hibernate_timer();
                 true
             }
             (Err(error), Mode::Unloaded(unloaded)) => {
@@ -631,6 +932,18 @@ impl Window {
                 false
             }
             (Err(_), _) => false,
+        }
+    }
+
+    /// Arms or disarms `HIBERNATE_TIMER` based on whether more than `HOT_HYDRATED_TABS` are live.
+    pub(super) fn sync_hibernate_timer(&self) {
+        let hydrated = self.tabs.iter().filter(|t| t.unloaded().is_none()).count();
+        unsafe {
+            if hydrated > HOT_HYDRATED_TABS {
+                SetTimer(self.hwnd, HIBERNATE_TIMER, HIBERNATE_TIMER_MS, None);
+            } else {
+                KillTimer(self.hwnd, HIBERNATE_TIMER);
+            }
         }
     }
 
@@ -643,6 +956,14 @@ impl Window {
     }
 
     pub(super) fn show_tab(&mut self, tab_idx: usize, left: Option<u64>) {
+        // Keep the previously active tab hot for instant Ctrl+Tab ping-ponging.
+        let now = Instant::now();
+        if let Some(prev) = self.tabs.get_mut(self.active) {
+            prev.last_active_at = now;
+        }
+        if let Some(next) = self.tabs.get_mut(tab_idx) {
+            next.last_active_at = now;
+        }
         // A failure is not repeated while the tab just stays active: a dead share takes seconds.
         let tried = self.tabs[tab_idx]
             .unloaded()
@@ -662,6 +983,7 @@ impl Window {
         self.update_preview(false);
         self.update_title();
         self.schedule_stale_pane();
+        self.sync_hibernate_timer();
     }
 }
 
@@ -783,6 +1105,68 @@ fn has_very_long_line(text: &str) -> bool {
 }
 
 impl App {
+    /// Hibernates idle background tabs beyond `HOT_HYDRATED_TABS` when `HIBERNATE_TIMER` fires.
+    pub(super) fn hibernate_idle_tabs(&mut self, win_idx: usize) {
+        self.hibernate_idle_tabs_at(
+            win_idx,
+            Instant::now(),
+            HOT_HYDRATED_TABS,
+            HIBERNATE_IDLE_DURATION,
+        );
+    }
+
+    pub(super) fn hibernate_idle_tabs_at(
+        &mut self,
+        win_idx: usize,
+        now: Instant,
+        hot_limit: usize,
+        idle_after: Duration,
+    ) -> usize {
+        let Some(window) = self.windows.get_mut(win_idx) else {
+            return 0;
+        };
+        let active = window.active;
+        let left_id = window.left_tab().map(|t| t.id);
+        let right_id = window.right_tab_id();
+        let candidates: Vec<HibernateCandidate> = window
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                let shown = index == active || Some(tab.id) == left_id || Some(tab.id) == right_id;
+                HibernateCandidate {
+                    index,
+                    last_active_at: tab.last_active_at,
+                    eligible: !shown && tab.can_hibernate(),
+                    hydrated: tab.unloaded().is_none(),
+                }
+            })
+            .collect();
+        let evict = select_tabs_to_hibernate(&candidates, now, hot_limit, idle_after);
+        if evict.is_empty() {
+            window.sync_hibernate_timer();
+            return 0;
+        }
+        let session_dir = self.session_dir.clone();
+        let allow_in_memory_dirty = session_dir.is_none();
+        let indent = self.format_options.indent;
+        let mut hibernated = 0usize;
+        let mut needs_autosave = false;
+        for idx in evict {
+            let tab = &mut window.tabs[idx];
+            if tab.hibernate(session_dir.as_deref(), indent, allow_in_memory_dirty) {
+                hibernated += 1;
+            } else if tab.dirty() && session_dir.is_some() {
+                needs_autosave = true;
+            }
+        }
+        window.sync_hibernate_timer();
+        if needs_autosave {
+            self.schedule_autosave(win_idx);
+        }
+        hibernated
+    }
+
     pub(super) fn force_reload_active_tab(&mut self, win_idx: usize) {
         let Some(window) = self.windows.get_mut(win_idx) else {
             return;
@@ -1117,24 +1501,32 @@ impl App {
             self.retire_draft(draft_id);
         }
         let window = &mut self.windows[win_idx];
-        let should_remember =
-            removed.path.is_some() || (!removed.is_read_only() && editor::length(removed.edit) > 0);
-        if should_remember {
-            let text = if removed.path.is_none() && !removed.is_read_only() {
+        let text = if removed.path.is_none() {
+            if !removed.is_read_only()
+                && !removed.edit.is_null()
+                && editor::length(removed.edit) > 0
+            {
                 Some(editor::text(removed.edit))
             } else {
-                None
-            };
-            window.closed_tabs.push(ClosedTab {
-                path: removed.path.clone(),
-                label: removed.label.clone(),
-                text,
-                language: removed.language,
-                language_locked: removed.language_locked,
-            });
-            if window.closed_tabs.len() > 16 {
-                window.closed_tabs.remove(0);
+                removed
+                    .unloaded()
+                    .and_then(|u| u.hibernated_text.clone())
+                    .filter(|t| !t.is_empty())
             }
+        } else {
+            None
+        };
+        if removed.path.is_some() || text.is_some() {
+            push_closed_tab(
+                &mut window.closed_tabs,
+                ClosedTab {
+                    path: removed.path.clone(),
+                    label: removed.label.clone(),
+                    text,
+                    language: removed.language,
+                    language_locked: removed.language_locked,
+                },
+            );
         }
         unregister_dirty_tab(removed.id);
         if !removed.edit.is_null() {
@@ -1150,6 +1542,7 @@ impl App {
             self.destroy_window(win_idx);
         } else {
             self.windows[win_idx].activate_after_removal(tab_idx);
+            self.windows[win_idx].sync_hibernate_timer();
             self.schedule_autosave(win_idx);
         }
     }
@@ -1537,7 +1930,7 @@ pub(super) fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Ind
                 start: page.start,
                 end: page.end,
                 total,
-                raw_text: page.text,
+                raw_text: pretty.then_some(page.text),
                 pretty,
                 back: VecDeque::new(),
                 match_end: None,
@@ -1560,6 +1953,17 @@ fn restore_caret(edit: HWND, saved: &SavedTab) {
         saved.caret_end.clamp(0, max),
         true,
     );
+}
+
+pub(super) fn restore_scroll_top(edit: HWND, scroll_top_line: Option<i32>) {
+    let Some(target_top) = scroll_top_line.filter(|&line| line > 0) else {
+        return;
+    };
+    let current_top = message(edit, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32;
+    let delta = target_top - current_top;
+    if delta != 0 {
+        message(edit, EM_LINESCROLL, 0, delta as isize);
+    }
 }
 
 /// Puts a draft and what the session says about it into `tab`.
@@ -1628,5 +2032,131 @@ mod tests {
         // No pinned tabs: full range.
         assert_eq!(clamp_tab_insert(false, 0, 3, 0), 0);
         assert_eq!(clamp_tab_insert(false, 0, 3, 9), 3);
+    }
+
+    #[test]
+    fn select_tabs_to_hibernate_keeps_hot_lru_and_respects_idle_and_eligibility() {
+        let now = Instant::now();
+        let old = now - Duration::from_secs(120);
+        let fresh = now - Duration::from_secs(10);
+        let idle = Duration::from_secs(60);
+
+        let candidates = vec![
+            HibernateCandidate {
+                index: 0,
+                last_active_at: old,
+                eligible: true,
+                hydrated: true,
+            },
+            HibernateCandidate {
+                index: 1,
+                last_active_at: old + Duration::from_secs(5),
+                eligible: false, // e.g., unflushed dirty tab or split pane
+                hydrated: true,
+            },
+            HibernateCandidate {
+                index: 2,
+                last_active_at: old + Duration::from_secs(10),
+                eligible: true,
+                hydrated: false, // already hibernated
+            },
+            HibernateCandidate {
+                index: 3,
+                last_active_at: fresh,
+                eligible: true,
+                hydrated: true,
+            },
+            HibernateCandidate {
+                index: 4,
+                last_active_at: now - Duration::from_secs(5),
+                eligible: true,
+                hydrated: true,
+            },
+            HibernateCandidate {
+                index: 5,
+                last_active_at: now - Duration::from_secs(1),
+                eligible: true,
+                hydrated: true,
+            },
+            HibernateCandidate {
+                index: 6,
+                last_active_at: now,
+                eligible: true,
+                hydrated: true,
+            },
+        ];
+
+        // Hot limit 4 with 6 hydrated tabs (0, 1, 3, 4, 5, 6):
+        // Hot 4 are 6, 5, 4, 3. Cold 2 are 1 (ineligible) and 0 (eligible & idle).
+        assert_eq!(select_tabs_to_hibernate(&candidates, now, 4, idle), vec![0]);
+
+        // If hot limit >= hydrated count (6), nothing is evicted even if old.
+        assert!(select_tabs_to_hibernate(&candidates, now, 6, idle).is_empty());
+
+        // If idle threshold is higher than age, nothing is evicted.
+        assert!(select_tabs_to_hibernate(&candidates, now, 4, Duration::from_secs(300)).is_empty());
+    }
+
+    #[test]
+    fn closed_tabs_enforces_per_entry_total_bytes_and_count_caps() {
+        let mut closed = Vec::new();
+        let make_untitled = |size: usize, label: &str| ClosedTab {
+            path: None,
+            label: label.into(),
+            text: Some("x".repeat(size)),
+            language: Language::Plain,
+            language_locked: false,
+        };
+        let make_file = |name: &str| ClosedTab {
+            path: Some(PathBuf::from(name)),
+            label: name.into(),
+            text: None,
+            language: Language::Plain,
+            language_locked: false,
+        };
+
+        // Per-entry cap rejects untitled buffers > 512 KiB.
+        assert!(!push_closed_tab(
+            &mut closed,
+            make_untitled(CLOSED_TAB_MAX_ENTRY_BYTES + 1, "huge")
+        ));
+        assert!(closed.is_empty());
+
+        // Total byte cap (2 MiB) evicts oldest entries.
+        for i in 0..5 {
+            assert!(push_closed_tab(
+                &mut closed,
+                make_untitled(500 * 1024, &format!("u{i}"))
+            ));
+        }
+        let total: usize = closed.iter().map(closed_tab_retained_bytes).sum();
+        assert!(total <= CLOSED_TAB_MAX_TOTAL_BYTES);
+        assert_eq!(closed.len(), 4);
+        assert_eq!(closed[0].label, "u1");
+        assert_eq!(closed[3].label, "u4");
+
+        // Disk tabs have no retained text body and are capped only by count (16).
+        closed.clear();
+        for i in 0..20 {
+            assert!(push_closed_tab(
+                &mut closed,
+                make_file(&format!("f{i}.txt"))
+            ));
+        }
+        assert_eq!(closed.len(), CLOSED_TAB_MAX_ENTRIES);
+        assert_eq!(closed[0].label, "f4.txt");
+        assert_eq!(closed[15].label, "f19.txt");
+    }
+
+    #[test]
+    fn split_clone_lazy_and_clear_guards() {
+        assert!(!should_clear_split_clone(false, true, 100));
+        assert!(!should_clear_split_clone(true, false, 0));
+        assert!(should_clear_split_clone(true, true, 0));
+        assert!(should_clear_split_clone(true, false, 42));
+
+        assert!(!needs_lazy_hwnd(false, true));
+        assert!(!needs_lazy_hwnd(true, false));
+        assert!(needs_lazy_hwnd(true, true));
     }
 }

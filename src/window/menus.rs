@@ -393,10 +393,14 @@ impl App {
                 Self::build_editor_context_menu(window, tab, editable, &menu)
             }
             MenuKind::PreviewContext => {
-                menu.action(PreviewCopy, grayed(!editor::has_selection(window.preview)));
+                let has_preview = !window.preview.is_null();
+                menu.action(
+                    PreviewCopy,
+                    grayed(!has_preview || !editor::has_selection(window.preview)),
+                );
                 menu.action(
                     PreviewSelectAll,
-                    grayed(editor::length(window.preview) == 0),
+                    grayed(!has_preview || editor::length(window.preview) == 0),
                 );
             }
             MenuKind::Top(TopMenu::File) => self.build_file_menu(window, tab, editable, &menu),

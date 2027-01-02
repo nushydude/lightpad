@@ -174,7 +174,7 @@ impl CompiledQuery {
                 end_anchor,
             })
         } else {
-            let ci_regex = if options.match_case {
+            let ci_regex = if options.match_case || pattern.is_ascii() {
                 None
             } else {
                 RegexBuilder::new(&regex::escape(pattern))
@@ -395,6 +395,7 @@ impl CompiledQuery {
 
     /// Replaces all matches strictly within `range_start..range_end`, returning
     /// `(count, new_full_text, new_range_end_byte)`.
+    #[cfg(test)]
     pub fn replace_all_bounded_in_range(
         &self,
         text: &str,
@@ -403,10 +404,30 @@ impl CompiledQuery {
         replacement: &str,
         max_utf16_units: usize,
     ) -> Result<(usize, String, usize), ReplaceLimitError> {
+        let (count, out, new_end) = self.replace_all_bounded_in_range_opt(
+            text,
+            range_start,
+            range_end,
+            replacement,
+            max_utf16_units,
+        )?;
+        Ok((count, out.unwrap_or_else(|| text.to_owned()), new_end))
+    }
+
+    /// Like `replace_all_bounded_in_range`, returning `None` for the output string when
+    /// `count == 0` so large documents are not cloned unnecessarily.
+    pub fn replace_all_bounded_in_range_opt(
+        &self,
+        text: &str,
+        range_start: usize,
+        range_end: usize,
+        replacement: &str,
+        max_utf16_units: usize,
+    ) -> Result<(usize, Option<String>, usize), ReplaceLimitError> {
         let s = range_start.min(text.len());
         let e = range_end.max(s).min(text.len());
         if !text.is_char_boundary(s) || !text.is_char_boundary(e) {
-            return Ok((0, text.to_owned(), e));
+            return Ok((0, None, e));
         }
         self.replace_all_impl(text, s, e, replacement, Some(max_utf16_units))
     }
@@ -600,18 +621,31 @@ impl CompiledQuery {
         let (count, out, _) = self
             .replace_all_impl(text, 0, text.len(), replacement, None)
             .expect("unbounded replace_all cannot exceed UTF-16 limit");
-        (count, out)
+        (count, out.unwrap_or_else(|| text.to_owned()))
     }
 
     /// Replaces all non-overlapping occurrences in `text`, checking cumulative UTF-16 code
     /// units before appending each segment/expansion so oversized outputs fail fast without
     /// allocating past `max_utf16_units`.
+    #[cfg(test)]
     pub fn replace_all_bounded(
         &self,
         text: &str,
         replacement: &str,
         max_utf16_units: usize,
     ) -> Result<(usize, String), ReplaceLimitError> {
+        let (count, out) = self.replace_all_bounded_opt(text, replacement, max_utf16_units)?;
+        Ok((count, out.unwrap_or_else(|| text.to_owned())))
+    }
+
+    /// Like `replace_all_bounded`, returning `None` for the output string when `count == 0`
+    /// so large documents are not cloned unnecessarily.
+    pub fn replace_all_bounded_opt(
+        &self,
+        text: &str,
+        replacement: &str,
+        max_utf16_units: usize,
+    ) -> Result<(usize, Option<String>), ReplaceLimitError> {
         let (count, out, _) =
             self.replace_all_impl(text, 0, text.len(), replacement, Some(max_utf16_units))?;
         Ok((count, out))
@@ -624,7 +658,7 @@ impl CompiledQuery {
         range_end: usize,
         replacement: &str,
         max_utf16_units: Option<usize>,
-    ) -> Result<(usize, String, usize), ReplaceLimitError> {
+    ) -> Result<(usize, Option<String>, usize), ReplaceLimitError> {
         let initial_cap = match max_utf16_units {
             Some(limit) => text.len().min(limit.saturating_mul(3)),
             None => text.len(),
@@ -839,12 +873,12 @@ impl CompiledQuery {
             check_piece_u16(after_range, &mut used_u16, limit)?;
         }
         let Some(mut buf) = out else {
-            return Ok((0, text.to_owned(), range_end));
+            return Ok((0, None, range_end));
         };
         buf.push_str(in_range_tail);
         let new_range_end = buf.len();
         buf.push_str(after_range);
-        Ok((count, buf, new_range_end))
+        Ok((count, Some(buf), new_range_end))
     }
 }
 
@@ -1774,3 +1808,92 @@ pub fn compact_preview(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 #[path = "search_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod bl150_tests {
+    use super::*;
+
+    #[test]
+    fn ascii_ci_literal_fast_path_skips_regex_compile() {
+        let q = CompiledQuery::compile(
+            "Hello",
+            SearchOptions {
+                match_case: false,
+                regex: false,
+                whole_word: true,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            q,
+            CompiledQuery::Literal {
+                ci_regex: None,
+                match_case: false,
+                whole_word: true,
+                ..
+            }
+        ));
+        let text = "say hello, HELLOworld, café HeLLo!";
+        let hits = q.find_all(text);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(&text[hits[0].byte_start..hits[0].byte_end], "hello");
+        assert_eq!(&text[hits[1].byte_start..hits[1].byte_end], "HeLLo");
+
+        let unicode = CompiledQuery::compile(
+            "café",
+            SearchOptions {
+                match_case: false,
+                regex: false,
+                whole_word: false,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            unicode,
+            CompiledQuery::Literal {
+                ci_regex: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn replace_all_impl_returns_none_when_zero_matches() {
+        let text = "abcdefgh".repeat(1024);
+        let lit = CompiledQuery::compile("NO_SUCH_NEEDLE", SearchOptions::default()).unwrap();
+        assert_eq!(
+            lit.replace_all_impl(&text, 0, text.len(), "X", Some(text.len())),
+            Ok((0, None, text.len()))
+        );
+        assert_eq!(
+            lit.replace_all_bounded_opt(&text, "X", text.len()),
+            Ok((0, None))
+        );
+        assert_eq!(
+            lit.replace_all_bounded_in_range_opt(&text, 0, 100, "X", text.len()),
+            Ok((0, None, 100))
+        );
+        let re = CompiledQuery::compile(
+            r"zzz\d+",
+            SearchOptions {
+                regex: true,
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            re.replace_all_bounded_opt(&text, "X", text.len()),
+            Ok((0, None))
+        );
+        // Limit check still fires even when zero matches are found.
+        assert_eq!(
+            lit.replace_all_bounded_opt(&text, "X", 10),
+            Err(ReplaceLimitError { limit_utf16: 10 })
+        );
+        // When matches exist, output is Some(...).
+        let hit = CompiledQuery::compile("abc", SearchOptions::default()).unwrap();
+        let (count, out) = hit.replace_all_bounded_opt("abc def", "XYZ", 100).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(out.as_deref(), Some("XYZ def"));
+    }
+}

@@ -39,9 +39,9 @@ FILE_ICONS: list[tuple[int, str, str, str]] = [
     (115, "file_sql.ico", "SQL", "#604F91"),
 ]
 
-BMP_SIZES = (16, 20, 24, 32)
-PNG_SIZES = (48, 64, 256)
-ALL_SIZES = BMP_SIZES + PNG_SIZES
+BMP_SIZES = ()
+PNG_SIZES = (16, 20, 24, 32, 48, 64, 256)
+ALL_SIZES = PNG_SIZES
 
 
 def hex_rgba(h: str, alpha: int = 255) -> tuple[int, int, int, int]:
@@ -364,7 +364,7 @@ def encode_dib_bmp_frame(img: Image.Image) -> bytes:
 
 def encode_png_frame(img: Image.Image) -> bytes:
     buf = io.BytesIO()
-    img.save(buf, format="PNG", optimize=True)
+    img.save(buf, format="PNG", optimize=True, compress_level=9)
     return buf.getvalue()
 
 

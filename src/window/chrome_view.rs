@@ -139,6 +139,9 @@ pub(super) struct WindowChromeSnapshot {
 }
 
 fn place_child(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, visible: bool) {
+    if hwnd.is_null() {
+        return;
+    }
     unsafe {
         if visible {
             MoveWindow(hwnd, x, y, width, height, 1);
@@ -323,10 +326,14 @@ impl Window {
             editor::set_background(tab.edit, p.paper, dark);
             highlight_tab_now(tab, self.syntax_highlight, dark);
         }
-        editor::set_background(self.split_clone, p.paper, dark);
-        self.highlight_clone();
+        if !self.split_clone.is_null() {
+            editor::set_background(self.split_clone, p.paper, dark);
+            self.highlight_clone();
+        }
         self.keep_following(followed);
-        editor::set_background(self.preview, p.paper, dark);
+        if !self.preview.is_null() {
+            editor::set_background(self.preview, p.paper, dark);
+        }
         self.update_preview(true);
         if self.toast_text.is_some() && !self.toast.is_null() {
             unsafe { InvalidateRect(self.toast, null(), 0) };
@@ -366,12 +373,22 @@ impl Window {
         self.layout_find_panel(client);
         let (editor_top, editor_h, results_h) = self.editor_vertical_bounds();
         let show_clone = self.layout_editor_panes(client, editor_top, editor_h);
+        if client.right > 0 {
+            let pending = self
+                .tabs
+                .get_mut(self.active)
+                .and_then(|tab| tab.pending_scroll_top.take().map(|top| (tab.edit, top)));
+            if let Some((edit, top)) = pending {
+                if !edit.is_null() {
+                    crate::window::tabs::restore_scroll_top(edit, Some(top));
+                }
+            }
+        }
         self.layout_results_pane(client, editor_top + editor_h, results_h);
         if show_clone {
             self.sync_clone();
         } else {
-            self.clone_rev = None;
-            self.clone_focused = false;
+            self.clear_split_clone();
             self.sync_comparison();
         }
         self.sync_follow_timer();
@@ -530,27 +547,39 @@ impl Window {
                 unsafe { ShowWindow(tab.edit, SW_HIDE) };
             }
         }
-        place_child(
-            self.split_clone,
-            preview_x,
-            editor_top,
-            right_w,
-            editor_h,
-            show_clone,
-        );
+        let clone_pad = (s(14), s(14), s(10));
+        let preview_pad = (s(26), s(18), s(16));
         if show_clone {
-            editor::set_padding(self.split_clone, s(14), s(14), s(10));
+            let split_clone = self.ensure_split_clone();
+            if !split_clone.is_null() {
+                place_child(split_clone, preview_x, editor_top, right_w, editor_h, true);
+                editor::set_padding(split_clone, clone_pad.0, clone_pad.1, clone_pad.2);
+            }
+        } else if !self.split_clone.is_null() {
+            place_child(
+                self.split_clone,
+                preview_x,
+                editor_top,
+                right_w,
+                editor_h,
+                false,
+            );
         }
-        place_child(
-            self.preview,
-            preview_x,
-            editor_top,
-            right_w,
-            editor_h,
-            preview_on,
-        );
         if preview_on {
-            editor::set_padding(self.preview, s(26), s(18), s(16));
+            let preview = self.ensure_preview();
+            if !preview.is_null() {
+                place_child(preview, preview_x, editor_top, right_w, editor_h, true);
+                editor::set_padding(preview, preview_pad.0, preview_pad.1, preview_pad.2);
+            }
+        } else if !self.preview.is_null() {
+            place_child(
+                self.preview,
+                preview_x,
+                editor_top,
+                right_w,
+                editor_h,
+                false,
+            );
         }
         show_clone
     }
@@ -621,7 +650,7 @@ impl Window {
     /// Colours a tab's editor, and the clone while it shows that tab.
     pub(super) fn apply_highlights(&mut self, tab_id: u64, spans: &[highlight::HighlightSpan]) {
         let ink = highlight::default_color(self.dark);
-        if self.clone_tab().is_some_and(|tab| tab.id == tab_id) {
+        if !self.split_clone.is_null() && self.clone_tab().is_some_and(|tab| tab.id == tab_id) {
             editor::apply_highlights(self.split_clone, spans, ink);
         }
         if let Some(tab) = self.tab_mut(tab_id) {
@@ -632,7 +661,6 @@ impl Window {
 
     pub(super) fn preview_visible(&self) -> bool {
         self.markdown_preview
-            && !self.preview.is_null()
             && !self.split_pane_active()
             && self
                 .selected()
@@ -640,6 +668,9 @@ impl Window {
     }
 
     pub(super) fn preview_content_twips(&self) -> i32 {
+        if self.preview.is_null() {
+            return 7200;
+        }
         let rc = client(self.preview);
         let pad_px = self.chrome.scale(26) * 2 + self.chrome.scale(18);
         let inner_px = (rc.right - rc.left - pad_px).max(160) as i64;
@@ -710,17 +741,22 @@ impl Window {
             }
             markdown_preview::render(&text, opts)
         };
-        editor::render_preview(self.preview, &rendered);
+        let preview = self.ensure_preview();
+        if preview.is_null() {
+            return;
+        }
+        editor::render_preview(preview, &rendered);
         rendered.rtf = String::new();
         self.preview_cache_key = Some(key);
         self.preview_has_content = true;
         self.preview_rendered = rendered;
         self.sync_preview_scroll();
-        refresh(self.hwnd);
+        let c = client(self.hwnd);
+        self.chrome.invalidate_status(self.hwnd, c.right, c.bottom);
     }
 
     pub(super) fn sync_preview_scroll(&self) {
-        if !self.preview_has_content || !self.right_pane_shown {
+        if !self.preview_has_content || !self.right_pane_shown || self.preview.is_null() {
             return;
         }
         if let Some(tab) = self.selected() {
@@ -747,7 +783,14 @@ impl Window {
                 unsafe { SetWindowTextW(self.hwnd, wide(&title).as_ptr()) };
             }
         }
-        refresh(self.hwnd);
+        let c = client(self.hwnd);
+        self.chrome.invalidate_chrome(
+            self.hwnd,
+            c.right,
+            self.banner_height(),
+            self.panel_height(),
+        );
+        self.chrome.invalidate_status(self.hwnd, c.right, c.bottom);
     }
 
     pub(super) fn current_parse_badge(&self) -> ParseBadge {
@@ -872,24 +915,13 @@ impl Window {
                 self.zoom = actual_zoom;
             }
         }
-        let tab_labels: Vec<String> = self
-            .tabs
-            .iter()
-            .map(|tab| {
-                if tab.pinned {
-                    format!("📌 {}", tab.label)
-                } else {
-                    tab.label.clone()
-                }
-            })
-            .collect();
         let tabs: Vec<_> = self
             .tabs
             .iter()
-            .zip(&tab_labels)
-            .map(|(tab, label)| crate::chrome::Tab {
-                label: label.as_str(),
+            .map(|tab| crate::chrome::Tab {
+                label: tab.label.as_str(),
                 dirty: tab.dirty(),
+                pinned: tab.pinned,
                 language: tab.language,
             })
             .collect();
@@ -1004,17 +1036,22 @@ impl App {
             }
         }
         if url.starts_with('#') {
-            if let Some(cp) = self.windows[win_idx].preview_rendered.heading_offset(url) {
-                editor::scroll_preview_to(self.windows[win_idx].preview, cp);
-                self.windows[win_idx].notice.clear();
-            } else {
-                self.windows[win_idx].notice = format!("Heading not found: {url}");
+            if !self.windows[win_idx].preview.is_null() {
+                if let Some(cp) = self.windows[win_idx].preview_rendered.heading_offset(url) {
+                    editor::scroll_preview_to(self.windows[win_idx].preview, cp);
+                    self.windows[win_idx].notice.clear();
+                } else {
+                    self.windows[win_idx].notice = format!("Heading not found: {url}");
+                }
             }
             refresh(hwnd);
             return;
         }
         self.windows[win_idx].notice = format!("Couldn't open link: {url}");
-        refresh(hwnd);
+        let c = client(hwnd);
+        self.windows[win_idx]
+            .chrome
+            .invalidate_status(hwnd, c.right, c.bottom);
     }
 
     pub(super) fn hit_window(&self, win_idx: usize, x: i32, y: i32) -> Hit {
@@ -1086,7 +1123,9 @@ impl App {
         window.chrome = Chrome::new(dpi);
         window.chrome.set_distraction_free(df);
         let fonts = WindowFonts::new(&window.chrome);
-        editor::set_font(window.preview, fonts.preview);
+        if !window.preview.is_null() {
+            editor::set_font(window.preview, fonts.preview);
+        }
         for edit in window.editors() {
             editor::set_font(edit, fonts.edit);
         }

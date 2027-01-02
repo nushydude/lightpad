@@ -543,3 +543,123 @@ fn bl068_the_focused_banner_button_is_marked() {
     assert_eq!(paint(None), [false; 3]);
     assert_eq!(paint(Some(Hit::ConflictSaveCopy)), [false, true, false]);
 }
+
+#[test]
+fn pinned_tab_label_encodes_pin_prefix_without_string_clone() {
+    let expected: Vec<u16> = "📌 notes.rs".encode_utf16().collect();
+    let mut encoded = Vec::new();
+    super::paint::encode_pinned_label("notes.rs", &mut encoded);
+    assert_eq!(encoded, expected);
+
+    // Ensure chrome::Tab accepts borrowed &str plus pinned flag.
+    let raw = String::from("notes.rs");
+    let tab = super::Tab {
+        label: raw.as_str(),
+        dirty: false,
+        pinned: true,
+        language: Language::Rust,
+    };
+    assert!(tab.pinned);
+    assert_eq!(tab.label, "notes.rs");
+
+    // Verify pinned tab renders differently from unpinned tab onto a GDI DC.
+    let chrome = Chrome::new(96);
+    let (width, upper) = (600, chrome.top());
+    let sample_pixels = |pinned| unsafe {
+        let screen = GetDC(null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, width, upper);
+        let old = SelectObject(dc, bitmap as _);
+        let tabs = [super::Tab {
+            label: "notes.rs",
+            dirty: false,
+            pinned,
+            language: Language::Rust,
+        }];
+        let view = View {
+            tabs: &tabs,
+            active: 0,
+            first_tab: 0,
+            hover: Hit::None,
+            focus: None,
+            open_menu: None,
+            status: "",
+            status_is_error: false,
+            show_language: false,
+            status_segments: None,
+            language_label: "",
+            can_format: false,
+            parse_state: ParseState::None,
+            update_label: None,
+            banner: Banner::None,
+            panel_height: 0,
+            results_height: 0,
+            dark: false,
+            gutter: None,
+            divider: None,
+        };
+        let p = Palette::LIGHT;
+        chrome.draw_top(dc, width, upper, &view, &p);
+        let tab_r = chrome.tab_rect(0, 0, chrome.scale(206));
+        let mut pixels = Vec::new();
+        for y in (tab_r.top + 4)..(tab_r.bottom - 4) {
+            for x in (tab_r.left + 32)..(tab_r.right - 30) {
+                pixels.push(GetPixel(dc, x, y));
+            }
+        }
+        SelectObject(dc, old);
+        DeleteObject(bitmap as _);
+        DeleteDC(dc);
+        ReleaseDC(null_mut(), screen);
+        pixels
+    };
+    assert_ne!(sample_pixels(false), sample_pixels(true));
+}
+
+#[test]
+fn targeted_rect_helpers_and_intersection_check() {
+    let chrome = Chrome::new(96);
+    let top_r = chrome.chrome_rect(800, 34, 40);
+    assert_eq!(top_r.left, 0);
+    assert_eq!(top_r.top, 0);
+    assert_eq!(top_r.right, 800);
+    assert_eq!(top_r.bottom, chrome.top() + 34 + 40);
+
+    let status_r = chrome.status_rect(800, 600);
+    assert_eq!(status_r.left, 0);
+    assert_eq!(status_r.top, 600 - chrome.bottom());
+    assert_eq!(status_r.right, 800);
+    assert_eq!(status_r.bottom, 600);
+
+    let gutter_r = chrome.gutter_rect(48, top_r.bottom, 600 - chrome.bottom() - top_r.bottom);
+    assert_eq!(gutter_r.left, 0);
+    assert_eq!(gutter_r.top, top_r.bottom);
+    assert_eq!(gutter_r.right, 48);
+    assert_eq!(gutter_r.bottom, status_r.top);
+
+    // Non-overlapping bands must not intersect.
+    assert!(!super::layout::rects_intersect(top_r, status_r));
+    assert!(!super::layout::rects_intersect(top_r, gutter_r));
+    assert!(!super::layout::rects_intersect(gutter_r, status_r));
+    assert!(super::layout::rects_intersect(
+        status_r,
+        RECT {
+            left: 10,
+            top: status_r.top + 2,
+            right: 20,
+            bottom: status_r.bottom,
+        }
+    ));
+
+    // Zero/negative bounds clamp cleanly.
+    let zero_status = chrome.status_rect(-10, -5);
+    assert_eq!(
+        (
+            zero_status.left,
+            zero_status.top,
+            zero_status.right,
+            zero_status.bottom
+        ),
+        (0, 0, 0, 0)
+    );
+}
