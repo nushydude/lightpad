@@ -9,6 +9,7 @@ const { after, test } = require("node:test");
 
 const {
   addBacklogItem,
+  archiveBacklogItems,
   listBacklogItems,
   updateBacklogStatus,
   validateBacklog,
@@ -212,4 +213,86 @@ test("validateBacklog rejects duplicate IDs, invalid enums, bad columns, empty t
   assert.equal(headerRes.ok, false);
   assert.ok(headerRes.errors.some((e) => /header mismatch/.test(e)));
   assert.ok(headerRes.errors.some((e) => /Missing required section "## Completed"/.test(e)));
+});
+
+test("CLI supports --help/-h, rejects unknown flags, and allows --prefixed values", () => {
+  for (const flag of ["--help", "-h"]) {
+    const res = spawnSync(process.execPath, ["scripts/backlog.js", flag], {
+      cwd: REPO,
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.match(res.stdout, /Usage:/);
+  }
+
+  const badFlag = spawnSync(process.execPath, ["scripts/backlog.js", "list", "--prio", "P1"], {
+    cwd: REPO,
+    encoding: "utf8",
+  });
+  assert.notEqual(badFlag.status, 0);
+  assert.match(badFlag.stderr, /Unknown flag --prio/);
+
+  const file = fixtureFile("flags.md");
+  const prefixed = spawnSync(
+    process.execPath,
+    ["scripts/backlog.js", "--file", file, "status", "BL-001", "open", "--note", "--flag test"],
+    { cwd: REPO, encoding: "utf8" },
+  );
+  assert.equal(prefixed.status, 0, prefixed.stderr || prefixed.stdout);
+  assert.equal(listBacklogItems(file).find((i) => i.id === "BL-001").notes, "--flag test");
+
+  const eqFlag = spawnSync(
+    process.execPath,
+    ["scripts/backlog.js", "--file", file, "list", "--priority=P1", "--json"],
+    { cwd: REPO, encoding: "utf8" },
+  );
+  assert.equal(eqFlag.status, 0, eqFlag.stderr || eqFlag.stdout);
+  assert.equal(JSON.parse(eqFlag.stdout).length, 1);
+});
+
+test("archiveBacklogItems moves completed rows, preserves max+1 IDs, and validates cross-archive duplicates", () => {
+  const file = fixtureFile("archive-main.md");
+  const archive = path.join(tempRoot, "archive-done.md");
+
+  const moved = archiveBacklogItems(file, { archivePath: archive });
+  assert.equal(moved.movedCount, 1);
+  assert.equal(moved.keptCount, 0);
+  assert.equal(listBacklogItems(file, { status: "done" }).length, 0);
+
+  const archiveMd = fs.readFileSync(archive, "utf8");
+  assert.match(archiveMd, /BL-005/);
+  assert.equal(
+    validateBacklog(fs.readFileSync(file, "utf8"), { archiveMarkdown: archiveMd }).ok,
+    true,
+  );
+
+  const created = addBacklogItem(
+    file,
+    {
+      title: "After archive",
+      priority: "P2",
+      category: "cleanup",
+      area: "scripts",
+      effort: "S",
+    },
+    { archivePath: archive },
+  );
+  assert.equal(created.id, "BL-006");
+
+  const dupMain = fixtureFile("archive-dup.md", [
+    "## Active Backlog",
+    "",
+    "| ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |",
+    "|---|---|---|---|---|---|---|---|",
+    "| BL-005 | P1 | bug | window | S | open | Collides with archive | - |",
+    "",
+    "## Completed",
+    "",
+    "| ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |",
+    "|---|---|---|---|---|---|---|---|",
+    "",
+  ].join("\n"));
+  const dupRes = validateBacklog(fs.readFileSync(dupMain, "utf8"), { archiveMarkdown: archiveMd });
+  assert.equal(dupRes.ok, false);
+  assert.ok(dupRes.errors.some((e) => /duplicate ID "BL-005"/.test(e)));
 });

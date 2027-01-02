@@ -6,6 +6,7 @@ const path = require("node:path");
 
 const REPO_ROOT = path.resolve(__dirname, "..");
 const DEFAULT_BACKLOG_PATH = path.join(REPO_ROOT, "BACKLOG.md");
+const DEFAULT_ARCHIVE_PATH = path.join(REPO_ROOT, "docs", "BACKLOG_ARCHIVE.md");
 
 const VALID_PRIORITIES = ["P0", "P1", "P2", "P3"];
 const VALID_CATEGORIES = ["perf", "ux", "cleanup", "bug", "feature", "arch"];
@@ -150,9 +151,14 @@ function formatId(num) {
   return `BL-${String(num).padStart(3, "0")}`;
 }
 
-function nextBacklogId(parsed) {
+function nextBacklogId(parsed, archiveParsed = null) {
   let maxId = 0;
-  for (const row of [...parsed.active.rows, ...parsed.completed.rows]) {
+  const rows = [
+    ...parsed.active.rows,
+    ...parsed.completed.rows,
+    ...(archiveParsed ? archiveParsed.completed.rows : []),
+  ];
+  for (const row of rows) {
     const match = ID_RE.exec(row.id);
     if (match) {
       const n = Number(match[1]);
@@ -160,6 +166,43 @@ function nextBacklogId(parsed) {
     }
   }
   return formatId(maxId + 1);
+}
+
+function resolveArchivePath(filePath, explicitArchive = null) {
+  if (explicitArchive) return path.resolve(explicitArchive);
+  return path.resolve(filePath) === DEFAULT_BACKLOG_PATH ? DEFAULT_ARCHIVE_PATH : null;
+}
+
+function parseArchive(markdown) {
+  const eol = markdown.includes("\r\n") ? "\r\n" : "\n";
+  const lines = markdown.split(/\r?\n/);
+  const completed = parseTableSection(lines, COMPLETED_HEADING);
+  return { eol, lines, completed };
+}
+
+function serializeArchive(archiveParsed, completedRows) {
+  const outLines = [...archiveParsed.lines];
+  const formatted = completedRows.map(formatTableRow);
+  outLines.splice(
+    archiveParsed.completed.sepIdx + 1,
+    archiveParsed.completed.endIdx - (archiveParsed.completed.sepIdx + 1),
+    ...formatted,
+  );
+  return outLines.join(archiveParsed.eol);
+}
+
+function emptyArchiveMarkdown(eol = "\n") {
+  return [
+    "# Project Backlog Archive",
+    "",
+    "Completed items archived from [`BACKLOG.md`](../BACKLOG.md) via `node scripts/backlog.js archive`.",
+    "",
+    COMPLETED_HEADING,
+    "",
+    `| ${COMPLETED_HEADER_CELLS.join(" | ")} |`,
+    "|---|---|---|---|---|---|---|---|",
+    "",
+  ].join(eol);
 }
 
 function sortActiveRows(rows) {
@@ -196,6 +239,7 @@ function serializeWithTables(parsed, activeRows, completedRows) {
 
 function writeAtomic(filePath, content) {
   const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
   const tmpPath = path.join(dir, `.${path.basename(filePath)}.${process.pid}.tmp`);
   fs.writeFileSync(tmpPath, content, "utf8");
   fs.renameSync(tmpPath, filePath);
@@ -207,21 +251,22 @@ function assertValidEnum(value, allowed, label) {
   }
 }
 
-function validateBacklog(markdown, { validAreas = loadValidAreas() } = {}) {
+function validateBacklog(markdown, { validAreas = loadValidAreas(), archiveMarkdown = null } = {}) {
   const errors = [];
   const parsed = parseBacklog(markdown);
 
-  const checkHeader = (section, heading, expectedHeader) => {
+  const checkHeader = (section, heading, expectedHeader, label = "") => {
+    const prefix = label ? `${label}: ` : "";
     if (!section.found) {
-      errors.push(`Missing required section "${heading}".`);
+      errors.push(`${prefix}Missing required section "${heading}".`);
       return;
     }
     if (section.sepIdx === -1 || !section.headerCells) {
-      errors.push(`Section "${heading}" is missing a valid Markdown table.`);
+      errors.push(`${prefix}Section "${heading}" is missing a valid Markdown table.`);
       return;
     }
     if (JSON.stringify(section.headerCells) !== JSON.stringify(expectedHeader)) {
-      errors.push(`Section "${heading}" header mismatch. Expected: ${expectedHeader.join(" | ")}`);
+      errors.push(`${prefix}Section "${heading}" header mismatch. Expected: ${expectedHeader.join(" | ")}`);
     }
   };
 
@@ -229,38 +274,39 @@ function validateBacklog(markdown, { validAreas = loadValidAreas() } = {}) {
   checkHeader(parsed.completed, COMPLETED_HEADING, COMPLETED_HEADER_CELLS);
 
   const seenIds = new Map();
-  const checkRows = (rows, expectedStatuses, sectionName) => {
+  const checkRows = (rows, expectedStatuses, sectionName, label = "") => {
+    const prefix = label ? `${label}: ` : "";
     for (const row of rows) {
       if (row.cells.length !== 8) {
-        errors.push(`Line ${row.lineNumber} (${sectionName}): expected 8 columns, got ${row.cells.length}.`);
+        errors.push(`${prefix}Line ${row.lineNumber} (${sectionName}): expected 8 columns, got ${row.cells.length}.`);
         continue;
       }
       if (!ID_RE.test(row.id)) {
-        errors.push(`Line ${row.lineNumber} (${sectionName}): invalid ID "${row.id}" (expected BL-NNN).`);
+        errors.push(`${prefix}Line ${row.lineNumber} (${sectionName}): invalid ID "${row.id}" (expected BL-NNN).`);
       } else if (seenIds.has(row.id)) {
-        errors.push(`Line ${row.lineNumber} (${sectionName}): duplicate ID "${row.id}" (first seen on line ${seenIds.get(row.id)}).`);
+        errors.push(`${prefix}Line ${row.lineNumber} (${sectionName}): duplicate ID "${row.id}" (first seen at ${seenIds.get(row.id)}).`);
       } else {
-        seenIds.set(row.id, row.lineNumber);
+        seenIds.set(row.id, label ? `${label} line ${row.lineNumber}` : `line ${row.lineNumber}`);
       }
       if (!VALID_PRIORITIES.includes(row.priority)) {
-        errors.push(`Line ${row.lineNumber} (${row.id}): invalid priority "${row.priority}".`);
+        errors.push(`${prefix}Line ${row.lineNumber} (${row.id}): invalid priority "${row.priority}".`);
       }
       if (!VALID_CATEGORIES.includes(row.category)) {
-        errors.push(`Line ${row.lineNumber} (${row.id}): invalid category "${row.category}".`);
+        errors.push(`${prefix}Line ${row.lineNumber} (${row.id}): invalid category "${row.category}".`);
       }
       if (!validAreas.includes(row.area)) {
-        errors.push(`Line ${row.lineNumber} (${row.id}): invalid area "${row.area}".`);
+        errors.push(`${prefix}Line ${row.lineNumber} (${row.id}): invalid area "${row.area}".`);
       }
       if (!VALID_EFFORTS.includes(row.effort)) {
-        errors.push(`Line ${row.lineNumber} (${row.id}): invalid effort "${row.effort}".`);
+        errors.push(`${prefix}Line ${row.lineNumber} (${row.id}): invalid effort "${row.effort}".`);
       }
       if (!VALID_STATUSES.includes(row.status)) {
-        errors.push(`Line ${row.lineNumber} (${row.id}): invalid status "${row.status}".`);
+        errors.push(`${prefix}Line ${row.lineNumber} (${row.id}): invalid status "${row.status}".`);
       } else if (!expectedStatuses.includes(row.status)) {
-        errors.push(`Line ${row.lineNumber} (${row.id}): status "${row.status}" is not allowed in "${sectionName}".`);
+        errors.push(`${prefix}Line ${row.lineNumber} (${row.id}): status "${row.status}" is not allowed in "${sectionName}".`);
       }
       if (!row.title.trim()) {
-        errors.push(`Line ${row.lineNumber} (${row.id}): title must not be empty.`);
+        errors.push(`${prefix}Line ${row.lineNumber} (${row.id}): title must not be empty.`);
       }
     }
   };
@@ -268,11 +314,22 @@ function validateBacklog(markdown, { validAreas = loadValidAreas() } = {}) {
   if (parsed.active.sepIdx !== -1) checkRows(parsed.active.rows, ACTIVE_STATUSES, ACTIVE_HEADING);
   if (parsed.completed.sepIdx !== -1) checkRows(parsed.completed.rows, CLOSED_STATUSES, COMPLETED_HEADING);
 
+  let archivedCount = 0;
+  if (archiveMarkdown !== null) {
+    const archiveParsed = parseArchive(archiveMarkdown);
+    checkHeader(archiveParsed.completed, COMPLETED_HEADING, COMPLETED_HEADER_CELLS, "archive");
+    if (archiveParsed.completed.sepIdx !== -1) {
+      checkRows(archiveParsed.completed.rows, CLOSED_STATUSES, COMPLETED_HEADING, "archive");
+      archivedCount = archiveParsed.completed.rows.length;
+    }
+  }
+
   return {
     ok: errors.length === 0,
     errors,
     activeCount: parsed.active.rows.length,
     completedCount: parsed.completed.rows.length,
+    archivedCount,
   };
 }
 
@@ -331,7 +388,11 @@ function listBacklogItems(filePath = DEFAULT_BACKLOG_PATH, filters = {}) {
   }));
 }
 
-function addBacklogItem(filePath = DEFAULT_BACKLOG_PATH, input = {}, { validAreas = loadValidAreas() } = {}) {
+function addBacklogItem(
+  filePath = DEFAULT_BACKLOG_PATH,
+  input = {},
+  { validAreas = loadValidAreas(), archivePath = null } = {},
+) {
   const title = normalizeText(input.title);
   if (!title) throw new Error("--title is required and cannot be empty.");
   const priority = String(input.priority || "").trim().toUpperCase();
@@ -349,12 +410,64 @@ function addBacklogItem(filePath = DEFAULT_BACKLOG_PATH, input = {}, { validArea
 
   const markdown = fs.readFileSync(filePath, "utf8");
   const parsed = parseBacklog(markdown);
-  const id = nextBacklogId(parsed);
+  const resolvedArchive = resolveArchivePath(filePath, archivePath);
+  const archiveParsed = resolvedArchive && fs.existsSync(resolvedArchive)
+    ? parseArchive(fs.readFileSync(resolvedArchive, "utf8"))
+    : null;
+  const id = nextBacklogId(parsed, archiveParsed);
   const item = { id, priority, category, area, effort, status, title, notes };
   const nextActive = sortActiveRows([...parsed.active.rows, item]);
   const updated = serializeWithTables(parsed, nextActive, parsed.completed.rows);
   writeAtomic(filePath, updated);
   return item;
+}
+
+function archiveBacklogItems(
+  filePath = DEFAULT_BACKLOG_PATH,
+  { archivePath = null, keep = 0, dryRun = false } = {},
+) {
+  const keepCount = Number(keep);
+  if (!Number.isInteger(keepCount) || keepCount < 0) {
+    throw new Error(`Invalid --keep value "${keep}". Expected a non-negative integer.`);
+  }
+  const targetArchive = resolveArchivePath(filePath, archivePath) || DEFAULT_ARCHIVE_PATH;
+  const markdown = fs.readFileSync(filePath, "utf8");
+  const parsed = parseBacklog(markdown);
+  if (parsed.completed.sepIdx === -1) {
+    throw new Error("BACKLOG.md is missing the Completed markdown table.");
+  }
+
+  const keptRows = parsed.completed.rows.slice(0, keepCount);
+  const toMove = parsed.completed.rows.slice(keepCount);
+  if (toMove.length === 0) {
+    return { movedCount: 0, keptCount: keptRows.length, archivePath: targetArchive, dryRun };
+  }
+
+  const existingArchiveMd = fs.existsSync(targetArchive)
+    ? fs.readFileSync(targetArchive, "utf8")
+    : emptyArchiveMarkdown(parsed.eol);
+  const archiveParsed = parseArchive(existingArchiveMd);
+  if (archiveParsed.completed.sepIdx === -1) {
+    throw new Error(`Archive file "${targetArchive}" is missing the Completed markdown table.`);
+  }
+
+  const existingIds = new Set(archiveParsed.completed.rows.map((row) => row.id));
+  const uniqueToMove = toMove.filter((row) => !existingIds.has(row.id));
+  const nextArchiveRows = [...uniqueToMove, ...archiveParsed.completed.rows];
+
+  if (!dryRun) {
+    writeAtomic(targetArchive, serializeArchive(archiveParsed, nextArchiveRows));
+    writeAtomic(filePath, serializeWithTables(parsed, parsed.active.rows, keptRows));
+  }
+
+  return {
+    movedCount: toMove.length,
+    archivedNewCount: uniqueToMove.length,
+    keptCount: keptRows.length,
+    totalArchivedCount: nextArchiveRows.length,
+    archivePath: targetArchive,
+    dryRun,
+  };
 }
 
 function updateBacklogStatus(
@@ -402,16 +515,38 @@ function updateBacklogStatus(
   return updatedItem;
 }
 
+const BOOLEAN_FLAGS = new Set(["help", "json", "dry-run"]);
+const GLOBAL_FLAGS = ["file", "archive", "help"];
+const COMMAND_FLAGS = {
+  check: [],
+  list: ["status", "priority", "category", "area", "effort", "search", "json"],
+  add: ["title", "priority", "category", "area", "effort", "status", "ref", "notes"],
+  status: ["note"],
+  archive: ["keep", "dry-run"],
+  help: [],
+};
+
 function parseCliArgs(argv) {
   const positional = [];
   const flags = {};
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
-    if (token.startsWith("--")) {
-      const key = token.slice(2);
-      if (key === "json") {
-        flags.json = true;
-      } else if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) {
+    if (token === "-h") {
+      flags.help = true;
+    } else if (token.startsWith("--")) {
+      const eqIdx = token.indexOf("=");
+      const key = eqIdx === -1 ? token.slice(2) : token.slice(2, eqIdx);
+      if (!key) {
+        throw new Error(`Invalid flag "${token}".`);
+      }
+      if (BOOLEAN_FLAGS.has(key)) {
+        if (eqIdx !== -1) {
+          throw new Error(`Flag --${key} does not take a value.`);
+        }
+        flags[key] = true;
+      } else if (eqIdx !== -1) {
+        flags[key] = token.slice(eqIdx + 1);
+      } else if (i + 1 < argv.length) {
         flags[key] = argv[i + 1];
         i += 1;
       } else {
@@ -424,13 +559,24 @@ function parseCliArgs(argv) {
   return { positional, flags };
 }
 
+function validateCliFlags(cmd, flags) {
+  const allowed = new Set([...GLOBAL_FLAGS, ...(COMMAND_FLAGS[cmd] || [])]);
+  for (const key of Object.keys(flags)) {
+    if (!allowed.has(key)) {
+      throw new Error(`Unknown flag --${key}.`);
+    }
+  }
+}
+
 function printUsage() {
   console.log([
     "Usage:",
-    "  node scripts/backlog.js [--file <path>] list [--status <s>|all] [--priority <P0-P3>] [--category <cat>] [--area <area>] [--effort <S|M|L>] [--search <q>] [--json]",
-    "  node scripts/backlog.js [--file <path>] add --title <text> --priority <P0-P3> --category <cat> --area <area> --effort <S|M|L> [--status open|in-progress|blocked] [--ref <text>]",
+    "  node scripts/backlog.js [--file <path>] [--archive <path>] list [--status <s>|all] [--priority <P0-P3>] [--category <cat>] [--area <area>] [--effort <S|M|L>] [--search <q>] [--json]",
+    "  node scripts/backlog.js [--file <path>] [--archive <path>] add --title <text> --priority <P0-P3> --category <cat> --area <area> --effort <S|M|L> [--status open|in-progress|blocked] [--ref <text>]",
     "  node scripts/backlog.js [--file <path>] status <BL-NNN> <open|in-progress|blocked|done|wontfix> [--note <text>]",
-    "  node scripts/backlog.js [--file <path>] check",
+    "  node scripts/backlog.js [--file <path>] [--archive <path>] archive [--keep <N>] [--dry-run]",
+    "  node scripts/backlog.js [--file <path>] [--archive <path>] check",
+    "  node scripts/backlog.js --help",
   ].join("\n"));
 }
 
@@ -438,20 +584,30 @@ function runCli(argv = process.argv.slice(2)) {
   const { positional, flags } = parseCliArgs(argv);
   const cmd = positional[0];
   const filePath = flags.file ? path.resolve(flags.file) : DEFAULT_BACKLOG_PATH;
+  const archivePath = resolveArchivePath(filePath, flags.archive || null);
 
-  if (!cmd || cmd === "help" || cmd === "--help") {
+  if (flags.help || !cmd || cmd === "help") {
     printUsage();
     return 0;
   }
 
+  if (!Object.prototype.hasOwnProperty.call(COMMAND_FLAGS, cmd)) {
+    throw new Error(`Unknown subcommand "${cmd}".`);
+  }
+  validateCliFlags(cmd, flags);
+
   if (cmd === "check") {
     const markdown = fs.readFileSync(filePath, "utf8");
-    const result = validateBacklog(markdown);
+    const archiveMarkdown = archivePath && fs.existsSync(archivePath)
+      ? fs.readFileSync(archivePath, "utf8")
+      : null;
+    const result = validateBacklog(markdown, { archiveMarkdown });
     if (!result.ok) {
       for (const err of result.errors) console.error(`ERROR: ${err}`);
       return 1;
     }
-    console.log(`Backlog OK (${result.activeCount} active, ${result.completedCount} completed)`);
+    const suffix = archiveMarkdown !== null ? `; archive OK (${result.archivedCount} archived)` : "";
+    console.log(`Backlog OK (${result.activeCount} active, ${result.completedCount} completed)${suffix}`);
     return 0;
   }
 
@@ -487,7 +643,8 @@ function runCli(argv = process.argv.slice(2)) {
       effort: flags.effort,
       status: flags.status,
       ref: flags.ref,
-    });
+      notes: flags.notes,
+    }, { archivePath });
     console.log(`Added ${item.id}: ${formatTableRow(item)}`);
     return 0;
   }
@@ -497,6 +654,21 @@ function runCli(argv = process.argv.slice(2)) {
     if (!id || !nextStatus) throw new Error("Usage: backlog.js status <BL-NNN> <new-status> [--note <text>]");
     const updated = updateBacklogStatus(filePath, id, nextStatus, { note: flags.note || "" });
     console.log(`Updated ${updated.id} -> ${updated.status}: ${formatTableRow(updated)}`);
+    return 0;
+  }
+
+  if (cmd === "archive") {
+    const result = archiveBacklogItems(filePath, {
+      archivePath: flags.archive || null,
+      keep: flags.keep !== undefined ? Number(flags.keep) : 0,
+      dryRun: Boolean(flags["dry-run"]),
+    });
+    if (result.movedCount === 0) {
+      console.log(`Nothing to archive (${result.keptCount} completed kept).`);
+      return 0;
+    }
+    const prefix = result.dryRun ? "[dry-run] Would archive" : "Archived";
+    console.log(`${prefix} ${result.movedCount} item(s) to ${path.relative(REPO_ROOT, result.archivePath) || result.archivePath} (${result.keptCount} kept).`);
     return 0;
   }
 
@@ -528,5 +700,6 @@ module.exports = {
   listBacklogItems,
   addBacklogItem,
   updateBacklogStatus,
+  archiveBacklogItems,
   runCli,
 };

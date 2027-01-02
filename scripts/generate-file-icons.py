@@ -7,6 +7,7 @@ contact sheet for verification.
 
 from __future__ import annotations
 
+import argparse
 import io
 import os
 import struct
@@ -18,9 +19,6 @@ from PIL import Image, ImageDraw, ImageFont
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ICONS_DIR = REPO_ROOT / "assets" / "icons"
-PREVIEW_PATH = Path(
-    r"C:\Users\CDAND\.gemini\antigravity\brain\3bdd5473-aabf-4540-8b5f-fa5292c03ba8\scratch\icons_preview.png"
-)
 
 # (resource_id, filename, badge_text, badge_hex)
 FILE_ICONS: list[tuple[int, str, str, str]] = [
@@ -396,8 +394,7 @@ def write_ico(path: Path, frames: Sequence[tuple[int, bytes]]) -> None:
     path.write_bytes(header + bytes(entries) + bytes(payload))
 
 
-def build_contact_sheet(rendered: dict[int, dict[int, Image.Image]]) -> None:
-    PREVIEW_PATH.parent.mkdir(parents=True, exist_ok=True)
+def build_contact_sheet(rendered: dict[int, dict[int, Image.Image]], preview_path: Path) -> None:
     cols = 5
     rows = 3
     cell_w = 240
@@ -429,10 +426,20 @@ def build_contact_sheet(rendered: dict[int, dict[int, Image.Image]]) -> None:
             sheet.alpha_composite(frames[16], (x0 + 162, y0 + 62))
             draw.text((x0, y0 + 106), f"#{res_id} {badge} ({fname})", font=label_font, fill=txt_col)
 
-    sheet.save(PREVIEW_PATH, format="PNG")
+    preview_path.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(preview_path, format="PNG")
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate Lightpad Windows file-type .ico assets.")
+    parser.add_argument(
+        "--preview",
+        type=Path,
+        default=None,
+        help="Optional output path for a PNG visual contact sheet.",
+    )
+    args = parser.parse_args()
+
     ICONS_DIR.mkdir(parents=True, exist_ok=True)
     rendered: dict[int, dict[int, Image.Image]] = {}
 
@@ -455,8 +462,9 @@ def main() -> None:
         rendered[res_id] = frames_img
         print(f"Generated {out_path.relative_to(REPO_ROOT)} ({out_path.stat().st_size} bytes)")
 
-    build_contact_sheet(rendered)
-    print(f"Preview contact sheet: {PREVIEW_PATH}")
+    if args.preview is not None:
+        build_contact_sheet(rendered, args.preview)
+        print(f"Preview contact sheet: {args.preview}")
 
 
 if __name__ == "__main__":

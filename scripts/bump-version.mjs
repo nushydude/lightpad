@@ -15,7 +15,11 @@ export function computeNextVersion(currentVersion, target) {
   const minor = Number(match[2]);
   const patch = Number(match[3]);
 
-  if (target === 'patch') return `${major}.${minor}.${patch + 1}`;
+  if (target === 'patch') {
+    // Graduate a prerelease (e.g. 0.14.2-rc.1) to its stable counterpart (0.14.2).
+    if (match[4]) return `${major}.${minor}.${patch}`;
+    return `${major}.${minor}.${patch + 1}`;
+  }
   if (target === 'minor') return `${major}.${minor + 1}.0`;
   if (target === 'major') return `${major + 1}.0.0`;
 

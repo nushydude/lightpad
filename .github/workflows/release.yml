@@ -105,12 +105,17 @@ jobs:
       - name: Verify version consistency
         run: node scripts/bump-version.mjs --check
 
-      - name: Verify formatting, clippy, and tests
-        shell: pwsh
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked
+      - name: Run script tests
+        run: node --test test/backlog.test.js test/release-scripts.test.js
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint Rust with Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run Rust tests
+        run: cargo test --locked
 
       - name: Build release binary
         run: cargo build --release --locked
@@ -179,6 +184,11 @@ jobs:
               --repo "${GITHUB_REPOSITORY}" \
               --clobber
             EDIT_FLAGS=(--repo "${GITHUB_REPOSITORY}" --title "Lightpad v${VERSION}" --notes-file release-notes.md)
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              EDIT_FLAGS+=(--prerelease)
+            else
+              EDIT_FLAGS+=(--prerelease=false)
+            fi
             if [ "$KEEP_DRAFT" != "true" ]; then
               EDIT_FLAGS+=(--draft=false)
             fi

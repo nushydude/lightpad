@@ -19,7 +19,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=assets/lightpad.ico");
     println!("cargo:rerun-if-changed=assets/lightpad.manifest");
-    println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
     for &(path, _) in FILE_ICONS {
         println!("cargo:rerun-if-changed={path}");
     }
@@ -29,9 +29,13 @@ fn main() {
         let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".into());
         let core = version.split(['-', '+']).next().unwrap_or("0.1.0");
         let manifest_version = format!("{core}.0");
-        let manifest = std::fs::read_to_string("assets/lightpad.manifest")
-            .expect("failed to read assets/lightpad.manifest")
-            .replace("0.1.0.0", &manifest_version);
+        let manifest_raw = std::fs::read_to_string("assets/lightpad.manifest")
+            .expect("failed to read assets/lightpad.manifest");
+        assert!(
+            manifest_raw.contains("0.1.0.0"),
+            "assets/lightpad.manifest must contain 0.1.0.0 version placeholder"
+        );
+        let manifest = manifest_raw.replace("0.1.0.0", &manifest_version);
 
         let mut res = winresource::WindowsResource::new();
         res.set_icon_with_id("assets/lightpad.ico", "1");
