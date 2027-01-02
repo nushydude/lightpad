@@ -96,7 +96,7 @@ impl App {
     }
 
     pub(super) fn recovery_banner(&self) -> Option<(String, bool)> {
-        if let Some(text) = &self.autosave_alert {
+        if let Some(text) = &self.autosave.alert {
             return Some((text.clone(), false));
         }
         let can_open = !self.preserved_draft_ids.is_empty();
@@ -150,7 +150,7 @@ impl App {
     }
 
     pub(super) fn dismiss_recovery_banner(&mut self, win_idx: usize) {
-        let autosave = self.autosave_alert.take().is_some();
+        let autosave = self.autosave.alert.take().is_some();
         if !autosave {
             self.recovery_alert = None;
         }
@@ -266,14 +266,15 @@ impl App {
         }
         if self.has_pending_draft_writes() {
             let now = Instant::now();
-            let since = *self.dirty_since.get_or_insert(now);
+            let since = *self.autosave.dirty_since.get_or_insert(now);
             let elapsed = now.saturating_duration_since(since);
-            if elapsed >= self.checkpoint_max_interval {
+            if elapsed >= self.autosave.max_interval {
                 self.autosave(win_idx);
                 return;
             }
             let remaining_ms = self
-                .checkpoint_max_interval
+                .autosave
+                .max_interval
                 .saturating_sub(elapsed)
                 .as_millis()
                 .min(u128::from(AUTOSAVE_DEBOUNCE_MS)) as u32;
@@ -303,14 +304,14 @@ impl App {
         if !self.keeps_session() {
             return;
         }
-        if let Some((_, retry_at)) = self.autosave_retry {
+        if let Some((_, retry_at)) = self.autosave.retry {
             let wait = retry_at.saturating_duration_since(Instant::now());
             if !wait.is_zero() {
                 self.arm_autosave(win_idx, wait);
                 return;
             }
         }
-        if let Some(running) = &mut self.autosaving {
+        if let Some(running) = &mut self.autosave.saving {
             running.again = true;
             return;
         }
@@ -322,10 +323,10 @@ impl App {
             return;
         }
         let (checkpoint, marks) = self.take_checkpoint(base_dir);
-        self.dirty_since = None;
+        self.autosave.dirty_since = None;
         let (send, done) = mpsc::channel();
         let worker = self.worker();
-        self.autosaving = Some(Autosaving {
+        self.autosave.saving = Some(Autosaving {
             done,
             marks,
             again: false,
@@ -356,17 +357,17 @@ impl App {
     /// Warns about the first failure of a run, and spaces out the attempts that follow.
     fn note_snapshot(&mut self, outcome: &SnapshotOutcome) {
         if *outcome == SnapshotOutcome::Ok {
-            if self.autosave_retry.take().is_some() && self.autosave_alert.take().is_some() {
+            if self.autosave.retry.take().is_some() && self.autosave.alert.take().is_some() {
                 self.sync_recovery_banner();
             }
             return;
         }
-        let failures = self.autosave_retry.map_or(0, |(count, _)| count) + 1;
+        let failures = self.autosave.retry.map_or(0, |(count, _)| count) + 1;
         let wait = (AUTOSAVE_MAX_WAIT * (1 << (failures - 1).min(4))).min(AUTOSAVE_MAX_BACKOFF);
-        self.autosave_retry = Some((failures, Instant::now() + wait));
+        self.autosave.retry = Some((failures, Instant::now() + wait));
         self.arm_autosave(0, wait);
         if failures == 1 {
-            self.autosave_alert = Some(format!(
+            self.autosave.alert = Some(format!(
                 "Unsaved edits are not backed up. {}",
                 format_snapshot_error(outcome)
             ));
@@ -389,7 +390,7 @@ impl App {
             return outcome;
         }
         let (checkpoint, marks) = self.take_checkpoint(base_dir);
-        self.dirty_since = None;
+        self.autosave.dirty_since = None;
         let outcome = checkpoint.write();
         self.finish_checkpoint(marks, &outcome);
         outcome
@@ -570,7 +571,7 @@ impl App {
 
     /// Takes the result of a background snapshot if it is there.
     pub(super) fn poll_autosave(&mut self) {
-        let Some(running) = &self.autosaving else {
+        let Some(running) = &self.autosave.saving else {
             return;
         };
         let outcome = match running.done.try_recv() {
@@ -584,14 +585,14 @@ impl App {
     /// Waits for a background snapshot. Needed before anything else changes the session folder or
     /// drops a draft, or that snapshot could bring the draft back.
     pub(super) fn settle_autosave(&mut self) {
-        if let Some(running) = &self.autosaving {
+        if let Some(running) = &self.autosave.saving {
             let outcome = running.done.recv().unwrap_or_else(|_| lost_snapshot());
             self.finish_autosave(outcome);
         }
     }
 
     fn finish_autosave(&mut self, outcome: SnapshotOutcome) {
-        let Some(running) = self.autosaving.take() else {
+        let Some(running) = self.autosave.saving.take() else {
             return;
         };
         self.finish_checkpoint(running.marks, &outcome);
@@ -631,7 +632,7 @@ impl App {
         }
         unsafe { KillTimer(self.notify_hwnd, TAKEOVER_TIMER) };
         self.session_dir = self.unowned_session.take();
-        self.autosave_alert = None;
+        self.autosave.alert = None;
         set_crash_owns_session(true);
         self.claim_handoff_title();
         let before = self.windows.len();
@@ -664,7 +665,7 @@ impl App {
                 unsafe { SetTimer(self.notify_hwnd, TAKEOVER_TIMER, 2_000, None) };
             }
             if self.settings.restore_session {
-                self.autosave_alert = Some(
+                self.autosave.alert = Some(
                     "Another Lightpad is running and keeps the session. Edits here are not backed up; save your work."
                         .into(),
                 );

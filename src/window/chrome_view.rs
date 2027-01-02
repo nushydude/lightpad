@@ -261,7 +261,7 @@ impl Window {
                 ..
             } = &tab.mode
             {
-                if tab.paging {
+                if tab.paging.loading {
                     let label = format!("Reading {}…", tab.label);
                     return (Some(label), BannerKind::Progress(None));
                 }
@@ -288,7 +288,7 @@ impl Window {
                 } else {
                     0.0
                 };
-                let what = if tab.small_view {
+                let what = if tab.paging.small_view {
                     "Following, read-only"
                 } else {
                     "Large file"
@@ -328,8 +328,8 @@ impl Window {
         let new_paper = unsafe { CreateSolidBrush(p.paper) };
         let new_input = unsafe { CreateSolidBrush(p.input_bg) };
         unsafe {
-            DeleteObject(std::mem::replace(&mut self.paper_brush, new_paper));
-            DeleteObject(std::mem::replace(&mut self.input_brush, new_input));
+            DeleteObject(std::mem::replace(&mut self.brushes.paper, new_paper));
+            DeleteObject(std::mem::replace(&mut self.brushes.input, new_input));
             theme_title_bar(self.hwnd, dark);
         }
         for control in self.controls.ui_handles() {
@@ -353,8 +353,8 @@ impl Window {
             editor::set_background(self.preview, p.paper, dark);
         }
         self.update_preview(true);
-        if self.toast_text.is_some() && !self.toast.is_null() {
-            unsafe { InvalidateRect(self.toast, null(), 0) };
+        if self.toast.text.is_some() && !self.toast.hwnd.is_null() {
+            unsafe { InvalidateRect(self.toast.hwnd, null(), 0) };
         }
         refresh(self.hwnd);
     }
@@ -392,10 +392,12 @@ impl Window {
         let (editor_top, editor_h, results_h) = self.editor_vertical_bounds();
         let show_clone = self.layout_editor_panes(client, editor_top, editor_h);
         if client.right > 0 {
-            let pending = self
-                .tabs
-                .get_mut(self.active)
-                .and_then(|tab| tab.pending_scroll_top.take().map(|top| (tab.edit, top)));
+            let pending = self.tabs.get_mut(self.active).and_then(|tab| {
+                tab.hibernate
+                    .pending_scroll_top
+                    .take()
+                    .map(|top| (tab.edit, top))
+            });
             if let Some((edit, top)) = pending {
                 if !edit.is_null() {
                     crate::window::tabs::restore_scroll_top(edit, Some(top));
@@ -484,22 +486,22 @@ impl Window {
         let edit_w = if right_pane_on {
             let usable_w = (content_w - divider_w).max(2);
             let min_pane = s(120).min(usable_w / 2);
-            ((usable_w as f32 * self.split_ratio).round() as i32)
+            ((usable_w as f32 * self.split_divider.ratio).round() as i32)
                 .clamp(min_pane, usable_w - min_pane)
         } else {
             content_w
         };
         if right_pane_on {
-            self.split_divider_rect = RECT {
+            self.split_divider.rect = RECT {
                 left: gutter_w + edit_w,
                 top: editor_top,
                 right: gutter_w + edit_w + divider_w,
                 bottom: editor_top + editor_h,
             };
-            self.split_divider_x = gutter_w + edit_w + (divider_w - s(1)) / 2;
+            self.split_divider.x = gutter_w + edit_w + (divider_w - s(1)) / 2;
         } else {
-            self.split_divider_rect = RECT::default();
-            self.split_divider_x = gutter_w + edit_w;
+            self.split_divider.rect = RECT::default();
+            self.split_divider.x = gutter_w + edit_w;
         }
         let left_id = self.left_tab().map(|t| t.id);
         let pad_h = if gutter_w > 0 { s(12) } else { s(18) };
@@ -666,11 +668,11 @@ impl Window {
     }
 
     pub(super) fn clear_preview_cache(&mut self) {
-        self.preview_cache_key = None;
-        self.preview_rendered = Rendered::default();
-        if self.preview_has_content && !self.preview.is_null() {
+        self.preview_cache.key = None;
+        self.preview_cache.rendered = Rendered::default();
+        if self.preview_cache.has_content && !self.preview.is_null() {
             editor::load(self.preview, "", true);
-            self.preview_has_content = false;
+            self.preview_cache.has_content = false;
         }
     }
 
@@ -698,7 +700,7 @@ impl Window {
             dark: self.dark,
             width_bucket,
         };
-        if !force && self.preview_cache_key == Some(key) {
+        if !force && self.preview_cache.key == Some(key) {
             return;
         }
         let opts = RenderOptions {
@@ -723,20 +725,24 @@ impl Window {
         }
         editor::render_preview(preview, &rendered);
         rendered.rtf = String::new();
-        self.preview_cache_key = Some(key);
-        self.preview_has_content = true;
-        self.preview_rendered = rendered;
+        self.preview_cache.key = Some(key);
+        self.preview_cache.has_content = true;
+        self.preview_cache.rendered = rendered;
         self.sync_preview_scroll();
         let c = client(self.hwnd);
         self.chrome.invalidate_status(self.hwnd, c.right, c.bottom);
     }
 
     pub(super) fn sync_preview_scroll(&self) {
-        if !self.preview_has_content || !self.right_pane_shown || self.preview.is_null() {
+        if !self.preview_cache.has_content || !self.right_pane_shown || self.preview.is_null() {
             return;
         }
         if let Some(tab) = self.selected() {
-            editor::sync_preview_scroll(tab.edit, self.preview, &self.preview_rendered.anchors);
+            editor::sync_preview_scroll(
+                tab.edit,
+                self.preview,
+                &self.preview_cache.rendered.anchors,
+            );
         }
     }
 
@@ -835,12 +841,12 @@ impl Window {
                     }
                     Mode::Unloaded(held) if held.loading => "Opening…".into(),
                     Mode::Unloaded(_) => "Not available · F5 to try again".into(),
-                    Mode::View { .. } if tab.paging => "Reading page…".into(),
+                    Mode::View { .. } if tab.paging.loading => "Reading page…".into(),
                     Mode::View { file: None, .. } => "Searching file…".into(),
                     Mode::View {
                         start, end, total, ..
-                    } if tab.follow.is_some() => {
-                        let problem = tab.follow.as_ref().and_then(|follow| follow.problem);
+                    } if tab.follow.active.is_some() => {
+                        let problem = tab.follow.active.as_ref().and_then(|follow| follow.problem);
                         let state = if let Some(problem) = problem {
                             format!("Following  ·  {problem}")
                         } else if self.follows_end() {
@@ -952,7 +958,7 @@ impl Window {
                 active: self.active,
                 first_tab: self.first_tab,
                 hover: self.hover,
-                focus: self.banner_focus,
+                focus: self.banner.focus,
                 open_menu: self.open_menu,
                 status: &snap.status,
                 status_is_error: snap.status_is_error,
@@ -969,7 +975,7 @@ impl Window {
                 gutter,
                 divider: self
                     .right_pane_shown
-                    .then_some((self.split_divider_rect, self.split_divider_x)),
+                    .then_some((self.split_divider.rect, self.split_divider.x)),
             },
         );
         if zoom_changed {
@@ -1037,7 +1043,11 @@ impl App {
         }
         if url.starts_with('#') {
             if !self.windows[win_idx].preview.is_null() {
-                if let Some(cp) = self.windows[win_idx].preview_rendered.heading_offset(url) {
+                if let Some(cp) = self.windows[win_idx]
+                    .preview_cache
+                    .rendered
+                    .heading_offset(url)
+                {
                     editor::scroll_preview_to(self.windows[win_idx].preview, cp);
                     self.windows[win_idx].notice.clear();
                 } else {
@@ -1057,7 +1067,7 @@ impl App {
     pub(super) fn hit_window(&self, win_idx: usize, x: i32, y: i32) -> Hit {
         let window = &self.windows[win_idx];
         if window.right_pane_shown {
-            let r = window.split_divider_rect;
+            let r = window.split_divider.rect;
             if x >= r.left && x < r.right && y >= r.top && y < r.bottom {
                 return Hit::PreviewDivider;
             }

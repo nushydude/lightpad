@@ -213,7 +213,7 @@ impl Drop for ValidationWorker {
 }
 
 pub(super) fn highlight_tab_now(tab: &mut Tab, enabled: bool, dark: bool) {
-    let enabled = enabled && tab.follow.is_none();
+    let enabled = enabled && tab.follow.active.is_none();
     tab.has_highlights = highlight_edit_now(tab.edit, tab.language, enabled, dark);
 }
 

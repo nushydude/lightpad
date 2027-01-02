@@ -429,7 +429,7 @@ fn bl145_large_find_all_forwards_byte_len_to_jump() {
     while Instant::now() < deadline {
         app.finish_jobs();
         if let Mode::View { start, .. } = app.windows[win].tabs[0].mode {
-            if !app.windows[win].tabs[0].paging && start == expected_start {
+            if !app.windows[win].tabs[0].paging.loading && start == expected_start {
                 break;
             }
         }

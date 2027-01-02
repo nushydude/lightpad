@@ -56,12 +56,12 @@ impl App {
                 let win = &mut self.windows[win_idx];
                 let tab = &mut win.tabs[tab_pos];
                 let auto_wrap = fill_tab(tab, path, loaded, indent);
-                tab.small_view = spec.paged;
+                tab.paging.small_view = spec.paged;
                 if let Some(follow) = spec.follow {
-                    tab.follow = follow.then(Follow::from_end);
+                    tab.follow.active = follow.then(Follow::from_end);
                 }
                 restore = spec.restore_pos.map(|pos| (tab.edit, pos));
-                if let Some(follow) = &mut tab.follow {
+                if let Some(follow) = &mut tab.follow.active {
                     if followed_end {
                         follow.jump = true;
                         follow.jump_from = None;
@@ -280,7 +280,7 @@ impl App {
             return;
         };
         let win = &mut self.windows[index];
-        win.comparing = false;
+        win.compare.comparing = false;
         match win.compared_text() {
             Some((shown, edits)) if shown == text => {
                 win.show_comparison(text, edits, summary);
@@ -288,7 +288,7 @@ impl App {
             // The text has changed since, so compare it again after a pause.
             _ => win.sync_comparison(),
         }
-        if let Some((step, _)) = win.pending_step.take() {
+        if let Some((step, _)) = win.compare.pending_step.take() {
             self.step_diff(index, step);
         }
     }

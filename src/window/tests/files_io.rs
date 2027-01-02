@@ -1431,7 +1431,7 @@ fn bl067_follow_scrolls_with_new_text_until_the_user_scrolls_up() {
     // Nothing runs until it is asked for.
     assert!(!app.windows[win].follow_timer);
     app.window_message(win, WM_TIMER, FOLLOW_TIMER, 0);
-    assert!(!app.windows[win].tabs[1].polling);
+    assert!(!app.windows[win].tabs[1].follow.polling);
 
     app.action(win, Action::FollowFile);
     assert!(app.windows[win].follow_timer);
@@ -1480,7 +1480,7 @@ fn bl067_follow_scrolls_with_new_text_until_the_user_scrolls_up() {
     poll_once(&mut app, win);
     assert!(editor::rests_at_end(edit));
     app.action(win, Action::FollowFile);
-    assert!(app.windows[win].tabs[1].follow.is_none() && !app.windows[win].follow_timer);
+    assert!(app.windows[win].tabs[1].follow.active.is_none() && !app.windows[win].follow_timer);
 }
 
 #[test]
@@ -1578,7 +1578,7 @@ fn bl067_followed_text_is_not_coloured() {
     assert!(!app.windows[win].tabs[1].has_highlights);
 
     app.action(win, Action::FollowFile);
-    assert!(app.windows[win].tabs[1].follow.is_none());
+    assert!(app.windows[win].tabs[1].follow.active.is_none());
     assert!(app.windows[win].tabs[1].has_highlights);
     assert_ne!(inks(), [plain; 2]);
 }
@@ -1713,7 +1713,7 @@ fn bl067_follow_survives_rotation_and_reload_and_stops_with_its_tab() {
     app.windows[win].activate(0);
     assert!(!app.windows[win].follow_timer);
     app.window_message(win, WM_TIMER, FOLLOW_TIMER, 0);
-    assert!(!app.windows[win].tabs[1].polling);
+    assert!(!app.windows[win].tabs[1].follow.polling);
     append_to(&path, "meanwhile\n");
     app.windows[win].activate(1);
     assert!(app.windows[win].follow_timer);
@@ -1756,7 +1756,7 @@ fn bl091_a_slow_page_is_shown_when_it_arrives() {
     late(|| app.action(win, Action::NextPage));
     assert_eq!(page(&app), 0);
     let tab = &app.windows[win].tabs[1];
-    assert!(tab.paging && !tab.is_paged_searching());
+    assert!(tab.paging.loading && !tab.is_paged_searching());
     let (label, kind) = app.windows[win].banner_data();
     assert_eq!(label.as_deref(), Some("Reading app.log…"));
     assert!(matches!(kind, BannerKind::Progress(None)));
@@ -1764,7 +1764,7 @@ fn bl091_a_slow_page_is_shown_when_it_arrives() {
     app.action(win, Action::NextPage);
     assert!(app.deferred.is_empty());
     wait_for(&mut app, "the page", |app| page(app) != 0);
-    assert!(!app.windows[win].tabs[1].paging);
+    assert!(!app.windows[win].tabs[1].paging.loading);
     assert_eq!(app.windows[win].active_edit(), edit);
 
     // A page for a file that was reloaded meanwhile is dropped.
@@ -1777,7 +1777,7 @@ fn bl091_a_slow_page_is_shown_when_it_arrives() {
         thread::sleep(Duration::from_millis(5));
         app.finish_jobs();
     }
-    assert!(second != 0 && page(&app) == 0 && !app.windows[win].tabs[1].paging);
+    assert!(second != 0 && page(&app) == 0 && !app.windows[win].tabs[1].paging.loading);
     app.action(win, Action::NextPage);
     assert_eq!(page(&app), second);
 }
@@ -1900,7 +1900,7 @@ fn bl090_a_small_file_is_followed_and_can_be_edited_afterwards() {
         !app.windows[win].tabs[0].is_read_only()
     });
     let window = &app.windows[win];
-    assert!(!window.follow_timer && window.tabs[0].follow.is_none());
+    assert!(!window.follow_timer && window.tabs[0].follow.active.is_none());
     assert!(!editor::is_read_only(edit) && !window.tabs[0].dirty());
     assert_eq!(editor::text(edit), "unsaved one\ntwo\n");
 }

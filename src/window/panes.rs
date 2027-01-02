@@ -209,7 +209,9 @@ impl Window {
 
     /// Runs the timer only while the active tab follows its file.
     pub(super) fn sync_follow_timer(&mut self) {
-        let on = self.selected().is_some_and(|tab| tab.follow.is_some());
+        let on = self
+            .selected()
+            .is_some_and(|tab| tab.follow.active.is_some());
         if on != self.follow_timer {
             self.follow_timer = on;
             unsafe {
@@ -232,7 +234,7 @@ impl Window {
             Mode::View {
                 start, end, total, ..
             },
-        ) = (&tab.follow, &tab.mode)
+        ) = (&tab.follow.active, &tab.mode)
         else {
             return false;
         };
@@ -264,7 +266,10 @@ impl Window {
     /// whether it was at the end before.
     pub(super) fn keep_following(&mut self, followed: bool) {
         let edit = self.active_edit();
-        if let Some(follow) = self.selected_mut().and_then(|tab| tab.follow.as_mut()) {
+        if let Some(follow) = self
+            .selected_mut()
+            .and_then(|tab| tab.follow.active.as_mut())
+        {
             if followed {
                 follow.jump_from = None;
             }
@@ -371,7 +376,7 @@ impl Window {
                 }
             }
         }
-        if let (Some(follow), Mode::View { start, .. }) = (&mut tab.follow, &tab.mode) {
+        if let (Some(follow), Mode::View { start, .. }) = (&mut tab.follow.active, &tab.mode) {
             follow.problem = None;
             if to_end {
                 follow.tail_page = Some(*start);
@@ -463,22 +468,28 @@ impl Window {
                 edits != old.edits || text.map(page) != old.text.map(page)
             })
         };
-        if let Some(old) = self.comparison.take_if(|old| ended(old)) {
+        if let Some(old) = self.compare.comparison.take_if(|old| ended(old)) {
             for edit in old.edits {
                 editor::set_diff_bands(edit, Vec::new());
             }
         }
         let Some((text, edits)) = shown else {
-            self.pending_step = None;
+            self.compare.pending_step = None;
             self.clear_compare_prefs();
             return;
         };
         // The user has gone on to edit, so the caret must stay.
-        if self.pending_step.take_if(|(_, of)| *of != text).is_some() {
+        if self
+            .compare
+            .pending_step
+            .take_if(|(_, of)| *of != text)
+            .is_some()
+        {
             self.notice.clear();
         }
         let options = self.compare_options();
         if self
+            .compare
             .comparison
             .as_ref()
             .is_some_and(|c| c.text == text && c.options == options)
@@ -525,10 +536,10 @@ impl Window {
             editor::set_diff_bands(edit, side_bands);
             editor::set_diff_inline(edit, kind, spans.to_vec());
         }
-        if self.pending_step.is_none() {
+        if self.compare.pending_step.is_none() {
             self.notice = format_compare_notice(&summary, options);
         }
-        self.comparison = Some(Comparison {
+        self.compare.comparison = Some(Comparison {
             text,
             edits,
             options,
@@ -610,7 +621,7 @@ impl Window {
         if self.split_clone.is_null() {
             return;
         }
-        let coloured = self.clone_tab().filter(|tab| tab.follow.is_none());
+        let coloured = self.clone_tab().filter(|tab| tab.follow.active.is_none());
         let language = coloured.map_or(Language::Plain, |tab| tab.language);
         highlight_edit_now(self.split_clone, language, self.syntax_highlight, self.dark);
     }
@@ -665,7 +676,7 @@ impl App {
         let Some(tab) = window.selected_mut().filter(|tab| tab.unloaded().is_none()) else {
             return;
         };
-        if !tab.is_read_only() || (tab.small_view && following) {
+        if !tab.is_read_only() || (tab.paging.small_view && following) {
             // A small file goes to the paged viewer and comes back when that is over.
             let (tab_id, dirty) = (tab.id, tab.dirty());
             if tab.path.is_none() || dirty {
@@ -676,7 +687,7 @@ impl App {
             }
             return;
         }
-        tab.follow = (!following).then(Follow::from_end);
+        tab.follow.active = (!following).then(Follow::from_end);
         window.notice.clear();
         window.sync_follow_timer();
         refresh(window.hwnd);
@@ -696,14 +707,15 @@ impl App {
         let Some(tab) = window.selected_mut() else {
             return;
         };
-        if let (Some(follow), Mode::View { start, .. }) = (&mut tab.follow, &tab.mode) {
+        if let (Some(follow), Mode::View { start, .. }) = (&mut tab.follow.active, &tab.mode) {
             follow.jump &= to_end;
             // Taken anew each time, as the pane and its size may have changed.
             follow.jump_from = follow
                 .jump
                 .then(|| (*start, edit, editor::view_place(edit)));
         }
-        let (Some(_), false, Some(path)) = (&tab.follow, tab.polling, &tab.path) else {
+        let (Some(_), false, Some(path)) = (&tab.follow.active, tab.follow.polling, &tab.path)
+        else {
             return;
         };
         let Mode::View {
@@ -718,7 +730,7 @@ impl App {
         let from = file.follow_from(*start, *end, to_end);
         let path = path.clone();
         let (id, rev) = (tab.id, tab.text_rev());
-        tab.polling = true;
+        tab.follow.polling = true;
         let worker = self.worker();
         let reply = worker.clone();
         if !worker.spawn(move || {
@@ -730,7 +742,7 @@ impl App {
             });
         }) {
             if let Some(tab) = self.windows[win_idx].selected_mut() {
-                tab.polling = false;
+                tab.follow.polling = false;
             }
         }
     }
@@ -747,7 +759,7 @@ impl App {
             return;
         };
         let window = &mut self.windows[index];
-        window.tabs[pos].polling = false;
+        window.tabs[pos].follow.polling = false;
         // If anything changed since, the next look starts from there.
         let current = pos == window.active && window.follows_end() == to_end;
         let tab = &mut window.tabs[pos];
@@ -755,7 +767,7 @@ impl App {
         if !current || searching || tab.text_rev() != rev {
             return;
         }
-        let Some(follow) = &mut tab.follow else {
+        let Some(follow) = &mut tab.follow.active else {
             return;
         };
         // The view may reach the end of this page after the file has outgrown it.
@@ -810,6 +822,7 @@ impl App {
         };
         let options = window.compare_options();
         if window
+            .compare
             .comparison
             .as_ref()
             .is_some_and(|c| c.text == text && c.options == options)
@@ -820,8 +833,8 @@ impl App {
             window.compare_now(text, edits);
             return true;
         }
-        if !window.comparing {
-            window.comparing = true;
+        if !window.compare.comparing {
+            window.compare.comparing = true;
             window.set_compare_in_flight(Some(options));
             let id = window.id;
             let [left, right] = edits.map(editor::raw_utf16);
@@ -851,7 +864,7 @@ impl App {
         let mut options = win.compare_options();
         options.ignore_whitespace = !options.ignore_whitespace;
         win.set_compare_options(options);
-        if let Some(old) = win.comparison.take() {
+        if let Some(old) = win.compare.comparison.take() {
             for edit in old.edits {
                 editor::set_diff_bands(edit, Vec::new());
             }
@@ -859,7 +872,7 @@ impl App {
         let ready = self.update_comparison(win_idx);
         let win = &mut self.windows[win_idx];
         if ready {
-            if let Some(comparison) = &win.comparison {
+            if let Some(comparison) = &win.compare.comparison {
                 let active_edit = win.active_edit();
                 let from_left = active_edit == comparison.edits[0];
                 let (cur_line, _) = editor::caret(active_edit, win.wrap);
@@ -901,7 +914,7 @@ impl App {
         };
         let ready = self.update_comparison(win_idx);
         let win = &mut self.windows[win_idx];
-        win.pending_step = (!ready).then_some((step, text));
+        win.compare.pending_step = (!ready).then_some((step, text));
         let (
             SplitMode::Compare {
                 right_tab_id,
@@ -909,7 +922,7 @@ impl App {
             },
             Some(comparison),
             true,
-        ) = (win.split_mode, &win.comparison, ready)
+        ) = (win.split_mode, &win.compare.comparison, ready)
         else {
             win.notice = "Comparing…".into();
             refresh(win.hwnd);

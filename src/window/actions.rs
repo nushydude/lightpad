@@ -125,8 +125,8 @@ impl App {
                     win.layout();
                 }
             }
-            self.autosave_alert = None;
-            self.autosave_retry = None;
+            self.autosave.alert = None;
+            self.autosave.retry = None;
             self.sync_recovery_banner();
             self.windows[win_idx].notice = "Session & draft restore disabled".into();
         }

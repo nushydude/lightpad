@@ -21,15 +21,15 @@ impl App {
                 self.windows[win_idx].tracking_mouse = true;
             }
         }
-        if self.windows[win_idx].dragging_split {
+        if self.windows[win_idx].split_divider.dragging {
             let window = &mut self.windows[win_idx];
             let rail_w = window.chrome.edge_rail_width(hwnd);
             let content_w = (client(hwnd).right - window.gutter_width - rail_w).max(1);
             let divider_w = window.chrome.scale(5);
             let usable_w = (content_w - divider_w).max(2);
             let next_ratio = ((x - window.gutter_width) as f32 / usable_w as f32).clamp(0.2, 0.8);
-            if (next_ratio - window.split_ratio).abs() > f32::EPSILON {
-                window.split_ratio = next_ratio;
+            if (next_ratio - window.split_divider.ratio).abs() > f32::EPSILON {
+                window.split_divider.ratio = next_ratio;
                 window.layout();
                 window.schedule_preview_update();
             }
@@ -45,7 +45,8 @@ impl App {
 
     pub(super) fn on_set_cursor(&mut self, win_idx: usize) -> Option<LRESULT> {
         let hover = self.windows[win_idx].hover;
-        let cursor = if self.windows[win_idx].dragging_split || hover == Hit::PreviewDivider {
+        let cursor = if self.windows[win_idx].split_divider.dragging || hover == Hit::PreviewDivider
+        {
             IDC_SIZEWE
         } else if matches!(
             hover,
@@ -123,7 +124,7 @@ impl App {
                 self.queue_menu(win_idx, POINT { x, y }, MenuKind::TabContext);
             }
             (WM_LBUTTONDOWN, Hit::PreviewDivider) => {
-                self.windows[win_idx].dragging_split = true;
+                self.windows[win_idx].split_divider.dragging = true;
                 unsafe { SetCapture(hwnd) };
             }
             (WM_LBUTTONDOWN, Hit::None) => {
@@ -248,7 +249,8 @@ impl App {
             let range = link.range;
             if msg == WM_LBUTTONUP {
                 let url = self.windows[win_idx]
-                    .preview_rendered
+                    .preview_cache
+                    .rendered
                     .link_at(range.start.max(0) as u32)
                     .map(str::to_owned);
                 if let Some(url) = url {
@@ -406,7 +408,7 @@ impl App {
                     SetBkColor(hdc, p.input_bg);
                     SetTextColor(hdc, p.ink);
                 }
-                return Some(self.windows[win_idx].input_brush as LRESULT);
+                return Some(self.windows[win_idx].brushes.input as LRESULT);
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => {
                 let hdc = w as HDC;
@@ -420,7 +422,7 @@ impl App {
                     SetBkColor(hdc, p.paper);
                     SetTextColor(hdc, text_color);
                 }
-                return Some(self.windows[win_idx].paper_brush as LRESULT);
+                return Some(self.windows[win_idx].brushes.paper as LRESULT);
             }
             WM_SIZE => {
                 self.windows[win_idx].layout();
@@ -468,7 +470,7 @@ impl App {
             }
             WM_CAPTURECHANGED => {
                 self.windows[win_idx].drag = None;
-                self.windows[win_idx].dragging_split = false;
+                self.windows[win_idx].split_divider.dragging = false;
             }
             WM_MOUSEMOVE => return self.on_mouse_move(win_idx, hwnd, x, y),
             WM_MOUSELEAVE => {
@@ -483,7 +485,7 @@ impl App {
             WM_LBUTTONDBLCLK => match self.hit_window(win_idx, x, y) {
                 Hit::PreviewDivider => {
                     let window = &mut self.windows[win_idx];
-                    window.split_ratio = 0.5;
+                    window.split_divider.ratio = 0.5;
                     window.layout();
                     window.update_preview(false);
                 }
@@ -499,8 +501,8 @@ impl App {
                 _ => {}
             },
             WM_LBUTTONUP => {
-                if self.windows[win_idx].dragging_split {
-                    self.windows[win_idx].dragging_split = false;
+                if self.windows[win_idx].split_divider.dragging {
+                    self.windows[win_idx].split_divider.dragging = false;
                     unsafe { ReleaseCapture() };
                     self.windows[win_idx].cancel_preview_update();
                     self.windows[win_idx].update_preview(false);
