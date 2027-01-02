@@ -131,11 +131,25 @@ fn is_number_start(bytes: &[u8], i: usize) -> bool {
         || (bytes[i] == b'-' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
 }
 
-fn scan_quoted(bytes: &[u8], start: usize, quote: u8, allow_newlines: bool) -> usize {
+pub(crate) fn scan_quoted_ex(
+    bytes: &[u8],
+    start: usize,
+    quote: u8,
+    allow_newlines: bool,
+    allow_line_cont: bool,
+) -> usize {
     let mut i = start + 1;
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if !allow_newlines && !allow_line_cont && (next == b'\n' || next == b'\r') {
+                return i + 1;
+            }
+            if !allow_newlines && next == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
+                i += 3;
+                continue;
+            }
             i += 2;
             continue;
         }
@@ -150,12 +164,286 @@ fn scan_quoted(bytes: &[u8], start: usize, quote: u8, allow_newlines: bool) -> u
     bytes.len()
 }
 
-fn scan_line_end(bytes: &[u8], start: usize) -> usize {
+pub(crate) fn scan_literal_quoted(
+    bytes: &[u8],
+    start: usize,
+    quote: u8,
+    allow_newlines: bool,
+) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == quote {
+            return i + 1;
+        }
+        if !allow_newlines && b == b'\n' {
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+pub(crate) fn scan_doubled_quoted(
+    bytes: &[u8],
+    start: usize,
+    quote: u8,
+    allow_newlines: bool,
+) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == quote {
+            if bytes.get(i + 1) == Some(&quote) {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        if !allow_newlines && b == b'\n' {
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+pub(crate) fn scan_line_end(bytes: &[u8], start: usize) -> usize {
     memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |rel| start + rel)
 }
 
-fn scan_block_comment(bytes: &[u8], start: usize) -> usize {
+pub(crate) fn scan_block_comment(bytes: &[u8], start: usize) -> usize {
     memchr::memmem::find(&bytes[start + 2..], b"*/").map_or(bytes.len(), |rel| start + 2 + rel + 2)
+}
+
+pub(crate) fn scan_nested_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        let Some(rel) = memchr::memchr2(b'/', b'*', &bytes[i..]) else {
+            return bytes.len();
+        };
+        i += rel;
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    bytes.len()
+}
+
+pub(crate) fn scan_rust_raw_or_prefixed_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut j = match bytes[start] {
+        b'r' => start + 1,
+        b'b' | b'c' => {
+            if bytes.get(start + 1) == Some(&b'r') {
+                start + 2
+            } else if bytes.get(start + 1) == Some(&b'"') {
+                return Some(scan_quoted_ex(bytes, start + 1, b'"', true, true));
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    let hash_start = j;
+    while j < bytes.len() && bytes[j] == b'#' {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    let hashes = j - hash_start;
+    let mut i = j + 1;
+    while i < bytes.len() {
+        let Some(rel) = memchr::memchr(b'"', &bytes[i..]) else {
+            return Some(bytes.len());
+        };
+        let q = i + rel;
+        let mut matched = 0usize;
+        while matched < hashes && bytes.get(q + 1 + matched) == Some(&b'#') {
+            matched += 1;
+        }
+        if matched == hashes {
+            return Some(q + 1 + hashes);
+        }
+        // Bytes q+1..q+1+matched are all '#', so the next possible '"' is at q+1+matched.
+        i = q + 1 + matched;
+    }
+    Some(bytes.len())
+}
+
+pub(crate) fn scan_python_triple_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start + 3;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote && bytes.get(i + 1) == Some(&quote) && bytes.get(i + 2) == Some(&quote)
+        {
+            return i + 3;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+pub(crate) fn scan_toml_triple_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let escapes = quote == b'"';
+    let mut i = start + 3;
+    while i < bytes.len() {
+        if escapes && bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote && bytes.get(i + 1) == Some(&quote) && bytes.get(i + 2) == Some(&quote)
+        {
+            let mut end = i + 3;
+            // TOML allows up to 2 extra quote chars inside the closing delimiter (e.g. `"""""`).
+            let mut extra = 0usize;
+            while extra < 2 && bytes.get(end) == Some(&quote) {
+                end += 1;
+                extra += 1;
+            }
+            return end;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+pub(crate) fn scan_js_template(bytes: &[u8], start: usize) -> usize {
+    enum Frame {
+        Text,
+        Expr(usize),
+    }
+    let mut stack = vec![Frame::Text];
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match stack.last_mut() {
+            None => return i,
+            Some(Frame::Text) => {
+                let b = bytes[i];
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if b == b'`' {
+                    stack.pop();
+                    i += 1;
+                    if stack.is_empty() {
+                        return i;
+                    }
+                } else if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                    stack.push(Frame::Expr(0));
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            Some(Frame::Expr(depth)) => {
+                let b = bytes[i];
+                if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                    i = scan_line_end(bytes, i);
+                } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    i = scan_block_comment(bytes, i);
+                } else if b == b'"' || b == b'\'' {
+                    i = scan_quoted_ex(bytes, i, b, false, true);
+                } else if b == b'`' {
+                    stack.push(Frame::Text);
+                    i += 1;
+                } else if b == b'{' {
+                    *depth += 1;
+                    i += 1;
+                } else if b == b'}' {
+                    if *depth == 0 {
+                        stack.pop();
+                    } else {
+                        *depth -= 1;
+                    }
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    bytes.len()
+}
+
+pub(crate) fn scan_rust_attribute(bytes: &[u8], start: usize) -> usize {
+    let mut i = if bytes[start..].starts_with(b"#![") {
+        start + 3
+    } else {
+        start + 2
+    };
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i = scan_line_end(bytes, i);
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = scan_nested_block_comment(bytes, i);
+            continue;
+        }
+        if b == b'"' {
+            i = scan_quoted_ex(bytes, i, b'"', true, true);
+            continue;
+        }
+        if matches!(b, b'r' | b'b' | b'c') {
+            if let Some(end) = scan_rust_raw_or_prefixed_string(bytes, i) {
+                i = end;
+                continue;
+            }
+        }
+        if b == b'[' {
+            depth += 1;
+        } else if b == b']' {
+            depth -= 1;
+            if depth == 0 {
+                return i + 1;
+            }
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+pub(crate) fn scan_yaml_block_header(bytes: &[u8], start: usize, end: usize) -> Option<usize> {
+    if start >= end || !matches!(bytes[start], b'|' | b'>') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut explicit_indent: Option<usize> = None;
+    let mut seen_chomp = false;
+    while i < end && i < start + 3 {
+        let b = bytes[i];
+        if matches!(b, b'-' | b'+') && !seen_chomp {
+            seen_chomp = true;
+            i += 1;
+        } else if (b'1'..=b'9').contains(&b) && explicit_indent.is_none() {
+            explicit_indent = Some((b - b'0') as usize);
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    while i < end && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i < end && bytes[i] != b'#' && bytes[i] != b'\r' {
+        return None;
+    }
+    Some(explicit_indent.unwrap_or(0))
 }
 
 fn scan_number(bytes: &[u8], start: usize) -> usize {
@@ -227,11 +515,24 @@ fn lex_json(text: &str, comments: bool, out: &mut Vec<ByteSpan>) {
             }
         }
         if b == b'"' {
-            let end = scan_quoted(bytes, i, b'"', false);
+            let end = scan_quoted_ex(bytes, i, b'"', false, false);
             // Look ahead past whitespace (and comments in JSONC) for ':' to distinguish object keys.
             let mut look = end;
-            while look < bytes.len() && bytes[look].is_ascii_whitespace() {
-                look += 1;
+            loop {
+                while look < bytes.len() && bytes[look].is_ascii_whitespace() {
+                    look += 1;
+                }
+                if comments && bytes.get(look) == Some(&b'/') {
+                    if bytes.get(look + 1) == Some(&b'/') {
+                        look = scan_line_end(bytes, look);
+                        continue;
+                    }
+                    if bytes.get(look + 1) == Some(&b'*') {
+                        look = scan_block_comment(bytes, look);
+                        continue;
+                    }
+                }
+                break;
             }
             let kind = if look < bytes.len() && bytes[look] == b':' {
                 TokenKind::Property
@@ -436,7 +737,7 @@ fn lex_css(text: &str, out: &mut Vec<ByteSpan>) {
             continue;
         }
         if b == b'"' || b == b'\'' {
-            let end = scan_quoted(bytes, i, b, false);
+            let end = scan_quoted_ex(bytes, i, b, false, true);
             push(out, i, end, TokenKind::String);
             i = end;
             continue;
@@ -498,7 +799,7 @@ fn lex_css(text: &str, out: &mut Vec<ByteSpan>) {
                 i += 1;
             }
             let mut look = i;
-            while look < bytes.len() && bytes[look] == b' ' {
+            while look < bytes.len() && matches!(bytes[look], b' ' | b'\t') {
                 look += 1;
             }
             if brace_depth > 0 && bytes.get(look) == Some(&b':') {
@@ -545,41 +846,79 @@ fn lex_code(text: &str, dialect: CodeDialect, out: &mut Vec<ByteSpan>) {
         ) && b == b'/'
             && bytes.get(i + 1) == Some(&b'*')
         {
-            let end = scan_block_comment(bytes, i);
+            let end = if dialect == CodeDialect::Rust {
+                scan_nested_block_comment(bytes, i)
+            } else {
+                scan_block_comment(bytes, i)
+            };
             push(out, i, end, TokenKind::Comment);
             i = end;
             continue;
         }
 
-        // Python triple-quoted strings
+        // Python triple-quoted strings (respects backslash escapes)
         if dialect == CodeDialect::Python
             && (bytes[i..].starts_with(b"\"\"\"") || bytes[i..].starts_with(b"'''"))
         {
-            let delim = &bytes[i..i + 3];
-            let end = memchr::memmem::find(&bytes[i + 3..], delim)
-                .map_or(bytes.len(), |rel| i + 3 + rel + 3);
+            let end = scan_python_triple_quoted(bytes, i, b);
             push(out, i, end, TokenKind::String);
             i = end;
             continue;
         }
 
-        // Rust attributes #[...] / #![...]
+        // Rust attributes #[...] / #![...] (respects strings & nested brackets)
         if dialect == CodeDialect::Rust
             && (bytes[i..].starts_with(b"#[") || bytes[i..].starts_with(b"#!["))
         {
-            let end = memchr::memchr(b']', &bytes[i..]).map_or(bytes.len(), |rel| i + rel + 1);
+            let end = scan_rust_attribute(bytes, i);
             push(out, i, end, TokenKind::Property);
             i = end;
             continue;
         }
 
+        // Rust raw / byte / c-strings: r"..", r#".."#, br#".."#, cr#".."#, b"..", c".."
+        if dialect == CodeDialect::Rust && matches!(b, b'r' | b'b' | b'c') {
+            if let Some(end) = scan_rust_raw_or_prefixed_string(bytes, i) {
+                push(out, i, end, TokenKind::String);
+                i = end;
+                continue;
+            }
+            if b == b'b' && bytes.get(i + 1) == Some(&b'\'') {
+                if let Some(end) = scan_rust_char_or_lifetime(text, i + 1) {
+                    if end >= i + 3 && bytes[end - 1] == b'\'' {
+                        push(out, i, end, TokenKind::String);
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+        }
+
         // Strings
+        if dialect == CodeDialect::Sql && (b == b'\'' || b == b'"') {
+            let end = scan_doubled_quoted(bytes, i, b, true);
+            push(out, i, end, TokenKind::String);
+            i = end;
+            continue;
+        }
+        if dialect == CodeDialect::JsTs && b == b'`' {
+            let end = scan_js_template(bytes, i);
+            push(out, i, end, TokenKind::String);
+            i = end;
+            continue;
+        }
+        if dialect == CodeDialect::Shell && b == b'\'' {
+            let end = scan_literal_quoted(bytes, i, b'\'', true);
+            push(out, i, end, TokenKind::String);
+            i = end;
+            continue;
+        }
         if b == b'"'
-            || (b == b'`' && matches!(dialect, CodeDialect::JsTs | CodeDialect::Shell))
+            || (b == b'`' && dialect == CodeDialect::Shell)
             || (b == b'\'' && dialect != CodeDialect::Rust)
         {
-            let multiline = b == b'`';
-            let end = scan_quoted(bytes, i, b, multiline);
+            let multiline = b == b'`' || dialect == CodeDialect::Rust;
+            let end = scan_quoted_ex(bytes, i, b, multiline, true);
             push(out, i, end, TokenKind::String);
             i = end;
             continue;
@@ -659,7 +998,7 @@ fn lex_code(text: &str, dialect: CodeDialect, out: &mut Vec<ByteSpan>) {
     }
 }
 
-fn scan_rust_char_or_lifetime(text: &str, start: usize) -> Option<usize> {
+pub(crate) fn scan_rust_char_or_lifetime(text: &str, start: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     if start + 1 >= bytes.len() {
         return None;
@@ -869,11 +1208,58 @@ fn is_constant(dialect: CodeDialect, word: &str) -> bool {
     }
 }
 
+fn find_toml_header_end(bytes: &[u8], start: usize, line_end: usize) -> usize {
+    let double = bytes.get(start + 1) == Some(&b'[');
+    let mut i = start + if double { 2 } else { 1 };
+    while i < line_end {
+        let b = bytes[i];
+        if b == b'"' {
+            i = scan_quoted_ex(bytes, i, b'"', false, false).min(line_end);
+            continue;
+        }
+        if b == b'\'' {
+            i = scan_literal_quoted(bytes, i, b'\'', false).min(line_end);
+            continue;
+        }
+        if b == b']' {
+            if double && bytes.get(i + 1) == Some(&b']') {
+                return i + 2;
+            }
+            return i + 1;
+        }
+        i += 1;
+    }
+    line_end
+}
+
+fn find_toml_equals(bytes: &[u8], start: usize, line_end: usize) -> Option<usize> {
+    let mut i = start;
+    while i < line_end {
+        let b = bytes[i];
+        if b == b'#' {
+            return None;
+        }
+        if b == b'"' {
+            i = scan_quoted_ex(bytes, i, b'"', false, false).min(line_end);
+            continue;
+        }
+        if b == b'\'' {
+            i = scan_literal_quoted(bytes, i, b'\'', false).min(line_end);
+            continue;
+        }
+        if b == b'=' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn lex_toml(text: &str, out: &mut Vec<ByteSpan>) {
     let bytes = text.as_bytes();
     let mut line_start = 0;
     while line_start < bytes.len() {
-        let line_end = scan_line_end(bytes, line_start);
+        let mut line_end = scan_line_end(bytes, line_start);
         let mut i = line_start;
         while i < line_end && matches!(bytes[i], b' ' | b'\t') {
             i += 1;
@@ -882,64 +1268,117 @@ fn lex_toml(text: &str, out: &mut Vec<ByteSpan>) {
             if bytes[i] == b'#' {
                 push(out, i, line_end, TokenKind::Comment);
             } else if bytes[i] == b'[' {
-                let close = memchr::memchr(b']', &bytes[i..line_end]).map_or(line_end, |rel| {
-                    let mut c = i + rel + 1;
-                    if bytes.get(c) == Some(&b']') {
-                        c += 1;
-                    }
-                    c
-                });
+                let close = find_toml_header_end(bytes, i, line_end);
                 push(out, i, close, TokenKind::Tag);
                 if let Some(hash) = memchr::memchr(b'#', &bytes[close..line_end]) {
                     push(out, close + hash, line_end, TokenKind::Comment);
                 }
-            } else if let Some(eq) = memchr::memchr(b'=', &bytes[i..line_end]) {
-                let eq_pos = i + eq;
+            } else if let Some(eq_pos) = find_toml_equals(bytes, i, line_end) {
                 let mut key_end = eq_pos;
                 while key_end > i && matches!(bytes[key_end - 1], b' ' | b'\t') {
                     key_end -= 1;
                 }
                 push(out, i, key_end, TokenKind::Property);
                 push(out, eq_pos, eq_pos + 1, TokenKind::Punct);
-                lex_kv_value(text, eq_pos + 1, line_end, out);
+                line_end = lex_kv_value(text, eq_pos + 1, line_end, KvMode::Toml, out);
+            } else {
+                line_end = lex_kv_value(text, i, line_end, KvMode::Toml, out);
             }
         }
         line_start = (line_end + 1).min(bytes.len());
     }
+}
+
+fn count_yaml_indent(bytes: &[u8], start: usize, end: usize) -> (usize, usize) {
+    let mut i = start;
+    let mut indent = 0usize;
+    while i < end {
+        match bytes[i] {
+            b' ' => {
+                indent += 1;
+                i += 1;
+            }
+            b'\t' => {
+                indent += 4;
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    (i, indent)
+}
+
+fn is_yaml_doc_marker(bytes: &[u8], start: usize, end: usize) -> bool {
+    if end - start < 3 {
+        return false;
+    }
+    let slice = &bytes[start..end];
+    if !slice.starts_with(b"---") && !slice.starts_with(b"...") {
+        return false;
+    }
+    start + 3 == end || matches!(bytes[start + 3], b' ' | b'\t' | b'\r')
 }
 
 fn lex_yaml(text: &str, out: &mut Vec<ByteSpan>) {
     let bytes = text.as_bytes();
     let mut line_start = 0;
+    let mut block_min_indent: Option<usize> = None;
     while line_start < bytes.len() {
-        let line_end = scan_line_end(bytes, line_start);
-        let mut i = line_start;
-        while i < line_end && matches!(bytes[i], b' ' | b'\t') {
-            i += 1;
+        let mut line_end = scan_line_end(bytes, line_start);
+        let (mut i, indent) = count_yaml_indent(bytes, line_start, line_end);
+        let is_blank = i == line_end || (i + 1 == line_end && bytes[i] == b'\r');
+
+        if let Some(min_indent) = block_min_indent {
+            if is_blank {
+                line_start = (line_end + 1).min(bytes.len());
+                continue;
+            }
+            if indent >= min_indent {
+                push(out, i, line_end, TokenKind::String);
+                line_start = (line_end + 1).min(bytes.len());
+                continue;
+            }
+            block_min_indent = None;
         }
-        if i < line_end {
+
+        if !is_blank {
             if bytes[i] == b'#' {
                 push(out, i, line_end, TokenKind::Comment);
-            } else if bytes[i..line_end].starts_with(b"---")
-                || bytes[i..line_end].starts_with(b"...")
-            {
+            } else if indent == 0 && is_yaml_doc_marker(bytes, i, line_end) {
                 push(out, i, i + 3, TokenKind::Keyword);
             } else {
-                if bytes[i] == b'-' && bytes.get(i + 1).is_some_and(|&c| c == b' ' || c == b'\t') {
+                let mut key_indent = indent;
+                if bytes[i] == b'-'
+                    && (i + 1 == line_end || matches!(bytes[i + 1], b' ' | b'\t' | b'\r'))
+                {
                     push(out, i, i + 1, TokenKind::Punct);
-                    i += 1;
-                    while i < line_end && matches!(bytes[i], b' ' | b'\t') {
-                        i += 1;
-                    }
+                    let (next_i, next_indent) = count_yaml_indent(bytes, i + 1, line_end);
+                    i = next_i;
+                    key_indent = indent + 1 + next_indent;
                 }
-                // Key: value
-                if let Some(colon) = find_yaml_colon(&bytes[i..line_end]) {
-                    let colon_pos = i + colon;
-                    push(out, i, colon_pos, TokenKind::Property);
-                    push(out, colon_pos, colon_pos + 1, TokenKind::Punct);
-                    lex_kv_value(text, colon_pos + 1, line_end, out);
+                if i < line_end && bytes[i] == b'#' {
+                    push(out, i, line_end, TokenKind::Comment);
+                } else if let Some(colon) = find_yaml_colon(bytes, i, line_end) {
+                    push(out, i, colon, TokenKind::Property);
+                    push(out, colon, colon + 1, TokenKind::Punct);
+                    let (val_start, _) = count_yaml_indent(bytes, colon + 1, line_end);
+                    if let Some(explicit) = scan_yaml_block_header(bytes, val_start, line_end) {
+                        block_min_indent = Some(if explicit > 0 {
+                            key_indent + explicit
+                        } else {
+                            key_indent + 1
+                        });
+                        if let Some(hash) = find_yaml_comment(bytes, val_start, line_end) {
+                            push(out, val_start, hash, TokenKind::Punct);
+                            push(out, hash, line_end, TokenKind::Comment);
+                        } else {
+                            push(out, val_start, line_end, TokenKind::Punct);
+                        }
+                    } else {
+                        line_end = lex_kv_value(text, colon + 1, line_end, KvMode::Yaml, out);
+                    }
                 } else {
-                    lex_kv_value(text, i, line_end, out);
+                    line_end = lex_kv_value(text, i, line_end, KvMode::Yaml, out);
                 }
             }
         }
@@ -947,33 +1386,107 @@ fn lex_yaml(text: &str, out: &mut Vec<ByteSpan>) {
     }
 }
 
-fn find_yaml_colon(line: &[u8]) -> Option<usize> {
-    if line.is_empty() || line[0] == b'"' || line[0] == b'\'' {
-        return None;
-    }
-    for (idx, &b) in line.iter().enumerate() {
-        if b == b'#' {
-            return None;
+fn find_yaml_comment(bytes: &[u8], start: usize, end: usize) -> Option<usize> {
+    let mut i = start;
+    while i < end {
+        if bytes[i] == b'#' && (i == start || matches!(bytes[i - 1], b' ' | b'\t')) {
+            return Some(i);
         }
-        if b == b':' && (idx + 1 == line.len() || matches!(line[idx + 1], b' ' | b'\t')) {
-            return Some(idx);
-        }
+        i += 1;
     }
     None
 }
 
-fn lex_kv_value(text: &str, start: usize, end: usize, out: &mut Vec<ByteSpan>) {
+fn find_yaml_colon(bytes: &[u8], start: usize, end: usize) -> Option<usize> {
+    if start >= end {
+        return None;
+    }
+    let mut i = start;
+    if bytes[i] == b'"' {
+        let q_end = scan_quoted_ex(bytes, i, b'"', false, false).min(end);
+        let mut after = q_end;
+        while after < end && matches!(bytes[after], b' ' | b'\t') {
+            after += 1;
+        }
+        return (after < end
+            && bytes[after] == b':'
+            && (after + 1 == end || matches!(bytes[after + 1], b' ' | b'\t' | b'\r')))
+        .then_some(after);
+    }
+    if bytes[i] == b'\'' {
+        let q_end = scan_doubled_quoted(bytes, i, b'\'', false).min(end);
+        let mut after = q_end;
+        while after < end && matches!(bytes[after], b' ' | b'\t') {
+            after += 1;
+        }
+        return (after < end
+            && bytes[after] == b':'
+            && (after + 1 == end || matches!(bytes[after + 1], b' ' | b'\t' | b'\r')))
+        .then_some(after);
+    }
+    while i < end {
+        let b = bytes[i];
+        if b == b'#' && (i == start || matches!(bytes[i - 1], b' ' | b'\t')) {
+            return None;
+        }
+        if b == b':' && (i + 1 == end || matches!(bytes[i + 1], b' ' | b'\t' | b'\r')) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KvMode {
+    Toml,
+    Yaml,
+}
+
+fn lex_kv_value(
+    text: &str,
+    start: usize,
+    mut end: usize,
+    mode: KvMode,
+    out: &mut Vec<ByteSpan>,
+) -> usize {
     let bytes = text.as_bytes();
     let mut i = start;
     while i < end {
         let b = bytes[i];
         if b == b'#' {
-            push(out, i, end, TokenKind::Comment);
-            return;
+            let is_comment =
+                mode == KvMode::Toml || i == start || matches!(bytes[i - 1], b' ' | b'\t');
+            if is_comment {
+                push(out, i, end, TokenKind::Comment);
+                return end;
+            }
+            i += 1;
+            continue;
+        }
+        if mode == KvMode::Toml
+            && (bytes[i..].starts_with(b"\"\"\"") || bytes[i..].starts_with(b"'''"))
+        {
+            let q_end = scan_toml_triple_quoted(bytes, i, b);
+            push(out, i, q_end, TokenKind::String);
+            if q_end > end {
+                end = scan_line_end(bytes, q_end);
+            }
+            i = q_end;
+            continue;
         }
         if b == b'"' || b == b'\'' {
-            let q_end = scan_quoted(bytes, i, b, false).min(end);
+            let q_end = match (mode, b) {
+                (KvMode::Toml, b'\'') => scan_literal_quoted(bytes, i, b'\'', false).min(end),
+                (KvMode::Toml, b'"') => scan_quoted_ex(bytes, i, b'"', false, false).min(end),
+                (KvMode::Yaml, b'\'') => scan_doubled_quoted(bytes, i, b'\'', true),
+                (KvMode::Yaml, b'"') => scan_quoted_ex(bytes, i, b'"', true, true),
+                _ => unreachable!(),
+            };
             push(out, i, q_end, TokenKind::String);
+            if q_end > end {
+                end = scan_line_end(bytes, q_end);
+            }
             i = q_end;
             continue;
         }
@@ -999,12 +1512,13 @@ fn lex_kv_value(text: &str, start: usize, end: usize, out: &mut Vec<ByteSpan>) {
         }
         i = step_char(text, i);
     }
+    end
 }
 
 fn lex_markdown(text: &str, out: &mut Vec<ByteSpan>) {
     let bytes = text.as_bytes();
     let mut line_start = 0;
-    let mut in_fence = false;
+    let mut fence: Option<(u8, usize)> = None;
     while line_start < bytes.len() {
         let line_end = scan_line_end(bytes, line_start);
         let line = &bytes[line_start..line_end];
@@ -1015,9 +1529,26 @@ fn lex_markdown(text: &str, out: &mut Vec<ByteSpan>) {
         let first = line_start + trimmed_offset;
         if bytes[first..line_end].starts_with(b"```") || bytes[first..line_end].starts_with(b"~~~")
         {
-            in_fence = !in_fence;
+            let fc = bytes[first];
+            let fl = bytes[first..line_end]
+                .iter()
+                .take_while(|&&b| b == fc)
+                .count();
+            match fence {
+                None => fence = Some((fc, fl)),
+                Some((open_c, open_len))
+                    if fc == open_c
+                        && fl >= open_len
+                        && bytes[first + fl..line_end]
+                            .iter()
+                            .all(|&b| matches!(b, b' ' | b'\t' | b'\r')) =>
+                {
+                    fence = None;
+                }
+                Some(_) => {}
+            }
             push(out, first, line_end, TokenKind::Comment);
-        } else if in_fence {
+        } else if fence.is_some() {
             push(out, line_start, line_end, TokenKind::Property);
         } else if bytes[first..line_end].starts_with(b"#") {
             push(out, first, line_end, TokenKind::Tag);
@@ -1177,5 +1708,185 @@ mod tests {
         );
         assert!(sql_spans.iter().any(|s| s.color == COLOR_KEYWORD));
         assert!(sql_spans.iter().any(|s| s.color == COLOR_NUMBER));
+    }
+
+    fn span_for(text: &str, spans: &[HighlightSpan], needle: &str) -> HighlightSpan {
+        let byte_start = text.find(needle).expect("needle in text");
+        let start_u16 = text[..byte_start].encode_utf16().count() as i32;
+        let end_u16 = start_u16 + needle.encode_utf16().count() as i32;
+        *spans
+            .iter()
+            .find(|s| s.start_u16 == start_u16 && s.end_u16 == end_u16)
+            .unwrap_or_else(|| {
+                panic!("missing exact span for {needle:?} ({start_u16}..{end_u16}) in {spans:?}")
+            })
+    }
+
+    fn assert_valid_u16_spans(text: &str, spans: &[HighlightSpan]) {
+        let total = text.encode_utf16().count() as i32;
+        let mut bounds = vec![false; total as usize + 1];
+        let mut pos = 0usize;
+        bounds[0] = true;
+        for ch in text.chars() {
+            pos += ch.len_utf16();
+            bounds[pos] = true;
+        }
+        let mut prev_end = 0i32;
+        for s in spans {
+            assert!(s.start_u16 >= prev_end, "overlapping span {s:?}");
+            assert!(s.start_u16 < s.end_u16, "empty span {s:?}");
+            assert!(s.end_u16 <= total, "out of range span {s:?}");
+            assert!(bounds[s.start_u16 as usize], "mid-surrogate start {s:?}");
+            assert!(bounds[s.end_u16 as usize], "mid-surrogate end {s:?}");
+            prev_end = s.end_u16;
+        }
+    }
+
+    #[test]
+    fn rust_nested_block_comments_raw_strings_and_attributes() {
+        let doc = "/* outer /* inner */ still comment */ fn real() {}\n\
+                   let a = r#\"hello \"fn fake()\" 😀\nworld\"#;\n\
+                   let b = br##\"x\"#y\"##;\n\
+                   #[doc = \"a ] b\"] fn after() {}\n";
+        let spans = tokenize(Language::Rust, doc, false);
+        assert_valid_u16_spans(doc, &spans);
+        assert_eq!(
+            span_for(doc, &spans, "/* outer /* inner */ still comment */").color,
+            COLOR_COMMENT
+        );
+        assert_eq!(
+            span_for(doc, &spans, "r#\"hello \"fn fake()\" 😀\nworld\"#").color,
+            COLOR_STRING
+        );
+        assert_eq!(span_for(doc, &spans, "br##\"x\"#y\"##").color, COLOR_STRING);
+        assert_eq!(
+            span_for(doc, &spans, "#[doc = \"a ] b\"]").color,
+            COLOR_PROPERTY
+        );
+        assert_eq!(span_for(doc, &spans, "fn").color, COLOR_KEYWORD);
+        // "after" keyword `fn` after attribute must still be highlighted.
+        let after_pos = doc.find("fn after").unwrap();
+        let after_u16 = doc[..after_pos].encode_utf16().count() as i32;
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.start_u16 == after_u16 && s.color == COLOR_KEYWORD)
+        );
+        // Unclosed nested comment and raw string stay bounded and valid.
+        let unclosed = "/* /* fn x() {} */ still comment";
+        let us = tokenize(Language::Rust, unclosed, false);
+        assert_valid_u16_spans(unclosed, &us);
+        assert_eq!(us.len(), 1);
+        assert_eq!(us[0].color, COLOR_COMMENT);
+        let unclosed_raw = "let x = r##\"😀 unclosed \"# ";
+        assert_valid_u16_spans(unclosed_raw, &tokenize(Language::Rust, unclosed_raw, false));
+    }
+
+    #[test]
+    fn js_nested_template_literals_and_python_triple_quotes() {
+        let js = "const s = `a ${`b ${/*}*/ \"}\"} c`} d`;\nfunction ok() {}";
+        let js_spans = tokenize(Language::JavaScript, js, false);
+        assert_valid_u16_spans(js, &js_spans);
+        assert_eq!(
+            span_for(js, &js_spans, "`a ${`b ${/*}*/ \"}\"} c`} d`").color,
+            COLOR_STRING
+        );
+        assert_eq!(span_for(js, &js_spans, "function").color, COLOR_KEYWORD);
+
+        let py = "x = \"\"\"hello \\\"\"\" 😀\nstill string\"\"\"\ndef real(): pass\n";
+        let py_spans = tokenize(Language::Python, py, false);
+        assert_valid_u16_spans(py, &py_spans);
+        assert_eq!(
+            span_for(py, &py_spans, "\"\"\"hello \\\"\"\" 😀\nstill string\"\"\"").color,
+            COLOR_STRING
+        );
+        assert_eq!(span_for(py, &py_spans, "def").color, COLOR_KEYWORD);
+
+        // Unclosed template literal and triple quote.
+        let bad_js = "const x = `${`${\"unclosed";
+        assert_valid_u16_spans(bad_js, &tokenize(Language::TypeScript, bad_js, false));
+    }
+
+    #[test]
+    fn sql_doubled_quotes_multiline_and_comments() {
+        let sql = "SELECT 'it''s\na ''test''' FROM \"my \"\"tbl\"\"\" -- end\n/* c */ SELECT 'C:\\path\\' WHERE 1=1";
+        let spans = tokenize(Language::Sql, sql, false);
+        assert_valid_u16_spans(sql, &spans);
+        assert_eq!(
+            span_for(sql, &spans, "'it''s\na ''test'''").color,
+            COLOR_STRING
+        );
+        assert_eq!(
+            span_for(sql, &spans, "\"my \"\"tbl\"\"\"").color,
+            COLOR_STRING
+        );
+        assert_eq!(span_for(sql, &spans, "'C:\\path\\'").color, COLOR_STRING);
+        assert_eq!(span_for(sql, &spans, "-- end").color, COLOR_COMMENT);
+        assert_eq!(span_for(sql, &spans, "/* c */").color, COLOR_COMMENT);
+    }
+
+    #[test]
+    fn toml_and_yaml_strings_comments_and_block_scalars() {
+        let toml = "[\"a]b#c\"] # real\n\
+                    \"x=y\" = 'C:\\dir\\' # trail\n\
+                    body = \"\"\"\n\
+                    # not comment\n\
+                    [not.section]\n\
+                    \"\"\" # after\n";
+        let ts = tokenize(Language::Toml, toml, false);
+        assert_valid_u16_spans(toml, &ts);
+        assert_eq!(span_for(toml, &ts, "[\"a]b#c\"]").color, COLOR_TAG);
+        assert_eq!(span_for(toml, &ts, "# real").color, COLOR_COMMENT);
+        assert_eq!(span_for(toml, &ts, "'C:\\dir\\'").color, COLOR_STRING);
+        assert_eq!(span_for(toml, &ts, "# trail").color, COLOR_COMMENT);
+        assert_eq!(
+            span_for(toml, &ts, "\"\"\"\n# not comment\n[not.section]\n\"\"\"").color,
+            COLOR_STRING
+        );
+        assert_eq!(span_for(toml, &ts, "# after").color, COLOR_COMMENT);
+
+        let yaml = concat!(
+            "url: https://example.com/#frag # note\n",
+            "msg: 'it''s fine' # ok\n",
+            "\"a: b\": 1\n",
+            "script: |\n",
+            "  # not yaml comment\n",
+            "  echo: not key\n",
+            "after: true\n",
+        );
+        let ys = tokenize(Language::Yaml, yaml, false);
+        assert_valid_u16_spans(yaml, &ys);
+        assert_eq!(span_for(yaml, &ys, "# note").color, COLOR_COMMENT);
+        assert_eq!(span_for(yaml, &ys, "'it''s fine'").color, COLOR_STRING);
+        assert_eq!(span_for(yaml, &ys, "# ok").color, COLOR_COMMENT);
+        assert_eq!(span_for(yaml, &ys, "\"a: b\"").color, COLOR_PROPERTY);
+        assert_eq!(
+            span_for(yaml, &ys, "# not yaml comment").color,
+            COLOR_STRING
+        );
+        assert_eq!(span_for(yaml, &ys, "echo: not key").color, COLOR_STRING);
+        assert_eq!(span_for(yaml, &ys, "after").color, COLOR_PROPERTY);
+    }
+
+    #[test]
+    fn css_comments_strings_and_jsonc_lookahead_and_utf16_surrogates() {
+        let css = "/* 😀 */ .btn { content: \"a\\\"b\\\n c\";\tcolor: #fff; }";
+        let cs = tokenize(Language::Css, css, false);
+        assert_valid_u16_spans(css, &cs);
+        assert_eq!(span_for(css, &cs, "/* 😀 */").color, COLOR_COMMENT);
+        assert_eq!(span_for(css, &cs, "\"a\\\"b\\\n c\"").color, COLOR_STRING);
+        assert_eq!(span_for(css, &cs, "color").color, COLOR_PROPERTY);
+
+        let jsonc = "{ \"k\" /* c */ : \"v\" }\n\"unclosed\\\n\"next\": 1";
+        let js = tokenize(Language::Jsonc, jsonc, false);
+        assert_valid_u16_spans(jsonc, &js);
+        assert_eq!(span_for(jsonc, &js, "\"k\"").color, COLOR_PROPERTY);
+        assert_eq!(span_for(jsonc, &js, "\"next\"").color, COLOR_PROPERTY);
+
+        // Surrogate-pair boundary checks across multiple languages.
+        let emoji_md = "```md\n~~~\n😀 **bold**\n```\n## 😀 Head\n";
+        let ms = tokenize(Language::Markdown, emoji_md, false);
+        assert_valid_u16_spans(emoji_md, &ms);
+        assert_eq!(span_for(emoji_md, &ms, "## 😀 Head").color, COLOR_TAG);
     }
 }

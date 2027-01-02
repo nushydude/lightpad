@@ -551,6 +551,7 @@ impl App {
             grayed(matches!(reg_state, RegistrationState::Unregistered)),
         );
         menu.submenu("Windows integration", win_int);
+        menu.action(Preferences, 0);
         menu.separator();
         menu.action(CloseTab, 0);
         menu.action(Exit, 0);
@@ -638,10 +639,12 @@ impl App {
         menu.action(FindAll, 0);
         menu.action(FindAllTabs, 0);
         menu.action(FindInFolder, 0);
+        menu.action(FilterLines, 0);
+        menu.action(FilterLinesInvert, 0);
         menu.action(Replace, editable);
         menu.separator();
         menu.action(NextMatch, 0);
-        menu.action(PrevMatch, editable);
+        menu.action(PrevMatch, 0);
         menu.action(FindNextFromSelection, 0);
         menu.action(FindPrevFromSelection, editable);
         menu.separator();
@@ -662,11 +665,7 @@ impl App {
             },
             0,
         );
-        let has_outline = !tab.is_read_only()
-            && matches!(
-                tab.language,
-                Language::Markdown | Language::Json | Language::Jsonc
-            );
+        let has_outline = !tab.is_read_only() && picker::supports_outline(tab.language);
         menu.action(DocumentOutline, grayed(!has_outline));
         menu.action(JumpMatchingBracket, 0);
         menu.separator();

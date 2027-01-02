@@ -19,6 +19,27 @@ use crate::{
 
 pub const SESSION_VERSION: u32 = 1;
 
+/// Resolved storage layout under a Lightpad data directory (portable `<exe_dir>\data` or
+/// per-user `%APPDATA%\Lightpad`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoragePaths {
+    pub settings: PathBuf,
+    pub session: PathBuf,
+    pub drafts: PathBuf,
+    pub crash_log: PathBuf,
+}
+
+impl StoragePaths {
+    pub fn under(base_dir: &Path) -> Self {
+        Self {
+            settings: base_dir.join("settings.json"),
+            session: base_dir.join("session.json"),
+            drafts: base_dir.join("drafts"),
+            crash_log: base_dir.join("crash.log"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedStamp {
     pub len: u64,
@@ -200,7 +221,7 @@ pub const MAX_CRASH_LOG_BYTES: u64 = 1024 * 1024;
 
 pub fn append_crash_log(base_dir: &Path, entry: &str) -> io::Result<PathBuf> {
     fs::create_dir_all(base_dir)?;
-    let path = base_dir.join("crash.log");
+    let path = StoragePaths::under(base_dir).crash_log;
     if fs::metadata(&path).is_ok_and(|meta| meta.len() >= MAX_CRASH_LOG_BYTES) {
         let rotated = base_dir.join("crash.log.1");
         let _ = fs::remove_file(&rotated);
@@ -234,7 +255,7 @@ pub fn emergency_flush_drafts(base_dir: &Path, drafts: &[(u64, String)]) -> Vec<
 }
 
 fn drafts_dir(base_dir: &Path) -> PathBuf {
-    base_dir.join("drafts")
+    StoragePaths::under(base_dir).drafts
 }
 
 fn draft_path(base_dir: &Path, draft_id: &str) -> Option<PathBuf> {
@@ -361,7 +382,7 @@ pub fn save_session_preserving(
     session: &Session,
     preserve_drafts: &HashSet<String>,
 ) -> io::Result<()> {
-    let path = base_dir.join("session.json");
+    let path = StoragePaths::under(base_dir).session;
     let body = serde_json::to_vec_pretty(session).map_err(io::Error::other)?;
     durable_write(&path, &body)?;
 
@@ -405,7 +426,7 @@ pub enum SessionLoad {
 }
 
 pub fn load_session_status(base_dir: &Path) -> SessionLoad {
-    let path = base_dir.join("session.json");
+    let path = StoragePaths::under(base_dir).session;
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return SessionLoad::Missing,
@@ -886,5 +907,17 @@ mod tests {
             fs::read(base.join("session.json")).unwrap(),
             manifest_before
         );
+    }
+
+    #[test]
+    fn storage_paths_layout_matches_portable_and_per_user_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join(crate::settings::PORTABLE_DATA_DIR);
+        let paths = StoragePaths::under(&data);
+        assert_eq!(paths.settings, data.join("settings.json"));
+        assert_eq!(paths.session, data.join("session.json"));
+        assert_eq!(paths.drafts, data.join("drafts"));
+        assert_eq!(paths.crash_log, data.join("crash.log"));
+        assert_eq!(paths.drafts, drafts_dir(&data));
     }
 }

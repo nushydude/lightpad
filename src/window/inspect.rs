@@ -270,6 +270,13 @@ impl App {
             | TrimTrailingWhitespace
             | ToUppercase
             | ToLowercase
+            | StripAnsi
+            | Base64Encode
+            | Base64Decode
+            | UrlEncode
+            | UrlDecode
+            | JsonToYaml
+            | YamlToJson
             | AddNextOccurrence
             | AddCursorAbove
             | AddCursorBelow
@@ -286,13 +293,7 @@ impl App {
             Undo => editable && editor::can_undo(tab.edit),
             Redo => editable && editor::can_redo(tab.edit),
             RemoveLastCursor => editable && editor::cursor_count(window.active_edit()) > 1,
-            DocumentOutline => {
-                editable
-                    && matches!(
-                        tab.language,
-                        Language::Markdown | Language::Json | Language::Jsonc
-                    )
-            }
+            DocumentOutline => editable && picker::supports_outline(tab.language),
             Format => editable && tab.language.can_format(),
             MinifyJson => editable && tab.language == Language::Json,
             ValidateDocument => editable && tab.language.can_validate(),

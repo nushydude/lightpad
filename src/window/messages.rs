@@ -23,7 +23,8 @@ impl App {
         }
         if self.windows[win_idx].dragging_split {
             let window = &mut self.windows[win_idx];
-            let content_w = (client(hwnd).right - window.gutter_width).max(1);
+            let rail_w = window.chrome.edge_rail_width(hwnd);
+            let content_w = (client(hwnd).right - window.gutter_width - rail_w).max(1);
             let divider_w = window.chrome.scale(5);
             let usable_w = (content_w - divider_w).max(2);
             let next_ratio = ((x - window.gutter_width) as f32 / usable_w as f32).clamp(0.2, 0.8);
@@ -374,7 +375,11 @@ impl App {
             WM_PAINT => {
                 let update_label = self.update_label();
                 let updating = self.installing_update;
+                let prev_rail = self.windows[win_idx].chrome.edge_rail_width(hwnd);
                 let snap = self.windows[win_idx].paint(update_label.as_deref(), updating);
+                if self.windows[win_idx].chrome.edge_rail_width(hwnd) != prev_rail {
+                    self.windows[win_idx].layout();
+                }
                 // Ctrl+wheel zooms inside RichEdit and is noticed while painting.
                 self.take_view_prefs(win_idx);
                 self.describe_if_wanted(win_idx, &snap);
@@ -455,6 +460,7 @@ impl App {
             }
             WM_NCDESTROY => {
                 let mut window = self.windows.remove(win_idx);
+                window.chrome.clear_edge_ticks(hwnd);
                 window.hwnd = null_mut();
                 if self.windows.is_empty() {
                     unsafe { PostQuitMessage(0) };

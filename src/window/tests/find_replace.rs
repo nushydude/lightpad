@@ -448,7 +448,7 @@ fn bl145_large_find_all_forwards_byte_len_to_jump() {
     match &tab.mode {
         Mode::View { match_end, .. } => {
             assert_eq!(
-                match_end.as_ref().map(|(_, _, end)| *end),
+                match_end.as_ref().map(|(_, _, _, end)| *end),
                 Some((offset + target.len()) as u64)
             );
         }
