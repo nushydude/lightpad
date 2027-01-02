@@ -389,10 +389,10 @@ fn aud001_reopened_untitled_undo_redo_cut_paste_and_periodic_checkpoint() {
     // Periodic checkpoint during continuous typing (when dirty_since >= checkpoint_max_interval).
     editor::select(active_edit, 0, -1, false);
     editor::replace(active_edit, "continuous typing");
-    app.dirty_since = Some(Instant::now() - Duration::from_secs(20));
+    app.autosave.dirty_since = Some(Instant::now() - Duration::from_secs(20));
     app.on_editor_changed(win, active_edit);
     // Periodic checkpoint should have fired on continuous edit and reset dirty_since!
-    assert!(app.dirty_since.is_none());
+    assert!(app.autosave.dirty_since.is_none());
     app.settle_autosave();
     let cont_id = app.windows[win]
         .selected()
@@ -631,7 +631,7 @@ fn bl061_failed_autosave_warns_once_and_backs_off() {
     let edit = app.windows[win].tabs[0].edit;
     let type_late = |app: &mut App| {
         editor::replace(edit, "x");
-        app.dirty_since = Some(Instant::now() - Duration::from_secs(20));
+        app.autosave.dirty_since = Some(Instant::now() - Duration::from_secs(20));
         app.on_editor_changed(win, edit);
         app.settle_autosave();
     };
@@ -686,7 +686,7 @@ fn bl061_instance_without_the_mutex_leaves_the_session_alone() {
         BannerKind::RecoveryFailed { can_open: false }
     ));
     editor::replace(edit, "second instance");
-    app.dirty_since = Some(Instant::now() - Duration::from_secs(20));
+    app.autosave.dirty_since = Some(Instant::now() - Duration::from_secs(20));
     app.on_editor_changed(win, edit);
     app.new_tab(win, None);
     app.action(win, Action::ToggleRestoreSession);
@@ -1222,7 +1222,7 @@ fn bl062_autosave_runs_in_the_background_and_never_outlives_its_tab() {
     let edit = app.windows[win].tabs[0].edit;
     let type_late = |app: &mut App| {
         editor::replace(edit, "x");
-        app.dirty_since = Some(Instant::now() - Duration::from_secs(20));
+        app.autosave.dirty_since = Some(Instant::now() - Duration::from_secs(20));
         app.on_editor_changed(win, edit);
     };
     let has_draft = |app: &App| app.windows[win].tabs[0].draft_id.is_some();
@@ -1253,8 +1253,8 @@ fn bl062_autosave_runs_in_the_background_and_never_outlives_its_tab() {
         type_late(&mut app);
         type_late(&mut app);
         app.settle_autosave();
-        in_flight += usize::from(app.autosaving.is_some());
-        while app.autosaving.is_some() {
+        in_flight += usize::from(app.autosave.saving.is_some());
+        while app.autosave.saving.is_some() {
             app.settle_autosave();
         }
         type_late(&mut app);
@@ -1277,7 +1277,7 @@ fn bl062_autosave_runs_in_the_background_and_never_outlives_its_tab() {
     fs::remove_file(session_dir.join("drafts")).unwrap();
 
     // So does closing: the last tab takes the session with it.
-    app.autosave_retry = None;
+    app.autosave.retry = None;
     type_late(&mut app);
     let win_id = app.windows[win].id;
     let first_tab_id = app.windows[win].tabs[0].id;
@@ -1739,7 +1739,7 @@ fn bl082_the_session_is_taken_over_once_its_owner_is_gone() {
     owner.join().unwrap();
     app.try_take_over_session();
     assert_eq!(app.session_dir.as_ref(), Some(&session_dir));
-    assert!(app.autosave_alert.is_none());
+    assert!(app.autosave.alert.is_none());
     let labels: Vec<Vec<&str>> = app
         .windows
         .iter()

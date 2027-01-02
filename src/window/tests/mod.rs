@@ -7,8 +7,11 @@ mod find_replace;
 mod hot_exit;
 mod panes;
 
+use std::cell::Cell;
 use std::fs;
 use std::ops::{Deref, DerefMut};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::thread::LocalKey;
 use windows_sys::Win32::System::Shutdown::ShutdownBlockReasonQuery;
 
 use super::dialogs::centered_origin;
@@ -17,8 +20,44 @@ use super::menus::{hovered_other_top_menu, menu_msg_filter_proc, top_menu_beside
 use super::tabs::{load_with_preferred_encoding, untitled_tab_label};
 use super::*;
 
+/// Restores a `thread_local! Cell<T>` to its previous value on drop (even on panic).
+struct CellGuard<T: Copy + 'static> {
+    key: &'static LocalKey<Cell<T>>,
+    prev: T,
+}
+
+impl<T: Copy + 'static> CellGuard<T> {
+    fn set(key: &'static LocalKey<Cell<T>>, value: T) -> Self {
+        let prev = key.get();
+        key.set(value);
+        Self { key, prev }
+    }
+}
+
+impl<T: Copy + 'static> Drop for CellGuard<T> {
+    fn drop(&mut self) {
+        self.key.set(self.prev);
+    }
+}
+
+/// Releases simulated keyboard modifier state on drop (even on panic).
+struct HeldKeysGuard;
+
+impl HeldKeysGuard {
+    fn hold(keys: &[u16]) -> Self {
+        editor::hold_keys(keys);
+        Self
+    }
+}
+
+impl Drop for HeldKeysGuard {
+    fn drop(&mut self) {
+        editor::hold_keys(&[]);
+    }
+}
+
 /// RAII wrapper around `App` that destroys all test windows and the notify window on drop
-/// (including on test panic), preventing HWND/GDI leaks across tests.
+/// (including on test panic), preventing HWND/GDI leaks and double-panics during unwinding.
 struct TestApp(Option<App>);
 
 impl TestApp {
@@ -27,17 +66,25 @@ impl TestApp {
     }
 
     /// Runs `body` with this `App` installed in `APP` TLS, always reclaiming it
-    /// (even on panic) so `Drop` destroys every window before thread TLS teardown.
+    /// and restoring any prior TLS slot value (even on panic) so `Drop` destroys
+    /// every window before thread TLS teardown.
     fn with_tls<R>(&mut self, body: impl FnOnce() -> R) -> R {
-        struct Guard<'a>(&'a mut Option<App>);
+        struct Guard<'a> {
+            slot: &'a mut Option<App>,
+            prev: Option<App>,
+        }
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
-                *self.0 = APP.with(|slot| slot.borrow_mut().take());
+                let prev = self.prev.take();
+                *self.slot = APP.with(|slot| slot.replace(prev));
             }
         }
         let app = self.0.take().expect("TestApp already taken");
-        APP.with(|slot| slot.replace(Some(app)));
-        let _guard = Guard(&mut self.0);
+        let prev = APP.with(|slot| slot.replace(Some(app)));
+        let _guard = Guard {
+            slot: &mut self.0,
+            prev,
+        };
         body()
     }
 }
@@ -65,11 +112,21 @@ impl Drop for TestApp {
 }
 
 fn cleanup_app(mut app: App) {
+    // Guard against double-panic aborts if `destroy_window` panics while unwinding.
     while !app.windows.is_empty() {
-        app.destroy_window(0);
+        let res = catch_unwind(AssertUnwindSafe(|| app.destroy_window(0)));
+        if res.is_err() {
+            for win in app.windows.drain(..) {
+                if !win.hwnd.is_null() {
+                    unsafe { DestroyWindow(win.hwnd) };
+                }
+            }
+            break;
+        }
     }
     if !app.notify_hwnd.is_null() {
-        unsafe { DestroyWindow(app.notify_hwnd) };
+        let notify = std::mem::replace(&mut app.notify_hwnd, null_mut());
+        unsafe { DestroyWindow(notify) };
     }
 }
 
@@ -177,14 +234,12 @@ fn clone_visible(app: &App, win: usize) -> bool {
 
 /// Sends a key to `hwnd` through the shortcut handler and returns whether it was consumed.
 fn press(app: &mut App, hwnd: HWND, modifiers: &[u16], key: u16) -> bool {
-    editor::hold_keys(modifiers);
+    let _held = HeldKeysGuard::hold(modifiers);
     let mut msg: MSG = unsafe { zeroed() };
     msg.hwnd = hwnd;
     msg.message = WM_KEYDOWN;
     msg.wParam = key as usize;
-    let consumed = app.shortcut(&msg);
-    editor::hold_keys(&[]);
-    consumed
+    app.shortcut(&msg)
 }
 
 /// Two tabs with these texts, compared, with `left` in the active one.
@@ -219,7 +274,7 @@ fn append_to(path: &Path, text: &str) {
 fn poll_once(app: &mut App, win: usize) {
     app.window_message(win, WM_TIMER, FOLLOW_TIMER, 0);
     wait_for(app, "a look at the file", |app| {
-        !app.windows[win].tabs.iter().any(|tab| tab.polling)
+        !app.windows[win].tabs.iter().any(|tab| tab.follow.polling)
     });
 }
 
@@ -269,10 +324,8 @@ fn fast_clicks(app: &mut App, win: usize, x: i32, y: i32) {
     }
 }
 
-/// Runs with every result of other threads coming late.
+/// Runs with every result of other threads coming late (restored even on panic).
 fn late<T>(run: impl FnOnce() -> T) -> T {
-    worker::ALWAYS_LATE.set(true);
-    let result = run();
-    worker::ALWAYS_LATE.set(false);
-    result
+    let _late = CellGuard::set(&worker::ALWAYS_LATE, true);
+    run()
 }

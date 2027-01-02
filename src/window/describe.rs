@@ -146,14 +146,15 @@ impl App {
         let parts = self.hit_areas(win_idx, snap);
         let mut tree = Tree {
             focus: window
-                .banner_focus
+                .banner
+                .focus
                 .and_then(|hit| self.element_key(win_idx, hit)),
             news: [String::new(), window.notice.clone()],
             ..Tree::default()
         };
         let banner = snap.banner_label.clone().unwrap_or_default();
         let following_large = matches!(snap.banner_kind, BannerKind::LargeFile { .. })
-            && window.selected().is_some_and(|t| t.follow.is_some());
+            && window.selected().is_some_and(|t| t.follow.active.is_some());
         // Progress and live-following banners would be read out continuously.
         if !matches!(snap.banner_kind, BannerKind::Progress(_)) && !following_large {
             tree.news[0].clone_from(&banner);

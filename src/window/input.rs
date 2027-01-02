@@ -319,17 +319,18 @@ impl App {
     /// F6 moves the keys to the banner's buttons and back. Returns whether the key was used.
     pub(super) fn banner_shortcut(&mut self, win_idx: usize, key: u16, shift: bool) -> bool {
         let window = &mut self.windows[win_idx];
-        if window.banner_focus.is_none() && key != VK_F6 {
+        if window.banner.focus.is_none() && key != VK_F6 {
             return false;
         }
         let hits = window.banner_hits();
         let at = window
-            .banner_focus
+            .banner
+            .focus
             .and_then(|hit| hits.iter().position(|&h| h == hit));
-        if window.banner_focus.is_some() && at.is_none() && matches!(key, VK_RETURN | VK_SPACE) {
+        if window.banner.focus.is_some() && at.is_none() && matches!(key, VK_RETURN | VK_SPACE) {
             // The button went away just before it was pressed; the text must not get the key.
-            window.banner_focus = None;
-            window.banner_key = Some(key);
+            window.banner.focus = None;
+            window.banner.key = Some(key);
             return true;
         }
         let count = hits.len();
@@ -342,8 +343,8 @@ impl App {
                 let hit = hits[at];
                 // The paged viewer's switches can be pressed again. The others are done with,
                 // and what is left of a long key press must not reach the text.
-                window.banner_key = Some(key);
-                window.banner_focus = matches!(
+                window.banner.key = Some(key);
+                window.banner.focus = matches!(
                     hit,
                     Hit::ViewPrev | Hit::ViewNext | Hit::ViewPretty | Hit::ViewWrap
                 )
@@ -354,10 +355,10 @@ impl App {
             (Some(_), VK_SHIFT | VK_LSHIFT | VK_RSHIFT) => return false,
             _ => None,
         };
-        if window.banner_focus.is_none() && next.is_none() {
+        if window.banner.focus.is_none() && next.is_none() {
             return false;
         }
-        window.banner_focus = next.map(|next| hits[next]);
+        window.banner.focus = next.map(|next| hits[next]);
         refresh(window.hwnd);
         next.is_some() || (at.is_some() && matches!(key, VK_F6 | VK_ESCAPE))
     }
@@ -391,10 +392,10 @@ impl App {
         };
         self.keyboard_used = true;
         let window = &mut self.windows[index];
-        if (msg.lParam & (1 << 30) != 0) && window.banner_key == Some(key) {
+        if (msg.lParam & (1 << 30) != 0) && window.banner.key == Some(key) {
             return true;
         }
-        window.banner_key = None;
+        window.banner.key = None;
         window.focus_pane(msg.hwnd);
         let in_panel_input = window.controls.is_text_input(msg.hwnd);
         let in_panel = window.controls.contains(msg.hwnd);
@@ -413,7 +414,7 @@ impl App {
             return false;
         }
         let plain = !control && !alt;
-        if (plain || self.windows[index].banner_focus.is_some())
+        if (plain || self.windows[index].banner.focus.is_some())
             && self.banner_shortcut(index, if plain { key } else { 0 }, shift)
         {
             return true;
@@ -461,7 +462,7 @@ impl App {
     fn clear_keyboard_modes(&mut self) {
         self.keyboard_used = false;
         for window in &mut self.windows {
-            let mut changed = window.banner_focus.take().is_some();
+            let mut changed = window.banner.focus.take().is_some();
             if std::mem::take(&mut window.chord_pending) {
                 window.notice.clear();
                 changed = true;

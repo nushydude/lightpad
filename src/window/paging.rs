@@ -95,7 +95,7 @@ fn turn_page(
     syntax_highlight: bool,
     dark: bool,
 ) {
-    cancel_follow_for_manual_turn(tab.follow.as_mut());
+    cancel_follow_for_manual_turn(tab.follow.active.as_mut());
     let Mode::View {
         start,
         back,
@@ -132,7 +132,7 @@ pub(super) fn put_page(
 ) {
     let language = tab.language;
     let edit = tab.edit;
-    let follow_none = tab.follow.is_none();
+    let follow_none = tab.follow.active.is_none();
     let Mode::View {
         start,
         end,
@@ -247,11 +247,11 @@ impl App {
         let window = &mut self.windows[win_idx];
         let (hwnd, worker) = (window.hwnd, window.worker.clone());
         let tab = &mut window.tabs[tab_idx];
-        if tab.paging {
+        if tab.paging.loading {
             return;
         }
-        tab.page_token += 1;
-        let token = tab.page_token;
+        tab.paging.token += 1;
+        let token = tab.paging.token;
         let Mode::View { file, total, .. } = &mut tab.mode else {
             return;
         };
@@ -260,9 +260,9 @@ impl App {
             self.push_alert(hwnd, "Wait for the large-file search to finish.");
             return;
         };
-        cancel_follow_for_manual_turn(tab.follow.as_mut());
+        cancel_follow_for_manual_turn(tab.follow.active.as_mut());
         let id = tab.id;
-        tab.paging = true;
+        tab.paging.loading = true;
         let read = worker.run(
             move || {
                 let result = match &then {
@@ -299,14 +299,14 @@ impl App {
         let window = &mut self.windows[index];
         let (hwnd, syntax_highlight, dark) = (window.hwnd, window.syntax_highlight, window.dark);
         let tab = &mut window.tabs[pos];
-        if tab.page_token != read.token {
+        if tab.paging.token != read.token {
             return;
         }
         // A reload in the meantime has its own file.
         let Mode::View { file: slot, .. } = &mut tab.mode else {
             return;
         };
-        if slot.is_some() || !std::mem::take(&mut tab.paging) {
+        if slot.is_some() || !std::mem::take(&mut tab.paging.loading) {
             return;
         }
         *slot = Some(read.file);

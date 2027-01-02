@@ -58,12 +58,12 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 
 | ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 |---|---|---|---|---|---|---|---|
-| BL-162 | P3 | arch | window | M | open | Split oversized test/prod files (editor/tests, document/tests, window/tabs, window.rs), group Window/Tab god-struct fields, replace use super::*, and add RAII TestHost + panic-safe test helpers | [Wave 4] src/editor/tests.rs, src/document/tests.rs, src/window/tabs.rs, src/window.rs, src/window/tests/mod.rs |
 
 ## Completed
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-162 | P3 | arch | window | M | done | Split oversized test/prod files (editor/tests, document/tests, window/tabs, window.rs), group Window/Tab god-struct fields, replace use super::*, and add RAII TestHost + panic-safe test helpers | 2027-01-02: Split editor/tests.rs (9 files), document/tests.rs (6 files), window/tabs.rs (21 lines + 7 files), window.rs (239 lines + 5 files); grouped Tab (3) & Window/App (7) sub-structs; zero use super::*; wildcards; RAII TestHost/TestEdit/CellGuard/HeldKeysGuard + unwind-safe cleanup; 516/516 + 8/8 parity |
 | BL-163 | P3 | arch | editor | M | done | Standalone DirectWrite + Memory-Mapped Piece-Table prototype spike proving 100 MB <10 ms open/edit, 120+ FPS render, CJK IME + BiDi, and UIA ITextProvider | 2027-01-02: Standalone DirectWrite + mmap Piece-Table + CJK IME + UIA ITextProvider spike (examples/engine_spike.rs) and ADR-0012 (Proposed); 100 MiB open 6.46-8.25 ms, edits <=0.005 ms, cold render 302-490 FPS |
 | BL-117 | P3 | perf | editor | M | done | Load wrapped text with a long stretch without spaces quickly | 2027-01-02: Deferred SET_TARGET word wrap until client_width > 0 with TomFreezeGuard + default ink before stream + editor::load_utf16 |
 | BL-116 | P3 | bug | editor | S | done | Keep undo history when an input method or a drag between panes brings the first accent | 2027-01-02: Intercept WM_IME_STARTCOMPOSITION to keep exact undo from first accent and replace IN_MOUSE with DRAG_SOURCE HWND so cross-pane drags defer via INSERT_DROPPED |

@@ -883,7 +883,12 @@ fn bl066_compare_colours_both_panes_and_follows_edits() {
     assert!(!editor::dirty(left) && !editor::can_undo(left));
 
     // F7 uses the comparison that is already there.
-    let cached = &mut app.windows[win].comparison.as_mut().unwrap().summary;
+    let cached = &mut app.windows[win]
+        .compare
+        .comparison
+        .as_mut()
+        .unwrap()
+        .summary;
     cached.added_lines = 77;
     app.action(win, Action::NextDiff);
     let notice = &app.windows[win].notice;
@@ -914,7 +919,7 @@ fn bl066_compare_colours_both_panes_and_follows_edits() {
     assert_eq!(lines(left).len(), 1);
     app.action(win, Action::CloseSplit);
     assert_eq!((lines(left), lines(right)), (vec![], vec![]));
-    assert!(app.windows[win].comparison.is_none());
+    assert!(app.windows[win].compare.comparison.is_none());
 }
 
 #[test]
@@ -934,7 +939,7 @@ fn bl066_long_texts_are_compared_after_a_pause_or_on_another_thread() {
     let hwnd = app.windows[win].hwnd;
     app.window_message(win, WM_TIMER, COMPARE_TIMER, 0);
     assert_eq!((bands(left), bands(right)), (1, 1));
-    assert!(!app.windows[win].comparing);
+    assert!(!app.windows[win].compare.comparing);
 
     // Longer ones never run here, and the step waits for the result.
     let long = text(60_000);
@@ -949,11 +954,11 @@ fn bl066_long_texts_are_compared_after_a_pause_or_on_another_thread() {
     editor::replace(left, "x");
     app.on_editor_changed(win, left);
     wait_for(&mut app, "the outdated comparison", |app| {
-        !app.windows[win].comparing
+        !app.windows[win].compare.comparing
     });
     app.window_message(win, WM_TIMER, COMPARE_TIMER, 0);
     wait_for(&mut app, "the comparison", |app| {
-        !app.windows[win].comparing
+        !app.windows[win].compare.comparing
     });
     assert_eq!((bands(left), bands(right)), (2, 2));
     assert_eq!(editor::selection(left).start, 1);
@@ -967,7 +972,7 @@ fn bl066_long_texts_are_compared_after_a_pause_or_on_another_thread() {
         app.windows[win].notice.contains("of 2")
     });
     assert_eq!((bands(left), bands(right)), (2, 2));
-    assert!(!app.windows[win].comparing && app.windows[win].hwnd == hwnd);
+    assert!(!app.windows[win].compare.comparing && app.windows[win].hwnd == hwnd);
 }
 
 #[test]
@@ -1181,8 +1186,8 @@ fn bl149_hibernate_rehydrates_clean_and_dirty_tabs_and_preserves_state() {
     // Make untitled tab (index 0) active and age tabs 1 & 2 past idle duration.
     app.windows[win].show_tab(0, None);
     let old = Instant::now() - Duration::from_secs(120);
-    app.windows[win].tabs[1].last_active_at = old;
-    app.windows[win].tabs[2].last_active_at = old;
+    app.windows[win].tabs[1].hibernate.last_active_at = old;
+    app.windows[win].tabs[2].hibernate.last_active_at = old;
 
     // Hot limit 1 keeps only the active tab live; tabs 1 and 2 hibernate.
     let evicted = app.hibernate_idle_tabs_at(win, Instant::now(), 1, Duration::from_secs(60));
@@ -1276,8 +1281,8 @@ fn bl149_find_all_tabs_streams_unloaded_without_hydrating_zero_match_tabs() {
     assert!(app.new_tab(win, Some((hit_path.clone(), load(&hit_path).unwrap()))));
     app.windows[win].show_tab(0, None);
     let old = Instant::now() - Duration::from_secs(120);
-    app.windows[win].tabs[1].last_active_at = old;
-    app.windows[win].tabs[2].last_active_at = old;
+    app.windows[win].tabs[1].hibernate.last_active_at = old;
+    app.windows[win].tabs[2].hibernate.last_active_at = old;
     assert_eq!(
         app.hibernate_idle_tabs_at(win, Instant::now(), 1, Duration::from_secs(60)),
         2

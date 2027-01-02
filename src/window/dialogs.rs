@@ -7,7 +7,7 @@ use crate::window::dialogs_custom::{
 
 impl Window {
     pub(super) fn show_toast(&mut self, text: impl Into<String>) {
-        self.toast_text = Some(text.into());
+        self.toast.text = Some(text.into());
         self.layout_toast();
         unsafe { SetTimer(self.hwnd, TOAST_TIMER, TOAST_DURATION_MS, None) };
     }
@@ -15,9 +15,9 @@ impl Window {
     /// Without a status bar, a new notice appears as a toast.
     pub(super) fn toast_notice(&mut self) {
         if !self.chrome.is_distraction_free() {
-            self.toasted.clear();
-        } else if self.toasted != self.notice {
-            self.toasted.clone_from(&self.notice);
+            self.toast.last_notice.clear();
+        } else if self.toast.last_notice != self.notice {
+            self.toast.last_notice.clone_from(&self.notice);
             if !self.notice.is_empty() {
                 self.show_toast(self.notice.clone());
             }
@@ -26,18 +26,18 @@ impl Window {
 
     pub(super) fn hide_toast(&mut self) {
         unsafe { KillTimer(self.hwnd, TOAST_TIMER) };
-        self.toast_text = None;
-        if !self.toast.is_null() {
-            unsafe { ShowWindow(self.toast, SW_HIDE) };
+        self.toast.text = None;
+        if !self.toast.hwnd.is_null() {
+            unsafe { ShowWindow(self.toast.hwnd, SW_HIDE) };
         }
     }
 
     pub(super) fn layout_toast(&self) {
-        if self.toast.is_null() {
+        if self.toast.hwnd.is_null() {
             return;
         }
-        let Some(label) = self.toast_text.as_deref() else {
-            unsafe { ShowWindow(self.toast, SW_HIDE) };
+        let Some(label) = self.toast.text.as_deref() else {
+            unsafe { ShowWindow(self.toast.hwnd, SW_HIDE) };
             return;
         };
         let rc = client(self.hwnd);
@@ -52,11 +52,11 @@ impl Window {
         let radius = self.chrome.scale(14);
         unsafe {
             let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius, radius);
-            if !rgn.is_null() && SetWindowRgn(self.toast, rgn, 0) == 0 {
+            if !rgn.is_null() && SetWindowRgn(self.toast.hwnd, rgn, 0) == 0 {
                 DeleteObject(rgn);
             }
             SetWindowPos(
-                self.toast,
+                self.toast.hwnd,
                 HWND_TOP,
                 rect.left,
                 rect.top,
@@ -64,7 +64,7 @@ impl Window {
                 h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            InvalidateRect(self.toast, null(), 0);
+            InvalidateRect(self.toast.hwnd, null(), 0);
         }
     }
 }
@@ -926,7 +926,7 @@ pub(super) unsafe extern "system" fn toast_proc(
             let painted = with_app(|app| {
                 let idx = app.index(parent)?;
                 let win = &app.windows[idx];
-                let text = win.toast_text.as_deref().unwrap_or("");
+                let text = win.toast.text.as_deref().unwrap_or("");
                 win.chrome.paint_toast(hwnd, text, win.dark);
                 Some(())
             })

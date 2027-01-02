@@ -221,16 +221,16 @@ fn aud009_plain_note_skips_validation_bounded_worker_and_preview_cleanup() {
     ));
     app.action(win, Action::ToggleMarkdownPreview);
     assert!(app.windows[win].right_pane_shown);
-    assert!(app.windows[win].preview_rendered.rtf.is_empty());
-    assert!(!app.windows[win].preview_rendered.links.is_empty());
+    assert!(app.windows[win].preview_cache.rendered.rtf.is_empty());
+    assert!(!app.windows[win].preview_cache.rendered.links.is_empty());
     assert!(!editor::text(app.windows[win].preview).is_empty());
 
     // Switching to non-Markdown tab clears preview RichEdit and cached links/anchors.
     app.windows[win].activate(0);
     assert!(!app.windows[win].right_pane_shown);
     assert_eq!(editor::text(app.windows[win].preview), "");
-    assert!(app.windows[win].preview_rendered.links.is_empty());
-    assert!(app.windows[win].preview_rendered.anchors.is_empty());
+    assert!(app.windows[win].preview_cache.rendered.links.is_empty());
+    assert!(app.windows[win].preview_cache.rendered.anchors.is_empty());
 
     // Switching back and loading > 2 MiB Markdown displays the paused notice & clears caches.
     app.windows[win].activate(2);
@@ -244,7 +244,7 @@ fn aud009_plain_note_skips_validation_bounded_worker_and_preview_cleanup() {
         editor::text(app.windows[win].preview),
         markdown_preview::MAX_PREVIEW_NOTICE
     );
-    assert!(app.windows[win].preview_rendered.links.is_empty());
+    assert!(app.windows[win].preview_cache.rendered.links.is_empty());
     assert!(app.windows[win].notice.contains("2 MiB"));
 }
 
@@ -402,25 +402,25 @@ fn copy_action_and_shortcut_show_toast_only_when_selection_copied_and_timer_hide
     // Empty selection: Copy does not show toast.
     editor::select(edit, 0, 0, false);
     app.action(win, Action::Copy);
-    assert!(app.windows[win].toast_text.is_none());
+    assert!(app.windows[win].toast.text.is_none());
 
     // Selection present: Action::Copy copies and shows toast (retry briefly if OS clipboard busy).
     editor::select(edit, 6, 14, false); // "lightpad" (8 chars)
     for _ in 0..5 {
         app.action(win, Action::Copy);
-        if app.windows[win].toast_text.is_some() {
+        if app.windows[win].toast.text.is_some() {
             break;
         }
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(
-        app.windows[win].toast_text.as_deref(),
+        app.windows[win].toast.text.as_deref(),
         Some("✓ Copied 8 chars")
     );
 
     // Timer expiration hides toast.
     app.window_message(win, WM_TIMER, TOAST_TIMER, 0);
-    assert!(app.windows[win].toast_text.is_none());
+    assert!(app.windows[win].toast.text.is_none());
 
     // Delete removes selection and marks buffer dirty.
     editor::select(edit, 5, 14, false);
@@ -1302,14 +1302,14 @@ fn bl093_notices_show_in_distraction_free_mode_once() {
     let win = app.new_window(true, None).unwrap();
     app.windows[win].notice = "Before".into();
     app.windows[win].toast_notice();
-    assert_eq!(app.windows[win].toast_text, None);
+    assert_eq!(app.windows[win].toast.text, None);
     app.action(win, Action::ToggleDistractionFree);
     app.windows[win].notice = "Saved".into();
     app.windows[win].toast_notice();
-    assert_eq!(app.windows[win].toast_text.as_deref(), Some("Saved"));
+    assert_eq!(app.windows[win].toast.text.as_deref(), Some("Saved"));
     app.windows[win].hide_toast();
     app.windows[win].toast_notice();
-    assert_eq!(app.windows[win].toast_text, None);
+    assert_eq!(app.windows[win].toast.text, None);
 }
 
 #[test]
@@ -1359,7 +1359,7 @@ fn bl092_the_painted_parts_are_described_and_can_be_pressed() {
     assert_eq!(app.windows[win].tabs.len(), 3);
 
     app.windows[win].tabs[2].external_changed = true;
-    app.windows[win].banner_focus = Some(Hit::ExternalReload);
+    app.windows[win].banner.focus = Some(Hit::ExternalReload);
     let tree = app.describe(win);
     assert_eq!(tree.news[0], "Untitled changed on disk");
     assert_eq!(tree.focus, Some(key(&tree, "Reload")));
