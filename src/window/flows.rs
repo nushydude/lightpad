@@ -483,7 +483,7 @@ pub(super) fn show_picker(
                     let (tab_id, items, offsets) = app.outline_picker_entries(index);
                     if items.is_empty() {
                         app.windows[index].notice =
-                            "No outline symbols found (supported for Markdown and JSON)".into();
+                            "No outline symbols found (supported for Markdown, JSON, Rust, JS/TS, Python, TOML, YAML, CSS, and SQL)".into();
                         refresh(hwnd);
                         None
                     } else {
@@ -880,6 +880,9 @@ pub(super) enum ModalTask {
         window_id: u64,
         kind: PickerKind,
     },
+    ShowPreferences {
+        window_id: u64,
+    },
     ShowMenu {
         window_id: u64,
         hwnd: HWND,
@@ -1065,6 +1068,23 @@ pub(super) fn execute_modal_task(
             lossy_count,
         } => confirm_lossy_encoding(window_id, tab_id, encoding, lossy_count, app_access, ui),
         ModalTask::ShowPicker { window_id, kind } => show_picker(window_id, kind, app_access, ui),
+        ModalTask::ShowPreferences { window_id } => {
+            let prep = app_access
+                .access(|app| {
+                    let idx = app.index_by_id(window_id)?;
+                    let win = &app.windows[idx];
+                    let draft = dialogs_custom::PreferencesDraft::from_settings(&app.settings);
+                    Some((win.hwnd, draft, crate::settings::is_portable(), win.dark))
+                })
+                .flatten();
+            if let Some((hwnd, initial, portable, dark)) = prep {
+                if let Some(updated) =
+                    dialogs_custom::show_preferences_dialog(hwnd, &initial, portable, dark)
+                {
+                    app_access.access(|app| app.apply_preferences(window_id, updated));
+                }
+            }
+        }
         ModalTask::ConfirmUpdate {
             window_id,
             hwnd,

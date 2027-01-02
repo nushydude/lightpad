@@ -7,6 +7,9 @@ use super::{
     io::read_up_to,
 };
 
+const SEARCH_CHUNK_BYTES: u64 = 1024 * 1024;
+const MAX_FILTER_LINE_BYTES: usize = 4 * 1024 * 1024;
+
 impl LargeFile {
     pub fn len(&self) -> u64 {
         self.len
@@ -230,6 +233,37 @@ impl LargeFile {
             raw_start,
             raw_len,
         )
+    }
+
+    /// Maps a normalized UTF-16 code unit offset inside `[page_start, page_end)` back to its
+    /// exact raw file byte offset.
+    pub fn utf16_to_raw_offset(
+        &mut self,
+        page_start: u64,
+        page_end: u64,
+        utf16_pos: i32,
+    ) -> io::Result<u64> {
+        let bom = self.bom.min(self.len);
+        let p_start = page_start.clamp(bom, self.len);
+        let p_end = page_end.clamp(p_start, self.len);
+        if p_end - p_start > PAGE_BYTES {
+            return Err(invalid("Page range exceeds PAGE_BYTES"));
+        }
+        let target = utf16_pos.max(0) as usize;
+        if target == 0 || p_start == p_end {
+            return Ok(p_start);
+        }
+        let raw = self.read_at(p_start, (p_end - p_start) as usize)?;
+        let mut ri = 0usize;
+        let mut u16_acc = 0usize;
+        while let Some((step_raw, _, step_u16)) = next_norm_step(&raw, ri, self.encoding) {
+            if u16_acc >= target {
+                break;
+            }
+            ri += step_raw;
+            u16_acc += step_u16;
+        }
+        Ok((p_start + ri as u64).min(p_end))
     }
 
     fn encode_single_pattern(&self, text: &str, match_case: bool) -> Option<Vec<u8>> {
@@ -500,9 +534,11 @@ impl LargeFile {
             pos = (pos + 1).min(self.len);
         }
         let scan_end = end_limit.map_or(self.len, |limit| {
-            limit.saturating_add(max_pat_len as u64).min(self.len)
+            limit
+                .saturating_add(max_pat_len as u64 + if utf16 { 2 } else { 1 })
+                .min(self.len)
         });
-        let chunk_bytes: u64 = 1024 * 1024;
+        let chunk_bytes: u64 = SEARCH_CHUNK_BYTES;
         // An odd carry would misalign the code units of every later chunk.
         let carry_len = max_pat_len.saturating_sub(if utf16 { 2 } else { 1 });
         let mut buffer = Vec::with_capacity(chunk_bytes as usize + carry_len);
@@ -651,7 +687,7 @@ impl LargeFile {
         // Where the search goes on. A chunk starts with text that was searched before, and starting
         // over inside an earlier match would pair up later ones wrongly.
         let mut resume = pos;
-        let chunk_bytes: u64 = 1024 * 1024;
+        let chunk_bytes: u64 = SEARCH_CHUNK_BYTES;
         let carry_bytes: usize = 64 * 1024;
         let lookahead_bytes: usize = 4 * 1024;
         let scan_end = end_limit.map_or(self.len, |limit| {
@@ -901,6 +937,437 @@ impl LargeFile {
             truncated: total > matches.len(),
             matches,
             total,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn find_prev(
+        &mut self,
+        needle: &str,
+        before: u64,
+        wrap: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<Option<u64>> {
+        self.find_prev_with_progress(
+            needle,
+            before,
+            wrap,
+            crate::search::SearchOptions {
+                match_case: true,
+                regex: false,
+                whole_word: false,
+            },
+            cancelled,
+            |_, _| {},
+        )
+        .map(|hit| hit.map(|(offset, _)| offset))
+    }
+
+    /// Finds the last match whose start offset lies strictly before `before_offset`,
+    /// scanning backward in bounded overlapping chunks. When `wrap` is true and no match
+    /// exists in `bom..before_offset`, wraps around and searches `before_offset..self.len`.
+    pub fn find_prev_with_progress(
+        &mut self,
+        needle: &str,
+        before_offset: u64,
+        wrap: bool,
+        options: crate::search::SearchOptions,
+        cancelled: impl Fn() -> bool,
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> io::Result<Option<(u64, usize)>> {
+        let bom = self.bom.min(self.len);
+        let limit = before_offset.clamp(bom, self.len);
+        let total_span = if wrap {
+            self.len.saturating_sub(bom)
+        } else {
+            limit.saturating_sub(bom)
+        };
+        if needle.is_empty() {
+            return Ok((limit > bom || wrap).then_some((limit, 0)));
+        }
+        let first_span = limit.saturating_sub(bom);
+        let hit = self.find_prev_in_range_with_chunk(
+            needle,
+            bom,
+            limit,
+            SEARCH_CHUNK_BYTES,
+            options,
+            &cancelled,
+            |done, _| on_progress(done.min(first_span), total_span),
+        )?;
+        if hit.is_some() || !wrap || limit >= self.len {
+            return Ok(hit);
+        }
+        self.find_prev_in_range_with_chunk(
+            needle,
+            limit,
+            self.len,
+            SEARCH_CHUNK_BYTES,
+            options,
+            cancelled,
+            |done, _| on_progress(first_span.saturating_add(done).min(total_span), total_span),
+        )
+    }
+
+    fn align_offset_down(&mut self, offset: u64, min_start: u64) -> u64 {
+        let bom = self.bom.min(self.len);
+        let floor = min_start.max(bom).min(self.len);
+        let mut pos = offset.clamp(floor, self.len);
+        match self.encoding {
+            Encoding::Utf16Le | Encoding::Utf16Be => {
+                pos -= pos.saturating_sub(bom) % 2;
+                if pos > floor && pos + 1 < self.len {
+                    if let Ok(pair) = self.read_at(pos, 2) {
+                        if pair.len() == 2
+                            && (0xdc00..=0xdfff).contains(&utf16_word(&pair, self.encoding))
+                        {
+                            pos = pos.saturating_sub(2).max(floor);
+                        }
+                    }
+                }
+            }
+            Encoding::Utf8 | Encoding::Utf8Bom => {
+                if pos > floor && pos < self.len {
+                    let probe_from = pos.saturating_sub(3).max(floor);
+                    let probe_len = (pos - probe_from + 1).min(self.len - probe_from) as usize;
+                    if let Ok(probe) = self.read_at(probe_from, probe_len) {
+                        let mut rel = (pos - probe_from) as usize;
+                        while rel > 0 && rel < probe.len() && (probe[rel] & 0xc0) == 0x80 {
+                            rel -= 1;
+                        }
+                        pos = probe_from + rel as u64;
+                    }
+                }
+            }
+            Encoding::Latin1 | Encoding::Windows1252 => {}
+        }
+        pos.max(floor)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn find_prev_in_range_with_chunk(
+        &mut self,
+        needle: &str,
+        start: u64,
+        before_offset: u64,
+        chunk_bytes: u64,
+        options: crate::search::SearchOptions,
+        cancelled: impl Fn() -> bool,
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> io::Result<Option<(u64, usize)>> {
+        let bom = self.bom.min(self.len);
+        let min_start = start.max(bom).min(self.len);
+        let limit = before_offset.max(bom).min(self.len);
+        if limit <= min_start {
+            return Ok(None);
+        }
+        if needle.is_empty() {
+            return Ok(Some((limit, 0)));
+        }
+        let step = chunk_bytes.max(1);
+        let total_span = limit - min_start;
+        let mut band_end = limit;
+
+        if let Some((pattern, regex_opts)) = regex_fallback(needle, options) {
+            while band_end > min_start {
+                if cancelled() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Search cancelled",
+                    ));
+                }
+                let raw_start = band_end.saturating_sub(step).max(min_start);
+                let band_start = self.align_offset_down(raw_start, min_start);
+                if band_start >= band_end {
+                    break;
+                }
+                let mut last: Option<(u64, usize)> = None;
+                self.scan_regex_chunks(
+                    &pattern,
+                    band_start,
+                    Some(band_end),
+                    regex_opts,
+                    &cancelled,
+                    |event| {
+                        if let RegexScanEvent::Match {
+                            candidate, raw_len, ..
+                        } = event
+                        {
+                            last = Some((candidate, raw_len));
+                        }
+                        true
+                    },
+                )?;
+                on_progress(limit - band_start, total_span);
+                if last.is_some() {
+                    return Ok(last);
+                }
+                band_end = band_start;
+            }
+            return Ok(None);
+        }
+
+        let patterns = self.encode_patterns(needle, options.match_case);
+        if patterns.is_empty() {
+            return Ok(None);
+        }
+        let max_pat_len = patterns.iter().map(Vec::len).max().unwrap_or(1) as u64;
+
+        while band_end > min_start {
+            if cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Search cancelled",
+                ));
+            }
+            let raw_start = band_end.saturating_sub(step).max(min_start);
+            let band_start = self.align_offset_down(raw_start, min_start);
+            if band_start >= band_end {
+                break;
+            }
+            let mut last: Option<(u64, usize)> = None;
+            self.scan_literal_chunks(
+                needle,
+                band_start,
+                Some(band_end),
+                options.match_case,
+                &cancelled,
+                |_, _| {},
+                |_, _, candidate, pat_len| {
+                    last = Some((candidate, pat_len));
+                    std::ops::ControlFlow::Continue(())
+                },
+            )?;
+            if let Some((cand, _)) = last {
+                // Re-check a one-pattern lookbehind when the hit sits right at the chunk edge
+                // so left-to-right non-overlapping parity matches forward Find All (e.g. "aa" in "aaa").
+                if band_start > min_start && cand < band_start.saturating_add(max_pat_len) {
+                    let lb_start =
+                        self.align_offset_down(band_start.saturating_sub(max_pat_len), min_start);
+                    if lb_start < band_start {
+                        let mut last_lb: Option<(u64, usize)> = None;
+                        self.scan_literal_chunks(
+                            needle,
+                            lb_start,
+                            Some(band_end),
+                            options.match_case,
+                            &cancelled,
+                            |_, _| {},
+                            |_, _, candidate, pat_len| {
+                                last_lb = Some((candidate, pat_len));
+                                std::ops::ControlFlow::Continue(())
+                            },
+                        )?;
+                        on_progress(limit - band_start, total_span);
+                        return Ok(last_lb.or(last));
+                    }
+                }
+                on_progress(limit - band_start, total_span);
+                return Ok(last);
+            }
+            on_progress(limit - band_start, total_span);
+            band_end = band_start;
+        }
+        Ok(None)
+    }
+
+    /// Streams the file line-by-line in bounded chunks, returning matching (or inverted)
+    /// lines with exact raw file byte offsets for click-to-jump via `page_with_match`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn filter_lines_with_progress(
+        &mut self,
+        query: &str,
+        options: crate::search::SearchOptions,
+        invert: bool,
+        max_lines: usize,
+        max_snippet_chars: usize,
+        cancelled: impl Fn() -> bool,
+        on_progress: impl FnMut(u64, usize),
+    ) -> io::Result<crate::search::LargeFilterResult> {
+        self.filter_lines_with_chunk(
+            query,
+            options,
+            invert,
+            max_lines,
+            max_snippet_chars,
+            SEARCH_CHUNK_BYTES,
+            cancelled,
+            on_progress,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn filter_lines_with_chunk(
+        &mut self,
+        query: &str,
+        options: crate::search::SearchOptions,
+        invert: bool,
+        max_lines: usize,
+        max_snippet_chars: usize,
+        chunk_bytes: u64,
+        cancelled: impl Fn() -> bool,
+        mut on_progress: impl FnMut(u64, usize),
+    ) -> io::Result<crate::search::LargeFilterResult> {
+        let compiled = crate::search::CompiledQuery::compile(query, options)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        let bom = self.bom.min(self.len);
+        let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
+        let encoding = self.encoding;
+        let step = chunk_bytes.max(16);
+        let mut pos = bom;
+        let mut pending: Vec<u8> = Vec::new();
+        let mut pending_offset: u64 = bom;
+        let mut lines = Vec::new();
+        let mut total_matching = 0usize;
+        let mut total_lines = 0usize;
+        self.file.seek(SeekFrom::Start(pos))?;
+
+        let emit_line =
+            |line_offset: u64,
+             raw_line: &[u8],
+             total_lines: &mut usize,
+             total_matching: &mut usize,
+             lines: &mut Vec<crate::search::LargeFilteredLine>| {
+                *total_lines += 1;
+                let decoded = decode_large_slice(raw_line, encoding)
+                    .map(|(text, _)| text)
+                    .unwrap_or_default();
+                let trimmed = decoded.strip_suffix('\r').unwrap_or(&decoded);
+                let sanitized = if trimmed.contains('\0') {
+                    std::borrow::Cow::Owned(trimmed.replace('\0', "\u{FFFD}"))
+                } else {
+                    std::borrow::Cow::Borrowed(trimmed)
+                };
+                if crate::search::line_matches(&compiled, &sanitized, invert) {
+                    *total_matching += 1;
+                    if lines.len() < max_lines {
+                        lines.push(crate::search::LargeFilteredLine {
+                            offset: line_offset,
+                            byte_len: raw_line.len(),
+                            snippet: crate::search::truncate_line_snippet(
+                                &sanitized,
+                                max_snippet_chars,
+                            ),
+                        });
+                    }
+                }
+            };
+
+        while pos < self.len {
+            if cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Filter cancelled",
+                ));
+            }
+            let read = (&mut self.file)
+                .take((self.len - pos).min(step))
+                .read_to_end(&mut pending)?;
+            if read == 0 {
+                break;
+            }
+            pos += read as u64;
+            let at_eof = pos >= self.len;
+            let mut cursor = 0usize;
+
+            loop {
+                if total_lines & 0x0FFF == 0 && cancelled() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Filter cancelled",
+                    ));
+                }
+                let found_break = if utf16 {
+                    let units = pending[cursor..].chunks_exact(2);
+                    units.enumerate().find_map(|(idx, pair)| {
+                        let w = utf16_word(pair, encoding);
+                        (w == 10 || w == 13).then_some((cursor + idx * 2, w))
+                    })
+                } else {
+                    memchr::memchr2(b'\r', b'\n', &pending[cursor..]).map(|rel| {
+                        let at = cursor + rel;
+                        (at, pending[at] as u16)
+                    })
+                };
+
+                let Some((brk_at, brk_word)) = found_break else {
+                    break;
+                };
+                if brk_word == 13 {
+                    let unit_len = if utf16 { 2 } else { 1 };
+                    let after_cr = brk_at + unit_len;
+                    if after_cr >= pending.len() && !at_eof {
+                        // Hold CR across the chunk boundary so CRLF stays one line break.
+                        break;
+                    }
+                    let line_offset = pending_offset + cursor as u64;
+                    emit_line(
+                        line_offset,
+                        &pending[cursor..brk_at],
+                        &mut total_lines,
+                        &mut total_matching,
+                        &mut lines,
+                    );
+                    let is_crlf = if utf16 {
+                        after_cr + 1 < pending.len()
+                            && utf16_word(&pending[after_cr..after_cr + 2], encoding) == 10
+                    } else {
+                        after_cr < pending.len() && pending[after_cr] == b'\n'
+                    };
+                    cursor = after_cr + if is_crlf { unit_len } else { 0 };
+                } else {
+                    let unit_len = if utf16 { 2 } else { 1 };
+                    let line_offset = pending_offset + cursor as u64;
+                    emit_line(
+                        line_offset,
+                        &pending[cursor..brk_at],
+                        &mut total_lines,
+                        &mut total_matching,
+                        &mut lines,
+                    );
+                    cursor = brk_at + unit_len;
+                }
+            }
+
+            if cursor > 0 {
+                pending_offset += cursor as u64;
+                pending.drain(..cursor);
+            }
+
+            // Guard against pathologically long single-line files without exhausting RAM.
+            if !at_eof && pending.len() >= MAX_FILTER_LINE_BYTES {
+                let cut = whole_chars(&pending, encoding);
+                if cut > 0 {
+                    emit_line(
+                        pending_offset,
+                        &pending[..cut],
+                        &mut total_lines,
+                        &mut total_matching,
+                        &mut lines,
+                    );
+                    pending_offset += cut as u64;
+                    pending.drain(..cut);
+                }
+            }
+
+            on_progress(pos, total_matching);
+        }
+
+        if !pending.is_empty() {
+            emit_line(
+                pending_offset,
+                &pending,
+                &mut total_lines,
+                &mut total_matching,
+                &mut lines,
+            );
+        }
+
+        Ok(crate::search::LargeFilterResult {
+            truncated: total_matching > lines.len(),
+            lines,
+            total_matching,
+            total_lines,
         })
     }
 }
@@ -1360,5 +1827,347 @@ mod bl150_tests {
         let (page2, out_of_range) = file.page_with_match(0, page.end + 10, 3).unwrap();
         assert_eq!(page2.start, 0);
         assert_eq!(out_of_range, None);
+    }
+}
+
+#[cfg(test)]
+mod bl156_tests {
+    use super::SEARCH_CHUNK_BYTES;
+    use crate::document::{LargeFile, Opened, open_paged};
+    use crate::search::SearchOptions;
+    use std::io::Write;
+    use std::path::Path;
+
+    fn open_large(path: &Path) -> LargeFile {
+        match open_paged(path, None, || false, |_, _| {}).unwrap() {
+            Opened::Large(file) => file,
+            Opened::Text { .. } => panic!("expected Opened::Large"),
+        }
+    }
+
+    #[test]
+    fn find_prev_crosses_chunk_edges_and_wraps() {
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        let mut data = vec![b'.'; 320];
+        let p1 = 5usize;
+        let p2 = 62usize; // straddles 64-byte chunk edge!
+        let p3 = 128usize; // starts right on 64-byte chunk edge!
+        let p4 = 250usize;
+        for pos in [p1, p2, p3, p4] {
+            data[pos..pos + 6].copy_from_slice(b"NEEDLE");
+        }
+        temp.write_all(&data).unwrap();
+        temp.flush().unwrap();
+
+        let mut file = open_large(temp.path());
+        let opts = SearchOptions::default();
+
+        // Walk backward through every occurrence using 64-byte chunks.
+        let r4 = file
+            .find_prev_in_range_with_chunk("NEEDLE", 0, 320, 64, opts, || false, |_, _| {})
+            .unwrap();
+        assert_eq!(r4, Some((p4 as u64, 6)));
+
+        let r3 = file
+            .find_prev_in_range_with_chunk("NEEDLE", 0, p4 as u64, 64, opts, || false, |_, _| {})
+            .unwrap();
+        assert_eq!(r3, Some((p3 as u64, 6)));
+
+        let r2 = file
+            .find_prev_in_range_with_chunk("NEEDLE", 0, p3 as u64, 64, opts, || false, |_, _| {})
+            .unwrap();
+        assert_eq!(r2, Some((p2 as u64, 6)));
+
+        let r1 = file
+            .find_prev_in_range_with_chunk("NEEDLE", 0, p2 as u64, 64, opts, || false, |_, _| {})
+            .unwrap();
+        assert_eq!(r1, Some((p1 as u64, 6)));
+
+        let none = file
+            .find_prev_in_range_with_chunk("NEEDLE", 0, p1 as u64, 64, opts, || false, |_, _| {})
+            .unwrap();
+        assert_eq!(none, None);
+
+        // Wrap-around from before first match lands on the last match in the file.
+        assert_eq!(
+            file.find_prev("NEEDLE", p1 as u64, false, || false)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            file.find_prev("NEEDLE", p1 as u64, true, || false).unwrap(),
+            Some(p4 as u64)
+        );
+    }
+
+    #[test]
+    fn find_prev_crosses_production_1mib_chunk_boundary() {
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        let edge = SEARCH_CHUNK_BYTES as usize;
+        let mut data = vec![b'x'; edge + 1024];
+        data[edge - 3..edge + 3].copy_from_slice(b"BRIDGE");
+        data[100..106].copy_from_slice(b"BRIDGE");
+        temp.write_all(&data).unwrap();
+        temp.flush().unwrap();
+
+        let mut file = open_large(temp.path());
+        assert_eq!(
+            file.find_prev("BRIDGE", data.len() as u64, false, || false)
+                .unwrap(),
+            Some((edge - 3) as u64)
+        );
+        assert_eq!(
+            file.find_prev("BRIDGE", (edge - 3) as u64, false, || false)
+                .unwrap(),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn find_prev_overlapping_literal_matches_forward_parity() {
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        // "baaa" with chunk edge splitting the "aaa" run:
+        // forward find_all("aa") finds [1..3], NOT [2..4].
+        let mut data = vec![b'.'; 128];
+        data[62..66].copy_from_slice(b"baaa");
+        temp.write_all(&data).unwrap();
+        temp.flush().unwrap();
+
+        let mut file = open_large(temp.path());
+        let hit = file
+            .find_prev_in_range_with_chunk(
+                "aa",
+                0,
+                128,
+                64,
+                SearchOptions::default(),
+                || false,
+                |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(hit, Some((63, 2)));
+    }
+
+    #[test]
+    fn find_prev_regex_utf8_zero_match_and_cancellation() {
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        let text = "héllo café_01 😀\nworld café_02\nend\n";
+        temp.write_all(text.as_bytes()).unwrap();
+        temp.flush().unwrap();
+        let off1 = text.find("café_01").unwrap() as u64;
+        let off2 = text.find("café_02").unwrap() as u64;
+        let len1 = "café_01".len();
+        let len2 = "café_02".len();
+
+        let mut file = open_large(temp.path());
+        let re_opts = SearchOptions {
+            match_case: false,
+            regex: true,
+            whole_word: true,
+        };
+        assert_eq!(
+            file.find_prev_in_range_with_chunk(
+                r"CAFÉ_\d+",
+                0,
+                text.len() as u64,
+                16,
+                re_opts,
+                || false,
+                |_, _| {}
+            )
+            .unwrap(),
+            Some((off2, len2))
+        );
+        assert_eq!(
+            file.find_prev_in_range_with_chunk(
+                r"CAFÉ_\d+",
+                0,
+                off2,
+                16,
+                re_opts,
+                || false,
+                |_, _| {}
+            )
+            .unwrap(),
+            Some((off1, len1))
+        );
+        // Zero match.
+        assert_eq!(
+            file.find_prev_with_progress(
+                r"missing_\d+",
+                text.len() as u64,
+                true,
+                re_opts,
+                || false,
+                |_, _| {}
+            )
+            .unwrap(),
+            None
+        );
+        // Cancellation returns Interrupted.
+        let err = file
+            .find_prev_with_progress(
+                "café",
+                text.len() as u64,
+                true,
+                SearchOptions::default(),
+                || true,
+                |_, _| {},
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn find_prev_utf16_le_respects_bom_and_alignment() {
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        let content = "hi 😀\r\nTAG one\r\nTAG two\r\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in content.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        temp.write_all(&bytes).unwrap();
+        temp.flush().unwrap();
+
+        let tag1_off = 2 + content[..content.find("TAG one").unwrap()]
+            .encode_utf16()
+            .count() as u64
+            * 2;
+        let tag2_off = 2 + content[..content.find("TAG two").unwrap()]
+            .encode_utf16()
+            .count() as u64
+            * 2;
+
+        let mut file = open_large(temp.path());
+        assert_eq!(
+            file.find_prev_in_range_with_chunk(
+                "TAG",
+                0,
+                bytes.len() as u64,
+                16,
+                SearchOptions::default(),
+                || false,
+                |_, _| {}
+            )
+            .unwrap(),
+            Some((tag2_off, 6))
+        );
+        assert_eq!(
+            file.find_prev_in_range_with_chunk(
+                "TAG",
+                0,
+                tag2_off,
+                16,
+                SearchOptions::default(),
+                || false,
+                |_, _| {}
+            )
+            .unwrap(),
+            Some((tag1_off, 6))
+        );
+        // Wrap around from tag1 lands back on tag2.
+        assert_eq!(
+            file.find_prev("TAG", tag1_off, true, || false).unwrap(),
+            Some(tag2_off)
+        );
+    }
+
+    #[test]
+    fn filter_lines_streams_across_chunks_with_crlf_and_page_with_match() {
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        let content = "INFO start\r\nERROR first 😀 fail\r\nWARN mid\r\nERROR second fail\r\n";
+        temp.write_all(content.as_bytes()).unwrap();
+        temp.flush().unwrap();
+        let err1_off = content.find("ERROR first").unwrap() as u64;
+        let err2_off = content.find("ERROR second").unwrap() as u64;
+
+        let mut file = open_large(temp.path());
+        let res = file
+            .filter_lines_with_chunk(
+                "error",
+                SearchOptions::default(),
+                false,
+                100,
+                120,
+                17,
+                || false,
+                |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(res.total_lines, 4);
+        assert_eq!(res.total_matching, 2);
+        assert!(!res.truncated);
+        assert_eq!(res.lines[0].offset, err1_off);
+        assert_eq!(res.lines[0].snippet, "ERROR first 😀 fail");
+        assert_eq!(res.lines[1].offset, err2_off);
+        assert_eq!(res.lines[1].snippet, "ERROR second fail");
+
+        // Jump-back coordinate mapping via page_with_match selects exact line.
+        let (page, mapped) = file
+            .page_with_match(
+                res.lines[0].offset,
+                res.lines[0].offset,
+                res.lines[0].byte_len,
+            )
+            .unwrap();
+        let (s, e) = mapped.unwrap();
+        let u16_slice: Vec<u16> = page.text.encode_utf16().collect();
+        let selected = String::from_utf16(&u16_slice[s as usize..e as usize]).unwrap();
+        assert_eq!(selected, "ERROR first 😀 fail");
+
+        // Invert mode returns INFO and WARN lines.
+        let inv = file
+            .filter_lines_with_chunk(
+                "error",
+                SearchOptions::default(),
+                true,
+                100,
+                120,
+                17,
+                || false,
+                |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(inv.total_lines, 4);
+        assert_eq!(inv.total_matching, 2);
+        assert_eq!(inv.lines[0].snippet, "INFO start");
+        assert_eq!(inv.lines[1].snippet, "WARN mid");
+
+        // Cancellation returns Interrupted.
+        let err = file
+            .filter_lines_with_chunk(
+                "error",
+                SearchOptions::default(),
+                false,
+                100,
+                120,
+                17,
+                || true,
+                |_, _| {},
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn utf16_to_raw_offset_handles_bom_crlf_and_surrogates() {
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice("ab😀\r\nTARGET\r\n".as_bytes());
+        temp.write_all(&raw).unwrap();
+        temp.flush().unwrap();
+
+        let mut file = open_large(temp.path());
+        let page = file.page(0).unwrap();
+        let expected_target = raw.windows(6).position(|w| w == b"TARGET").unwrap() as u64;
+        // UTF-16 units in normalized text: a(1) b(1) 😀(2) \n(1) = 5
+        assert_eq!(
+            file.utf16_to_raw_offset(page.start, page.end, 5).unwrap(),
+            expected_target
+        );
+        assert_eq!(
+            file.utf16_to_raw_offset(page.start, page.end, 0).unwrap(),
+            page.start
+        );
     }
 }

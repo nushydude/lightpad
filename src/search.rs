@@ -65,7 +65,6 @@ impl std::fmt::Display for ReplaceLimitError {
 
 impl std::error::Error for ReplaceLimitError {}
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MatchLineInfo {
     pub line: usize,
@@ -1806,6 +1805,247 @@ pub fn compact_preview(text: &str, max_chars: usize) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Live Log / Line Filter (Grep View)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineFilterOptions {
+    pub invert: bool,
+    pub max_lines: usize,
+    pub max_snippet_chars: usize,
+}
+
+impl Default for LineFilterOptions {
+    fn default() -> Self {
+        Self {
+            invert: false,
+            max_lines: 2_000,
+            max_snippet_chars: 240,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilteredLine {
+    /// 1-based line number in the full source document.
+    pub line: usize,
+    /// UTF-8 byte offset of the line start in the full source document.
+    pub byte_start: usize,
+    /// UTF-8 byte offset of the line end (excluding trailing CR/LF).
+    pub byte_end: usize,
+    /// Full-document UTF-16 code unit offset of the line start.
+    pub utf16_start: i32,
+    /// Full-document UTF-16 code unit offset of the line end.
+    pub utf16_end: i32,
+    /// Display snippet (trailing CR stripped, NUL replaced, capped at `max_snippet_chars`).
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LineFilterResult {
+    pub lines: Vec<FilteredLine>,
+    /// Total number of lines matching the filter across the scanned range.
+    pub total_matching: usize,
+    /// Total number of lines scanned in the range.
+    pub total_lines: usize,
+    /// True when `total_matching > lines.len()`.
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LargeFilteredLine {
+    /// Raw file byte offset of the line start.
+    pub offset: u64,
+    /// Raw file byte length of the line (excluding trailing line ending).
+    pub byte_len: usize,
+    /// Display snippet (decoded, sanitized, capped at `max_snippet_chars`).
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LargeFilterResult {
+    pub lines: Vec<LargeFilteredLine>,
+    pub total_matching: usize,
+    pub total_lines: usize,
+    pub truncated: bool,
+}
+
+/// Returns whether a single line (without trailing newline) passes the filter.
+#[inline]
+pub fn line_matches(compiled: &CompiledQuery, line: &str, invert: bool) -> bool {
+    let mut matched = false;
+    compiled.for_each_match_in_range(line, 0, line.len(), |_| {
+        matched = true;
+        false
+    });
+    if invert { !matched } else { matched }
+}
+
+/// Formats a single line for display in the Line Filter (Grep View) Results drawer.
+pub fn truncate_line_snippet(line: &str, max_chars: usize) -> String {
+    let cleaned = line.strip_suffix('\r').unwrap_or(line);
+    let mut out = String::new();
+    let mut chars = cleaned.chars();
+    let mut count = 0usize;
+    while count < max_chars {
+        let Some(ch) = chars.next() else {
+            return out;
+        };
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '\t' => out.push_str("    "),
+            '\0' => out.push('\u{FFFD}'),
+            c => out.push(c),
+        }
+        count += 1;
+    }
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// Streams lines in `range_start..range_end`, retaining at most `options.max_lines` matching
+/// lines while preserving true 1-based line numbers and full-document UTF-16 jump coordinates.
+/// Does not allocate a per-line `Vec` for the full text.
+pub fn filter_lines_streaming(
+    compiled: &CompiledQuery,
+    text: &str,
+    range_start: usize,
+    range_end: usize,
+    options: LineFilterOptions,
+    cancelled: impl Fn() -> bool,
+) -> Result<LineFilterResult, std::io::Error> {
+    let s = floor_char_boundary(text, range_start);
+    let e = floor_char_boundary(text, range_end).max(s);
+    if s == e {
+        return Ok(LineFilterResult::default());
+    }
+    let bytes = text.as_bytes();
+    let mut line_num = if s > 0 {
+        memchr::memchr_iter(b'\n', &bytes[..s]).count() + 1
+    } else {
+        1
+    };
+    let mut cursor = s;
+    let mut u16_cursor = Utf16Cursor::new(text);
+    let mut lines = Vec::new();
+    let mut total_matching = 0usize;
+    let mut total_lines = 0usize;
+
+    while cursor < e {
+        if total_lines & 0x0FFF == 0 && cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "Filter cancelled",
+            ));
+        }
+        let next_nl = memchr::memchr(b'\n', &bytes[cursor..e]).map(|rel| cursor + rel);
+        let raw_line_end = next_nl.unwrap_or(e);
+        let line_end = if raw_line_end > cursor && bytes[raw_line_end - 1] == b'\r' {
+            raw_line_end - 1
+        } else {
+            raw_line_end
+        };
+        let line_str = &text[cursor..line_end];
+        total_lines += 1;
+        if line_matches(compiled, line_str, options.invert) {
+            total_matching += 1;
+            if lines.len() < options.max_lines {
+                let utf16_start = u16_cursor.advance_to(cursor);
+                let utf16_end = u16_cursor.advance_to(line_end);
+                lines.push(FilteredLine {
+                    line: line_num,
+                    byte_start: cursor,
+                    byte_end: line_end,
+                    utf16_start,
+                    utf16_end,
+                    text: truncate_line_snippet(line_str, options.max_snippet_chars),
+                });
+            }
+        }
+        match next_nl {
+            Some(nl) => {
+                cursor = nl + 1;
+                line_num += 1;
+            }
+            None => break,
+        }
+    }
+
+    Ok(LineFilterResult {
+        truncated: total_matching > lines.len(),
+        lines,
+        total_matching,
+        total_lines,
+    })
+}
+
+#[cfg(test)]
+pub fn filter_lines(
+    compiled: &CompiledQuery,
+    text: &str,
+    options: LineFilterOptions,
+) -> LineFilterResult {
+    filter_lines_in_range(compiled, text, 0, text.len(), options)
+}
+
+pub fn filter_lines_in_range(
+    compiled: &CompiledQuery,
+    text: &str,
+    range_start: usize,
+    range_end: usize,
+    options: LineFilterOptions,
+) -> LineFilterResult {
+    filter_lines_streaming(compiled, text, range_start, range_end, options, || false)
+        .expect("non-cancellable filter_lines cannot be interrupted")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn format_filter_header(
+    query: &str,
+    options: SearchOptions,
+    invert: bool,
+    in_selection: bool,
+    total_matching: usize,
+    shown: usize,
+    total_lines: usize,
+    truncated: bool,
+) -> String {
+    let query_preview = compact_preview(query, 60);
+    let mode_tag = if options.regex { " (regex)" } else { "" };
+    let exclude_tag = if invert { " (exclude)" } else { "" };
+    let sel_tag = if in_selection { " (in selection)" } else { "" };
+    if truncated {
+        format!(
+            "Filter lines{exclude_tag}{sel_tag}{mode_tag}: \"{query_preview}\" — {total_matching} of {total_lines} lines (showing first {shown}) · click to jump"
+        )
+    } else {
+        let line_s = if total_lines == 1 { "" } else { "s" };
+        format!(
+            "Filter lines{exclude_tag}{sel_tag}{mode_tag}: \"{query_preview}\" — {total_matching} of {total_lines} line{line_s} · click to jump"
+        )
+    }
+}
+
+pub fn format_filter_row(line: usize, text: &str) -> String {
+    format!("Ln {line:>4} |  {text}")
+}
+
+/// Parses a Results drawer header produced by `format_filter_header` (even when marked outdated).
+/// Returns `Some(invert)` for Line Filter views and `None` for other result scopes.
+pub fn filter_mode_from_header(header: &str) -> Option<bool> {
+    let hdr = header.strip_prefix("⚠ Outdated · ").unwrap_or(header);
+    if hdr.starts_with("Filter lines (exclude)") {
+        Some(true)
+    } else if hdr.starts_with("Filter lines") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Results drawer formatting helpers
 // ---------------------------------------------------------------------------
 
@@ -2751,5 +2991,185 @@ mod bl159_tests {
             .unwrap();
         assert!(res.stats.truncated);
         assert_eq!(res.hits.len(), 5);
+    }
+}
+
+#[cfg(test)]
+mod bl156_tests {
+    use super::*;
+
+    #[test]
+    fn filter_lines_literal_ci_whole_word_and_regex() {
+        let doc = "INFO startup complete\nerror: disk full\nERRORCODE 42\nWarn: low memory\nError: timeout\n";
+
+        let lit = CompiledQuery::compile("error", SearchOptions::default()).unwrap();
+        let res = filter_lines(&lit, doc, LineFilterOptions::default());
+        assert_eq!(res.total_lines, 5);
+        assert_eq!(res.total_matching, 3);
+        assert!(!res.truncated);
+        assert_eq!(
+            res.lines.iter().map(|l| l.line).collect::<Vec<_>>(),
+            vec![2, 3, 5]
+        );
+        assert_eq!(res.lines[0].text, "error: disk full");
+
+        let exact = CompiledQuery::compile(
+            "Error",
+            SearchOptions {
+                match_case: true,
+                whole_word: true,
+                regex: false,
+            },
+        )
+        .unwrap();
+        let res = filter_lines(&exact, doc, LineFilterOptions::default());
+        assert_eq!(
+            res.lines.iter().map(|l| l.line).collect::<Vec<_>>(),
+            vec![5]
+        );
+
+        let re = CompiledQuery::compile(
+            r"^(warn|error):",
+            SearchOptions {
+                match_case: false,
+                regex: true,
+                whole_word: false,
+            },
+        )
+        .unwrap();
+        let res = filter_lines(&re, doc, LineFilterOptions::default());
+        assert_eq!(
+            res.lines.iter().map(|l| l.line).collect::<Vec<_>>(),
+            vec![2, 4, 5]
+        );
+    }
+
+    #[test]
+    fn filter_lines_invert_matches_grep_v_without_phantom_trailing_line() {
+        let doc = "INFO ok\nERROR bad\nINFO ready\n";
+        let q = CompiledQuery::compile("ERROR", SearchOptions::default()).unwrap();
+        let res = filter_lines(
+            &q,
+            doc,
+            LineFilterOptions {
+                invert: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(res.total_lines, 3);
+        assert_eq!(res.total_matching, 2);
+        assert_eq!(
+            res.lines
+                .iter()
+                .map(|l| (l.line, l.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "INFO ok"), (3, "INFO ready")]
+        );
+
+        // Interior empty line is preserved and not skipped.
+        let with_blank = "a\n\nb\n";
+        let all = filter_lines(
+            &q,
+            with_blank,
+            LineFilterOptions {
+                invert: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(all.total_lines, 3);
+        assert_eq!(all.total_matching, 3);
+        assert_eq!(all.lines[1].line, 2);
+        assert_eq!(all.lines[1].text, "");
+
+        // Empty input yields 0 lines.
+        let empty = filter_lines(&q, "", LineFilterOptions::default());
+        assert_eq!(empty.total_lines, 0);
+        assert_eq!(empty.total_matching, 0);
+        assert!(empty.lines.is_empty());
+    }
+
+    #[test]
+    fn filter_lines_in_range_preserves_line_numbers_and_utf16_coords() {
+        let doc = "intro 😀\nfirst\nsecond HIT 😀 end\nthird\nfourth HIT\n";
+        let range_start = doc.find("second").unwrap();
+        let range_end = doc.find("fourth").unwrap();
+        let q = CompiledQuery::compile("HIT", SearchOptions::default()).unwrap();
+        let res = filter_lines_in_range(
+            &q,
+            doc,
+            range_start,
+            range_end,
+            LineFilterOptions::default(),
+        );
+        assert_eq!(res.total_lines, 2);
+        assert_eq!(res.total_matching, 1);
+        let hit = &res.lines[0];
+        assert_eq!(hit.line, 3);
+        assert_eq!(hit.text, "second HIT 😀 end");
+        assert_eq!(&doc[hit.byte_start..hit.byte_end], "second HIT 😀 end");
+        assert_eq!(hit.utf16_start, byte_to_utf16(doc, hit.byte_start));
+        assert_eq!(hit.utf16_end, byte_to_utf16(doc, hit.byte_end));
+        assert_eq!(utf16_to_byte(doc, hit.utf16_start), hit.byte_start);
+        assert_eq!(utf16_to_byte(doc, hit.utf16_end), hit.byte_end);
+    }
+
+    #[test]
+    fn filter_lines_truncation_crlf_nul_and_cancellation() {
+        let doc = "line1 HIT\r\nline2\0HIT\r\nline3 HIT\r\nline4 HIT\r\n";
+        let q = CompiledQuery::compile("HIT", SearchOptions::default()).unwrap();
+        let res = filter_lines(
+            &q,
+            doc,
+            LineFilterOptions {
+                invert: false,
+                max_lines: 2,
+                max_snippet_chars: 7,
+            },
+        );
+        assert_eq!(res.total_lines, 4);
+        assert_eq!(res.total_matching, 4);
+        assert!(res.truncated);
+        assert_eq!(res.lines.len(), 2);
+        assert_eq!(res.lines[0].text, "line1 H…");
+        assert_eq!(res.lines[1].text, "line2\u{FFFD}H…");
+        assert_eq!(
+            &doc[res.lines[0].byte_start..res.lines[0].byte_end],
+            "line1 HIT"
+        );
+
+        let err =
+            filter_lines_streaming(&q, doc, 0, doc.len(), LineFilterOptions::default(), || true)
+                .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn filter_header_row_and_mode_roundtrip() {
+        let opts = SearchOptions::default();
+        let regex_opts = SearchOptions {
+            regex: true,
+            ..opts
+        };
+
+        let hdr = format_filter_header("ERROR", opts, false, false, 12, 12, 100, false);
+        assert!(hdr.starts_with("Filter lines: \"ERROR\""));
+        assert!(hdr.contains("12 of 100 lines"));
+        assert_eq!(filter_mode_from_header(&hdr), Some(false));
+        assert_eq!(
+            filter_mode_from_header(&format!("⚠ Outdated · {hdr}")),
+            Some(false)
+        );
+
+        let inv = format_filter_header("DEBUG", regex_opts, true, true, 50, 20, 80, true);
+        assert!(inv.starts_with("Filter lines (exclude) (in selection) (regex): \"DEBUG\""));
+        assert!(inv.contains("50 of 80 lines (showing first 20)"));
+        assert_eq!(filter_mode_from_header(&inv), Some(true));
+        assert_eq!(
+            filter_mode_from_header(&format!("⚠ Outdated · {inv}")),
+            Some(true)
+        );
+
+        assert_eq!(filter_mode_from_header("Find all: \"x\" — 1 match"), None);
+        assert_eq!(format_filter_row(7, "hello"), "Ln    7 |  hello");
     }
 }

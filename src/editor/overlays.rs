@@ -1,12 +1,18 @@
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::*,
-    UI::{Controls::*, WindowsAndMessaging::*},
+    UI::{
+        Controls::*,
+        Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+        WindowsAndMessaging::*,
+    },
 };
 
 use crate::diff::{DiffBand, DiffKind, InlineSpan};
 use crate::multi_cursor::Cursors;
+use crate::search::CompiledQuery;
 
 use super::{
     CR, EX_LINE_FROM_CHAR, Selection, char_from_pos, collect_visible_rows,
@@ -42,6 +48,198 @@ impl Default for VisualAids {
 pub(super) const MAX_BRACKET_SCAN: usize = 65_536;
 pub(super) const MAX_OCCURRENCE_SCAN: usize = 262_144;
 pub(super) const MAX_OCCURRENCE_HITS: usize = 200;
+pub const MAX_FIND_VIEWPORT_UNITS: usize = 65_536;
+pub const MAX_FIND_HITS: usize = 500;
+pub(super) const MAX_DIAG_UNDERLINE_CHARS: usize = 120;
+pub(super) const MAX_SQUIGGLE_SEGMENTS: usize = 512;
+
+/// An inline diagnostic span anchored to a 1-based line (and optional 1-based column).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiagnosticSpan {
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub message: String,
+}
+
+/// Compiled Find query paired with optional UTF-16 `in_selection` bounds.
+pub type FindQuerySpec = (Arc<CompiledQuery>, Option<(i32, i32)>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ViewportFindKey {
+    first_vis: usize,
+    last_vis: usize,
+    doc_len: usize,
+    client_h: i32,
+    query_gen: u64,
+    in_selection: Option<(i32, i32)>,
+}
+
+/// Scans `units` (starting at document UTF-16 offset `base_u16`) with `compiled`,
+/// optionally restricted to document UTF-16 bounds `in_selection`, returning at most
+/// `max_hits` sorted non-overlapping document-relative UTF-16 `(start, end)` ranges.
+pub(super) fn find_matches_in_utf16_window(
+    units: &[u16],
+    base_u16: usize,
+    compiled: &CompiledQuery,
+    in_selection: Option<(i32, i32)>,
+    max_hits: usize,
+) -> Vec<(usize, usize)> {
+    if max_hits == 0 || units.is_empty() {
+        return Vec::new();
+    }
+    let window_end_u16 = base_u16 + units.len();
+    let (range_start_u16, range_end_u16) = match in_selection {
+        Some((s, e)) => {
+            let s = s.max(0) as usize;
+            let e = e.max(s as i32) as usize;
+            if e <= base_u16 || s >= window_end_u16 {
+                return Vec::new();
+            }
+            (s.max(base_u16) - base_u16, e.min(window_end_u16) - base_u16)
+        }
+        None => (0, units.len()),
+    };
+    if range_start_u16 >= range_end_u16 {
+        return Vec::new();
+    }
+    // `String::from_utf16_lossy` replaces each lone surrogate (1 UTF-16 unit) with U+FFFD
+    // (also 1 UTF-16 unit), keeping UTF-16 offsets 1:1 aligned with `units`.
+    let text = String::from_utf16_lossy(units);
+    let range_start_byte = crate::search::utf16_to_byte(&text, range_start_u16 as i32);
+    let range_end_byte = range_start_byte
+        + crate::search::utf16_to_byte(
+            &text[range_start_byte..],
+            (range_end_u16 - range_start_u16) as i32,
+        );
+    let mut hits = Vec::new();
+    let mut prev_byte = 0usize;
+    let mut prev_u16 = 0usize;
+    compiled.for_each_match_in_range(&text, range_start_byte, range_end_byte, |m| {
+        if m.byte_end <= m.byte_start || m.byte_start < prev_byte {
+            return true;
+        }
+        let rel_start_u16 = prev_u16
+            + crate::search::byte_to_utf16(&text[prev_byte..], m.byte_start - prev_byte) as usize;
+        let rel_end_u16 = rel_start_u16
+            + crate::search::byte_to_utf16(&text[m.byte_start..], m.byte_end - m.byte_start)
+                as usize;
+        prev_byte = m.byte_end;
+        prev_u16 = rel_end_u16;
+        hits.push((base_u16 + rel_start_u16, base_u16 + rel_end_u16));
+        hits.len() < max_hits
+    });
+    hits
+}
+
+/// Computes the UTF-16 `(start, end)` range to underline for a diagnostic on a single logical line.
+/// `line_start` and `line_end` are document-relative UTF-16 offsets (excluding trailing `\r`/`\n`).
+/// `line_units` must be `&doc[line_start..line_end]`.
+pub(super) fn diagnostic_utf16_span(
+    line_start: usize,
+    line_end: usize,
+    line_units: &[u16],
+    column: Option<usize>,
+    doc_len: usize,
+) -> Option<(usize, usize)> {
+    if doc_len == 0 {
+        return None;
+    }
+    let line_len = line_end.saturating_sub(line_start).min(line_units.len());
+    if line_len == 0 {
+        let anchor = line_start.min(doc_len);
+        return Some((anchor, anchor));
+    }
+    let is_word =
+        |u: u16| (u < 128 && (u as u8 as char).is_ascii_alphanumeric()) || u == b'_' as u16;
+    let (rel_s, rel_e) = match column {
+        Some(col) => {
+            let off = col.saturating_sub(1).min(line_len);
+            if off >= line_len {
+                (line_len.saturating_sub(1), line_len)
+            } else if is_word(line_units[off]) {
+                let mut end = off + 1;
+                while end < line_len
+                    && end - off < MAX_DIAG_UNDERLINE_CHARS
+                    && is_word(line_units[end])
+                {
+                    end += 1;
+                }
+                (off, end)
+            } else {
+                (off, (off + 1).min(line_len))
+            }
+        }
+        None => {
+            let trimmed_s = line_units[..line_len]
+                .iter()
+                .position(|&u| u != b' ' as u16 && u != b'\t' as u16)
+                .unwrap_or(0);
+            let trimmed_e = line_units[..line_len]
+                .iter()
+                .rposition(|&u| u != b' ' as u16 && u != b'\t' as u16)
+                .map_or(line_len, |idx| idx + 1);
+            let e = trimmed_e
+                .max(trimmed_s + 1)
+                .min(trimmed_s + MAX_DIAG_UNDERLINE_CHARS)
+                .min(line_len);
+            (trimmed_s, e)
+        }
+    };
+    Some((line_start + rel_s, line_start + rel_e))
+}
+
+/// Generates zigzag squiggly polyline points from `x0` to `x1` anchored on `y_base`.
+/// Bounded to `MAX_SQUIGGLE_SEGMENTS + 1` points so wide lines never stall GDI.
+pub(super) fn diagnostic_squiggle_points(x0: i32, x1: i32, y_base: i32, line_h: i32) -> Vec<POINT> {
+    let start_x = x0;
+    let end_x = x1.max(x0 + 4);
+    let amp = (line_h / 9).clamp(2, 3);
+    let step = amp + 1;
+    let count = ((end_x - start_x) / step).clamp(2, MAX_SQUIGGLE_SEGMENTS as i32) as usize;
+    let mut pts = Vec::with_capacity(count + 1);
+    for i in 0..=count {
+        let px = if i == count {
+            end_x
+        } else {
+            start_x + i as i32 * step
+        };
+        let py = if i % 2 == 0 { y_base } else { y_base - amp };
+        pts.push(POINT { x: px, y: py });
+    }
+    pts
+}
+
+/// Returns the tooltip message of the first diagnostic hit rect containing `(x, y)`.
+pub(super) fn hit_test_diagnostic_rect(rects: &[(RECT, String)], x: i32, y: i32) -> Option<&str> {
+    rects
+        .iter()
+        .find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+        .map(|(_, msg)| msg.as_str())
+}
+
+/// Converts sorted `DiffBand`s into bounded normalized `(position, kind)` tick marks.
+pub(super) fn diff_band_tick_positions(
+    bands: &[DiffBand],
+    total_lines: usize,
+    max_ticks: usize,
+) -> Vec<(f32, DiffKind)> {
+    if bands.is_empty() || total_lines == 0 || max_ticks == 0 {
+        return Vec::new();
+    }
+    let denom = total_lines.max(1) as f32;
+    let mut raw = Vec::with_capacity(bands.len().min(max_ticks * 2));
+    for band in bands {
+        let pos = (band.start.saturating_sub(1) as f32 / denom).clamp(0.0, 1.0);
+        raw.push((pos, band.kind));
+    }
+    if raw.len() <= max_ticks {
+        return raw;
+    }
+    let step = raw.len() as f32 / max_ticks as f32;
+    (0..max_ticks)
+        .map(|i| raw[((i as f32 * step) as usize).min(raw.len() - 1)])
+        .collect()
+}
 
 fn classify_bracket(u: u16) -> Option<(u16, bool)> {
     if u >= 128 {
@@ -221,6 +419,19 @@ pub(super) struct OverlayState {
     pub(super) diff_inline: Vec<InlineSpan>,
     /// Color tint kind for inline spans (`Removed` on left pane, `Added` on right pane).
     pub(super) diff_inline_kind: DiffKind,
+    /// Active Find query for viewport-bounded match highlights (BL-155).
+    pub(super) find_query: Option<FindQuerySpec>,
+    pub(super) find_query_gen: u64,
+    pub(super) find_hits: Vec<(usize, usize)>,
+    pub(super) find_hits_key: Option<ViewportFindKey>,
+    pub(super) find_manual_hits: bool,
+    /// Active inline diagnostic error underlines & hover tooltip state (BL-155).
+    pub(super) diag_spans: Vec<DiagnosticSpan>,
+    pub(super) diag_hit_rects: Vec<(RECT, String)>,
+    pub(super) diag_tooltip: Option<HWND>,
+    pub(super) diag_tooltip_text: Vec<u16>,
+    pub(super) diag_tooltip_visible: bool,
+    pub(super) diag_tracking_mouse: bool,
 }
 
 pub fn set_visual_aids(control: HWND, aids: VisualAids) {
@@ -236,6 +447,283 @@ pub fn set_visual_aids(control: HWND, aids: VisualAids) {
     .is_some()
     {
         unsafe { InvalidateRect(control, null(), 0) };
+    }
+}
+
+/// Sets or clears the active Find query used to highlight visible matches in the editor viewport.
+pub fn set_find_query(control: HWND, query: Option<FindQuerySpec>) {
+    let changed = with_state(control, |state| {
+        let same_none = query.is_none() && state.overlay.find_query.is_none();
+        let same_some = match (&query, &state.overlay.find_query) {
+            (Some((a, asel)), Some((b, bsel))) => Arc::ptr_eq(a, b) && asel == bsel,
+            _ => false,
+        };
+        if same_none || (same_some && !state.overlay.find_manual_hits) {
+            return false;
+        }
+        state.overlay.find_query = query;
+        state.overlay.find_query_gen = state.overlay.find_query_gen.wrapping_add(1);
+        state.overlay.find_hits.clear();
+        state.overlay.find_hits_key = None;
+        state.overlay.find_manual_hits = false;
+        true
+    })
+    .unwrap_or(false);
+    if changed {
+        unsafe { InvalidateRect(control, null(), 0) };
+    }
+}
+
+/// Bumps the find-highlight revision so edited content re-scans the viewport on the next paint.
+pub fn invalidate_find_highlights(control: HWND) {
+    let has_query = with_state(control, |state| {
+        if state.overlay.find_query.is_some() {
+            state.overlay.find_query_gen = state.overlay.find_query_gen.wrapping_add(1);
+            state.overlay.find_hits_key = None;
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false);
+    if has_query {
+        unsafe { InvalidateRect(control, null(), 0) };
+    }
+}
+
+/// Sets explicit viewport Find-match UTF-16 ranges (useful for callers and tests).
+#[allow(dead_code)]
+pub fn set_find_highlights(control: HWND, mut hits: Vec<(usize, usize)>) {
+    hits.truncate(MAX_FIND_HITS);
+    let changed = with_state(control, |state| {
+        if state.overlay.find_hits != hits || !state.overlay.find_manual_hits {
+            state.overlay.find_hits = hits;
+            state.overlay.find_manual_hits = true;
+            state.overlay.find_query = None;
+            state.overlay.find_hits_key = None;
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false);
+    if changed {
+        unsafe { InvalidateRect(control, null(), 0) };
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn find_highlights(control: HWND) -> Vec<(usize, usize)> {
+    with_state(control, |state| state.overlay.find_hits.clone()).unwrap_or_default()
+}
+
+/// Sets inline diagnostic error underlines and hover tooltip messages for `control`.
+pub fn set_diagnostic_spans(control: HWND, spans: Vec<DiagnosticSpan>) {
+    let changed = with_state(control, |state| {
+        if state.overlay.diag_spans != spans {
+            state.overlay.diag_spans = spans;
+            state.overlay.diag_hit_rects.clear();
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false);
+    if changed {
+        hide_diagnostic_tooltip(control);
+        unsafe { InvalidateRect(control, null(), 0) };
+    }
+}
+
+/// Returns the diagnostic tooltip text at editor client coordinates `(x, y)`, if any.
+#[allow(dead_code)]
+pub fn diagnostic_tooltip_at(control: HWND, x: i32, y: i32) -> Option<String> {
+    with_state(control, |state| {
+        hit_test_diagnostic_rect(&state.overlay.diag_hit_rects, x, y).map(str::to_owned)
+    })
+    .flatten()
+}
+
+/// Returns bounded normalized `(position, kind)` tick marks for the active pane's diff bands.
+pub fn diff_tick_positions(control: HWND, max_ticks: usize) -> Vec<(f32, DiffKind)> {
+    let bands = with_state(control, |state| state.overlay.diff_bands.clone()).unwrap_or_default();
+    if bands.is_empty() {
+        return Vec::new();
+    }
+    let total_lines = with_line_index(control, |index| index.logical_line_count().max(1) as usize);
+    diff_band_tick_positions(&bands, total_lines, max_ticks)
+}
+
+unsafe fn ensure_diag_tooltip(control: HWND) -> Option<HWND> {
+    let existing = with_state(control, |state| state.overlay.diag_tooltip).flatten();
+    if let Some(tip) = existing.filter(|t| !t.is_null()) {
+        return Some(tip);
+    }
+    let tip = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            windows_sys::w!("tooltips_class32"),
+            null(),
+            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            control,
+            null_mut(),
+            null_mut(),
+            null(),
+        )
+    };
+    if tip.is_null() {
+        return None;
+    }
+    let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(control) }.max(96);
+    let max_w = crate::chrome::scale_dpi(380, dpi) as isize;
+    unsafe {
+        SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, max_w);
+    }
+    let empty: [u16; 1] = [0];
+    let mut ti = TTTOOLINFOW {
+        cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+        uFlags: TTF_TRACK | TTF_ABSOLUTE,
+        hwnd: control,
+        uId: 1,
+        rect: RECT::default(),
+        hinst: null_mut(),
+        lpszText: empty.as_ptr() as *mut u16,
+        lParam: 0,
+        lpReserved: null_mut(),
+    };
+    unsafe {
+        SendMessageW(tip, TTM_ADDTOOLW, 0, &mut ti as *mut _ as isize);
+    }
+    with_state(control, |state| {
+        state.overlay.diag_tooltip = Some(tip);
+    });
+    Some(tip)
+}
+
+/// Shows or updates the native diagnostic hover tooltip when hovering an error underline.
+pub fn handle_overlay_mouse_move(control: HWND, x: i32, y: i32) {
+    let Some((has_diags, already_tracking, hit_msg)) = with_state(control, |state| {
+        let has_diags = !state.overlay.diag_spans.is_empty();
+        let hit_msg = has_diags
+            .then(|| {
+                hit_test_diagnostic_rect(&state.overlay.diag_hit_rects, x, y).map(str::to_owned)
+            })
+            .flatten();
+        (has_diags, state.overlay.diag_tracking_mouse, hit_msg)
+    }) else {
+        return;
+    };
+    if !has_diags {
+        hide_diagnostic_tooltip(control);
+        return;
+    }
+    if !already_tracking {
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: control,
+            dwHoverTime: 0,
+        };
+        if unsafe { TrackMouseEvent(&mut tme) } != 0 {
+            with_state(control, |state| {
+                state.overlay.diag_tracking_mouse = true;
+            });
+        }
+    }
+    let Some(msg) = hit_msg else {
+        hide_diagnostic_tooltip(control);
+        return;
+    };
+    let Some(tip) = (unsafe { ensure_diag_tooltip(control) }) else {
+        return;
+    };
+    let wide_msg: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+    let changed_text = with_state(control, |state| {
+        let changed = state.overlay.diag_tooltip_text != wide_msg;
+        if changed {
+            state.overlay.diag_tooltip_text = wide_msg.clone();
+        }
+        changed
+    })
+    .unwrap_or(false);
+    let mut pt = POINT { x, y };
+    unsafe { ClientToScreen(control, &mut pt) };
+    let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(control) }.max(96);
+    let sx = pt.x + crate::chrome::scale_dpi(12, dpi);
+    let sy = pt.y + crate::chrome::scale_dpi(18, dpi);
+    let pos_lparam = ((sy as u16 as u32) << 16 | (sx as u16 as u32)) as isize;
+    let mut ti = TTTOOLINFOW {
+        cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+        uFlags: TTF_TRACK | TTF_ABSOLUTE,
+        hwnd: control,
+        uId: 1,
+        rect: RECT::default(),
+        hinst: null_mut(),
+        lpszText: wide_msg.as_ptr() as *mut u16,
+        lParam: 0,
+        lpReserved: null_mut(),
+    };
+    unsafe {
+        if changed_text {
+            SendMessageW(tip, TTM_UPDATETIPTEXTW, 0, &mut ti as *mut _ as isize);
+        }
+        SendMessageW(tip, TTM_TRACKPOSITION, 0, pos_lparam);
+        SendMessageW(tip, TTM_TRACKACTIVATE, 1, &mut ti as *mut _ as isize);
+    }
+    with_state(control, |state| {
+        state.overlay.diag_tooltip_visible = true;
+    });
+}
+
+/// Clears mouse-leave tracking and hides any visible diagnostic tooltip.
+pub fn handle_overlay_mouse_leave(control: HWND) {
+    with_state(control, |state| {
+        state.overlay.diag_tracking_mouse = false;
+    });
+    hide_diagnostic_tooltip(control);
+}
+
+/// Hides the native diagnostic hover tooltip without destroying the HWND.
+pub fn hide_diagnostic_tooltip(control: HWND) {
+    let tip = with_state(control, |state| {
+        if !state.overlay.diag_tooltip_visible {
+            return None;
+        }
+        state.overlay.diag_tooltip_visible = false;
+        state.overlay.diag_tooltip
+    })
+    .flatten();
+    if let Some(tip) = tip.filter(|t| !t.is_null()) {
+        let mut ti = TTTOOLINFOW {
+            cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+            uFlags: TTF_TRACK | TTF_ABSOLUTE,
+            hwnd: control,
+            uId: 1,
+            rect: RECT::default(),
+            hinst: null_mut(),
+            lpszText: null_mut(),
+            lParam: 0,
+            lpReserved: null_mut(),
+        };
+        unsafe { SendMessageW(tip, TTM_TRACKACTIVATE, 0, &mut ti as *mut _ as isize) };
+    }
+}
+
+/// Destroys the lazy native diagnostic tooltip HWND if created (call on `WM_NCDESTROY`).
+pub fn destroy_diagnostic_tooltip(control: HWND) {
+    let tip = with_state(control, |state| {
+        state.overlay.diag_tooltip_visible = false;
+        state.overlay.diag_tracking_mouse = false;
+        state.overlay.diag_tooltip.take()
+    })
+    .flatten();
+    if let Some(tip) = tip.filter(|t| !t.is_null()) {
+        unsafe { DestroyWindow(tip) };
     }
 }
 
@@ -673,31 +1161,38 @@ pub(super) unsafe fn paint_with_cursors(
     l: LPARAM,
 ) -> LRESULT {
     let multi = multi_cursor_snapshot(hwnd);
-    let (aids, dark, bracket_pair, occurrences, comparing) = match with_state(hwnd, |state| {
-        let occurrences = if state.overlay.occurrence_hits.is_empty() {
-            Vec::new()
-        } else {
-            state.overlay.occurrence_hits.clone()
+    let (aids, dark, bracket_pair, occurrences, comparing, has_find, has_diag) =
+        match with_state(hwnd, |state| {
+            let occurrences = if state.overlay.occurrence_hits.is_empty() {
+                Vec::new()
+            } else {
+                state.overlay.occurrence_hits.clone()
+            };
+            let has_find = state.overlay.find_query.is_some()
+                || (state.overlay.find_manual_hits && !state.overlay.find_hits.is_empty());
+            let has_diag = !state.overlay.diag_spans.is_empty();
+            (
+                state.overlay.visual_aids,
+                state.overlay.dark,
+                state.overlay.bracket_pair,
+                occurrences,
+                !state.overlay.diff_bands.is_empty() || !state.overlay.diff_inline.is_empty(),
+                has_find,
+                has_diag,
+            )
+        }) {
+            Some(snapshot) => snapshot,
+            None => {
+                return unsafe { CallWindowProcW(orig, hwnd, WM_PAINT, w, l) };
+            }
         };
-        (
-            state.overlay.visual_aids,
-            state.overlay.dark,
-            state.overlay.bracket_pair,
-            occurrences,
-            !state.overlay.diff_bands.is_empty() || !state.overlay.diff_inline.is_empty(),
-        )
-    }) {
-        Some(snapshot) => snapshot,
-        None => {
-            return unsafe { CallWindowProcW(orig, hwnd, WM_PAINT, w, l) };
-        }
-    };
     let needs_tint = multi.is_some()
         || comparing
         || aids.highlight_current_line
         || !occurrences.is_empty()
-        || bracket_pair.is_some();
-    if !needs_tint && !aids.show_whitespace {
+        || bracket_pair.is_some()
+        || has_find;
+    if !needs_tint && !aids.show_whitespace && !has_diag {
         return unsafe { CallWindowProcW(orig, hwnd, WM_PAINT, w, l) };
     }
     unsafe {
@@ -747,6 +1242,13 @@ pub(super) unsafe fn draw_visual_overlays(
     occurrences: &[(usize, usize)],
     has_multi: bool,
 ) {
+    let (has_find, has_diag) = with_state(control, |state| {
+        let has_find = state.overlay.find_query.is_some()
+            || (state.overlay.find_manual_hits && !state.overlay.find_hits.is_empty());
+        let has_diag = !state.overlay.diag_spans.is_empty();
+        (has_find, has_diag)
+    })
+    .unwrap_or((false, false));
     let mut client = RECT::default();
     unsafe { GetClientRect(control, &mut client) };
     let line_h = overlay_line_height(control);
@@ -770,6 +1272,7 @@ pub(super) unsafe fn draw_visual_overlays(
                 bracket_pair,
                 occurrences,
                 has_multi,
+                has_find,
             );
         }
     }
@@ -778,6 +1281,246 @@ pub(super) unsafe fn draw_visual_overlays(
             draw_whitespace_markers(control, dc, client, line_h, char_w, dark, contrast);
         }
     }
+    if has_diag && len > 0 {
+        unsafe {
+            draw_diagnostic_underlines(control, dc, client, line_h, char_w, len, dark, contrast);
+        }
+    }
+}
+
+/// Computes (and caches) visible Find-match UTF-16 ranges for the current viewport.
+fn viewport_find_hits(control: HWND, client_h: i32, doc_len: usize) -> Vec<(usize, usize)> {
+    let Some((manual, query_opt, query_gen, cached_key, cached_hits, lines_dirty)) =
+        with_state(control, |state| {
+            (
+                state.overlay.find_manual_hits,
+                state.overlay.find_query.clone(),
+                state.overlay.find_query_gen,
+                state.overlay.find_hits_key,
+                state.overlay.find_hits.clone(),
+                state.lines.dirty,
+            )
+        })
+    else {
+        return Vec::new();
+    };
+    if manual {
+        return cached_hits;
+    }
+    let Some((compiled, in_selection)) = query_opt else {
+        return Vec::new();
+    };
+    if doc_len == 0 {
+        return Vec::new();
+    }
+    let first_vis = message(control, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize;
+    let line_h = overlay_line_height(control).max(1);
+    let vis_rows = (client_h / line_h).max(1) as usize + 2;
+    let last_vis = first_vis + vis_rows;
+    let key = ViewportFindKey {
+        first_vis,
+        last_vis,
+        doc_len,
+        client_h,
+        query_gen,
+        in_selection,
+    };
+    if !lines_dirty && cached_key == Some(key) {
+        return cached_hits;
+    }
+    let start_i32 = message(control, EM_LINEINDEX, first_vis, 0) as i32;
+    if start_i32 < 0 {
+        return Vec::new();
+    }
+    let end_i32 = {
+        let next = message(control, EM_LINEINDEX, last_vis, 0) as i32;
+        if next < 0 { doc_len as i32 } else { next }
+    };
+    let win_start = start_i32.clamp(0, doc_len as i32) as usize;
+    let win_end = end_i32
+        .clamp(win_start as i32, doc_len as i32)
+        .min((win_start + MAX_FIND_VIEWPORT_UNITS) as i32) as usize;
+    let (actual_start, units) = units_around(control, win_start as i32, win_end as i32);
+    let hits = find_matches_in_utf16_window(
+        &units,
+        actual_start.max(0) as usize,
+        &compiled,
+        in_selection,
+        MAX_FIND_HITS,
+    );
+    with_state(control, |state| {
+        if !state.overlay.find_manual_hits && state.overlay.find_query_gen == query_gen {
+            state.overlay.find_hits = hits.clone();
+            state.overlay.find_hits_key = (!state.lines.dirty).then_some(key);
+        }
+    });
+    hits
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_utf16_span_rects(
+    control: HWND,
+    client: RECT,
+    line_h: i32,
+    char_w: i32,
+    len: usize,
+    s: usize,
+    e: usize,
+    first_vis: isize,
+    vis_rows: isize,
+    mut draw_rect: impl FnMut(RECT),
+) {
+    if e > len || s >= e {
+        return;
+    }
+    let p0 = char_pos(control, s);
+    let p1 = char_pos(control, e);
+    if p0.y == p1.y {
+        if p0.y >= -line_h && p0.y < client.bottom {
+            let w = (p1.x - p0.x).max((char_w / 2).max(3));
+            draw_rect(RECT {
+                left: p0.x,
+                top: p0.y,
+                right: p0.x + w,
+                bottom: p0.y + line_h,
+            });
+        }
+        return;
+    }
+    let first = message(control, EX_LINE_FROM_CHAR, 0, s as isize).max(first_vis);
+    let last = message(control, EX_LINE_FROM_CHAR, 0, e as isize).min(first_vis + vis_rows);
+    for row in first..=last {
+        let row_start = message(control, EM_LINEINDEX, row as usize, 0);
+        if row_start < 0 {
+            break;
+        }
+        let next = message(control, EM_LINEINDEX, (row + 1) as usize, 0);
+        let next = if next < 0 { len } else { next as usize };
+        let seg_s = s.max(row_start as usize);
+        let seg_e = e.min(next);
+        if seg_s >= seg_e {
+            continue;
+        }
+        let top_left = char_pos(control, seg_s);
+        if top_left.y < -line_h || top_left.y >= client.bottom {
+            continue;
+        }
+        let right_x = if seg_e == next && seg_e < len {
+            char_pos(control, seg_e - 1).x + char_w
+        } else {
+            char_pos(control, seg_e).x
+        };
+        let w = (right_x - top_left.x).max((char_w / 2).max(3));
+        draw_rect(RECT {
+            left: top_left.x,
+            top: top_left.y,
+            right: top_left.x + w,
+            bottom: top_left.y + line_h,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_diagnostic_underlines(
+    control: HWND,
+    dc: HDC,
+    client: RECT,
+    line_h: i32,
+    char_w: i32,
+    len: usize,
+    dark: bool,
+    contrast: Option<crate::chrome::Palette>,
+) {
+    let spans = with_state(control, |state| state.overlay.diag_spans.clone()).unwrap_or_default();
+    if spans.is_empty() {
+        return;
+    }
+    let first_vis = message(control, EM_GETFIRSTVISIBLELINE, 0, 0).max(0);
+    let vis_rows = (client.bottom / line_h.max(1)) as isize + 2;
+    let color = match contrast {
+        Some(palette) => palette.ink,
+        None if dark => crate::chrome::rgb(246, 116, 108),
+        None => crate::chrome::rgb(208, 46, 38),
+    };
+    let pen = unsafe { CreatePen(PS_SOLID, 1, color) };
+    let old_pen = if !pen.is_null() {
+        unsafe { SelectObject(dc, pen as _) }
+    } else {
+        null_mut()
+    };
+    let mut hit_rects: Vec<(RECT, String)> = Vec::with_capacity(spans.len());
+    for span in spans {
+        let target_line = span.line.unwrap_or(1).max(1);
+        let Some((line_start, line_end)) = with_line_index(control, |index| {
+            let line_start = index.logical_line_offset(target_line)? as usize;
+            let raw_end = index
+                .starts
+                .get(target_line)
+                .map_or(index.len as usize, |&next| next as usize);
+            Some((line_start, raw_end))
+        }) else {
+            continue;
+        };
+        let (base, units) = units_around(control, line_start as i32, line_end as i32);
+        let rel_s = (line_start as i32 - base).max(0) as usize;
+        let rel_e = (line_end as i32 - base).clamp(rel_s as i32, units.len() as i32) as usize;
+        let mut line_units = &units[rel_s..rel_e];
+        while line_units
+            .last()
+            .is_some_and(|&u| u == CR || u == b'\n' as u16)
+        {
+            line_units = &line_units[..line_units.len() - 1];
+        }
+        let trimmed_end = line_start + line_units.len();
+        let Some((s, e)) =
+            diagnostic_utf16_span(line_start, trimmed_end, line_units, span.column, len)
+        else {
+            continue;
+        };
+        let mut draw_squiggle = |rect: RECT| {
+            let y_base = (rect.bottom - 1).max(rect.top + 2);
+            let pts = diagnostic_squiggle_points(rect.left, rect.right, y_base, line_h);
+            if pts.len() >= 2 && !pen.is_null() {
+                unsafe { Polyline(dc, pts.as_ptr(), pts.len() as i32) };
+            }
+            hit_rects.push((rect, span.message.clone()));
+        };
+        if s == e {
+            let pt = char_pos(control, s.min(len));
+            if pt.y >= -line_h && pt.y < client.bottom {
+                draw_squiggle(RECT {
+                    left: pt.x,
+                    top: pt.y,
+                    right: pt.x + char_w.max(6),
+                    bottom: pt.y + line_h,
+                });
+            }
+        } else {
+            unsafe {
+                draw_utf16_span_rects(
+                    control,
+                    client,
+                    line_h,
+                    char_w,
+                    len,
+                    s,
+                    e,
+                    first_vis,
+                    vis_rows,
+                    draw_squiggle,
+                );
+            }
+        }
+    }
+    if !pen.is_null() {
+        unsafe {
+            SelectObject(dc, old_pen);
+            DeleteObject(pen as _);
+        }
+    }
+    with_state(control, |state| {
+        state.overlay.diag_hit_rects = hit_rects;
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -795,6 +1538,7 @@ unsafe fn draw_tinted_overlays(
     bracket_pair: Option<(usize, usize)>,
     occurrences: &[(usize, usize)],
     has_multi: bool,
+    has_find: bool,
 ) {
     let contrast_brush = contrast.map(|palette| unsafe { CreateSolidBrush(palette.ink) });
     // Tints the text, or frames it in high contrast, where a tint could make it unreadable.
@@ -920,6 +1664,50 @@ unsafe fn draw_tinted_overlays(
                     (0x0000_0000, 10)
                 };
                 mark(0, pt.y, client.right.max(1), line_h, tint, alpha);
+            }
+        }
+    }
+
+    // 1.5. Viewport Find-match highlights (BL-155).
+    if has_find && len > 0 {
+        let find_hits = viewport_find_hits(control, client.bottom, len);
+        if !find_hits.is_empty() {
+            let sel = selection(control);
+            let sel_range = (sel.start.max(0) as usize, sel.end.max(0) as usize);
+            let (tint, alpha) = if dark {
+                (crate::chrome::rgb(218, 165, 32), 85)
+            } else {
+                (crate::chrome::rgb(250, 204, 60), 90)
+            };
+            let first_vis = message(control, EM_GETFIRSTVISIBLELINE, 0, 0).max(0);
+            let vis_rows = (client.bottom / line_h.max(1)) as isize + 2;
+            for (s, e) in find_hits {
+                if (s, e) == sel_range {
+                    continue;
+                }
+                unsafe {
+                    draw_utf16_span_rects(
+                        control,
+                        client,
+                        line_h,
+                        char_w,
+                        len,
+                        s,
+                        e,
+                        first_vis,
+                        vis_rows,
+                        |rect| {
+                            mark(
+                                rect.left,
+                                rect.top,
+                                rect.right - rect.left,
+                                rect.bottom - rect.top,
+                                tint,
+                                alpha,
+                            );
+                        },
+                    );
+                }
             }
         }
     }
@@ -1284,5 +2072,134 @@ mod bl148_tests {
         assert_eq!(shared_anchor_row(30, 18, 50, 80), 6);
         assert_eq!(shared_anchor_row(30, 30, 2, 80), 2);
         assert_eq!(shared_anchor_row(30, 30, 50, 0), 0);
+    }
+
+    #[test]
+    fn bl155_find_matches_in_utf16_window_maps_unicode_and_bounds() {
+        let doc = "hello 🌍 world\nhello rust\nHELLO again";
+        let units = u(doc);
+        let base = 100usize;
+        let compiled = CompiledQuery::compile(
+            "hello",
+            crate::search::SearchOptions {
+                match_case: false,
+                regex: false,
+                whole_word: true,
+            },
+        )
+        .unwrap();
+        let hits = find_matches_in_utf16_window(&units, base, &compiled, None, 10);
+        assert_eq!(hits.len(), 3);
+        let slice_of =
+            |(s, e): (usize, usize)| String::from_utf16_lossy(&units[s - base..e - base]);
+        assert_eq!(slice_of(hits[0]), "hello");
+        assert_eq!(slice_of(hits[1]), "hello");
+        assert_eq!(slice_of(hits[2]), "HELLO");
+
+        // Respects max_hits bound.
+        assert_eq!(
+            find_matches_in_utf16_window(&units, base, &compiled, None, 2).len(),
+            2
+        );
+
+        // Respects in_selection bounds (exclude first match).
+        let sel_hits = find_matches_in_utf16_window(
+            &units,
+            base,
+            &compiled,
+            Some(((base + 10) as i32, (base + units.len()) as i32)),
+            10,
+        );
+        assert_eq!(sel_hits, hits[1..].to_vec());
+
+        // Handles lone surrogate without shifting subsequent match offsets.
+        let mut with_surrogate = vec![0xD800u16, b' ' as u16];
+        with_surrogate.extend(u("hello world"));
+        let sur_hits = find_matches_in_utf16_window(&with_surrogate, 0, &compiled, None, 10);
+        assert_eq!(sur_hits, vec![(2, 7)]);
+    }
+
+    #[test]
+    fn bl155_diagnostic_span_and_squiggle_and_tooltip_hit_test() {
+        let line = u("  let bad_token = 42;");
+        // Word token underline from column 7 ("bad_token").
+        assert_eq!(
+            diagnostic_utf16_span(10, 31, &line, Some(7), 100),
+            Some((16, 25))
+        );
+        // Punctuation column underlines single char.
+        assert_eq!(
+            diagnostic_utf16_span(10, 31, &line, Some(21), 100),
+            Some((30, 31))
+        );
+        // Past EOL clamps to last character.
+        assert_eq!(
+            diagnostic_utf16_span(10, 31, &line, Some(99), 100),
+            Some((30, 31))
+        );
+        // No column underlines trimmed line content.
+        assert_eq!(
+            diagnostic_utf16_span(10, 31, &line, None, 100),
+            Some((12, 31))
+        );
+        // Empty line in non-empty doc yields anchor point; empty doc yields None.
+        assert_eq!(diagnostic_utf16_span(5, 5, &[], Some(1), 20), Some((5, 5)));
+        assert_eq!(diagnostic_utf16_span(0, 0, &[], Some(1), 0), None);
+
+        // Squiggle points stay bounded and alternate y.
+        let pts = diagnostic_squiggle_points(10, 50, 30, 18);
+        assert!(pts.len() >= 3 && pts.len() <= MAX_SQUIGGLE_SEGMENTS + 1);
+        assert_eq!(pts.first().unwrap().x, 10);
+        assert_eq!(pts.last().unwrap().x, 50);
+        assert_ne!(pts[0].y, pts[1].y);
+
+        let huge_pts = diagnostic_squiggle_points(0, 50_000, 30, 18);
+        assert_eq!(huge_pts.len(), MAX_SQUIGGLE_SEGMENTS + 1);
+
+        // Tooltip hit-testing checks half-open rect bounds.
+        let rects = vec![
+            (
+                RECT {
+                    left: 10,
+                    top: 20,
+                    right: 50,
+                    bottom: 40,
+                },
+                "unexpected token".to_owned(),
+            ),
+            (
+                RECT {
+                    left: 60,
+                    top: 20,
+                    right: 90,
+                    bottom: 40,
+                },
+                "missing brace".to_owned(),
+            ),
+        ];
+        assert_eq!(
+            hit_test_diagnostic_rect(&rects, 10, 20),
+            Some("unexpected token")
+        );
+        assert_eq!(hit_test_diagnostic_rect(&rects, 50, 20), None);
+        assert_eq!(
+            hit_test_diagnostic_rect(&rects, 75, 39),
+            Some("missing brace")
+        );
+        assert_eq!(hit_test_diagnostic_rect(&rects, 75, 40), None);
+
+        // Diff band tick positions normalize and cap cleanly.
+        let bands: Vec<DiffBand> = (1..=50)
+            .map(|i| DiffBand {
+                start: i,
+                end: i + 1,
+                kind: DiffKind::Changed,
+            })
+            .collect();
+        let ticks = diff_band_tick_positions(&bands, 100, 10);
+        assert_eq!(ticks.len(), 10);
+        assert!(ticks.iter().all(|(p, _)| (0.0..=1.0).contains(p)));
+        assert!(diff_band_tick_positions(&[], 100, 10).is_empty());
+        assert!(diff_band_tick_positions(&bands, 0, 10).is_empty());
     }
 }

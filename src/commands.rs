@@ -55,6 +55,8 @@ pub enum Action {
     FindAll,
     FindAllTabs,
     FindInFolder,
+    FilterLines,
+    FilterLinesInvert,
     Replace,
     NextMatch,
     PrevMatch,
@@ -129,6 +131,16 @@ pub enum Action {
     InsertDateTime,
     ExternalReload,
     ExternalKeep,
+    StripAnsi,
+    Base64Encode,
+    Base64Decode,
+    UrlEncode,
+    UrlDecode,
+    JsonToYaml,
+    YamlToJson,
+    PeekTimestamp,
+    PeekJwt,
+    Preferences,
 }
 
 /// Where the keys of a command work.
@@ -254,6 +266,7 @@ const fn key(shortcut: &str) -> Key {
         b"F11" => VK_F11,
         b"+" => VK_OEM_PLUS,
         b"-" => VK_OEM_MINUS,
+        b"," => VK_OEM_COMMA,
         b"/" => VK_OEM_2,
         b"\\" => VK_OEM_5,
         b"Num+" => VK_ADD,
@@ -329,6 +342,7 @@ pub static COMMANDS: &[Command] = &{
             "Remember session && drafts",
             "File: Toggle Remember Session & Drafts",
         ),
+        command(Preferences, "Preferences…", "File: Preferences…").on("Ctrl+,", Anywhere),
         command(CopyPath, "Copy file path", "File: Copy Path"),
         command(
             RevealInExplorer,
@@ -441,6 +455,13 @@ pub static COMMANDS: &[Command] = &{
         ),
         command(ToUppercase, "UPPERCASE", "Edit: UPPERCASE"),
         command(ToLowercase, "lowercase", "Edit: lowercase"),
+        command(StripAnsi, "", "Edit: Strip ANSI Escape Codes"),
+        command(Base64Encode, "", "Edit: Base64 Encode"),
+        command(Base64Decode, "", "Edit: Base64 Decode"),
+        command(UrlEncode, "", "Edit: URL Encode (Percent-Encode)"),
+        command(UrlDecode, "", "Edit: URL Decode (Percent-Decode)"),
+        command(PeekTimestamp, "", "Edit: Peek Unix Timestamp…"),
+        command(PeekJwt, "", "Edit: Peek JWT Token…"),
         command(
             AddNextOccurrence,
             "Add next occurrence",
@@ -477,6 +498,17 @@ pub static COMMANDS: &[Command] = &{
         .on("Ctrl+Alt+F", Anywhere),
         command(FindInFolder, "Find in folder…", "Search: Find in Folder…")
             .on("Ctrl+Shift+H", Anywhere),
+        command(
+            FilterLines,
+            "Filter lines (Grep view)…",
+            "Search: Filter Lines (Grep View)…",
+        )
+        .on("Ctrl+Shift+G", Anywhere),
+        command(
+            FilterLinesInvert,
+            "Filter lines — exclude matching…",
+            "Search: Filter Lines (Exclude Matching)…",
+        ),
         command(Replace, "Replace…", "Search: Replace…").on("Ctrl+H", Anywhere),
         command(NextMatch, "Find next", "").on("F3", Anywhere),
         command(PrevMatch, "Find previous", "").on("Shift+F3", Anywhere),
@@ -533,6 +565,8 @@ pub static COMMANDS: &[Command] = &{
         .on("Ctrl+Shift+\\", OutsideInputs),
         command(Format, "Format document", "Format: Format Document").on("Alt+Shift+F", Anywhere),
         command(MinifyJson, "Minify JSON", "Format: Minify JSON"),
+        command(JsonToYaml, "", "Format: Convert JSON to YAML"),
+        command(YamlToJson, "", "Format: Convert YAML to JSON"),
         command(
             ValidateDocument,
             "Validate syntax",
@@ -693,7 +727,7 @@ mod tests {
         ids.sort_unstable();
         assert!(
             ids.into_iter()
-                .eq(Action::New as u32..=Action::ExternalKeep as u32)
+                .eq(Action::New as u32..=Action::Preferences as u32)
         );
         for command in COMMANDS {
             assert!(!command.menu.is_empty() || !command.palette.is_empty());
@@ -786,6 +820,35 @@ mod tests {
             let cmd = action.command();
             assert!(!cmd.menu.is_empty(), "{action:?} missing menu label");
             assert!(!cmd.palette.is_empty(), "{action:?} missing palette label");
+        }
+    }
+
+    #[test]
+    fn bl160_palette_transforms_are_zero_chrome_and_unambiguous() {
+        for action in [
+            Action::StripAnsi,
+            Action::Base64Encode,
+            Action::Base64Decode,
+            Action::UrlEncode,
+            Action::UrlDecode,
+            Action::JsonToYaml,
+            Action::YamlToJson,
+            Action::PeekTimestamp,
+            Action::PeekJwt,
+        ] {
+            let cmd = action.command();
+            assert!(
+                cmd.menu.is_empty(),
+                "{action:?} should stay out of top menus (zero-chrome)"
+            );
+            assert!(
+                !cmd.palette.is_empty(),
+                "{action:?} must have a Command Palette label"
+            );
+            assert!(
+                cmd.shortcut.is_empty(),
+                "{action:?} should not claim a global shortcut"
+            );
         }
     }
 }

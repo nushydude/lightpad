@@ -242,6 +242,7 @@ struct ViewPrefs {
     syntax_highlight: bool,
     always_on_top: bool,
     markdown_preview: bool,
+    visual_aids: editor::VisualAids,
 }
 
 impl ViewPrefs {
@@ -273,6 +274,26 @@ impl ViewPrefs {
             self.markdown_preview,
             new.markdown_preview,
             &mut settings.markdown_preview,
+        );
+        merge(
+            self.visual_aids.show_whitespace,
+            new.visual_aids.show_whitespace,
+            &mut settings.show_whitespace,
+        );
+        merge(
+            self.visual_aids.highlight_current_line,
+            new.visual_aids.highlight_current_line,
+            &mut settings.highlight_current_line,
+        );
+        merge(
+            self.visual_aids.highlight_brackets,
+            new.visual_aids.highlight_brackets,
+            &mut settings.highlight_brackets,
+        );
+        merge(
+            self.visual_aids.highlight_occurrences,
+            new.visual_aids.highlight_occurrences,
+            &mut settings.highlight_occurrences,
         );
     }
 }
@@ -347,6 +368,7 @@ struct Window {
     /// The notice last shown as a toast, while there is no status bar.
     toasted: String,
     visual_aids: editor::VisualAids,
+    tab_width: u8,
     /// The line-number setting while distraction-free mode hides them.
     distraction_free_backup: Option<bool>,
     comparison: Option<Comparison>,
@@ -425,6 +447,7 @@ impl Window {
         editor::set_background(split_clone, palette.paper, self.dark);
         editor::set_view(split_clone, self.wrap, self.zoom);
         editor::set_visual_aids(split_clone, self.visual_aids);
+        apply_tab_width(split_clone, self.tab_width);
         editor::make_mirror(split_clone);
         unsafe { ShowWindow(split_clone, SW_HIDE) };
         self.split_clone = split_clone;
@@ -488,6 +511,7 @@ impl Window {
             syntax_highlight: self.syntax_highlight,
             always_on_top: self.always_on_top,
             markdown_preview: self.markdown_preview,
+            visual_aids: self.visual_aids,
         }
     }
 
@@ -1060,6 +1084,13 @@ pub fn run() {
             alert(null_mut(), "Lightpad couldn't open its main window.");
             return;
         }
+        #[cfg(not(test))]
+        if let Some(reason) =
+            crate::settings::data_dir_resolution().and_then(|r| r.fallback_reason.as_deref())
+        {
+            let owner = app.windows.first().map_or(null_mut(), |w| w.hwnd);
+            app.push_alert(owner, reason);
+        }
         #[cfg(all(not(test), not(debug_assertions)))]
         if let Ok(exe) = std::env::current_exe() {
             shell_assoc::heal_registration_if_moved(&exe);
@@ -1171,6 +1202,138 @@ unsafe fn register_window_class(
         return Err(err);
     }
     Ok(())
+}
+
+const EM_SETTABSTOPS_MSG: u32 = 0x00CB;
+const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
+
+/// Converts a clamped tab width (1..=16 characters) into Win32 `EM_SETTABSTOPS` dialog units.
+pub(crate) fn tab_stop_dialog_units(tab_width: u8) -> u32 {
+    u32::from(crate::settings::clamp_tab_width(tab_width)) * 4
+}
+
+pub(super) fn apply_tab_width(edit: HWND, tab_width: u8) {
+    let units = tab_stop_dialog_units(tab_width);
+    message(edit, EM_SETTABSTOPS_MSG, 1, &units as *const u32 as isize);
+}
+
+fn rect_intersection_area(a: RECT, b: RECT) -> i64 {
+    let x = (a.right.min(b.right) - a.left.max(b.left)).max(0) as i64;
+    let y = (a.bottom.min(b.bottom) - a.top.max(b.top)).max(0) as i64;
+    x * y
+}
+
+/// Pure multi-monitor clamping helper for saved window placement.
+///
+/// Ensures saved virtual-screen coordinates stay visible on a currently attached monitor work
+/// area (`rcWork`), falling back to `primary_work` when a previously used monitor has been
+/// disconnected or resized so the window never opens off-screen.
+pub(crate) fn clamp_placement_to_work_areas(
+    saved_x: Option<i32>,
+    saved_y: Option<i32>,
+    width: i32,
+    height: i32,
+    work_areas: &[RECT],
+    primary_work: Option<RECT>,
+) -> (Option<i32>, Option<i32>, i32, i32) {
+    let fallback = primary_work.or_else(|| work_areas.first().copied());
+    let (Some(x), Some(y)) = (saved_x, saved_y) else {
+        if let Some(work) = fallback {
+            let work_w = (work.right - work.left).max(1);
+            let work_h = (work.bottom - work.top).max(1);
+            return (
+                None,
+                None,
+                width.min(work_w).max(1),
+                height.min(work_h).max(1),
+            );
+        }
+        return (None, None, width.max(1), height.max(1));
+    };
+
+    if work_areas.is_empty() && fallback.is_none() {
+        return (Some(x), Some(y), width.max(1), height.max(1));
+    }
+
+    let saved_rect = RECT {
+        left: x,
+        top: y,
+        right: x.saturating_add(width.max(1)),
+        bottom: y.saturating_add(height.max(1)),
+    };
+    let min_vis_w = width.clamp(1, 120);
+    let min_vis_h = height.clamp(1, 80);
+
+    let best = work_areas
+        .iter()
+        .copied()
+        .filter(|work| {
+            let overlap_w =
+                (saved_rect.right.min(work.right) - saved_rect.left.max(work.left)).max(0);
+            let overlap_h =
+                (saved_rect.bottom.min(work.bottom) - saved_rect.top.max(work.top)).max(0);
+            let title_reachable = y >= work.top - 8 && y < work.bottom - min_vis_h.min(32);
+            overlap_w >= min_vis_w && overlap_h >= min_vis_h && title_reachable
+        })
+        .max_by_key(|&work| rect_intersection_area(saved_rect, work))
+        .or(fallback);
+
+    let Some(target) = best else {
+        return (Some(x), Some(y), width.max(1), height.max(1));
+    };
+    let work_w = (target.right - target.left).max(1);
+    let work_h = (target.bottom - target.top).max(1);
+    let clamped_w = width.min(work_w).max(1);
+    let clamped_h = height.min(work_h).max(1);
+    let max_x = (target.right - clamped_w).max(target.left);
+    let max_y = (target.bottom - clamped_h).max(target.top);
+    (
+        Some(x.clamp(target.left, max_x)),
+        Some(y.clamp(target.top, max_y)),
+        clamped_w,
+        clamped_h,
+    )
+}
+
+unsafe extern "system" fn collect_monitor_work_area(
+    monitor: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    data: LPARAM,
+) -> i32 {
+    let out = unsafe { &mut *(data as *mut (Vec<RECT>, Option<RECT>)) };
+    let mut info: MONITORINFO = unsafe { zeroed() };
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
+        out.0.push(info.rcWork);
+        if info.dwFlags & MONITORINFOF_PRIMARY_FLAG != 0 {
+            out.1 = Some(info.rcWork);
+        }
+    }
+    1
+}
+
+fn enum_monitor_work_areas() -> (Vec<RECT>, Option<RECT>) {
+    let mut out: (Vec<RECT>, Option<RECT>) = (Vec::new(), None);
+    unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(collect_monitor_work_area),
+            &mut out as *mut (Vec<RECT>, Option<RECT>) as LPARAM,
+        );
+    }
+    out
+}
+
+fn monitor_work_area_for_rect(rect: RECT) -> Option<RECT> {
+    let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
+    if monitor.is_null() {
+        return None;
+    }
+    let mut info: MONITORINFO = unsafe { zeroed() };
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info.rcWork)
 }
 
 fn clamp_window_pos(point: POINT, width: i32, height: i32, dpi: u32) -> (i32, i32) {
@@ -1307,6 +1470,7 @@ fn create_main_hwnd(
     window_width: i32,
     window_height: i32,
     at: Option<POINT>,
+    saved_pos: Option<(i32, i32)>,
 ) -> Option<(HWND, Chrome)> {
     let initial_dpi = unsafe {
         let dc = GetDC(null_mut());
@@ -1318,11 +1482,30 @@ fn create_main_hwnd(
             96
         }
     };
-    let init_w = chrome::scale_dpi(window_width, initial_dpi);
-    let init_h = chrome::scale_dpi(window_height, initial_dpi);
-    let (x, y) = at.map_or((CW_USEDEFAULT, CW_USEDEFAULT), |point| {
-        clamp_window_pos(point, init_w, init_h, initial_dpi)
-    });
+    let raw_w = chrome::scale_dpi(window_width, initial_dpi);
+    let raw_h = chrome::scale_dpi(window_height, initial_dpi);
+    let (x, y, init_w, init_h) = if let Some(point) = at {
+        let (cx, cy) = clamp_window_pos(point, raw_w, raw_h, initial_dpi);
+        (cx, cy, raw_w, raw_h)
+    } else if let Some((sx, sy)) = saved_pos {
+        let (work_areas, primary_work) = enum_monitor_work_areas();
+        let (cx, cy, cw, ch) = clamp_placement_to_work_areas(
+            Some(sx),
+            Some(sy),
+            raw_w,
+            raw_h,
+            &work_areas,
+            primary_work,
+        );
+        (
+            cx.unwrap_or(CW_USEDEFAULT),
+            cy.unwrap_or(CW_USEDEFAULT),
+            cw,
+            ch,
+        )
+    } else {
+        (CW_USEDEFAULT, CW_USEDEFAULT, raw_w, raw_h)
+    };
     let initial_title = format!("Lightpad v{}", update::CURRENT_VERSION);
     let hwnd = unsafe {
         CreateWindowExW(
@@ -1346,18 +1529,48 @@ fn create_main_hwnd(
     let actual_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let chrome = Chrome::new(actual_dpi);
     if actual_dpi != initial_dpi {
-        let w = chrome.scale(window_width);
-        let h = chrome.scale(window_height);
-        unsafe {
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                0,
-                0,
-                w,
-                h,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        let mut rc = RECT::default();
+        let target_w = chrome.scale(window_width);
+        let target_h = chrome.scale(window_height);
+        if unsafe { GetWindowRect(hwnd, &mut rc) } != 0 {
+            let work = monitor_work_area_for_rect(RECT {
+                left: rc.left,
+                top: rc.top,
+                right: rc.left + target_w,
+                bottom: rc.top + target_h,
+            });
+            let areas: Vec<RECT> = work.into_iter().collect();
+            let (cx, cy, cw, ch) = clamp_placement_to_work_areas(
+                Some(rc.left),
+                Some(rc.top),
+                target_w,
+                target_h,
+                &areas,
+                work,
             );
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    cx.unwrap_or(rc.left),
+                    cy.unwrap_or(rc.top),
+                    cw,
+                    ch,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        } else {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    target_w,
+                    target_h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
         }
     }
     Some((hwnd, chrome))
@@ -1500,13 +1713,86 @@ impl App {
                     let dpi = unsafe { GetDpiForWindow(win.hwnd) }.max(96);
                     let unscale =
                         |px: i32| ((px as i64 * 96 + (dpi as i64 / 2)) / dpi as i64) as i32;
+                    self.settings.window_x = Some(rc.left);
+                    self.settings.window_y = Some(rc.top);
                     self.settings.window_width = unscale(rc.right - rc.left).clamp(600, 3840);
                     self.settings.window_height = unscale(rc.bottom - rc.top).clamp(360, 2160);
                 }
             }
         }
+        self.settings.sanitize();
         #[cfg(not(test))]
         self.settings.save();
+    }
+
+    pub(super) fn apply_preferences(
+        &mut self,
+        window_id: u64,
+        draft: dialogs_custom::PreferencesDraft,
+    ) {
+        let prev_theme = self.settings.theme;
+        let prev_font = self.settings.font_family.clone();
+        let prev_tab_width = self.settings.tab_width;
+        let prev_live_diag = self.settings.live_diagnostics;
+        let prev_restore = self.settings.restore_session;
+        draft.apply_to(&mut self.settings);
+        self.settings.sanitize();
+        let next_live_diag = self.settings.live_diagnostics;
+        let next_restore = self.settings.restore_session;
+        self.format_options.indent = self.settings.indent;
+        self.format_on_save = self.settings.format_on_save;
+        let aids = self.settings.visual_aids();
+        let font_family = self.settings.font_family.clone();
+        let tab_width = self.settings.tab_width;
+        let font_changed = !prev_font.eq_ignore_ascii_case(&font_family);
+        let tab_changed = prev_tab_width != tab_width;
+
+        for win in &mut self.windows {
+            win.visual_aids = aids;
+            win.tab_width = tab_width;
+            win.saved_prefs.visual_aids = aids;
+            let new_fonts =
+                font_changed.then(|| WindowFonts::with_font_family(&win.chrome, &font_family));
+            for edit in win.editors() {
+                editor::set_visual_aids(edit, aids);
+                if let Some(fonts) = &new_fonts {
+                    editor::set_font(edit, fonts.edit);
+                }
+                if tab_changed || font_changed {
+                    apply_tab_width(edit, tab_width);
+                }
+            }
+            if let Some(fonts) = new_fonts {
+                if !win.preview.is_null() {
+                    editor::set_font(win.preview, fonts.preview);
+                }
+                for control in win.controls.ui_handles() {
+                    message(control, WM_SETFONT, fonts.ui as usize, 1);
+                }
+                for control in win.controls.mono_handles() {
+                    message(control, WM_SETFONT, fonts.list as usize, 1);
+                }
+                win.fonts = fonts;
+            }
+            refresh(win.hwnd);
+        }
+        if prev_theme != self.settings.theme {
+            self.apply_theme_to_windows(false);
+        }
+        let target_idx = self.index_by_id(window_id).unwrap_or(0);
+        if prev_live_diag != next_live_diag {
+            self.set_live_diagnostics(target_idx, next_live_diag);
+        }
+        if prev_restore != next_restore {
+            self.set_restore_session(target_idx, next_restore);
+        }
+        self.save_settings();
+        if let Some(win) = self
+            .index_by_id(window_id)
+            .and_then(|idx| self.windows.get_mut(idx))
+        {
+            win.set_notice("Preferences saved");
+        }
     }
 
     /// The user's theme, or in high contrast whether Windows' own colours are dark.
@@ -1689,15 +1975,22 @@ impl App {
     }
 
     fn new_window(&mut self, blank: bool, at: Option<POINT>) -> Option<usize> {
+        let saved_pos = if self.windows.is_empty() && at.is_none() {
+            self.settings.window_x.zip(self.settings.window_y)
+        } else {
+            None
+        };
         let (hwnd, chrome) = create_main_hwnd(
             self.instance,
             self.settings.window_width,
             self.settings.window_height,
             at,
+            saved_pos,
         )?;
         let dark = self.is_dark();
         let palette = Palette::for_theme(dark);
-        let fonts = WindowFonts::new(&chrome);
+        let fonts = WindowFonts::with_font_family(&chrome, &self.settings.font_family);
+        let visual_aids = self.settings.visual_aids();
         let paper_brush = unsafe { CreateSolidBrush(palette.paper) };
         let input_brush = unsafe { CreateSolidBrush(palette.input_bg) };
         let (controls, preview, split_clone, toast) =
@@ -1759,7 +2052,8 @@ impl App {
             toast,
             toast_text: None,
             toasted: String::new(),
-            visual_aids: editor::VisualAids::default(),
+            visual_aids,
+            tab_width: self.settings.tab_width,
             distraction_free_backup: None,
             comparison: None,
             comparing: false,
@@ -1772,6 +2066,7 @@ impl App {
                 syntax_highlight: self.settings.syntax_highlight,
                 always_on_top: self.settings.always_on_top,
                 markdown_preview: self.settings.markdown_preview,
+                visual_aids,
             },
             last_title: RefCell::new(String::new()),
         });
@@ -1834,6 +2129,89 @@ impl App {
             window.layout();
         }
         cancelled_any
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn clamp_placement_keeps_visible_window_on_secondary_monitor() {
+        let primary = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let secondary = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1040,
+        };
+        let res = clamp_placement_to_work_areas(
+            Some(2100),
+            Some(120),
+            1000,
+            700,
+            &[primary, secondary],
+            Some(primary),
+        );
+        assert_eq!(res, (Some(2100), Some(120), 1000, 700));
+    }
+
+    #[test]
+    fn clamp_placement_recovers_disconnected_monitor_to_primary() {
+        let primary = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        // Window used to live on a secondary monitor at x=2500 that is now unplugged.
+        let (x, y, w, h) = clamp_placement_to_work_areas(
+            Some(2500),
+            Some(150),
+            1000,
+            700,
+            &[primary],
+            Some(primary),
+        );
+        assert_eq!(x, Some(920));
+        assert_eq!(y, Some(150));
+        assert_eq!((w, h), (1000, 700));
+
+        // Window larger than a smaller laptop screen clamps both size and origin.
+        let small = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 720,
+        };
+        let (sx, sy, sw, sh) = clamp_placement_to_work_areas(
+            Some(-1600),
+            Some(-400),
+            1600,
+            900,
+            &[small],
+            Some(small),
+        );
+        assert_eq!((sx, sy, sw, sh), (Some(0), Some(0), 1280, 720));
+
+        // Missing saved coordinates keep CW_USEDEFAULT intent while clamping oversized dimensions.
+        let (nx, ny, nw, nh) =
+            clamp_placement_to_work_areas(None, None, 1600, 900, &[small], Some(small));
+        assert_eq!((nx, ny, nw, nh), (None, None, 1280, 720));
+    }
+
+    #[test]
+    fn tab_stop_dialog_units_clamps_safely() {
+        assert_eq!(tab_stop_dialog_units(0), 4);
+        assert_eq!(tab_stop_dialog_units(2), 8);
+        assert_eq!(tab_stop_dialog_units(4), 16);
+        assert_eq!(tab_stop_dialog_units(8), 32);
+        assert_eq!(tab_stop_dialog_units(99), 64);
     }
 }
 

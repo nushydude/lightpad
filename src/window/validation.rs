@@ -10,6 +10,65 @@ pub(super) enum ValidationState {
     Error(Diagnostic),
 }
 
+/// Converts a tab's `ValidationState` into inline editor diagnostic underlines & tooltip spans.
+pub(super) fn diagnostic_spans_from_state(state: &ValidationState) -> Vec<editor::DiagnosticSpan> {
+    match state {
+        ValidationState::Error(diag) => vec![editor::DiagnosticSpan {
+            line: diag.line,
+            column: diag.column,
+            message: diag.detail(),
+        }],
+        ValidationState::Idle | ValidationState::Valid => Vec::new(),
+    }
+}
+
+/// Converts a tab's `ValidationState` into normalized scrollbar/rail error tick marks.
+pub(super) fn diagnostic_ticks_from_state(
+    state: &ValidationState,
+    total_lines: usize,
+) -> Vec<(f32, Option<usize>)> {
+    match state {
+        ValidationState::Error(diag) => {
+            let line = diag.line.unwrap_or(1).max(1);
+            let denom = total_lines.max(1) as f32;
+            let pos = (line.saturating_sub(1) as f32 / denom).clamp(0.0, 1.0);
+            vec![(pos, Some(line))]
+        }
+        ValidationState::Idle | ValidationState::Valid => Vec::new(),
+    }
+}
+
+impl Window {
+    /// Syncs inline diagnostic underlines and right-edge diagnostic/diff tick marks for the active pane.
+    /// Returns `true` if the right-edge overview rail visibility changed (requiring relayout).
+    pub(super) fn sync_diagnostic_and_diff_overlays(&self) -> bool {
+        let Some(tab) = self.selected() else {
+            let c1 = self.chrome.set_diagnostic_ticks(self.hwnd, Vec::new());
+            let c2 = self.chrome.set_diff_ticks(self.hwnd, Vec::new());
+            return c1 || c2;
+        };
+        let edit = self.active_edit();
+        if tab.is_read_only() || edit.is_null() {
+            if !edit.is_null() {
+                editor::set_diagnostic_spans(edit, Vec::new());
+            }
+            let c1 = self.chrome.set_diagnostic_ticks(self.hwnd, Vec::new());
+            let c2 = self
+                .chrome
+                .set_diff_ticks(self.hwnd, editor::diff_tick_positions(edit, 200));
+            return c1 || c2;
+        }
+        let spans = diagnostic_spans_from_state(&tab.validation);
+        let total_lines = editor::line_count(edit).max(1) as usize;
+        let diag_ticks = diagnostic_ticks_from_state(&tab.validation, total_lines);
+        let diff_ticks = editor::diff_tick_positions(edit, 200);
+        editor::set_diagnostic_spans(edit, spans);
+        let c1 = self.chrome.set_diagnostic_ticks(self.hwnd, diag_ticks);
+        let c2 = self.chrome.set_diff_ticks(self.hwnd, diff_ticks);
+        c1 || c2
+    }
+}
+
 pub(super) struct ValidationRequest {
     pub(super) tab_id: u64,
     pub(super) seq: u64,
@@ -549,5 +608,33 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn bl155_diagnostic_spans_and_ticks_from_validation_state() {
+        assert!(diagnostic_spans_from_state(&ValidationState::Idle).is_empty());
+        assert!(diagnostic_spans_from_state(&ValidationState::Valid).is_empty());
+        assert!(diagnostic_ticks_from_state(&ValidationState::Valid, 50).is_empty());
+
+        let err = ValidationState::Error(Diagnostic {
+            line: Some(26),
+            column: Some(5),
+            message: "expected '}'".into(),
+        });
+        let spans = diagnostic_spans_from_state(&err);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].line, Some(26));
+        assert_eq!(spans[0].column, Some(5));
+        assert!(spans[0].message.contains("expected '}'"));
+
+        let ticks = diagnostic_ticks_from_state(&err, 100);
+        assert_eq!(ticks.len(), 1);
+        assert!((ticks[0].0 - 0.25).abs() < 1e-6);
+        assert_eq!(ticks[0].1, Some(26));
+
+        // Line beyond total clamps to 1.0.
+        let clamped = diagnostic_ticks_from_state(&err, 5);
+        assert_eq!(clamped[0].0, 1.0);
+        assert_eq!(clamped[0].1, Some(26));
     }
 }

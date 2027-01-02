@@ -659,6 +659,15 @@ pub(super) enum Job {
         query: String,
         options: SearchOptions,
     },
+    FilteredLines {
+        tab: u64,
+        request_id: u64,
+        file: LargeFile,
+        result: io::Result<search::LargeFilterResult>,
+        query: String,
+        options: SearchOptions,
+        invert: bool,
+    },
     FolderSearched {
         window: u64,
         request_id: u64,
@@ -928,6 +937,17 @@ impl App {
                     query,
                     options,
                 } => self.finish_searched_all(id, request_id, file, result, query, options),
+                Job::FilteredLines {
+                    tab: id,
+                    request_id,
+                    file,
+                    result,
+                    query,
+                    options,
+                    invert,
+                } => {
+                    self.finish_filtered_lines(id, request_id, file, result, query, options, invert)
+                }
                 Job::FolderSearched {
                     window,
                     request_id,

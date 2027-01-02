@@ -15,7 +15,7 @@ pub(super) enum Mode {
         raw_text: Option<String>,
         pretty: bool,
         back: VecDeque<u64>,
-        match_end: Option<(String, SearchOptions, u64)>,
+        match_end: Option<(String, SearchOptions, u64, u64)>,
         search_done: Arc<AtomicU64>,
         search_hits: Arc<AtomicU64>,
         cancelled: Arc<AtomicBool>,
@@ -750,6 +750,7 @@ impl Window {
             let palette = Palette::for_theme(self.dark);
             editor::set_background(edit, palette.paper, self.dark);
             editor::set_visual_aids(edit, self.visual_aids);
+            apply_tab_width(edit, self.tab_width);
             editor::apply_highlights(edit, &[], highlight::default_color(self.dark));
             editor::set_view(edit, self.wrap, self.zoom);
         }
@@ -1707,6 +1708,7 @@ impl App {
         editor::set_font(edit, target.fonts.edit);
         editor::set_view(edit, target.wrap, target.zoom);
         editor::set_visual_aids(edit, target.visual_aids);
+        apply_tab_width(edit, target.tab_width);
         target.tabs.insert(new_index, tab);
         target.activate(new_index);
         let target_handle = target.hwnd;

@@ -45,7 +45,11 @@ use history::{
 };
 use ink::{COLOR_TIMER, color_visible, invalidate_ink_view, queue_colors};
 use line_index::{LineIndex, LineIndexState, invalidate_line_index, with_line_index};
-use overlays::{OverlayState, char_pos, overlay_line_height, paint_with_cursors, units_around};
+use overlays::{
+    OverlayState, char_pos, destroy_diagnostic_tooltip, handle_overlay_mouse_leave,
+    handle_overlay_mouse_move, hide_diagnostic_tooltip, invalidate_find_highlights,
+    overlay_line_height, paint_with_cursors, units_around,
+};
 use preview::{SFF_SELECTION, STREAM_IN, stream_plain};
 use sync::{
     SyncState, begin_typing, end_typing, is_mirror, is_simple_utf16_unit, logical_line_start,
@@ -68,8 +72,9 @@ pub use line_index::line_index_is_right;
 #[cfg(test)]
 pub use overlays::diff_bands;
 pub use overlays::{
-    VisualAids, align_diff_pair, jump_matching_bracket, refresh_selection_overlays, set_diff_bands,
-    set_diff_inline, set_visual_aids,
+    DiagnosticSpan, VisualAids, align_diff_pair, diff_tick_positions, jump_matching_bracket,
+    refresh_selection_overlays, set_diagnostic_spans, set_diff_bands, set_diff_inline,
+    set_find_query, set_visual_aids,
 };
 pub use preview::{
     EN_LINK, EnLink, create_preview, render_preview, scroll_preview_to, sync_preview_scroll,
@@ -146,6 +151,7 @@ unsafe extern "system" fn edit_subclass_proc(
     }
 
     if msg == WM_NCDESTROY {
+        destroy_diagnostic_tooltip(hwnd);
         let state = unsafe { Box::from_raw(raw_ptr) };
         unsafe {
             RemovePropW(hwnd, SUBCLASS_PROP);
@@ -193,6 +199,7 @@ unsafe extern "system" fn edit_subclass_proc(
     }
     if mutates_text {
         invalidate_line_index(hwnd);
+        invalidate_find_highlights(hwnd);
     }
 
     if let Some(result) = unsafe { dispatch_subclass_event(hwnd, orig_proc, msg, w, l) } {
@@ -220,6 +227,7 @@ unsafe extern "system" fn edit_subclass_proc(
     }
     if mutates_text {
         invalidate_line_index(hwnd);
+        invalidate_find_highlights(hwnd);
     }
     result
 }
@@ -244,6 +252,7 @@ unsafe fn dispatch_subclass_event(
             });
         }
         WM_LBUTTONDOWN => {
+            hide_diagnostic_tooltip(hwnd);
             if unsafe { handle_lbutton_down(hwnd, l) } {
                 return Some(0);
             }
@@ -260,6 +269,11 @@ unsafe fn dispatch_subclass_event(
             if swallow_up {
                 return Some(0);
             }
+            let pt = point_from_lparam(l);
+            handle_overlay_mouse_move(hwnd, pt.x, pt.y);
+        }
+        WM_MOUSELEAVE => {
+            handle_overlay_mouse_leave(hwnd);
         }
         WM_LBUTTONUP => {
             let (was_box_dragging, swallow_up) = with_state(hwnd, |state| {
@@ -312,6 +326,7 @@ unsafe fn dispatch_subclass_event(
             }
         }
         WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_KILLFOCUS => {
+            hide_diagnostic_tooltip(hwnd);
             let release = with_state(hwnd, |state| {
                 state.click.has_dblclk = false;
                 state.click.swallow_lbutton_up = false;

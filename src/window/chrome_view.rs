@@ -23,9 +23,11 @@ pub(super) struct WindowFonts {
 }
 
 impl WindowFonts {
-    pub(super) fn new(chrome: &Chrome) -> Self {
+    pub(super) fn with_font_family(chrome: &Chrome, font_family: &str) -> Self {
+        let valid = crate::settings::validate_font_family(font_family);
+        let edit_face = wide(&valid);
         Self {
-            edit: font(chrome, w!("Consolas"), 16),
+            edit: font(chrome, edit_face.as_ptr(), 16),
             ui: font(chrome, w!("Segoe UI"), 14),
             list: font(chrome, w!("Consolas"), 13),
             preview: font(chrome, w!("Segoe UI"), 15),
@@ -471,11 +473,13 @@ impl Window {
         let s = |value| self.chrome.scale(value);
         let gutter_w = self.active_gutter_width();
         self.gutter_width = gutter_w;
+        self.sync_diagnostic_and_diff_overlays();
+        let rail_w = self.chrome.edge_rail_width(self.hwnd);
         let split_right_id = self.right_tab_id();
         let preview_on = split_right_id.is_none() && self.preview_visible();
         let right_pane_on = split_right_id.is_some() || preview_on;
         self.right_pane_shown = right_pane_on;
-        let content_w = (client.right - gutter_w).max(1);
+        let content_w = (client.right - gutter_w - rail_w).max(1);
         let divider_w = s(5);
         let edit_w = if right_pane_on {
             let usable_w = (content_w - divider_w).max(2);
@@ -500,7 +504,7 @@ impl Window {
         let left_id = self.left_tab().map(|t| t.id);
         let pad_h = if gutter_w > 0 { s(12) } else { s(18) };
         let preview_x = gutter_w + edit_w + divider_w;
-        let right_w = (client.right - preview_x).max(1);
+        let right_w = (client.right - preview_x - rail_w).max(1);
         let show_clone = self.clone_tab().is_some();
         for tab in &self.tabs {
             let is_left = Some(tab.id) == left_id;
@@ -883,6 +887,7 @@ impl Window {
         updating: bool,
     ) -> WindowChromeSnapshot {
         self.toast_notice();
+        self.sync_diagnostic_and_diff_overlays();
         let active_edit = self.active_edit();
         let zoom_changed =
             if let Some(actual_zoom) = observed_zoom_change(self.zoom, editor::zoom(active_edit)) {
@@ -1115,16 +1120,19 @@ impl App {
     }
 
     pub(super) fn change_dpi(&mut self, win_idx: usize, dpi: u32, bounds: &RECT) {
+        let font_family = self.settings.font_family.clone();
+        let tab_width = self.settings.tab_width;
         let window = &mut self.windows[win_idx];
         let df = window.chrome.is_distraction_free();
         window.chrome = Chrome::new(dpi);
         window.chrome.set_distraction_free(df);
-        let fonts = WindowFonts::new(&window.chrome);
+        let fonts = WindowFonts::with_font_family(&window.chrome, &font_family);
         if !window.preview.is_null() {
             editor::set_font(window.preview, fonts.preview);
         }
         for edit in window.editors() {
             editor::set_font(edit, fonts.edit);
+            apply_tab_width(edit, tab_width);
         }
         for control in window.controls.ui_handles() {
             message(control, WM_SETFONT, fonts.ui as usize, 1);

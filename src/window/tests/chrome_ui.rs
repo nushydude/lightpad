@@ -1068,6 +1068,8 @@ fn bl065_settings_changed_in_any_window_are_kept() {
         syntax_highlight: before.syntax_highlight,
         always_on_top: !before.always_on_top,
         markdown_preview: !before.markdown_preview,
+        window_x: app.settings.window_x,
+        window_y: app.settings.window_y,
         window_width: app.settings.window_width,
         window_height: app.settings.window_height,
         ..before

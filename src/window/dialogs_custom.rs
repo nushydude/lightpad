@@ -1,6 +1,8 @@
-//! Custom modal dialogs built on `ModalDialog`: update preview, recovery failure, and quick picker.
+//! Custom modal dialogs built on `ModalDialog`: update preview, recovery failure, quick picker,
+//! and native Preferences.
 
 use super::*;
+use crate::settings::{self, FONT_FAMILIES, MAX_TAB_WIDTH, MIN_TAB_WIDTH};
 use crate::window::dialogs::{ModalDialog, erase_dialog_bkgnd, paint_ctl_color};
 
 const UPDATE_DLG_SUBTITLE_ID: i32 = 902;
@@ -728,9 +730,659 @@ pub(super) fn show_picker_dialog(
     state.chosen.get()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PreferencesDraft {
+    pub(super) font_family: String,
+    pub(super) tab_width: u8,
+    pub(super) theme: ThemeMode,
+    pub(super) indent: Indent,
+    pub(super) format_on_save: bool,
+    pub(super) live_diagnostics: bool,
+    pub(super) show_whitespace: bool,
+    pub(super) highlight_current_line: bool,
+    pub(super) highlight_brackets: bool,
+    pub(super) highlight_occurrences: bool,
+    pub(super) restore_session: bool,
+}
+
+impl PreferencesDraft {
+    pub(super) fn from_settings(settings: &Settings) -> Self {
+        Self {
+            font_family: settings::validate_font_family(&settings.font_family),
+            tab_width: settings::clamp_tab_width(settings.tab_width),
+            theme: settings.theme,
+            indent: settings.indent,
+            format_on_save: settings.format_on_save,
+            live_diagnostics: settings.live_diagnostics,
+            show_whitespace: settings.show_whitespace,
+            highlight_current_line: settings.highlight_current_line,
+            highlight_brackets: settings.highlight_brackets,
+            highlight_occurrences: settings.highlight_occurrences,
+            restore_session: settings.restore_session,
+        }
+    }
+
+    pub(super) fn apply_to(&self, settings: &mut Settings) {
+        settings.font_family = settings::validate_font_family(&self.font_family);
+        settings.tab_width = settings::clamp_tab_width(self.tab_width);
+        settings.theme = self.theme;
+        settings.indent = self.indent;
+        settings.format_on_save = self.format_on_save;
+        settings.live_diagnostics = self.live_diagnostics;
+        settings.show_whitespace = self.show_whitespace;
+        settings.highlight_current_line = self.highlight_current_line;
+        settings.highlight_brackets = self.highlight_brackets;
+        settings.highlight_occurrences = self.highlight_occurrences;
+        settings.restore_session = self.restore_session;
+    }
+}
+
+const PREFS_SUBTITLE_ID: i32 = 9602;
+const PREFS_FONT_COMBO_ID: usize = 9610;
+const PREFS_TAB_WIDTH_EDIT_ID: usize = 9611;
+const PREFS_INDENT_COMBO_ID: usize = 9612;
+const PREFS_THEME_COMBO_ID: usize = 9613;
+const PREFS_WHITESPACE_CHK_ID: usize = 9620;
+const PREFS_CURLINE_CHK_ID: usize = 9621;
+const PREFS_BRACKETS_CHK_ID: usize = 9622;
+const PREFS_OCCURRENCES_CHK_ID: usize = 9623;
+const PREFS_LIVE_DIAG_CHK_ID: usize = 9630;
+const PREFS_FORMAT_SAVE_CHK_ID: usize = 9631;
+const PREFS_RESTORE_SESSION_CHK_ID: usize = 9632;
+
+const PREFS_CBS_DROPDOWNLIST: u32 = 0x0003;
+const PREFS_CB_ADDSTRING: u32 = 0x0143;
+const PREFS_CB_GETCURSEL: u32 = 0x0147;
+const PREFS_CB_SETCURSEL: u32 = 0x014E;
+const PREFS_BS_AUTOCHECKBOX: u32 = 0x0003;
+const PREFS_BM_GETCHECK: u32 = 0x00F0;
+const PREFS_BM_SETCHECK: u32 = 0x00F1;
+const PREFS_BST_CHECKED: usize = 1;
+const PREFS_ES_NUMBER: u32 = 0x2000;
+
+fn font_index(family: &str) -> usize {
+    let valid = settings::validate_font_family(family);
+    FONT_FAMILIES
+        .iter()
+        .position(|&candidate| candidate.eq_ignore_ascii_case(&valid))
+        .unwrap_or(0)
+}
+
+fn font_from_index(idx: isize) -> String {
+    usize::try_from(idx)
+        .ok()
+        .and_then(|i| FONT_FAMILIES.get(i).copied())
+        .unwrap_or(settings::DEFAULT_FONT_FAMILY)
+        .to_string()
+}
+
+fn indent_index(indent: Indent) -> usize {
+    match indent {
+        Indent::Spaces2 => 0,
+        Indent::Spaces4 => 1,
+        Indent::Tabs => 2,
+    }
+}
+
+fn indent_from_index(idx: isize) -> Indent {
+    match idx {
+        1 => Indent::Spaces4,
+        2 => Indent::Tabs,
+        _ => Indent::Spaces2,
+    }
+}
+
+fn theme_index(theme: ThemeMode) -> usize {
+    match theme {
+        ThemeMode::System => 0,
+        ThemeMode::Light => 1,
+        ThemeMode::Dark => 2,
+    }
+}
+
+fn theme_from_index(idx: isize) -> ThemeMode {
+    match idx {
+        1 => ThemeMode::Light,
+        2 => ThemeMode::Dark,
+        _ => ThemeMode::System,
+    }
+}
+
+fn parse_tab_width_input(raw: &str, fallback: u8) -> u8 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return settings::clamp_tab_width(fallback);
+    }
+    let val = trimmed.parse::<u128>().unwrap_or(u128::from(MAX_TAB_WIDTH));
+    val.clamp(u128::from(MIN_TAB_WIDTH), u128::from(MAX_TAB_WIDTH)) as u8
+}
+
+struct PreferencesDialogState {
+    palette: Palette,
+    paper_brush: HBRUSH,
+    input_brush: HBRUSH,
+    font_combo: HWND,
+    tab_width_edit: HWND,
+    indent_combo: HWND,
+    theme_combo: HWND,
+    whitespace_chk: HWND,
+    curline_chk: HWND,
+    brackets_chk: HWND,
+    occurrences_chk: HWND,
+    live_diag_chk: HWND,
+    format_save_chk: HWND,
+    restore_session_chk: HWND,
+    initial_tab_width: u8,
+    done: Cell<bool>,
+    result: RefCell<Option<PreferencesDraft>>,
+}
+
+impl PreferencesDialogState {
+    fn read_draft(&self) -> PreferencesDraft {
+        let checked =
+            |hwnd: HWND| message(hwnd, PREFS_BM_GETCHECK, 0, 0) as usize == PREFS_BST_CHECKED;
+        PreferencesDraft {
+            font_family: font_from_index(message(self.font_combo, PREFS_CB_GETCURSEL, 0, 0)),
+            tab_width: parse_tab_width_input(&ui_text(self.tab_width_edit), self.initial_tab_width),
+            theme: theme_from_index(message(self.theme_combo, PREFS_CB_GETCURSEL, 0, 0)),
+            indent: indent_from_index(message(self.indent_combo, PREFS_CB_GETCURSEL, 0, 0)),
+            format_on_save: checked(self.format_save_chk),
+            live_diagnostics: checked(self.live_diag_chk),
+            show_whitespace: checked(self.whitespace_chk),
+            highlight_current_line: checked(self.curline_chk),
+            highlight_brackets: checked(self.brackets_chk),
+            highlight_occurrences: checked(self.occurrences_chk),
+            restore_session: checked(self.restore_session_chk),
+        }
+    }
+}
+
+unsafe extern "system" fn preferences_dialog_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PreferencesDialogState;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+    }
+    let state = unsafe { &*ptr };
+    match msg {
+        WM_ERASEBKGND => erase_dialog_bkgnd(hwnd, w as HDC, state.paper_brush),
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => paint_ctl_color(
+            w as HDC,
+            state.palette.ink,
+            state.palette.input_bg,
+            state.input_brush,
+        ),
+        WM_CTLCOLORSTATIC => {
+            let color = if unsafe { GetDlgCtrlID(l as HWND) } == PREFS_SUBTITLE_ID {
+                state.palette.muted
+            } else {
+                state.palette.ink
+            };
+            paint_ctl_color(w as HDC, color, state.palette.paper, state.paper_brush)
+        }
+        WM_CTLCOLORBTN => paint_ctl_color(
+            w as HDC,
+            state.palette.ink,
+            state.palette.paper,
+            state.paper_brush,
+        ),
+        WM_COMMAND => {
+            let id = w as u16;
+            if id == IDOK as u16 {
+                *state.result.borrow_mut() = Some(state.read_draft());
+                state.done.set(true);
+                return 0;
+            }
+            if id == IDCANCEL as u16 {
+                *state.result.borrow_mut() = None;
+                state.done.set(true);
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+        WM_CLOSE => {
+            *state.result.borrow_mut() = None;
+            state.done.set(true);
+            0
+        }
+        WM_DESTROY => {
+            state.done.set(true);
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+}
+
+pub(super) fn show_preferences_dialog(
+    owner: HWND,
+    initial: &PreferencesDraft,
+    portable: bool,
+    dark: bool,
+) -> Option<PreferencesDraft> {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    let mut dlg = ModalDialog::open(
+        owner,
+        &REGISTER,
+        w!("LightpadPreferencesDialog"),
+        Some(preferences_dialog_proc),
+        w!("Preferences"),
+        460,
+        560,
+        dark,
+    )?;
+
+    let title_font = dlg.font(18, FW_SEMIBOLD as i32);
+    let section_font = dlg.font(13, FW_SEMIBOLD as i32);
+    let body_font = dlg.font(13, FW_NORMAL as i32);
+    let input_brush = dlg.brush(dlg.palette.input_bg);
+
+    let margin = dlg.scale(18);
+    let inner_w = (dlg.client_w - margin * 2).max(1);
+    let label_w = dlg.scale(116).min(inner_w / 2);
+    let field_x = margin + label_w;
+    let field_w = (inner_w - label_w).max(dlg.scale(100));
+    let row_h = dlg.scale(26);
+    let row_step = dlg.scale(32);
+
+    let title_lbl = dlg.label(
+        w!("Preferences"),
+        margin,
+        dlg.scale(14),
+        inner_w,
+        dlg.scale(24),
+        9601,
+    );
+    let subtitle_text = if portable {
+        "Portable mode · settings stored in data\\ beside lightpad.exe"
+    } else {
+        "Per-user settings · stored in %APPDATA%\\Lightpad"
+    };
+    let subtitle_lbl = dlg.label(
+        wide(subtitle_text).as_ptr(),
+        margin,
+        dlg.scale(40),
+        inner_w,
+        dlg.scale(18),
+        PREFS_SUBTITLE_ID as usize,
+    );
+
+    let mut y = dlg.scale(68);
+    let editor_hdr = dlg.label(w!("Editor"), margin, y, inner_w, dlg.scale(18), 9603);
+    y += dlg.scale(22);
+
+    let font_lbl = dlg.label(
+        w!("Font family:"),
+        margin,
+        y + dlg.scale(4),
+        label_w,
+        row_h,
+        9604,
+    );
+    let font_combo = dlg.child(
+        0,
+        w!("COMBOBOX"),
+        w!(""),
+        PREFS_CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+        field_x,
+        y,
+        field_w,
+        dlg.scale(160),
+        PREFS_FONT_COMBO_ID,
+    );
+    for family in FONT_FAMILIES {
+        message(
+            font_combo,
+            PREFS_CB_ADDSTRING,
+            0,
+            wide(family).as_ptr() as isize,
+        );
+    }
+    message(
+        font_combo,
+        PREFS_CB_SETCURSEL,
+        font_index(&initial.font_family),
+        0,
+    );
+    y += row_step;
+
+    let tab_lbl = dlg.label(
+        w!("Tab width:"),
+        margin,
+        y + dlg.scale(4),
+        label_w,
+        row_h,
+        9605,
+    );
+    let tab_edit_w = dlg.scale(72).min(field_w);
+    let tab_width_text = settings::clamp_tab_width(initial.tab_width).to_string();
+    let tab_width_edit = dlg.child(
+        0,
+        w!("EDIT"),
+        wide(&tab_width_text).as_ptr(),
+        WS_BORDER | WS_TABSTOP | PREFS_ES_NUMBER | ES_AUTOHSCROLL as u32,
+        field_x,
+        y,
+        tab_edit_w,
+        row_h - dlg.scale(2),
+        PREFS_TAB_WIDTH_EDIT_ID,
+    );
+    let tab_hint = dlg.label(
+        w!("1–16 spaces (e.g. 2, 4, 8)"),
+        field_x + tab_edit_w + dlg.scale(10),
+        y + dlg.scale(4),
+        (inner_w - label_w - tab_edit_w - dlg.scale(10)).max(1),
+        row_h,
+        PREFS_SUBTITLE_ID as usize,
+    );
+    y += row_step;
+
+    let indent_lbl = dlg.label(
+        w!("Indent style:"),
+        margin,
+        y + dlg.scale(4),
+        label_w,
+        row_h,
+        9606,
+    );
+    let indent_combo = dlg.child(
+        0,
+        w!("COMBOBOX"),
+        w!(""),
+        PREFS_CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+        field_x,
+        y,
+        field_w,
+        dlg.scale(120),
+        PREFS_INDENT_COMBO_ID,
+    );
+    for label in ["2 spaces", "4 spaces", "Tabs"] {
+        message(
+            indent_combo,
+            PREFS_CB_ADDSTRING,
+            0,
+            wide(label).as_ptr() as isize,
+        );
+    }
+    message(
+        indent_combo,
+        PREFS_CB_SETCURSEL,
+        indent_index(initial.indent),
+        0,
+    );
+    y += row_step;
+
+    let theme_lbl = dlg.label(w!("Theme:"), margin, y + dlg.scale(4), label_w, row_h, 9607);
+    let theme_combo = dlg.child(
+        0,
+        w!("COMBOBOX"),
+        w!(""),
+        PREFS_CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+        field_x,
+        y,
+        field_w,
+        dlg.scale(120),
+        PREFS_THEME_COMBO_ID,
+    );
+    for label in ["Follow Windows", "Light (Warm Paper)", "Dark (Charcoal)"] {
+        message(
+            theme_combo,
+            PREFS_CB_ADDSTRING,
+            0,
+            wide(label).as_ptr() as isize,
+        );
+    }
+    message(
+        theme_combo,
+        PREFS_CB_SETCURSEL,
+        theme_index(initial.theme),
+        0,
+    );
+    y += row_step + dlg.scale(6);
+
+    let checkbox = |text: *const u16, checked: bool, cy: i32, id: usize| -> HWND {
+        let ctrl = dlg.child(
+            0,
+            w!("BUTTON"),
+            text,
+            PREFS_BS_AUTOCHECKBOX | WS_TABSTOP,
+            margin,
+            cy,
+            inner_w,
+            dlg.scale(22),
+            id,
+        );
+        message(
+            ctrl,
+            PREFS_BM_SETCHECK,
+            usize::from(checked) * PREFS_BST_CHECKED,
+            0,
+        );
+        ctrl
+    };
+
+    let visual_hdr = dlg.label(w!("Visual Aids"), margin, y, inner_w, dlg.scale(18), 9608);
+    y += dlg.scale(22);
+    let chk_step = dlg.scale(24);
+    let whitespace_chk = checkbox(
+        w!("Show whitespace markers"),
+        initial.show_whitespace,
+        y,
+        PREFS_WHITESPACE_CHK_ID,
+    );
+    y += chk_step;
+    let curline_chk = checkbox(
+        w!("Highlight current line"),
+        initial.highlight_current_line,
+        y,
+        PREFS_CURLINE_CHK_ID,
+    );
+    y += chk_step;
+    let brackets_chk = checkbox(
+        w!("Highlight matching brackets"),
+        initial.highlight_brackets,
+        y,
+        PREFS_BRACKETS_CHK_ID,
+    );
+    y += chk_step;
+    let occurrences_chk = checkbox(
+        w!("Highlight occurrences of selection"),
+        initial.highlight_occurrences,
+        y,
+        PREFS_OCCURRENCES_CHK_ID,
+    );
+    y += chk_step + dlg.scale(10);
+
+    let behav_hdr = dlg.label(w!("Behaviour"), margin, y, inner_w, dlg.scale(18), 9609);
+    y += dlg.scale(22);
+    let live_diag_chk = checkbox(
+        w!("Live syntax diagnostics"),
+        initial.live_diagnostics,
+        y,
+        PREFS_LIVE_DIAG_CHK_ID,
+    );
+    y += chk_step;
+    let format_save_chk = checkbox(
+        w!("Format document on save"),
+        initial.format_on_save,
+        y,
+        PREFS_FORMAT_SAVE_CHK_ID,
+    );
+    y += chk_step;
+    let restore_session_chk = checkbox(
+        w!("Remember session && drafts (Hot Exit)"),
+        initial.restore_session,
+        y,
+        PREFS_RESTORE_SESSION_CHK_ID,
+    );
+
+    let btn_h = dlg.scale(28);
+    let btn_y = (dlg.client_h - dlg.scale(42)).max(y + dlg.scale(30));
+    let gap = dlg.scale(8);
+    let cancel_w = dlg.scale(86);
+    let ok_w = dlg.scale(86);
+    let cancel_x = (dlg.client_w - margin - cancel_w).max(margin);
+    let ok_x = (cancel_x - gap - ok_w).max(margin);
+    let ok_btn = dlg.button(w!("OK"), true, ok_x, btn_y, ok_w, btn_h, IDOK as usize);
+    let cancel_btn = dlg.button(
+        w!("Cancel"),
+        false,
+        cancel_x,
+        btn_y,
+        cancel_w,
+        btn_h,
+        IDCANCEL as usize,
+    );
+
+    dlg.style_controls(&[title_lbl], title_font);
+    dlg.style_controls(&[editor_hdr, visual_hdr, behav_hdr], section_font);
+    dlg.style_controls(
+        &[
+            subtitle_lbl,
+            font_lbl,
+            font_combo,
+            tab_lbl,
+            tab_width_edit,
+            tab_hint,
+            indent_lbl,
+            indent_combo,
+            theme_lbl,
+            theme_combo,
+            whitespace_chk,
+            curline_chk,
+            brackets_chk,
+            occurrences_chk,
+            live_diag_chk,
+            format_save_chk,
+            restore_session_chk,
+            ok_btn,
+            cancel_btn,
+        ],
+        body_font,
+    );
+    let h_pad = dlg.scale(6) & 0xFFFF;
+    message(
+        tab_width_edit,
+        EM_SETMARGINS,
+        (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize,
+        ((h_pad << 16) | h_pad) as isize,
+    );
+
+    let state = PreferencesDialogState {
+        palette: dlg.palette,
+        paper_brush: dlg.paper_brush,
+        input_brush,
+        font_combo,
+        tab_width_edit,
+        indent_combo,
+        theme_combo,
+        whitespace_chk,
+        curline_chk,
+        brackets_chk,
+        occurrences_chk,
+        live_diag_chk,
+        format_save_chk,
+        restore_session_chk,
+        initial_tab_width: settings::clamp_tab_width(initial.tab_width),
+        done: Cell::new(false),
+        result: RefCell::new(None),
+    };
+    dlg.run(
+        &state,
+        |s| s.done.get(),
+        font_combo,
+        |hwnd, msg| unsafe { IsDialogMessageW(hwnd, msg) != 0 },
+    );
+    state.result.into_inner()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferences_helpers_validate_and_round_trip() {
+        assert_eq!(parse_tab_width_input("", 4), 4);
+        assert_eq!(parse_tab_width_input("abc", 8), 8);
+        assert_eq!(parse_tab_width_input("0", 4), 1);
+        assert_eq!(parse_tab_width_input("2", 4), 2);
+        assert_eq!(parse_tab_width_input(" 8 ", 4), 8);
+        assert_eq!(parse_tab_width_input("99", 4), 16);
+        assert_eq!(parse_tab_width_input("999999", 4), 16);
+
+        assert_eq!(
+            font_from_index(font_index("cascadia mono") as isize),
+            "Cascadia Mono"
+        );
+        assert_eq!(font_from_index(-1), settings::DEFAULT_FONT_FAMILY);
+        assert_eq!(font_from_index(999), settings::DEFAULT_FONT_FAMILY);
+
+        for indent in [Indent::Spaces2, Indent::Spaces4, Indent::Tabs] {
+            assert_eq!(indent_from_index(indent_index(indent) as isize), indent);
+        }
+        for theme in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+            assert_eq!(theme_from_index(theme_index(theme) as isize), theme);
+        }
+
+        let mut settings = Settings::default();
+        let draft = PreferencesDraft {
+            font_family: "  courier new ".into(),
+            tab_width: 0,
+            theme: ThemeMode::Dark,
+            indent: Indent::Spaces4,
+            format_on_save: true,
+            live_diagnostics: true,
+            show_whitespace: true,
+            highlight_current_line: false,
+            highlight_brackets: false,
+            highlight_occurrences: true,
+            restore_session: false,
+        };
+        draft.apply_to(&mut settings);
+        assert_eq!(settings.font_family, "Courier New");
+        assert_eq!(settings.tab_width, 1);
+        assert_eq!(settings.theme, ThemeMode::Dark);
+        assert_eq!(settings.indent, Indent::Spaces4);
+        assert!(settings.format_on_save);
+        assert!(settings.live_diagnostics);
+        assert!(settings.show_whitespace);
+        assert!(!settings.highlight_current_line);
+        assert!(!settings.highlight_brackets);
+        assert!(settings.highlight_occurrences);
+        assert!(!settings.restore_session);
+    }
+
+    #[test]
+    fn preferences_vertical_layout_fits_outer_height_with_margin() {
+        // Outer height 560 minus ~42px max non-client frame/caption at 96 DPI leaves >= 518px client height.
+        for dpi in [96u32, 120, 144, 192] {
+            let s = |v: i32| crate::chrome::scale_dpi(v, dpi);
+            let outer_h = s(560);
+            let non_client = s(42);
+            let client_h = outer_h - non_client;
+            let mut y = s(68);
+            y += s(22); // Editor hdr
+            y += s(32) * 4 + s(6); // font, tab width, indent, theme
+            y += s(22); // Visual Aids hdr
+            y += s(24) * 4 + s(10); // 4 checkboxes
+            y += s(22); // Behaviour hdr
+            y += s(24) * 2; // live diag + format on save -> restore_session top
+            let restore_bottom = y + s(22);
+            let btn_h = s(28);
+            let btn_y = (client_h - s(42)).max(y + s(30));
+            assert!(
+                restore_bottom < btn_y,
+                "dpi={dpi}: restore_session overlaps buttons"
+            );
+            assert!(
+                btn_y + btn_h <= client_h - s(10),
+                "dpi={dpi}: OK/Cancel clipped"
+            );
+        }
+    }
 
     #[test]
     fn picker_nav_target_wraps_pages_and_handles_empty() {
