@@ -855,6 +855,1606 @@ pub fn transform_case(text: &str, start: usize, end: usize, upper: bool) -> (Str
     )
 }
 
+/// Returns the byte span to transform: the selection when non-empty, otherwise the whole buffer.
+pub fn transform_target_range(text: &str, start: usize, end: usize) -> (usize, usize) {
+    let s = crate::search::floor_char_boundary(text, start);
+    let e = crate::search::floor_char_boundary(text, end).max(s);
+    if s < e { (s, e) } else { (0, text.len()) }
+}
+
+/// Applies `transform` to the selected byte range (or the entire buffer if empty),
+/// returning the updated text and selection bounds covering the replacement.
+pub fn transform_selection_or_all<E>(
+    text: &str,
+    start: usize,
+    end: usize,
+    transform: impl FnOnce(&str) -> Result<String, E>,
+) -> Result<(String, usize, usize), E> {
+    let (ts, te) = transform_target_range(text, start, end);
+    let converted = transform(&text[ts..te])?;
+    let new_end = ts + converted.len();
+    Ok((splice_range(text, ts, te, &converted), ts, new_end))
+}
+
+/// Returns the trimmed selection when non-empty, otherwise the trimmed line at `pos`,
+/// falling back to the trimmed whole document if the line is empty.
+pub fn peek_target(text: &str, start: usize, end: usize) -> &str {
+    let s = crate::search::floor_char_boundary(text, start);
+    let e = crate::search::floor_char_boundary(text, end).max(s);
+    if s < e {
+        return text[s..e].trim();
+    }
+    let (ls, le) = line_bounds(text, s, s);
+    let line = text[ls..le].trim();
+    if !line.is_empty() { line } else { text.trim() }
+}
+
+/// Strips ANSI/ECMA-48 escape sequences (CSI, OSC, DCS/SOS/PM/APC, nF charset, and 2-byte ESC)
+/// while preserving all surrounding UTF-8 text. Returns `(cleaned_text, removed_count)`.
+pub fn strip_ansi(text: &str) -> (String, usize) {
+    let bytes = text.as_bytes();
+    if !bytes.contains(&0x1B) {
+        return (text.to_owned(), 0);
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut removed = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] != 0x1B {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        let seq_end = ansi_sequence_end(bytes, i);
+        if seq_end > i + 1 {
+            removed += 1;
+            i = seq_end;
+        } else {
+            // Standalone ESC at EOF or before an unrecognized byte: drop only if trailing? Keep it
+            // untouched unless it starts a valid sequence so we never corrupt unexpected data.
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+
+    // `0x1B` never occurs inside a multi-byte UTF-8 sequence, and only ASCII escape bytes were
+    // removed, so `out` is guaranteed valid UTF-8.
+    let cleaned = String::from_utf8(out).expect("ANSI stripping preserves UTF-8 boundaries");
+    (cleaned, removed)
+}
+
+fn ansi_sequence_end(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let Some(&next) = bytes.get(start + 1) else {
+        return start + 1;
+    };
+    match next {
+        // CSI: ESC [ params(0x30..=0x3F) intermediates(0x20..=0x2F) final(0x40..=0x7E)
+        b'[' => {
+            let mut j = start + 2;
+            while j < len && (0x30..=0x3F).contains(&bytes[j]) {
+                j += 1;
+            }
+            while j < len && (0x20..=0x2F).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < len && (0x40..=0x7E).contains(&bytes[j]) {
+                j + 1
+            } else {
+                j
+            }
+        }
+        // OSC / DCS / SOS / PM / APC: terminated by BEL (OSC only) or ST (ESC \),
+        // bounded before CR/LF so an unterminated sequence never swallows following lines.
+        b']' | b'P' | b'X' | b'^' | b'_' => {
+            let allow_bel = next == b']';
+            let mut j = start + 2;
+            while j < len {
+                let b = bytes[j];
+                if allow_bel && b == 0x07 {
+                    return j + 1;
+                }
+                if b == 0x1B && bytes.get(j + 1) == Some(&b'\\') {
+                    return j + 2;
+                }
+                if b == b'\n' || b == b'\r' {
+                    return j;
+                }
+                j += 1;
+            }
+            j
+        }
+        // nF sequences (e.g., charset designation ESC ( B, ESC ) 0)
+        0x20..=0x2F => {
+            let mut j = start + 2;
+            while j < len && (0x20..=0x2F).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < len && (0x30..=0x7E).contains(&bytes[j]) {
+                j + 1
+            } else {
+                start + 1
+            }
+        }
+        // Simple 2-byte ESC sequences (Fe 0x40..=0x5F, Fs 0x60..=0x7E, Fp 0x30..=0x3F)
+        0x30..=0x7E => start + 2,
+        _ => start + 1,
+    }
+}
+
+const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encodes `bytes` using standard RFC 4648 Base64 with `=` padding.
+pub fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut chunks = bytes.chunks_exact(3);
+    for chunk in &mut chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(B64_STD[((n >> 18) & 0x3F) as usize] as char);
+        out.push(B64_STD[((n >> 12) & 0x3F) as usize] as char);
+        out.push(B64_STD[((n >> 6) & 0x3F) as usize] as char);
+        out.push(B64_STD[(n & 0x3F) as usize] as char);
+    }
+    match chunks.remainder() {
+        [a] => {
+            let n = (*a as u32) << 16;
+            out.push(B64_STD[((n >> 18) & 0x3F) as usize] as char);
+            out.push(B64_STD[((n >> 12) & 0x3F) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = ((*a as u32) << 16) | ((*b as u32) << 8);
+            out.push(B64_STD[((n >> 18) & 0x3F) as usize] as char);
+            out.push(B64_STD[((n >> 12) & 0x3F) as usize] as char);
+            out.push(B64_STD[((n >> 6) & 0x3F) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Encodes UTF-8 text as standard RFC 4648 Base64.
+pub fn base64_encode_text(text: &str) -> String {
+    base64_encode(text.as_bytes())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum B64Alphabet {
+    Any,
+    Standard,
+    UrlSafe,
+}
+
+fn decode_b64_bytes(input: &str, mode: B64Alphabet) -> Result<Vec<u8>, String> {
+    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
+    let mut detected = mode;
+    let mut pad_count = 0usize;
+    let mut seen_pad = false;
+
+    for (idx, b) in input.bytes().enumerate() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        if b == b'=' {
+            seen_pad = true;
+            pad_count += 1;
+            if pad_count > 2 {
+                return Err(format!("Invalid Base64: excessive padding at byte {idx}"));
+            }
+            continue;
+        }
+        if seen_pad {
+            return Err(format!(
+                "Invalid Base64: unexpected data after padding at byte {idx}"
+            ));
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'/' => {
+                if detected == B64Alphabet::UrlSafe {
+                    let ch = b as char;
+                    return Err(format!(
+                        "Invalid Base64: unexpected standard character '{ch}' in URL-safe input at byte {idx}"
+                    ));
+                }
+                detected = B64Alphabet::Standard;
+                if b == b'+' { 62 } else { 63 }
+            }
+            b'-' | b'_' => {
+                if detected == B64Alphabet::Standard {
+                    let ch = b as char;
+                    return Err(format!(
+                        "Invalid Base64: unexpected URL-safe character '{ch}' in standard input at byte {idx}"
+                    ));
+                }
+                detected = B64Alphabet::UrlSafe;
+                if b == b'-' { 62 } else { 63 }
+            }
+            _ => {
+                let ch = input[idx..].chars().next().unwrap_or(b as char);
+                return Err(format!(
+                    "Invalid Base64: unexpected character '{ch}' at byte {idx}"
+                ));
+            }
+        };
+        vals.push(val);
+    }
+
+    if vals.is_empty() {
+        if pad_count > 0 {
+            return Err("Invalid Base64: padding without data".into());
+        }
+        return Ok(Vec::new());
+    }
+    if pad_count > 0 && (vals.len() + pad_count) % 4 != 0 {
+        return Err("Invalid Base64: padded length is not a multiple of 4".into());
+    }
+    let rem = vals.len() % 4;
+    if rem == 1 {
+        return Err("Invalid Base64: invalid length (cannot decode a single 6-bit symbol)".into());
+    }
+    if (rem == 2 && pad_count == 1) || (rem == 3 && pad_count == 2) {
+        return Err("Invalid Base64: incorrect padding count".into());
+    }
+
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut chunks = vals.chunks_exact(4);
+    for c in &mut chunks {
+        let n =
+            ((c[0] as u32) << 18) | ((c[1] as u32) << 12) | ((c[2] as u32) << 6) | (c[3] as u32);
+        out.push(((n >> 16) & 0xFF) as u8);
+        out.push(((n >> 8) & 0xFF) as u8);
+        out.push((n & 0xFF) as u8);
+    }
+    match chunks.remainder() {
+        [a, b] => {
+            if b & 0x0F != 0 {
+                return Err("Invalid Base64: non-zero trailing padding bits".into());
+            }
+            let n = ((*a as u32) << 18) | ((*b as u32) << 12);
+            out.push(((n >> 16) & 0xFF) as u8);
+        }
+        [a, b, c] => {
+            if c & 0x03 != 0 {
+                return Err("Invalid Base64: non-zero trailing padding bits".into());
+            }
+            let n = ((*a as u32) << 18) | ((*b as u32) << 12) | ((*c as u32) << 6);
+            out.push(((n >> 16) & 0xFF) as u8);
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+/// Decodes standard or URL-safe Base64 (with or without `=` padding; rejects mixed alphabets).
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    decode_b64_bytes(input, B64Alphabet::Any)
+}
+
+/// Decodes standard or URL-safe Base64 and validates that the output is UTF-8 text.
+pub fn base64_decode_text(input: &str) -> Result<String, String> {
+    let bytes = base64_decode(input)?;
+    String::from_utf8(bytes).map_err(|err| {
+        format!(
+            "Invalid Base64 text: decoded bytes are not valid UTF-8 (byte offset {})",
+            err.utf8_error().valid_up_to()
+        )
+    })
+}
+
+/// Decodes strict URL-safe Base64 (RFC 7515 JWT segments; rejects `+` and `/`).
+fn base64url_decode(input: &str) -> Result<Vec<u8>, String> {
+    decode_b64_bytes(input, B64Alphabet::UrlSafe)
+}
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Percent-encodes UTF-8 bytes per RFC 3986 (leaving `A-Z a-z 0-9 - . _ ~` unreserved).
+pub fn url_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for &b in text.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX_UPPER[(b >> 4) as usize] as char);
+            out.push(HEX_UPPER[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decodes RFC 3986 sequences strictly (keeps `+` literal) and validates UTF-8.
+pub fn url_decode(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(format!(
+                    "Invalid URL encoding: incomplete percent sequence at byte {i}"
+                ));
+            }
+            let hi = hex_nibble(bytes[i + 1]);
+            let lo = hex_nibble(bytes[i + 2]);
+            match (hi, lo) {
+                (Some(h), Some(l)) => {
+                    out.push((h << 4) | l);
+                    i += 3;
+                }
+                _ => {
+                    let bad = String::from_utf8_lossy(&bytes[i..i + 3]);
+                    return Err(format!(
+                        "Invalid URL encoding: invalid hex escape '{bad}' at byte {i}"
+                    ));
+                }
+            }
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|err| {
+        format!(
+            "Invalid URL encoding: decoded bytes are not valid UTF-8 (byte offset {})",
+            err.utf8_error().valid_up_to()
+        )
+    })
+}
+
+/// Converts JSON to readable, conservatively quoted YAML.
+pub fn json_to_yaml(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("JSON → YAML failed: input is empty".into());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|err| format!("JSON → YAML failed: {err}"))?;
+    let mut out = String::new();
+    emit_yaml_value(&value, 0, &mut out);
+    Ok(out)
+}
+
+fn push_indent(out: &mut String, indent: usize) {
+    for _ in 0..indent {
+        out.push(' ');
+    }
+}
+
+fn is_yaml_ambiguous_scalar(s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    if s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace) {
+        return true;
+    }
+    if matches!(
+        s.to_ascii_lowercase().as_str(),
+        "true"
+            | "false"
+            | "yes"
+            | "no"
+            | "on"
+            | "off"
+            | "y"
+            | "n"
+            | "null"
+            | "~"
+            | ".inf"
+            | "+.inf"
+            | "-.inf"
+            | ".nan"
+    ) {
+        return true;
+    }
+    if s.bytes().next().is_some_and(|b| {
+        matches!(
+            b,
+            b'-' | b'?'
+                | b':'
+                | b','
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'#'
+                | b'&'
+                | b'*'
+                | b'!'
+                | b'|'
+                | b'>'
+                | b'\''
+                | b'"'
+                | b'%'
+                | b'@'
+                | b'`'
+        )
+    }) {
+        return true;
+    }
+    if s.ends_with(':')
+        || s.contains(": ")
+        || s.contains(":\t")
+        || s.contains(" #")
+        || s.contains('\t')
+        || s.contains('[')
+        || s.contains(']')
+        || s.contains('{')
+        || s.contains('}')
+        || s.contains(',')
+    {
+        return true;
+    }
+    if s.chars().any(|c| c.is_control()) {
+        return true;
+    }
+    if s.parse::<f64>().is_ok() {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    let unsigned = lower.strip_prefix(['+', '-']).unwrap_or(&lower);
+    unsigned.starts_with("0x") || unsigned.starts_with("0o") || unsigned.starts_with("0b")
+}
+
+fn format_yaml_string(s: &str) -> String {
+    if !is_yaml_ambiguous_scalar(s) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xFFFF {
+                    out.push_str(&format!("\\u{code:04X}"));
+                } else {
+                    out.push_str(&format!("\\U{code:08X}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn emit_yaml_value(value: &serde_json::Value, indent: usize, out: &mut String) {
+    use serde_json::Value;
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => out.push_str(&format_yaml_string(s)),
+        Value::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                    push_indent(out, indent);
+                }
+                match item {
+                    Value::Object(map) if !map.is_empty() => {
+                        out.push_str("- ");
+                        emit_yaml_map_entries(map, indent + 2, true, out);
+                    }
+                    Value::Array(nested) if !nested.is_empty() => {
+                        out.push_str("-\n");
+                        push_indent(out, indent + 2);
+                        emit_yaml_value(item, indent + 2, out);
+                    }
+                    _ => {
+                        out.push_str("- ");
+                        emit_yaml_value(item, indent + 2, out);
+                    }
+                }
+            }
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            emit_yaml_map_entries(map, indent, false, out);
+        }
+    }
+}
+
+fn emit_yaml_map_entries(
+    map: &serde_json::Map<String, serde_json::Value>,
+    indent: usize,
+    first_inline: bool,
+    out: &mut String,
+) {
+    use serde_json::Value;
+    for (idx, (k, v)) in map.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+            push_indent(out, indent);
+        } else if !first_inline {
+            // Caller already positioned cursor at `indent`.
+        }
+        out.push_str(&format_yaml_string(k));
+        match v {
+            Value::Object(child) if !child.is_empty() => {
+                out.push_str(":\n");
+                push_indent(out, indent + 2);
+                emit_yaml_value(v, indent + 2, out);
+            }
+            Value::Array(child) if !child.is_empty() => {
+                out.push_str(":\n");
+                push_indent(out, indent + 2);
+                emit_yaml_value(v, indent + 2, out);
+            }
+            _ => {
+                out.push_str(": ");
+                emit_yaml_value(v, indent + 2, out);
+            }
+        }
+    }
+}
+
+struct YamlLine<'a> {
+    no: usize,
+    indent: usize,
+    content: &'a str,
+}
+
+/// Converts a conservative subset of YAML to pretty-printed JSON.
+/// Returns a descriptive error on unsupported YAML features instead of silently corrupting data.
+pub fn yaml_to_json(input: &str) -> Result<String, String> {
+    let mut lines: Vec<YamlLine<'_>> = Vec::new();
+    let mut seen_doc_start = false;
+    let mut seen_doc_end = false;
+
+    for (idx, raw) in input.split('\n').enumerate() {
+        let no = idx + 1;
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        let leading_ws_end = raw.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+        let rest = &raw[leading_ws_end..];
+        if rest.is_empty() || rest.starts_with('#') {
+            continue;
+        }
+        if raw[..leading_ws_end].contains('\t') {
+            return Err(format!(
+                "YAML → JSON failed: tab indentation is not supported (line {no})"
+            ));
+        }
+        let content = strip_yaml_comment(rest, no)?;
+        let content = content.trim_end_matches([' ', '\t']);
+        if content.is_empty() {
+            continue;
+        }
+        if seen_doc_end {
+            return Err(format!(
+                "YAML → JSON failed: multiple YAML documents are not supported (line {no})"
+            ));
+        }
+        if leading_ws_end == 0 && (content == "---" || content.starts_with("--- ")) {
+            if seen_doc_start || !lines.is_empty() {
+                return Err(format!(
+                    "YAML → JSON failed: multiple YAML documents are not supported (line {no})"
+                ));
+            }
+            seen_doc_start = true;
+            if content.len() > 3 {
+                let tail = content[3..].trim_start();
+                if !tail.is_empty() {
+                    return Err(format!(
+                        "YAML → JSON failed: inline document after '---' is not supported (line {no})"
+                    ));
+                }
+            }
+            continue;
+        }
+        if leading_ws_end == 0 && content == "..." {
+            seen_doc_end = true;
+            continue;
+        }
+        if leading_ws_end == 0 && content.starts_with("%YAML") {
+            return Err(format!(
+                "YAML → JSON failed: YAML directives are not supported (line {no})"
+            ));
+        }
+        lines.push(YamlLine {
+            no,
+            indent: leading_ws_end,
+            content,
+        });
+    }
+
+    if lines.is_empty() {
+        return Err("YAML → JSON failed: input is empty".into());
+    }
+
+    let mut parser = YamlParser {
+        lines: &lines,
+        pos: 0,
+    };
+    let value = parser.parse_block(lines[0].indent, false, 0)?;
+    if parser.pos < parser.lines.len() {
+        let extra = &parser.lines[parser.pos];
+        return Err(format!(
+            "YAML → JSON failed: unexpected indentation or trailing content on line {}",
+            extra.no
+        ));
+    }
+    serde_json::to_string_pretty(&value).map_err(|err| format!("YAML → JSON failed: {err}"))
+}
+
+fn strip_yaml_comment(s: &str, line_no: usize) -> Result<&str, String> {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 1;
+                } else {
+                    in_single = false;
+                }
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t') => {
+                    return Ok(&s[..i]);
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if in_double || in_single {
+        return Err(format!(
+            "YAML → JSON failed: unterminated quoted string on line {line_no}"
+        ));
+    }
+    Ok(s)
+}
+
+fn reject_unsupported_yaml_value(s: &str, line_no: usize) -> Result<(), String> {
+    let t = s.trim_start();
+    if t.starts_with('&') {
+        return Err(format!(
+            "YAML → JSON failed: anchors ('&') are not supported (line {line_no})"
+        ));
+    }
+    if t.starts_with('*') {
+        return Err(format!(
+            "YAML → JSON failed: aliases ('*') are not supported (line {line_no})"
+        ));
+    }
+    if t.starts_with('!') {
+        return Err(format!(
+            "YAML → JSON failed: explicit tags ('!') are not supported (line {line_no})"
+        ));
+    }
+    if t.starts_with('|') || t.starts_with('>') {
+        let marker = t.chars().next().unwrap_or('|');
+        return Err(format!(
+            "YAML → JSON failed: block scalars ('{marker}') are not supported (line {line_no})"
+        ));
+    }
+    Ok(())
+}
+
+fn is_seq_entry(s: &str) -> bool {
+    s == "-" || s.starts_with("- ") || s.starts_with("-\t")
+}
+
+/// Splits a YAML mapping line into `(key, value_after_colon)` if it contains a mapping separator.
+fn split_yaml_mapping(s: &str, line_no: usize) -> Result<Option<(String, &str)>, String> {
+    if s.starts_with('?') && (s.len() == 1 || matches!(s.as_bytes()[1], b' ' | b'\t')) {
+        return Err(format!(
+            "YAML → JSON failed: explicit complex keys ('?') are not supported (line {line_no})"
+        ));
+    }
+    if s.starts_with('"') || s.starts_with('\'') {
+        let (key, rest) = parse_yaml_quoted_prefix(s, line_no)?;
+        let rest_trimmed = rest.trim_start_matches([' ', '\t']);
+        if let Some(after_colon) = rest_trimmed.strip_prefix(':') {
+            if after_colon.is_empty() || after_colon.starts_with([' ', '\t']) {
+                return Ok(Some((key, after_colon.trim_start_matches([' ', '\t']))));
+            }
+        }
+        return Ok(None);
+    }
+    if s.starts_with('[') || s.starts_with('{') {
+        return Ok(None);
+    }
+    let bytes = s.as_bytes();
+    let mut bracket_depth = 0usize;
+    for i in 0..bytes.len() {
+        match bytes[i] {
+            b'[' | b'{' => bracket_depth += 1,
+            b']' | b'}' => bracket_depth = bracket_depth.saturating_sub(1),
+            b':' if bracket_depth == 0 => {
+                let is_sep = i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t');
+                if is_sep {
+                    let raw_key = s[..i].trim();
+                    if raw_key.starts_with('&')
+                        || raw_key.starts_with('*')
+                        || raw_key.starts_with('!')
+                    {
+                        reject_unsupported_yaml_value(raw_key, line_no)?;
+                    }
+                    if raw_key == "<<" {
+                        return Err(format!(
+                            "YAML → JSON failed: merge keys ('<<') are not supported (line {line_no})"
+                        ));
+                    }
+                    if raw_key.is_empty() {
+                        return Err(format!(
+                            "YAML → JSON failed: empty mapping key on line {line_no}"
+                        ));
+                    }
+                    let val = s[i + 1..].trim_start_matches([' ', '\t']);
+                    return Ok(Some((raw_key.to_owned(), val)));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+fn parse_yaml_quoted_prefix(s: &str, line_no: usize) -> Result<(String, &str), String> {
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.char_indices();
+        while let Some((idx, ch)) = chars.next() {
+            match ch {
+                '"' => return Ok((out, &rest[idx + 1..])),
+                '\\' => {
+                    let (_, esc) = chars.next().ok_or_else(|| {
+                        format!("YAML → JSON failed: incomplete escape sequence on line {line_no}")
+                    })?;
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        '0' => out.push('\0'),
+                        'b' => out.push('\u{08}'),
+                        'f' => out.push('\u{0C}'),
+                        'a' => out.push('\u{07}'),
+                        'v' => out.push('\u{0B}'),
+                        'e' => out.push('\u{1B}'),
+                        'u' => {
+                            let code = parse_hex_escape(&mut chars, 4, line_no)?;
+                            let ch = char::from_u32(code).ok_or_else(|| {
+                                format!(
+                                    "YAML → JSON failed: invalid unicode escape \\u{code:04X} on line {line_no}"
+                                )
+                            })?;
+                            out.push(ch);
+                        }
+                        'U' => {
+                            let code = parse_hex_escape(&mut chars, 8, line_no)?;
+                            let ch = char::from_u32(code).ok_or_else(|| {
+                                format!(
+                                    "YAML → JSON failed: invalid unicode escape \\U{code:08X} on line {line_no}"
+                                )
+                            })?;
+                            out.push(ch);
+                        }
+                        other => {
+                            return Err(format!(
+                                "YAML → JSON failed: unsupported escape '\\{other}' on line {line_no}"
+                            ));
+                        }
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        Err(format!(
+            "YAML → JSON failed: unterminated double-quoted string on line {line_no}"
+        ))
+    } else if let Some(rest) = s.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut chars = rest.char_indices().peekable();
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '\'' {
+                if chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    return Ok((out, &rest[idx + 1..]));
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        Err(format!(
+            "YAML → JSON failed: unterminated single-quoted string on line {line_no}"
+        ))
+    } else {
+        Err(format!(
+            "YAML → JSON failed: expected quoted string on line {line_no}"
+        ))
+    }
+}
+
+fn parse_hex_escape(
+    chars: &mut std::str::CharIndices<'_>,
+    digits: usize,
+    line_no: usize,
+) -> Result<u32, String> {
+    let mut val = 0u32;
+    for _ in 0..digits {
+        let (_, ch) = chars.next().ok_or_else(|| {
+            format!("YAML → JSON failed: truncated unicode escape on line {line_no}")
+        })?;
+        let d = ch.to_digit(16).ok_or_else(|| {
+            format!("YAML → JSON failed: invalid hex digit '{ch}' in escape on line {line_no}")
+        })?;
+        val = (val << 4) | d;
+    }
+    Ok(val)
+}
+
+fn parse_yaml_plain_scalar(s: &str, line_no: usize) -> Result<serde_json::Value, String> {
+    use serde_json::{Number, Value};
+    if s.is_empty() || matches!(s, "null" | "Null" | "NULL" | "~") {
+        return Ok(Value::Null);
+    }
+    if matches!(s, "true" | "True" | "TRUE") {
+        return Ok(Value::Bool(true));
+    }
+    if matches!(s, "false" | "False" | "FALSE") {
+        return Ok(Value::Bool(false));
+    }
+    if matches!(
+        s.to_ascii_lowercase().as_str(),
+        ".inf" | "+.inf" | "-.inf" | ".nan"
+    ) {
+        return Err(format!(
+            "YAML → JSON failed: '{s}' cannot be represented in JSON (line {line_no})"
+        ));
+    }
+    if s.contains(": ") || s.contains(":\t") {
+        return Err(format!(
+            "YAML → JSON failed: unquoted ':' inside scalar on line {line_no}"
+        ));
+    }
+    // Avoid silently mangling leading-zero codes such as "01234" or octal/hex literals.
+    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let is_leading_zero_int = unsigned.len() > 1
+        && unsigned.starts_with('0')
+        && unsigned.bytes().all(|b| b.is_ascii_digit());
+    if !is_leading_zero_int && !unsigned.is_empty() {
+        if unsigned.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(n) = s.parse::<i64>() {
+                return Ok(Value::Number(Number::from(n)));
+            }
+            if let Ok(n) = s.parse::<u64>() {
+                return Ok(Value::Number(Number::from(n)));
+            }
+        }
+        if let Ok(f) = s.parse::<f64>() {
+            if unsigned.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                && f.is_finite()
+                && !s.contains(['_', 'x', 'X', 'o', 'O', 'b', 'B'])
+            {
+                if let Some(num) = Number::from_f64(f) {
+                    return Ok(Value::Number(num));
+                }
+            }
+        }
+    }
+    Ok(Value::String(s.to_owned()))
+}
+
+fn parse_yaml_scalar_or_flow(
+    s: &str,
+    line_no: usize,
+    depth: usize,
+) -> Result<serde_json::Value, String> {
+    let t = s.trim();
+    reject_unsupported_yaml_value(t, line_no)?;
+    if t.starts_with('"') || t.starts_with('\'') {
+        let (val, rest) = parse_yaml_quoted_prefix(t, line_no)?;
+        if !rest.trim().is_empty() {
+            return Err(format!(
+                "YAML → JSON failed: unexpected trailing characters after quoted string on line {line_no}"
+            ));
+        }
+        return Ok(serde_json::Value::String(val));
+    }
+    if t.starts_with('[') || t.starts_with('{') {
+        let (val, rest) = parse_yaml_flow(t, line_no, depth)?;
+        if !rest.trim().is_empty() {
+            return Err(format!(
+                "YAML → JSON failed: unexpected trailing content after flow collection on line {line_no}"
+            ));
+        }
+        return Ok(val);
+    }
+    parse_yaml_plain_scalar(t, line_no)
+}
+
+const MAX_YAML_DEPTH: usize = 64;
+
+fn check_yaml_depth(depth: usize, line_no: usize) -> Result<(), String> {
+    if depth >= MAX_YAML_DEPTH {
+        return Err(format!(
+            "YAML → JSON failed: nesting exceeds maximum depth of {MAX_YAML_DEPTH} (line {line_no})"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_yaml_flow(
+    s: &str,
+    line_no: usize,
+    depth: usize,
+) -> Result<(serde_json::Value, &str), String> {
+    use serde_json::{Map, Value};
+    check_yaml_depth(depth, line_no)?;
+    let t = s.trim_start_matches([' ', '\t']);
+    reject_unsupported_yaml_value(t, line_no)?;
+    if let Some(mut rest) = t.strip_prefix('[') {
+        let mut arr = Vec::new();
+        loop {
+            rest = rest.trim_start_matches([' ', '\t']);
+            if let Some(after) = rest.strip_prefix(']') {
+                return Ok((Value::Array(arr), after));
+            }
+            let (elem, next) = parse_yaml_flow_elem(rest, b']', line_no, depth + 1)?;
+            arr.push(elem);
+            rest = next.trim_start_matches([' ', '\t']);
+            if let Some(after) = rest.strip_prefix(',') {
+                rest = after;
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix(']') {
+                return Ok((Value::Array(arr), after));
+            }
+            return Err(format!(
+                "YAML → JSON failed: expected ',' or ']' in flow sequence on line {line_no}"
+            ));
+        }
+    }
+    if let Some(mut rest) = t.strip_prefix('{') {
+        let mut map = Map::new();
+        loop {
+            rest = rest.trim_start_matches([' ', '\t']);
+            if let Some(after) = rest.strip_prefix('}') {
+                return Ok((Value::Object(map), after));
+            }
+            let (key, after_key) = if rest.starts_with('"') || rest.starts_with('\'') {
+                parse_yaml_quoted_prefix(rest, line_no)?
+            } else {
+                let end = rest.find(':').ok_or_else(|| {
+                    format!("YAML → JSON failed: expected ':' in flow mapping on line {line_no}")
+                })?;
+                let k = rest[..end].trim();
+                if k.is_empty() {
+                    return Err(format!(
+                        "YAML → JSON failed: empty key in flow mapping on line {line_no}"
+                    ));
+                }
+                if k == "<<" {
+                    return Err(format!(
+                        "YAML → JSON failed: merge keys ('<<') are not supported (line {line_no})"
+                    ));
+                }
+                reject_unsupported_yaml_value(k, line_no)?;
+                (k.to_owned(), &rest[end..])
+            };
+            let after_colon = after_key
+                .trim_start_matches([' ', '\t'])
+                .strip_prefix(':')
+                .ok_or_else(|| {
+                    format!("YAML → JSON failed: expected ':' after flow key on line {line_no}")
+                })?;
+            let (val, next) = parse_yaml_flow_elem(after_colon, b'}', line_no, depth + 1)?;
+            if map.contains_key(&key) {
+                return Err(format!(
+                    "YAML → JSON failed: duplicate key '{key}' on line {line_no}"
+                ));
+            }
+            map.insert(key, val);
+            rest = next.trim_start_matches([' ', '\t']);
+            if let Some(after) = rest.strip_prefix(',') {
+                rest = after;
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix('}') {
+                return Ok((Value::Object(map), after));
+            }
+            return Err(format!(
+                "YAML → JSON failed: expected ',' or '}}' in flow mapping on line {line_no}"
+            ));
+        }
+    }
+    Err(format!(
+        "YAML → JSON failed: expected flow collection on line {line_no}"
+    ))
+}
+
+fn parse_yaml_flow_elem(
+    s: &str,
+    close: u8,
+    line_no: usize,
+    depth: usize,
+) -> Result<(serde_json::Value, &str), String> {
+    let t = s.trim_start_matches([' ', '\t']);
+    reject_unsupported_yaml_value(t, line_no)?;
+    if t.starts_with('"') || t.starts_with('\'') {
+        let (val, rest) = parse_yaml_quoted_prefix(t, line_no)?;
+        return Ok((serde_json::Value::String(val), rest));
+    }
+    if t.starts_with('[') || t.starts_with('{') {
+        return parse_yaml_flow(t, line_no, depth);
+    }
+    let bytes = t.as_bytes();
+    let end = bytes
+        .iter()
+        .position(|&b| b == b',' || b == close)
+        .ok_or_else(|| format!("YAML → JSON failed: unclosed flow collection on line {line_no}"))?;
+    let scalar = t[..end].trim();
+    Ok((parse_yaml_plain_scalar(scalar, line_no)?, &t[end..]))
+}
+
+struct YamlParser<'a> {
+    lines: &'a [YamlLine<'a>],
+    pos: usize,
+}
+
+impl<'a> YamlParser<'a> {
+    fn parse_block(
+        &mut self,
+        expected_indent: usize,
+        allow_inline_single: bool,
+        depth: usize,
+    ) -> Result<serde_json::Value, String> {
+        let Some(first) = self.lines.get(self.pos) else {
+            return Ok(serde_json::Value::Null);
+        };
+        check_yaml_depth(depth, first.no)?;
+        if first.indent != expected_indent {
+            return Err(format!(
+                "YAML → JSON failed: inconsistent indentation on line {}",
+                first.no
+            ));
+        }
+        if is_seq_entry(first.content) {
+            return self.parse_sequence(expected_indent, depth);
+        }
+        if split_yaml_mapping(first.content, first.no)?.is_some() {
+            return self.parse_mapping(expected_indent, depth);
+        }
+        if allow_inline_single || self.pos == 0 {
+            let line = first;
+            self.pos += 1;
+            return parse_yaml_scalar_or_flow(line.content, line.no, depth);
+        }
+        Err(format!(
+            "YAML → JSON failed: unexpected scalar on line {}",
+            first.no
+        ))
+    }
+
+    fn parse_sequence(&mut self, indent: usize, depth: usize) -> Result<serde_json::Value, String> {
+        let mut items = Vec::new();
+        while let Some(line) = self.lines.get(self.pos) {
+            if line.indent < indent {
+                break;
+            }
+            if line.indent > indent {
+                return Err(format!(
+                    "YAML → JSON failed: inconsistent indentation on line {}",
+                    line.no
+                ));
+            }
+            if !is_seq_entry(line.content) {
+                break;
+            }
+            check_yaml_depth(depth, line.no)?;
+            let line_no = line.no;
+            let raw_after = line.content.strip_prefix('-').unwrap_or("");
+            let ws_len = raw_after
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            let after = &raw_after[ws_len..];
+            self.pos += 1;
+
+            if after.is_empty() {
+                if let Some(next) = self.lines.get(self.pos) {
+                    if next.indent > indent {
+                        items.push(self.parse_block(next.indent, true, depth + 1)?);
+                        continue;
+                    }
+                }
+                items.push(serde_json::Value::Null);
+            } else if let Some((k, v)) = split_yaml_mapping(after, line_no)? {
+                let item_indent = indent + 1 + ws_len;
+                let mut map = serde_json::Map::new();
+                let val = self.parse_map_entry_value(item_indent, v, line_no, false, depth + 1)?;
+                map.insert(k, val);
+                self.parse_mapping_tail(item_indent, &mut map, depth + 1)?;
+                items.push(serde_json::Value::Object(map));
+            } else {
+                reject_unsupported_yaml_value(after, line_no)?;
+                items.push(parse_yaml_scalar_or_flow(after, line_no, depth + 1)?);
+            }
+        }
+        Ok(serde_json::Value::Array(items))
+    }
+
+    fn parse_mapping(&mut self, indent: usize, depth: usize) -> Result<serde_json::Value, String> {
+        let mut map = serde_json::Map::new();
+        self.parse_mapping_tail(indent, &mut map, depth)?;
+        Ok(serde_json::Value::Object(map))
+    }
+
+    fn parse_mapping_tail(
+        &mut self,
+        indent: usize,
+        map: &mut serde_json::Map<String, serde_json::Value>,
+        depth: usize,
+    ) -> Result<(), String> {
+        while let Some(line) = self.lines.get(self.pos) {
+            if line.indent < indent {
+                break;
+            }
+            if line.indent > indent {
+                return Err(format!(
+                    "YAML → JSON failed: inconsistent indentation on line {}",
+                    line.no
+                ));
+            }
+            if is_seq_entry(line.content) {
+                break;
+            }
+            let Some((key, raw_val)) = split_yaml_mapping(line.content, line.no)? else {
+                return Err(format!(
+                    "YAML → JSON failed: expected 'key: value' mapping entry on line {}",
+                    line.no
+                ));
+            };
+            let line_no = line.no;
+            self.pos += 1;
+            if map.contains_key(&key) {
+                return Err(format!(
+                    "YAML → JSON failed: duplicate key '{key}' on line {line_no}"
+                ));
+            }
+            let val = self.parse_map_entry_value(indent, raw_val, line_no, true, depth)?;
+            map.insert(key, val);
+        }
+        Ok(())
+    }
+
+    fn parse_map_entry_value(
+        &mut self,
+        key_indent: usize,
+        raw_val: &str,
+        line_no: usize,
+        allow_indentless_seq: bool,
+        depth: usize,
+    ) -> Result<serde_json::Value, String> {
+        if raw_val.is_empty() {
+            if let Some(next) = self.lines.get(self.pos) {
+                if next.indent > key_indent {
+                    return self.parse_block(next.indent, true, depth + 1);
+                }
+                if allow_indentless_seq && next.indent == key_indent && is_seq_entry(next.content) {
+                    return self.parse_sequence(key_indent, depth + 1);
+                }
+            }
+            return Ok(serde_json::Value::Null);
+        }
+        reject_unsupported_yaml_value(raw_val, line_no)?;
+        parse_yaml_scalar_or_flow(raw_val, line_no, depth)
+    }
+}
+
+const MIN_UNIX_SECS: i64 = -62_135_596_800; // 0001-01-01T00:00:00Z
+const MAX_UNIX_SECS: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
+
+fn civil_from_unix_secs(secs: i64) -> (i64, u32, u32, u32, u32, u32, &'static str) {
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400) as u32;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    // 1970-01-01 was a Thursday (index 4 where Sunday = 0).
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let weekday = WEEKDAYS[(days + 4).rem_euclid(7) as usize];
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = y + i64::from(month <= 2);
+    (year, month, day, hour, minute, second, weekday)
+}
+
+fn format_iso_utc(secs: i64, subsec_ns: u32) -> String {
+    let (y, m, d, hh, mm, ss, _) = civil_from_unix_secs(secs);
+    if subsec_ns == 0 {
+        format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+    } else {
+        let frac = format!("{subsec_ns:09}");
+        let trimmed = frac.trim_end_matches('0');
+        format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{trimmed}Z")
+    }
+}
+
+/// Formats a local timestamp `(local_secs_since_epoch, offset_secs)` as `YYYY-MM-DD HH:MM:SS ±HH:MM`.
+pub fn format_local_with_offset(local_secs: i64, subsec_ns: u32, offset_secs: i64) -> String {
+    let (y, m, d, hh, mm, ss, _) = civil_from_unix_secs(local_secs);
+    let sign = if offset_secs >= 0 { '+' } else { '-' };
+    let abs_off = offset_secs.unsigned_abs();
+    let off_h = abs_off / 3600;
+    let off_m = (abs_off % 3600) / 60;
+    if subsec_ns == 0 {
+        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02} {sign}{off_h:02}:{off_m:02}")
+    } else {
+        let frac = format!("{subsec_ns:09}");
+        let trimmed = frac.trim_end_matches('0');
+        format!(
+            "{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{trimmed} {sign}{off_h:02}:{off_m:02}"
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EpochUnit {
+    Seconds,
+    Milliseconds,
+    Microseconds,
+    Nanoseconds,
+}
+
+impl EpochUnit {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Seconds => "Unix seconds",
+            Self::Milliseconds => "Unix milliseconds",
+            Self::Microseconds => "Unix microseconds",
+            Self::Nanoseconds => "Unix nanoseconds",
+        }
+    }
+}
+
+fn parse_unix_timestamp(raw: &str) -> Result<(i64, u32, EpochUnit), String> {
+    let cleaned = raw
+        .trim()
+        .trim_end_matches([',', ';'])
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim();
+    if cleaned.is_empty() {
+        return Err("Select or place the cursor on a Unix timestamp (s, ms, µs, or ns)".into());
+    }
+    let normalized = cleaned.replace('_', "");
+    let (neg, unsigned) = if let Some(rest) = normalized.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = normalized.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, normalized.as_str())
+    };
+    if unsigned.is_empty() {
+        return Err(format!("Not a valid Unix timestamp: \"{cleaned}\""));
+    }
+
+    let (int_part, frac_part) = match unsigned.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (unsigned, None),
+    };
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("Not a valid Unix timestamp: \"{cleaned}\""));
+    }
+
+    if let Some(frac) = frac_part {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("Not a valid Unix timestamp: \"{cleaned}\""));
+        }
+        let abs_secs = int_part
+            .parse::<i128>()
+            .map_err(|_| format!("Timestamp out of range: \"{cleaned}\""))?;
+        if abs_secs >= 100_000_000_000 {
+            return Err(format!(
+                "Fractional timestamps are only supported for Unix seconds: \"{cleaned}\""
+            ));
+        }
+        let mut frac_ns: u32 = 0;
+        let mut scale = 100_000_000u32;
+        for b in frac.bytes().take(9) {
+            frac_ns += u32::from(b - b'0') * scale;
+            scale /= 10;
+        }
+        let signed_ns: i128 = if neg {
+            -(abs_secs * 1_000_000_000 + i128::from(frac_ns))
+        } else {
+            abs_secs * 1_000_000_000 + i128::from(frac_ns)
+        };
+        let total_secs = signed_ns.div_euclid(1_000_000_000);
+        let subsec_ns = signed_ns.rem_euclid(1_000_000_000) as u32;
+        if !(i128::from(MIN_UNIX_SECS)..=i128::from(MAX_UNIX_SECS)).contains(&total_secs) {
+            return Err("Timestamp is out of supported range (years 0001–9999)".into());
+        }
+        return Ok((total_secs as i64, subsec_ns, EpochUnit::Seconds));
+    }
+
+    let abs_val = int_part
+        .parse::<i128>()
+        .map_err(|_| format!("Timestamp out of range: \"{cleaned}\""))?;
+    let unit = if abs_val < 100_000_000_000 {
+        EpochUnit::Seconds
+    } else if abs_val < 100_000_000_000_000 {
+        EpochUnit::Milliseconds
+    } else if abs_val < 100_000_000_000_000_000 {
+        EpochUnit::Microseconds
+    } else {
+        EpochUnit::Nanoseconds
+    };
+    let signed_val = if neg { -abs_val } else { abs_val };
+    let signed_ns: i128 = match unit {
+        EpochUnit::Seconds => signed_val
+            .checked_mul(1_000_000_000)
+            .ok_or_else(|| "Timestamp is out of supported range (years 0001–9999)".to_owned())?,
+        EpochUnit::Milliseconds => signed_val
+            .checked_mul(1_000_000)
+            .ok_or_else(|| "Timestamp is out of supported range (years 0001–9999)".to_owned())?,
+        EpochUnit::Microseconds => signed_val
+            .checked_mul(1_000)
+            .ok_or_else(|| "Timestamp is out of supported range (years 0001–9999)".to_owned())?,
+        EpochUnit::Nanoseconds => signed_val,
+    };
+    let total_secs = signed_ns.div_euclid(1_000_000_000);
+    let subsec_ns = signed_ns.rem_euclid(1_000_000_000) as u32;
+    if !(i128::from(MIN_UNIX_SECS)..=i128::from(MAX_UNIX_SECS)).contains(&total_secs) {
+        return Err("Timestamp is out of supported range (years 0001–9999)".into());
+    }
+    Ok((total_secs as i64, subsec_ns, unit))
+}
+
+/// Formats a human-readable summary of a Unix timestamp (seconds, ms, µs, or ns).
+/// `format_local` optionally converts `(utc_secs, subsec_ns)` to a local time string.
+pub fn peek_timestamp_with_local(
+    input: &str,
+    format_local: impl FnOnce(i64, u32) -> Option<String>,
+) -> Result<String, String> {
+    let (secs, subsec_ns, unit) = parse_unix_timestamp(input)?;
+    let (y, m, d, hh, mm, ss, weekday) = civil_from_unix_secs(secs);
+    let iso = format_iso_utc(secs, subsec_ns);
+    let local = format_local(secs, subsec_ns).unwrap_or_else(|| "Unavailable".into());
+    let ms = i128::from(secs) * 1000 + i128::from(subsec_ns / 1_000_000);
+    let raw_trimmed = input.trim().trim_end_matches([',', ';']).trim();
+    Ok(format!(
+        "Input: {raw_trimmed} ({})\n\nUTC (ISO-8601): {iso}\nUTC (readable): {weekday}, {y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02} UTC\nLocal:          {local}\n\nUnix seconds:       {secs}\nUnix milliseconds:  {ms}",
+        unit.label()
+    ))
+}
+
+/// Pure UTC timestamp peek helper.
+#[cfg(test)]
+pub fn peek_timestamp(input: &str) -> Result<String, String> {
+    peek_timestamp_with_local(input, |_, _| None)
+}
+
+fn format_relative_duration(abs_secs: u64) -> String {
+    if abs_secs == 0 {
+        return "0s".into();
+    }
+    let days = abs_secs / 86_400;
+    let hours = (abs_secs % 86_400) / 3600;
+    let mins = (abs_secs % 3600) / 60;
+    let secs = abs_secs % 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else if mins > 0 {
+        format!("{mins}m {secs}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Decodes a JWT header and payload (base64url) without verifying the signature,
+/// pretty-printing both JSON objects and annotating `iat`, `nbf`, and `exp` claims.
+pub fn peek_jwt_with_local(
+    input: &str,
+    now_secs: i64,
+    format_local: impl Fn(i64) -> Option<String>,
+) -> Result<String, String> {
+    let mut token = input
+        .trim()
+        .trim_end_matches([',', ';'])
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim();
+    if token.len() >= 7 && token[..7].eq_ignore_ascii_case("bearer ") {
+        token = token[7..].trim();
+    }
+    if token.is_empty() {
+        return Err("Select or place the cursor on a JWT token (header.payload.signature)".into());
+    }
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "Invalid JWT: expected 3 dot-separated segments, found {}",
+            parts.len()
+        ));
+    }
+    if parts[0].is_empty() || parts[1].is_empty() {
+        return Err("Invalid JWT: header and payload segments must not be empty".into());
+    }
+
+    let header_bytes =
+        base64url_decode(parts[0]).map_err(|e| format!("Invalid JWT header: {e}"))?;
+    let payload_bytes =
+        base64url_decode(parts[1]).map_err(|e| format!("Invalid JWT payload: {e}"))?;
+    let sig_desc = if parts[2].is_empty() {
+        "empty (unsigned token) — NOT verified".to_owned()
+    } else {
+        let sig_bytes = base64url_decode(parts[2])
+            .map_err(|e| format!("Invalid JWT signature segment: {e}"))?;
+        format!("{} bytes present — NOT verified", sig_bytes.len())
+    };
+
+    let header_str = String::from_utf8(header_bytes)
+        .map_err(|_| "Invalid JWT header: decoded bytes are not valid UTF-8".to_owned())?;
+    let payload_str = String::from_utf8(payload_bytes)
+        .map_err(|_| "Invalid JWT payload: decoded bytes are not valid UTF-8".to_owned())?;
+
+    let header_val: serde_json::Value =
+        serde_json::from_str(&header_str).map_err(|e| format!("Invalid JWT header JSON: {e}"))?;
+    let payload_val: serde_json::Value =
+        serde_json::from_str(&payload_str).map_err(|e| format!("Invalid JWT payload JSON: {e}"))?;
+
+    let header_pretty = serde_json::to_string_pretty(&header_val)
+        .map_err(|e| format!("Invalid JWT header JSON: {e}"))?;
+    let payload_pretty = serde_json::to_string_pretty(&payload_val)
+        .map_err(|e| format!("Invalid JWT payload JSON: {e}"))?;
+
+    let alg = header_val
+        .get("alg")
+        .and_then(|v| v.as_str())
+        .unwrap_or("(unspecified)");
+
+    let mut out = String::new();
+    out.push_str("⚠ Signature NOT verified — decoded for inspection only.\n");
+    out.push_str(&format!("Algorithm: {alg}\n"));
+    out.push_str(&format!("Signature: {sig_desc}\n"));
+
+    if let Some(obj) = payload_val.as_object() {
+        let mut claim_lines = Vec::new();
+        for claim in ["iat", "nbf", "exp"] {
+            if let Some(raw_num) = obj.get(claim).and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+            }) {
+                if !(MIN_UNIX_SECS..=MAX_UNIX_SECS).contains(&raw_num) {
+                    claim_lines.push(format!("{claim}: {raw_num} (out of displayable range)"));
+                    continue;
+                }
+                let iso = format_iso_utc(raw_num, 0);
+                let local_suffix = format_local(raw_num)
+                    .map(|l| format!(" | local {l}"))
+                    .unwrap_or_default();
+                let status = match claim {
+                    "exp" => {
+                        if now_secs >= raw_num {
+                            format!(
+                                "EXPIRED ({} ago)",
+                                format_relative_duration(now_secs.abs_diff(raw_num))
+                            )
+                        } else {
+                            format!(
+                                "valid (expires in {})",
+                                format_relative_duration(now_secs.abs_diff(raw_num))
+                            )
+                        }
+                    }
+                    "nbf" => {
+                        if now_secs >= raw_num {
+                            "valid".to_owned()
+                        } else {
+                            format!(
+                                "NOT yet valid (in {})",
+                                format_relative_duration(now_secs.abs_diff(raw_num))
+                            )
+                        }
+                    }
+                    _ => {
+                        if now_secs >= raw_num {
+                            format!(
+                                "issued {} ago",
+                                format_relative_duration(now_secs.abs_diff(raw_num))
+                            )
+                        } else {
+                            format!(
+                                "in {} (future)",
+                                format_relative_duration(now_secs.abs_diff(raw_num))
+                            )
+                        }
+                    }
+                };
+                claim_lines.push(format!("{claim}: {iso}{local_suffix} — {status}"));
+            }
+        }
+        if !claim_lines.is_empty() {
+            out.push_str("\nTimestamps:\n");
+            for line in claim_lines {
+                out.push_str("  ");
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+    }
+
+    out.push_str("\nHeader:\n");
+    out.push_str(&header_pretty);
+    out.push_str("\n\nPayload:\n");
+    out.push_str(&payload_pretty);
+    Ok(out)
+}
+
+/// Pure UTC JWT peek helper.
+#[cfg(test)]
+pub fn peek_jwt(input: &str, now_secs: i64) -> Result<String, String> {
+    peek_jwt_with_local(input, now_secs, |_| None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1160,5 +2760,276 @@ mod tests {
         assert_eq!((indented.as_str(), s, e), ("  abc", 2, 2));
         let (outdented, s, e) = indent_lines("    aaa\n    bbb", 0, 10, "    ", true).unwrap();
         assert_eq!((outdented.as_str(), s, e), ("aaa\nbbb", 0, 4));
+    }
+
+    #[test]
+    fn bl160_strip_ansi_csi_osc_and_simple_sequences() {
+        let plain = "hello 😀 world";
+        assert_eq!(strip_ansi(plain), (plain.to_owned(), 0));
+
+        let csi = "\x1b[1;38;2;255;0;0mError:\x1b[0m \x1b[32mOK\x1b[m";
+        assert_eq!(strip_ansi(csi), ("Error: OK".to_owned(), 4));
+
+        // OSC terminated by BEL and ST (ESC \), plus hyperlink and UTF-8 text.
+        let osc =
+            "\x1b]0;Window Title\x07café \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ 😀";
+        assert_eq!(strip_ansi(osc), ("café link 😀".to_owned(), 3));
+
+        // Charset nF sequence + simple 2-byte ESC sequences.
+        let misc = "\x1b(B\x1b7saved\x1b8\x1b=end";
+        assert_eq!(strip_ansi(misc), ("savedend".to_owned(), 4));
+
+        // Unterminated OSC stops at newline instead of swallowing the rest of the file.
+        let unterminated = "\x1b]0;broken title\nkeep this line";
+        assert_eq!(strip_ansi(unterminated), ("\nkeep this line".to_owned(), 1));
+    }
+
+    #[test]
+    fn bl160_base64_round_trip_urlsafe_unpadded_and_errors() {
+        for (raw, expected) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("foobar", "Zm9vYmFy"),
+            ("hello 😀 world", "aGVsbG8g8J+YgCB3b3JsZA=="),
+        ] {
+            let encoded = base64_encode_text(raw);
+            assert_eq!(encoded, expected);
+            assert_eq!(base64_decode_text(&encoded).unwrap(), raw);
+        }
+
+        // URL-safe alphabet and unpadded tolerance + whitespace wrapping.
+        let bytes = [0xFB, 0xEF, 0xBE, 0xFF];
+        let std_enc = base64_encode(&bytes);
+        assert_eq!(std_enc, "++++/w==");
+        assert_eq!(base64_decode("++++/w==").unwrap(), bytes);
+        assert_eq!(base64_decode("----_w==").unwrap(), bytes);
+        assert_eq!(base64_decode("----_w").unwrap(), bytes);
+        assert_eq!(base64_decode_text("  Zm9v\r\nYg  ").unwrap(), "foob");
+        assert_eq!(base64_decode_text("Zg").unwrap(), "f");
+        assert_eq!(base64_decode_text("Zm8").unwrap(), "fo");
+
+        // Strict error cases (never panic or silently drop bad bytes).
+        assert!(base64_decode("abc$").is_err());
+        assert!(base64_decode("a").is_err());
+        assert!(base64_decode("a=").is_err());
+        assert!(base64_decode("Zg=").is_err());
+        assert!(base64_decode("Zg==A").is_err());
+        assert!(base64_decode("+-").is_err()); // mixed standard + URL-safe
+        assert!(base64_decode("AB").is_err()); // non-zero trailing pad bits
+        assert!(base64_decode_text("//8=").is_err()); // valid base64, invalid UTF-8
+    }
+
+    #[test]
+    fn bl160_url_encode_decode_rfc3986_and_errors() {
+        let unreserved = "AZaz09-._~";
+        assert_eq!(url_encode(unreserved), unreserved);
+        assert_eq!(url_decode(unreserved).unwrap(), unreserved);
+
+        let complex = "hello world+a/b?k=v&emoji=😀 café";
+        let enc = url_encode(complex);
+        assert_eq!(
+            enc,
+            "hello%20world%2Ba%2Fb%3Fk%3Dv%26emoji%3D%F0%9F%98%80%20caf%C3%A9"
+        );
+        assert_eq!(url_decode(&enc).unwrap(), complex);
+
+        // RFC 3986 keeps '+' literal (does not convert to space).
+        assert_eq!(url_decode("a+b%20c").unwrap(), "a+b c");
+        // Lowercase hex escapes decode cleanly.
+        assert_eq!(url_decode("%c3%a9").unwrap(), "é");
+
+        // Invalid sequences and invalid UTF-8 return Err.
+        assert!(url_decode("%").is_err());
+        assert!(url_decode("%2").is_err());
+        assert!(url_decode("%ZZ").is_err());
+        assert!(url_decode("%FF").is_err());
+        assert!(url_decode("%C3%28").is_err());
+    }
+
+    #[test]
+    fn bl160_json_yaml_round_trip_nesting_quoting_and_errors() {
+        let json = r#"{
+  "name": "lightpad",
+  "bool_str": "true",
+  "num_str": "42",
+  "null_str": "null",
+  "colon": "a: b",
+  "emoji": "🚀",
+  "empty_arr": [],
+  "empty_obj": {},
+  "nested": {
+    "items": [
+      {"id": 1, "active": true, "note": null},
+      {"id": 2, "active": false, "note": "line1\nline2"}
+    ],
+    "matrix": [[1, 2], [3, 4]]
+  }
+}"#;
+        let yaml = json_to_yaml(json).unwrap();
+        assert!(yaml.contains("bool_str: \"true\""));
+        assert!(yaml.contains("num_str: \"42\""));
+        assert!(yaml.contains("null_str: \"null\""));
+        assert!(yaml.contains("colon: \"a: b\""));
+
+        let round_trip = yaml_to_json(&yaml).unwrap();
+        let orig_val: serde_json::Value = serde_json::from_str(json).unwrap();
+        let rt_val: serde_json::Value = serde_json::from_str(&round_trip).unwrap();
+        assert_eq!(orig_val, rt_val);
+
+        // Comments, document markers, flow style, single quotes, and indentless sequences.
+        let hand_yaml = "---\n# header comment\ntitle: 'it''s fine'\ntags: [rust, win32]\nmeta: {a: 1, b: \"x: y\"}\nitems:\n- first\n- second\n...\n";
+        let converted: serde_json::Value =
+            serde_json::from_str(&yaml_to_json(hand_yaml).unwrap()).unwrap();
+        assert_eq!(converted["title"], "it's fine");
+        assert_eq!(converted["tags"], serde_json::json!(["rust", "win32"]));
+        assert_eq!(converted["meta"]["b"], "x: y");
+        assert_eq!(converted["items"], serde_json::json!(["first", "second"]));
+
+        // Unsupported / invalid constructs return Err instead of silent corruption.
+        assert!(json_to_yaml("").is_err());
+        assert!(json_to_yaml("{bad").is_err());
+        assert!(yaml_to_json("").is_err());
+        assert!(yaml_to_json("a: &anc val").is_err());
+        assert!(yaml_to_json("a: *alias").is_err());
+        assert!(yaml_to_json("a: !!str 123").is_err());
+        assert!(yaml_to_json("<<: *base").is_err());
+        assert!(yaml_to_json("text: |\n  hello").is_err());
+        assert!(yaml_to_json("text: >\n  hello").is_err());
+        assert!(yaml_to_json("a: 1\n\tb: 2").is_err());
+        assert!(yaml_to_json("a: 1\na: 2").is_err());
+        assert!(yaml_to_json("---\na: 1\n---\nb: 2").is_err());
+        assert!(yaml_to_json("x: .inf").is_err());
+        assert!(yaml_to_json("x: \"unterminated").is_err());
+    }
+
+    #[test]
+    fn bl160_peek_timestamp_units_and_errors() {
+        let s = peek_timestamp("1700000000").unwrap();
+        assert!(s.contains("Unix seconds"));
+        assert!(s.contains("2023-11-14T22:13:20Z"));
+        assert!(s.contains("Tue, 2023-11-14 22:13:20 UTC"));
+
+        let ms = peek_timestamp("1700000000123").unwrap();
+        assert!(ms.contains("Unix milliseconds"));
+        assert!(ms.contains("2023-11-14T22:13:20.123Z"));
+
+        let us = peek_timestamp("1700000000123456").unwrap();
+        assert!(us.contains("Unix microseconds"));
+        assert!(us.contains("2023-11-14T22:13:20.123456Z"));
+
+        let ns = peek_timestamp("1700000000123456789").unwrap();
+        assert!(ns.contains("Unix nanoseconds"));
+        assert!(ns.contains("2023-11-14T22:13:20.123456789Z"));
+
+        // Pre-1970 negative epoch, float seconds, JSON quote/comma tolerance.
+        let neg = peek_timestamp("-86400").unwrap();
+        assert!(neg.contains("1969-12-31T00:00:00Z"));
+        let frac = peek_timestamp("\"1700000000.5\",").unwrap();
+        assert!(frac.contains("2023-11-14T22:13:20.5Z"));
+        let zero = peek_timestamp("0").unwrap();
+        assert!(zero.contains("1970-01-01T00:00:00Z"));
+
+        // Invalid inputs return Err.
+        assert!(peek_timestamp("").is_err());
+        assert!(peek_timestamp("not-a-timestamp").is_err());
+        assert!(peek_timestamp("1700000000000.5").is_err());
+        assert!(peek_timestamp("999999999999999999999999").is_err());
+    }
+
+    #[test]
+    fn bl160_peek_jwt_decodes_claims_expiry_and_warns_unverified() {
+        let b64url = |s: &str| {
+            base64_encode_text(s)
+                .replace('+', "-")
+                .replace('/', "_")
+                .trim_end_matches('=')
+                .to_owned()
+        };
+        let header = b64url(r#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload =
+            b64url(r#"{"sub":"alice","iat":1700000000,"nbf":1700000060,"exp":1700003600}"#);
+        let sig = b64url("fake-sig");
+        let token = format!("Bearer {header}.{payload}.{sig}");
+
+        // Active token (between nbf and exp).
+        let active = peek_jwt(&token, 1_700_000_120).unwrap();
+        assert!(active.contains("Signature NOT verified"));
+        assert!(active.contains("Algorithm: HS256"));
+        assert!(active.contains("NOT verified"));
+        assert!(active.contains("iat: 2023-11-14T22:13:20Z"));
+        assert!(active.contains("nbf: 2023-11-14T22:14:20Z — valid"));
+        assert!(active.contains("exp: 2023-11-14T23:13:20Z — valid (expires in "));
+        assert!(active.contains("\"sub\": \"alice\""));
+
+        // Expired token & not-yet-valid token.
+        let expired = peek_jwt(&token, 1_700_007_200).unwrap();
+        assert!(expired.contains("EXPIRED (1h 0m ago)"));
+        let future = peek_jwt(&token, 1_699_999_940).unwrap();
+        assert!(future.contains("NOT yet valid"));
+
+        // Unsigned JWT (`alg: none`).
+        let none_tok = format!(
+            "{}.{}.",
+            b64url(r#"{"alg":"none"}"#),
+            b64url(r#"{"ok":true}"#)
+        );
+        let unsigned = peek_jwt(&none_tok, 1_700_000_000).unwrap();
+        assert!(unsigned.contains("unsigned token"));
+        assert!(unsigned.contains("Signature NOT verified"));
+
+        // Invalid tokens return Err.
+        assert!(peek_jwt("", 0).is_err());
+        assert!(peek_jwt("not.a.valid.jwt", 0).is_err());
+        assert!(peek_jwt("onlytwo.parts", 0).is_err());
+        assert!(peek_jwt(&format!("!!.{payload}.sig"), 0).is_err());
+        assert!(peek_jwt(&format!("{header}.{}.sig", b64url("{bad-json")), 0).is_err());
+    }
+
+    #[test]
+    fn bl160_transform_selection_or_all_and_peek_target() {
+        let doc = "prefix hello world suffix";
+        let (out, ns, ne) =
+            transform_selection_or_all(doc, 7, 18, |s| Ok::<_, String>(url_encode(s))).unwrap();
+        assert_eq!(out, "prefix hello%20world suffix");
+        assert_eq!((ns, ne), (7, 20));
+
+        let (out2, ns2, ne2) =
+            transform_selection_or_all("a b", 0, 0, |s| Ok::<_, String>(url_encode(s))).unwrap();
+        assert_eq!(out2, "a%20b");
+        assert_eq!((ns2, ne2), (0, 5));
+
+        assert_eq!(
+            peek_target("line1\n  1700000000  \nline3", 10, 10),
+            "1700000000"
+        );
+        assert_eq!(peek_target("abc 123 def", 4, 7), "123");
+    }
+
+    #[test]
+    fn bl160_yaml_to_json_rejects_deep_nesting_without_stack_overflow() {
+        let deep_flow = format!("{}{}", "[".repeat(500), "]".repeat(500));
+        let err = yaml_to_json(&deep_flow).unwrap_err();
+        assert!(err.contains("maximum depth"));
+
+        let mut deep_block = String::new();
+        for i in 0..500usize {
+            deep_block.push_str(&"  ".repeat(i));
+            deep_block.push_str(&format!("k{i}:\n"));
+        }
+        deep_block.push_str(&"  ".repeat(500));
+        deep_block.push_str("v: 1\n");
+        let err2 = yaml_to_json(&deep_block).unwrap_err();
+        assert!(err2.contains("maximum depth"));
+
+        let mut deep_indentless = String::new();
+        for i in 0..500usize {
+            let pad = "  ".repeat(i);
+            deep_indentless.push_str(&format!("{pad}k{i}:\n{pad}- a: 1\n"));
+        }
+        let err3 = yaml_to_json(&deep_indentless).unwrap_err();
+        assert!(err3.contains("maximum depth"));
     }
 }

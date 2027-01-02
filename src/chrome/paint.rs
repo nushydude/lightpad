@@ -1,4 +1,4 @@
-use std::{mem::zeroed, ptr::null_mut};
+use std::{cell::RefCell, collections::HashMap, mem::zeroed, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     Graphics::Gdi::{
@@ -9,12 +9,208 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::GetClientRect,
 };
 
+use crate::diff::DiffKind;
+
 use super::{
     Banner, Chrome, Gutter, Hit, Palette, ParseState, View,
     gdi::{OffscreenDC, fill, format_i32_utf16, frame, inset_h, round_rect, text},
-    layout::{BannerBtnStyle, rects_intersect},
-    palette::tab_badge,
+    layout::{BannerBtnStyle, invalidate_rect, rects_intersect},
+    palette::{contrast, rgb, tab_badge},
+    scale_dpi,
 };
+
+pub(super) const EDGE_RAIL_BASE_WIDTH: i32 = 8;
+pub(super) const MAX_EDGE_TICKS: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EdgeTickKind {
+    FindMatch,
+    DiffAdded,
+    DiffRemoved,
+    DiffChanged,
+    DiagnosticError,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct EdgeTick {
+    pub(super) position: f32,
+    pub(super) kind: EdgeTickKind,
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct WindowEdgeTicks {
+    find: Vec<f32>,
+    diff: Vec<(f32, DiffKind)>,
+    diag: Vec<(f32, Option<usize>)>,
+    diag_lines: Vec<usize>,
+}
+
+impl WindowEdgeTicks {
+    fn is_empty(&self) -> bool {
+        self.find.is_empty() && self.diff.is_empty() && self.diag.is_empty()
+    }
+
+    fn all_compacted(&self, max_ticks: usize) -> Vec<EdgeTick> {
+        let mut ticks = Vec::with_capacity(
+            (self.find.len() + self.diff.len() + self.diag.len()).min(max_ticks * 2),
+        );
+        for &pos in &self.find {
+            ticks.push(EdgeTick {
+                position: clamp_tick_position(pos),
+                kind: EdgeTickKind::FindMatch,
+            });
+        }
+        for &(pos, kind) in &self.diff {
+            let tick_kind = match kind {
+                DiffKind::Added => EdgeTickKind::DiffAdded,
+                DiffKind::Removed => EdgeTickKind::DiffRemoved,
+                DiffKind::Changed => EdgeTickKind::DiffChanged,
+            };
+            ticks.push(EdgeTick {
+                position: clamp_tick_position(pos),
+                kind: tick_kind,
+            });
+        }
+        for &(pos, _) in &self.diag {
+            ticks.push(EdgeTick {
+                position: clamp_tick_position(pos),
+                kind: EdgeTickKind::DiagnosticError,
+            });
+        }
+        compact_ticks(ticks, max_ticks)
+    }
+}
+
+thread_local! {
+    /// Per-window edge tick marks (Find matches, Compare diff hunks, diagnostic errors).
+    static EDGE_TICKS: RefCell<HashMap<usize, WindowEdgeTicks>> = RefCell::new(HashMap::new());
+}
+
+fn clamp_tick_position(position: f32) -> f32 {
+    if position.is_finite() {
+        position.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Normalizes a 0-based line or byte index within `total` into `0.0..=1.0`.
+#[cfg(test)]
+pub(super) fn normalize_tick_position(index: usize, total: usize) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    (index as f32 / total as f32).clamp(0.0, 1.0)
+}
+
+/// Bounds total ticks to `max_ticks`, always preserving `DiagnosticError` ticks
+/// and evenly downsampling lower-priority ticks across the document range.
+pub(super) fn compact_ticks(ticks: Vec<EdgeTick>, max_ticks: usize) -> Vec<EdgeTick> {
+    if max_ticks == 0 || ticks.is_empty() {
+        return Vec::new();
+    }
+    if ticks.len() <= max_ticks {
+        return ticks;
+    }
+    let mut errors: Vec<EdgeTick> = Vec::new();
+    let mut others: Vec<EdgeTick> = Vec::new();
+    for tick in ticks {
+        if tick.kind == EdgeTickKind::DiagnosticError {
+            errors.push(tick);
+        } else {
+            others.push(tick);
+        }
+    }
+    if errors.len() >= max_ticks {
+        errors.truncate(max_ticks);
+        return errors;
+    }
+    let budget = max_ticks - errors.len();
+    if others.len() <= budget {
+        others.extend(errors);
+        return others;
+    }
+    let step = others.len() as f32 / budget as f32;
+    let mut out: Vec<EdgeTick> = (0..budget)
+        .map(|i| others[((i as f32 * step) as usize).min(others.len() - 1)])
+        .collect();
+    out.extend(errors);
+    out
+}
+
+/// Computes the DPI-scaled pixel rectangle for a single edge tick mark clamped inside `rail`.
+pub(super) fn tick_rect(rail: RECT, position: f32, kind: EdgeTickKind, dpi: u32) -> RECT {
+    let rail_h = (rail.bottom - rail.top).max(1);
+    let rail_w = (rail.right - rail.left).max(1);
+    let min_h = match kind {
+        EdgeTickKind::DiagnosticError => scale_dpi(3, dpi).max(3),
+        EdgeTickKind::DiffAdded | EdgeTickKind::DiffRemoved | EdgeTickKind::DiffChanged => {
+            scale_dpi(2, dpi).max(2)
+        }
+        EdgeTickKind::FindMatch => scale_dpi(2, dpi).max(2),
+    }
+    .min(rail_h);
+    let pad_l = scale_dpi(1, dpi).min(rail_w.saturating_sub(1));
+    let pos = clamp_tick_position(position);
+    let max_top_offset = (rail_h - min_h).max(0);
+    let top = rail.top + (pos * max_top_offset as f32).round() as i32;
+    let bottom = (top + min_h).min(rail.bottom);
+    RECT {
+        left: rail.left + pad_l,
+        top: top.clamp(rail.top, rail.bottom),
+        right: rail.right,
+        bottom: bottom.max(top),
+    }
+}
+
+pub(super) fn edge_tick_color(kind: EdgeTickKind, dark: bool, hc: Option<Palette>) -> u32 {
+    if let Some(p) = hc {
+        return match kind {
+            EdgeTickKind::DiffAdded | EdgeTickKind::DiffChanged => p.green,
+            EdgeTickKind::FindMatch | EdgeTickKind::DiffRemoved | EdgeTickKind::DiagnosticError => {
+                p.ink
+            }
+        };
+    }
+    if dark {
+        match kind {
+            EdgeTickKind::FindMatch => rgb(232, 184, 68),
+            EdgeTickKind::DiffAdded => rgb(96, 188, 112),
+            EdgeTickKind::DiffRemoved => rgb(236, 104, 98),
+            EdgeTickKind::DiffChanged => rgb(236, 172, 68),
+            EdgeTickKind::DiagnosticError => rgb(248, 112, 104),
+        }
+    } else {
+        match kind {
+            EdgeTickKind::FindMatch => rgb(214, 152, 16),
+            EdgeTickKind::DiffAdded => rgb(56, 148, 72),
+            EdgeTickKind::DiffRemoved => rgb(208, 62, 56),
+            EdgeTickKind::DiffChanged => rgb(208, 140, 28),
+            EdgeTickKind::DiagnosticError => rgb(204, 42, 36),
+        }
+    }
+}
+
+fn update_edge_ticks(hwnd: HWND, update: impl FnOnce(&mut WindowEdgeTicks)) -> (bool, bool) {
+    EDGE_TICKS.with(|store| {
+        let mut map = store.borrow_mut();
+        let key = hwnd as usize;
+        let was_visible = map.get(&key).is_some_and(|e| !e.is_empty());
+        let before = map.get(&key).cloned().unwrap_or_default();
+        let entry = map.entry(key).or_default();
+        update(entry);
+        let changed = *entry != before;
+        let now_visible = !entry.is_empty();
+        if !now_visible {
+            map.remove(&key);
+        }
+        (changed, was_visible != now_visible)
+    })
+}
+
+fn snapshot_edge_ticks(hwnd: HWND) -> Option<WindowEdgeTicks> {
+    EDGE_TICKS.with(|store| store.borrow().get(&(hwnd as usize)).cloned())
+}
 
 /// UTF-16 encoding of `"📌 "` prepended to pinned tab labels without heap allocation.
 const PIN_PREFIX_U16: [u16; 3] = [0xD83D, 0xDCCC, 0x0020];
@@ -47,7 +243,94 @@ unsafe fn draw_pinned_tab_label(dc: HDC, label: &str, mut rect: RECT, color: u32
 }
 
 impl Chrome {
+    /// Sets Find-match tick positions (normalized `0.0..=1.0`) for `hwnd`.
+    /// Returns `true` if the right-edge rail visibility changed (requiring relayout).
+    pub fn set_find_ticks(&self, hwnd: HWND, positions: Vec<f32>) -> bool {
+        let bounded: Vec<f32> = positions
+            .into_iter()
+            .take(MAX_EDGE_TICKS)
+            .map(clamp_tick_position)
+            .collect();
+        let (_, vis_changed) = update_edge_ticks(hwnd, |entry| entry.find = bounded);
+        vis_changed
+    }
+
+    /// Sets Compare diff hunk tick marks (normalized `0.0..=1.0`) for `hwnd`.
+    /// Returns `true` if the right-edge rail visibility changed (requiring relayout).
+    pub fn set_diff_ticks(&self, hwnd: HWND, ticks: Vec<(f32, DiffKind)>) -> bool {
+        let bounded: Vec<(f32, DiffKind)> = ticks
+            .into_iter()
+            .take(MAX_EDGE_TICKS)
+            .map(|(p, k)| (clamp_tick_position(p), k))
+            .collect();
+        let (_, vis_changed) = update_edge_ticks(hwnd, |entry| entry.diff = bounded);
+        vis_changed
+    }
+
+    /// Sets diagnostic error ticks (normalized `0.0..=1.0` + optional 1-based line for gutter dot).
+    /// Returns `true` if the right-edge rail visibility changed (requiring relayout).
+    pub fn set_diagnostic_ticks(&self, hwnd: HWND, ticks: Vec<(f32, Option<usize>)>) -> bool {
+        let bounded: Vec<(f32, Option<usize>)> = ticks
+            .into_iter()
+            .take(MAX_EDGE_TICKS)
+            .map(|(p, line)| (clamp_tick_position(p), line))
+            .collect();
+        let diag_lines: Vec<usize> = bounded.iter().filter_map(|&(_, line)| line).collect();
+        let (_, vis_changed) = update_edge_ticks(hwnd, |entry| {
+            entry.diag = bounded;
+            entry.diag_lines = diag_lines;
+        });
+        vis_changed
+    }
+
+    /// Removes all stored edge ticks for `hwnd` (call on `WM_NCDESTROY`).
+    pub fn clear_edge_ticks(&self, hwnd: HWND) {
+        EDGE_TICKS.with(|store| {
+            store.borrow_mut().remove(&(hwnd as usize));
+        });
+    }
+
+    /// Width of the right-edge overview tick rail for `hwnd` (`0` when empty or distraction-free).
+    pub fn edge_rail_width(&self, hwnd: HWND) -> i32 {
+        if self.distraction_free {
+            return 0;
+        }
+        let has_ticks = EDGE_TICKS.with(|store| store.borrow().contains_key(&(hwnd as usize)));
+        if has_ticks {
+            self.scale(EDGE_RAIL_BASE_WIDTH)
+        } else {
+            0
+        }
+    }
+
+    /// Bounding rectangle for the right-edge overview tick rail.
+    pub fn edge_rail_rect(&self, width: i32, editor_top: i32, editor_h: i32, rail_w: i32) -> RECT {
+        let top = editor_top.max(0);
+        let bottom = top.saturating_add(editor_h.max(0));
+        let right = width.max(0);
+        let left = (right - rail_w.max(0)).max(0);
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    pub fn invalidate_edge_rail(&self, hwnd: HWND, width: i32, editor_top: i32, editor_h: i32) {
+        let rail_w = self.edge_rail_width(hwnd);
+        if rail_w > 0 {
+            invalidate_rect(
+                hwnd,
+                self.edge_rail_rect(width, editor_top, editor_h, rail_w),
+            );
+        }
+    }
+
     pub fn paint(&self, hwnd: HWND, view: &View<'_>) {
+        let edge_ticks = (!self.distraction_free)
+            .then(|| snapshot_edge_ticks(hwnd))
+            .flatten();
         unsafe {
             let mut ps: PAINTSTRUCT = zeroed();
             let dc = BeginPaint(hwnd, &mut ps);
@@ -59,7 +342,7 @@ impl Chrome {
             let width = client.right.max(0);
             let height = client.bottom.max(0);
             if width > 0 && height > 0 {
-                self.paint_client(dc, width, height, ps.rcPaint, view);
+                self.paint_client(dc, width, height, ps.rcPaint, view, edge_ticks.as_ref());
             }
             EndPaint(hwnd, &ps);
         }
@@ -72,6 +355,7 @@ impl Chrome {
         height: i32,
         rc_paint: RECT,
         view: &View<'_>,
+        edge_ticks: Option<&WindowEdgeTicks>,
     ) {
         let full = RECT {
             left: 0,
@@ -126,12 +410,13 @@ impl Chrome {
                     );
                 }
             }
+            let diag_lines: &[usize] = edge_ticks.map_or(&[], |ticks| ticks.diag_lines.as_slice());
             if let Some(gutter) = &view.gutter {
                 if gutter.width > 0 && gutter.height > 0 {
                     let g_rect = self.gutter_rect(gutter.width, gutter.top, gutter.height);
                     if rects_intersect(dirty, g_rect) {
                         if let Some(buf) = OffscreenDC::new(dc, gutter.width, gutter.height) {
-                            self.draw_gutter_at(buf.dc(), 0, gutter, &p);
+                            self.draw_gutter_at(buf.dc(), 0, gutter, diag_lines, &p);
                             buf.blit_to(dc, 0, gutter.top, gutter.width, gutter.height, 0);
                         } else {
                             let saved = SaveDC(dc);
@@ -144,7 +429,35 @@ impl Chrome {
                                     gutter.top + gutter.height,
                                 );
                             }
-                            self.draw_gutter_at(dc, gutter.top, gutter, &p);
+                            self.draw_gutter_at(dc, gutter.top, gutter, diag_lines, &p);
+                            if saved != 0 {
+                                RestoreDC(dc, saved);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ticks) = edge_ticks.filter(|t| !t.is_empty()) {
+                let editor_h = (height - bottom - view.results_height.max(0) - upper).max(0);
+                let rail_w = self.scale(EDGE_RAIL_BASE_WIDTH);
+                if editor_h > 0 && rail_w > 0 {
+                    let rail = self.edge_rail_rect(width, upper, editor_h, rail_w);
+                    if rects_intersect(dirty, rail) {
+                        if let Some(buf) = OffscreenDC::new(dc, rail_w, editor_h) {
+                            let local = RECT {
+                                left: 0,
+                                top: 0,
+                                right: rail_w,
+                                bottom: editor_h,
+                            };
+                            self.draw_edge_rail_at(buf.dc(), local, ticks, view.dark, &p);
+                            buf.blit_to(dc, rail.left, rail.top, rail_w, editor_h, 0);
+                        } else {
+                            let saved = SaveDC(dc);
+                            if saved != 0 {
+                                IntersectClipRect(dc, rail.left, rail.top, rail.right, rail.bottom);
+                            }
+                            self.draw_edge_rail_at(dc, rail, ticks, view.dark, &p);
                             if saved != 0 {
                                 RestoreDC(dc, saved);
                             }
@@ -252,8 +565,60 @@ impl Chrome {
         }
     }
 
-    unsafe fn draw_gutter_at(&self, dc: HDC, origin_y: i32, gutter: &Gutter<'_>, p: &Palette) {
+    unsafe fn draw_edge_rail_at(
+        &self,
+        dc: HDC,
+        rail: RECT,
+        ticks: &WindowEdgeTicks,
+        dark: bool,
+        p: &Palette,
+    ) {
         let s = |v| self.scale(v);
+        let hc = contrast();
+        unsafe {
+            fill(dc, rail, p.gutter_bg);
+            fill(
+                dc,
+                RECT {
+                    left: rail.left,
+                    top: rail.top,
+                    right: (rail.left + s(1)).min(rail.right),
+                    bottom: rail.bottom,
+                },
+                p.line,
+            );
+            let compacted = ticks.all_compacted(MAX_EDGE_TICKS);
+            // Draw in priority order so diagnostic errors always sit on top.
+            for pass in [
+                EdgeTickKind::FindMatch,
+                EdgeTickKind::DiffAdded,
+                EdgeTickKind::DiffRemoved,
+                EdgeTickKind::DiffChanged,
+                EdgeTickKind::DiagnosticError,
+            ] {
+                let color = edge_tick_color(pass, dark, hc);
+                for tick in &compacted {
+                    if tick.kind != pass {
+                        continue;
+                    }
+                    let r = tick_rect(rail, tick.position, tick.kind, self.dpi);
+                    fill(dc, r, color);
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_gutter_at(
+        &self,
+        dc: HDC,
+        origin_y: i32,
+        gutter: &Gutter<'_>,
+        diag_lines: &[usize],
+        p: &Palette,
+    ) {
+        let s = |v| self.scale(v);
+        let hc = contrast();
+        let err_color = edge_tick_color(EdgeTickKind::DiagnosticError, p.is_dark(), hc);
         unsafe {
             fill(
                 dc,
@@ -286,6 +651,20 @@ impl Chrome {
             for item in gutter.lines {
                 if item.y + row_h < 0 || item.y >= gutter.height {
                     continue;
+                }
+                if !diag_lines.is_empty() && diag_lines.contains(&(item.line.max(0) as usize)) {
+                    let bar_top = origin_y + item.y + s(3);
+                    let bar_bottom = (origin_y + item.y + row_h - s(3)).max(bar_top + s(4));
+                    fill(
+                        dc,
+                        RECT {
+                            left: s(2),
+                            top: bar_top,
+                            right: s(5).min(gutter.width),
+                            bottom: bar_bottom,
+                        },
+                        err_color,
+                    );
                 }
                 let mut digits = [0u16; 16];
                 let wide = format_i32_utf16(item.line, &mut digits);
@@ -1113,5 +1492,82 @@ impl Chrome {
             }
             EndPaint(hwnd, &ps);
         }
+    }
+}
+
+#[cfg(test)]
+mod tick_tests {
+    use super::*;
+
+    #[test]
+    fn bl155_normalize_and_clamp_tick_positions() {
+        assert_eq!(normalize_tick_position(0, 0), 0.0);
+        assert_eq!(normalize_tick_position(0, 100), 0.0);
+        assert_eq!(normalize_tick_position(50, 100), 0.5);
+        assert_eq!(normalize_tick_position(150, 100), 1.0);
+        assert_eq!(clamp_tick_position(f32::NAN), 0.0);
+        assert_eq!(clamp_tick_position(-0.5), 0.0);
+        assert_eq!(clamp_tick_position(2.5), 1.0);
+    }
+
+    #[test]
+    fn bl155_compact_ticks_preserves_errors_and_bounds_total() {
+        let mut ticks: Vec<EdgeTick> = (0..50)
+            .map(|i| EdgeTick {
+                position: i as f32 / 50.0,
+                kind: EdgeTickKind::FindMatch,
+            })
+            .collect();
+        ticks.push(EdgeTick {
+            position: 0.77,
+            kind: EdgeTickKind::DiagnosticError,
+        });
+        let compacted = compact_ticks(ticks, 10);
+        assert_eq!(compacted.len(), 10);
+        assert!(
+            compacted.iter().any(
+                |t| t.kind == EdgeTickKind::DiagnosticError && (t.position - 0.77).abs() < 1e-6
+            )
+        );
+        assert!(compact_ticks(compacted, 0).is_empty());
+    }
+
+    #[test]
+    fn bl155_tick_rect_scales_by_dpi_and_stays_in_rail() {
+        let rail = RECT {
+            left: 792,
+            top: 100,
+            right: 800,
+            bottom: 500,
+        };
+        let top_tick = tick_rect(rail, 0.0, EdgeTickKind::FindMatch, 96);
+        assert_eq!(top_tick.top, rail.top);
+        assert!(top_tick.bottom <= rail.bottom && top_tick.bottom > top_tick.top);
+        assert!(top_tick.left >= rail.left && top_tick.right == rail.right);
+
+        let end_tick = tick_rect(rail, 1.0, EdgeTickKind::DiagnosticError, 192);
+        assert_eq!(end_tick.bottom, rail.bottom);
+        assert!(end_tick.top >= rail.top && end_tick.bottom > end_tick.top);
+        let err_h = end_tick.bottom - end_tick.top;
+        let find_h = top_tick.bottom - top_tick.top;
+        assert!(err_h > find_h);
+    }
+
+    #[test]
+    fn bl155_edge_tick_colors_respect_high_contrast() {
+        let hc = Palette::high_contrast(|idx| match idx {
+            windows_sys::Win32::Graphics::Gdi::COLOR_WINDOW => rgb(0, 0, 0),
+            windows_sys::Win32::Graphics::Gdi::COLOR_WINDOWTEXT => rgb(255, 255, 255),
+            windows_sys::Win32::Graphics::Gdi::COLOR_HOTLIGHT => rgb(0, 255, 255),
+            _ => rgb(255, 255, 0),
+        });
+        assert_eq!(
+            edge_tick_color(EdgeTickKind::DiagnosticError, false, Some(hc)),
+            hc.ink
+        );
+        assert_eq!(
+            edge_tick_color(EdgeTickKind::DiffAdded, true, Some(hc)),
+            hc.green
+        );
     }
 }

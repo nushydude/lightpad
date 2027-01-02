@@ -65,6 +65,10 @@ fn folder_label(folder: &Path) -> String {
 }
 
 impl SearchResults {
+    pub(super) fn filter_mode(&self) -> Option<bool> {
+        search::filter_mode_from_header(&self.header)
+    }
+
     pub(super) fn mark_stale(&mut self) -> bool {
         if self.stale {
             return false;
@@ -700,9 +704,16 @@ impl App {
     }
 
     pub(super) fn refresh_active_results(&mut self, win_idx: usize) {
-        let Some((query, options, cross_tab, folder)) = self.windows[win_idx]
-            .active_results()
-            .map(|r| (r.query.clone(), r.options, r.cross_tab, r.folder.clone()))
+        let Some((query, options, cross_tab, folder, filter_invert)) =
+            self.windows[win_idx].active_results().map(|r| {
+                (
+                    r.query.clone(),
+                    r.options,
+                    r.cross_tab,
+                    r.folder.clone(),
+                    r.filter_mode(),
+                )
+            })
         else {
             return;
         };
@@ -735,12 +746,318 @@ impl App {
             }
             win.syncing_search_ui = false;
         }
-        if let Some(folder) = folder {
+        if let Some(invert) = filter_invert {
+            self.filter_lines(win_idx, invert);
+        } else if let Some(folder) = folder {
             self.find_in_folder(win_idx, folder);
         } else if cross_tab {
             self.find_all_tabs(win_idx);
         } else {
             self.find_all(win_idx);
+        }
+    }
+
+    pub(super) fn run_filter_lines(&mut self, win_idx: usize, invert: bool) {
+        let win = &mut self.windows[win_idx];
+        if matches!(win.panel(), Panel::Hidden | Panel::GoTo) || win.query_text().is_empty() {
+            win.show_panel(Panel::Find);
+            if self.windows[win_idx].query_text().is_empty() {
+                self.windows[win_idx].set_notice(if invert {
+                    "Enter a query, then run Filter Lines (Exclude)"
+                } else {
+                    "Enter a query, then run Filter Lines (Grep View)"
+                });
+                return;
+            }
+        }
+        self.filter_lines(win_idx, invert);
+    }
+
+    /// Live-updates an already-open Line Filter (Grep View) on editable tabs as the query changes.
+    pub(super) fn refresh_filter_if_active(&mut self, win_idx: usize) {
+        let Some(invert) = self.windows[win_idx]
+            .active_results()
+            .and_then(SearchResults::filter_mode)
+        else {
+            return;
+        };
+        if self.windows[win_idx].selected().is_some_and(Tab::is_paged) {
+            return;
+        }
+        if self.windows[win_idx].query_text().is_empty() {
+            return;
+        }
+        self.filter_lines(win_idx, invert);
+    }
+
+    pub(super) fn filter_lines(&mut self, win_idx: usize, invert: bool) {
+        let request_id = self.id();
+        let query = self.windows[win_idx].query_text();
+        if query.is_empty() {
+            self.windows[win_idx].show_panel(Panel::Find);
+            return;
+        }
+        self.find_history.push(&query);
+        let window = &mut self.windows[win_idx];
+        let options = window.search_options();
+        let Some(compiled) = window.compile_panel_query(&query, options) else {
+            window.set_tab_results(None);
+            return;
+        };
+        let Some(tab) = window.selected() else {
+            return;
+        };
+        let id = tab.id;
+        if tab.is_paged() {
+            let Some(PagedSearchHandle {
+                file: mut source,
+                cancelled,
+                progress,
+                hits: hits_counter,
+            }) = window.begin_paged_search(request_id, RequestKind::PagedFindAll { tab_id: id }, 0)
+            else {
+                return;
+            };
+            let worker = self.worker();
+            thread::spawn(move || {
+                let stopped = || cancelled.load(Ordering::Relaxed);
+                let result = source.filter_lines_with_progress(
+                    &query,
+                    options,
+                    invert,
+                    MAX_SEARCH_ALL_HITS,
+                    240,
+                    stopped,
+                    |pos, count| {
+                        progress.store(pos, Ordering::Relaxed);
+                        hits_counter.store(count as u64, Ordering::Relaxed);
+                    },
+                );
+                worker.send(Job::FilteredLines {
+                    tab: id,
+                    request_id,
+                    file: source,
+                    result,
+                    query,
+                    options,
+                    invert,
+                });
+            });
+            return;
+        }
+
+        let doc_revision = tab.edit_seq;
+        let in_selection = tab.search.in_selection;
+        let edit = tab.edit;
+        let text = editor::text(edit);
+        let filter_opts = search::LineFilterOptions {
+            invert,
+            max_lines: MAX_SEARCH_ALL_HITS,
+            max_snippet_chars: 240,
+        };
+        let filtered = if let Some(sel) = in_selection {
+            let (bs, be, _) = clamped_selection_bytes(&text, editor::length(edit), sel);
+            search::filter_lines_in_range(&compiled, &text, bs, be, filter_opts)
+        } else {
+            search::filter_lines_in_range(&compiled, &text, 0, text.len(), filter_opts)
+        };
+        let query_preview = search::compact_preview(&query, 60);
+        if filtered.total_matching == 0 {
+            window.set_tab_results(None);
+            window.notice = match (invert, in_selection.is_some()) {
+                (true, true) => format!("All lines matched \"{query_preview}\" (in selection)"),
+                (true, false) => format!("All lines matched \"{query_preview}\""),
+                (false, true) => format!("No lines matching \"{query_preview}\" (in selection)"),
+                (false, false) => format!("No lines matching \"{query_preview}\""),
+            };
+            refresh(window.hwnd);
+            return;
+        }
+
+        let mut hits = Vec::with_capacity(filtered.lines.len());
+        let mut rows = Vec::with_capacity(filtered.lines.len());
+        for line in filtered.lines {
+            rows.push(search::format_filter_row(line.line, &line.text));
+            hits.push(SearchHit {
+                tab_id: id,
+                doc_revision,
+                target: MatchTarget::Edit {
+                    start: line.utf16_start,
+                    end: line.utf16_end,
+                },
+            });
+        }
+        let header = search::format_filter_header(
+            &query,
+            options,
+            invert,
+            in_selection.is_some(),
+            filtered.total_matching,
+            hits.len(),
+            filtered.total_lines,
+            filtered.truncated,
+        );
+        window.notice = format!(
+            "Filtered {} of {} line{}",
+            filtered.total_matching,
+            filtered.total_lines,
+            if filtered.total_lines == 1 { "" } else { "s" }
+        );
+        window.set_tab_results(Some(SearchResults {
+            query,
+            options,
+            cross_tab: false,
+            folder: None,
+            stale: false,
+            hits,
+            header,
+            rows,
+        }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_filtered_lines(
+        &mut self,
+        id: u64,
+        request_id: u64,
+        file: LargeFile,
+        result: io::Result<search::LargeFilterResult>,
+        query: String,
+        options: SearchOptions,
+        invert: bool,
+    ) {
+        let Some((index, pos)) = self.find_tab(id) else {
+            return;
+        };
+        let window = &mut self.windows[index];
+        let is_active = window.active == pos;
+        let tab = &mut window.tabs[pos];
+        let returned_handle = if let Mode::View { file: slot, .. } = &mut tab.mode {
+            if slot.is_none() {
+                *slot = Some(file);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let req = window.active_requests.remove(&request_id);
+        let is_cancelled = req
+            .as_ref()
+            .is_none_or(|r| r.cancelled.load(Ordering::Relaxed));
+        if !returned_handle || is_cancelled {
+            if returned_handle && is_cancelled {
+                window.notice = "Filter cancelled".into();
+            }
+            window.stop_progress_timer_if_idle();
+            window.layout();
+            return;
+        }
+        if let Mode::View { cancelled, .. } = &mut tab.mode {
+            cancelled.store(false, Ordering::Relaxed);
+        }
+        let hwnd = window.hwnd;
+        let doc_revision = tab.edit_seq;
+        let format = tab.format;
+        let Mode::View {
+            total: file_total, ..
+        } = &tab.mode
+        else {
+            return;
+        };
+        let file_len = *file_total;
+        let query_preview = search::compact_preview(&query, 60);
+        let mut refresh_active = false;
+        let mut search_err = None;
+        match result {
+            Ok(filtered) => {
+                if filtered.lines.is_empty() {
+                    tab.search.results = None;
+                    refresh_active = is_active;
+                    let unencodable = (!options.regex
+                        && document::count_unrepresentable_chars(&query, format.encoding()) > 0)
+                        .then(|| {
+                            format!("No matches — query cannot be encoded in {}", format.label())
+                        });
+                    window.notice = unencodable.unwrap_or_else(|| {
+                        if invert {
+                            format!("All lines matched \"{query_preview}\"")
+                        } else {
+                            format!("No lines matching \"{query_preview}\"")
+                        }
+                    });
+                } else {
+                    let mut rows = Vec::with_capacity(filtered.lines.len());
+                    let mut hits = Vec::with_capacity(filtered.lines.len());
+                    for line in filtered.lines {
+                        let pct = if file_len > 0 {
+                            (line.offset as f64 / file_len as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        rows.push(format!(
+                            "{:>5.1}%  @{}  |  {}",
+                            pct,
+                            byte_size(line.offset),
+                            line.snippet
+                        ));
+                        hits.push(SearchHit {
+                            tab_id: id,
+                            doc_revision,
+                            target: MatchTarget::Large {
+                                offset: line.offset,
+                                byte_len: line.byte_len,
+                            },
+                        });
+                    }
+                    let header = search::format_filter_header(
+                        &query,
+                        options,
+                        invert,
+                        false,
+                        filtered.total_matching,
+                        hits.len(),
+                        filtered.total_lines,
+                        filtered.truncated,
+                    );
+                    window.notice = format!(
+                        "Filtered {} of {} line{}",
+                        filtered.total_matching,
+                        filtered.total_lines,
+                        if filtered.total_lines == 1 { "" } else { "s" }
+                    );
+                    tab.search.results = Some(SearchResults {
+                        query,
+                        options,
+                        cross_tab: false,
+                        folder: None,
+                        stale: false,
+                        hits,
+                        header,
+                        rows,
+                    });
+                    refresh_active = is_active;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                window.notice = "Filter cancelled".into();
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                tab.search.results = None;
+                refresh_active = is_active;
+                window.notice = error.to_string();
+            }
+            Err(error) => search_err = Some(error.to_string()),
+        }
+        if refresh_active {
+            window.cross_tab_results = None;
+            window.refresh_results_controls();
+        }
+        window.stop_progress_timer_if_idle();
+        window.layout();
+        if let Some(msg) = search_err {
+            self.push_alert(hwnd, msg);
         }
     }
 

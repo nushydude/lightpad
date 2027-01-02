@@ -331,7 +331,12 @@ impl App {
             if let (Mode::View { match_end, .. }, Some(bytes)) =
                 (&mut tab.mode, found.matched_bytes)
             {
-                *match_end = Some((found.query, found.options, offset + bytes.max(1) as u64));
+                *match_end = Some((
+                    found.query,
+                    found.options,
+                    offset,
+                    offset + bytes.max(1) as u64,
+                ));
             }
             if is_active {
                 window.notice = note.unwrap_or_else(|| format!("Match at byte {offset}"));

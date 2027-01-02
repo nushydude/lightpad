@@ -18,6 +18,44 @@ fn would_exceed_edit_limit(doc_u16: usize, old_u16: usize, new_u16: usize, limit
     doc_u16.saturating_sub(old_u16).saturating_add(new_u16) > limit
 }
 
+const MAX_FIND_TICK_SCAN_BYTES: usize = 1_048_576;
+const MAX_FIND_TICKS: usize = 200;
+
+/// Computes bounded normalized vertical tick positions (`0.0..=1.0`) for Find matches in `text`.
+/// Scans at most `MAX_FIND_TICK_SCAN_BYTES` so huge documents stay responsive.
+pub(super) fn compute_find_tick_positions(
+    text: &str,
+    compiled: &CompiledQuery,
+    range_bytes: Option<(usize, usize)>,
+    max_ticks: usize,
+) -> Vec<f32> {
+    if text.is_empty() || max_ticks == 0 {
+        return Vec::new();
+    }
+    let mut scan_end = text.len().min(MAX_FIND_TICK_SCAN_BYTES);
+    while scan_end < text.len() && !text.is_char_boundary(scan_end) {
+        scan_end -= 1;
+    }
+    let (rs, re) = match range_bytes {
+        Some((s, e)) => {
+            let s = s.min(scan_end);
+            let e = e.max(s).min(scan_end);
+            (s, e)
+        }
+        None => (0, scan_end),
+    };
+    if rs >= re {
+        return Vec::new();
+    }
+    let denom = text.len().max(1) as f32;
+    let mut positions = Vec::with_capacity(max_ticks.min(64));
+    compiled.for_each_match_in_range(text, rs, re, |m| {
+        positions.push((m.byte_start as f32 / denom).clamp(0.0, 1.0));
+        positions.len() < max_ticks
+    });
+    positions
+}
+
 #[derive(Clone)]
 struct CachedQuery {
     query: String,
@@ -389,6 +427,31 @@ impl Window {
             self.refresh_results_controls();
         }
         self.syncing_search_ui = false;
+        let show_find = matches!(panel, Panel::Find | Panel::Replace);
+        let edit = self.active_edit();
+        if !edit.is_null() {
+            if show_find {
+                let query = self.query_text();
+                let options = self.search_options();
+                let in_sel = self
+                    .selected()
+                    .filter(|t| !t.is_read_only())
+                    .and_then(|t| t.search.in_selection);
+                if query.is_empty() {
+                    self.clear_find_overlays();
+                } else if let Some(compiled) = self
+                    .selected_mut()
+                    .and_then(|t| t.search.compile_cached(&query, options).ok())
+                {
+                    let doc = editor::text(edit);
+                    self.sync_find_overlays(edit, Some(compiled), Some(&doc), in_sel);
+                } else {
+                    self.clear_find_overlays();
+                }
+            } else {
+                self.clear_find_overlays();
+            }
+        }
     }
 
     pub(super) fn compile_panel_query(
@@ -493,6 +556,60 @@ impl Window {
         self.editor_vertical_bounds().2
     }
 
+    pub(super) fn clear_find_overlays(&self) {
+        for tab in &self.tabs {
+            if !tab.edit.is_null() {
+                editor::set_find_query(tab.edit, None);
+            }
+        }
+        if !self.split_clone.is_null() {
+            editor::set_find_query(self.split_clone, None);
+        }
+        let rail_changed = self.chrome.set_find_ticks(self.hwnd, Vec::new());
+        if !rail_changed {
+            let c = client(self.hwnd);
+            let (top, h, _) = self.editor_vertical_bounds();
+            self.chrome.invalidate_edge_rail(self.hwnd, c.right, top, h);
+        }
+    }
+
+    pub(super) fn sync_find_overlays(
+        &self,
+        edit: HWND,
+        compiled: Option<Arc<CompiledQuery>>,
+        text: Option<&str>,
+        in_selection: Option<(i32, i32)>,
+    ) -> bool {
+        let Some(compiled) = compiled else {
+            editor::set_find_query(edit, None);
+            let rail_changed = self.chrome.set_find_ticks(self.hwnd, Vec::new());
+            if !rail_changed {
+                let c = client(self.hwnd);
+                let (top, h, _) = self.editor_vertical_bounds();
+                self.chrome.invalidate_edge_rail(self.hwnd, c.right, top, h);
+            }
+            return rail_changed;
+        };
+        editor::set_find_query(edit, Some((Arc::clone(&compiled), in_selection)));
+        let ticks = if let Some(doc) = text {
+            let max_u16 = editor::length(edit);
+            let range_bytes = in_selection.map(|sel| {
+                let (bs, be, _) = clamped_selection_bytes(doc, max_u16, sel);
+                (bs, be)
+            });
+            compute_find_tick_positions(doc, &compiled, range_bytes, MAX_FIND_TICKS)
+        } else {
+            Vec::new()
+        };
+        let rail_changed = self.chrome.set_find_ticks(self.hwnd, ticks);
+        if !rail_changed {
+            let c = client(self.hwnd);
+            let (top, h, _) = self.editor_vertical_bounds();
+            self.chrome.invalidate_edge_rail(self.hwnd, c.right, top, h);
+        }
+        rail_changed
+    }
+
     pub(super) fn clear_search_inputs(&mut self) {
         let is_replace = self.panel() == Panel::Replace;
         self.syncing_search_ui = true;
@@ -521,6 +638,8 @@ impl Window {
                 editor::select(edit, pos, pos, false);
             }
         }
+        self.clear_find_overlays();
+        self.layout();
         self.notice.clear();
         if self.active_results().is_some() {
             self.clear_active_results();
@@ -599,6 +718,9 @@ impl Window {
             }
         }
         self.load_active_search_ui();
+        if !matches!(panel, Panel::Find | Panel::Replace) {
+            self.clear_find_overlays();
+        }
         self.notice.clear();
         if panel == Panel::GoTo && is_paged {
             self.notice = "Tip: enter a byte offset, % (e.g. 25%), or size (e.g. 100MB)".into();
@@ -700,6 +822,7 @@ impl App {
         let window = &mut self.windows[win_idx];
         let query = window.query_text();
         if query.is_empty() {
+            window.clear_find_overlays();
             window.notice.clear();
             if let Some(tab) = window.selected() {
                 if let (Some(anchor), false) = (tab.search.anchor, tab.is_read_only()) {
@@ -708,11 +831,15 @@ impl App {
                     editor::select(edit, pos, pos, false);
                 }
             }
-            refresh(window.hwnd);
+            window.layout();
             return;
         }
+        self.refresh_filter_if_active(win_idx);
+        let window = &mut self.windows[win_idx];
         let options = window.search_options();
         let Some(compiled) = window.compile_panel_query(&query, options) else {
+            window.clear_find_overlays();
+            window.layout();
             return;
         };
         let Some(tab) = window.selected() else {
@@ -724,6 +851,12 @@ impl App {
         let viewing = tab.is_read_only();
         let paged = tab.is_paged();
         let text = editor::text(edit);
+        let rail_changed = window.sync_find_overlays(
+            edit,
+            Some(Arc::clone(&compiled)),
+            Some(&text),
+            if viewing { None } else { in_selection },
+        );
         let max_u16 = editor::length(edit);
         let anchor_u16 = anchor_opt
             .unwrap_or_else(|| editor::selection(edit).start)
@@ -760,7 +893,11 @@ impl App {
                 "No matches".into()
             };
         }
-        refresh(window.hwnd);
+        if rail_changed {
+            window.layout();
+        } else {
+            refresh(window.hwnd);
+        }
     }
 
     pub(super) fn find_from_selection(&mut self, win_idx: usize, forward: bool) {
@@ -832,17 +969,26 @@ impl App {
         };
         let id = tab.id;
         if let Mode::View {
-            start, match_end, ..
+            start,
+            end,
+            pretty,
+            match_end,
+            ..
         } = &tab.mode
         {
-            if !forward {
-                window.set_notice("Large files support forward search (or use Find all)");
-                return;
-            }
-            let offset = match_end
+            let page_start = *start;
+            let page_end = *end;
+            let is_pretty = *pretty;
+            let sel_start_u16 = editor::selection(edit).start;
+            let prev_match = match_end
                 .as_ref()
-                .filter(|(last, last_opts, _)| *last == query && *last_opts == options)
-                .map_or(*start, |(_, _, end)| *end);
+                .filter(|(last, last_opts, _, _)| *last == query && *last_opts == options)
+                .map(|(_, _, prev_start, prev_end)| (*prev_start, *prev_end));
+            let offset = if forward {
+                prev_match.map_or(page_start, |(_, prev_end)| prev_end)
+            } else {
+                prev_match.map_or(page_start, |(prev_start, _)| prev_start)
+            };
             let Some(PagedSearchHandle {
                 file: mut source,
                 cancelled,
@@ -859,26 +1005,48 @@ impl App {
             let worker = self.worker();
             thread::spawn(move || {
                 let stopped = || cancelled.load(Ordering::Relaxed);
-                let result = source
-                    .find_with_progress(&query, offset, options, stopped, |pos, _| {
-                        progress.store(pos, Ordering::Relaxed);
+                let result = if forward {
+                    source
+                        .find_with_progress(&query, offset, options, stopped, |pos, _| {
+                            progress.store(pos, Ordering::Relaxed);
+                        })
+                        .and_then(|result| {
+                            if result.is_none() && offset > 0 {
+                                source.find_in_range_with_progress(
+                                    &query,
+                                    0,
+                                    offset,
+                                    options,
+                                    stopped,
+                                    |pos, _| {
+                                        progress.store(pos, Ordering::Relaxed);
+                                    },
+                                )
+                            } else {
+                                Ok(result)
+                            }
+                        })
+                } else {
+                    let before_res = if let Some((prev_start, _)) = prev_match {
+                        Ok(prev_start)
+                    } else if is_pretty {
+                        Ok(page_start)
+                    } else {
+                        source.utf16_to_raw_offset(page_start, page_end, sel_start_u16)
+                    };
+                    before_res.and_then(|before| {
+                        source.find_prev_with_progress(
+                            &query,
+                            before,
+                            true,
+                            options,
+                            stopped,
+                            |pos, _| {
+                                progress.store(pos, Ordering::Relaxed);
+                            },
+                        )
                     })
-                    .and_then(|result| {
-                        if result.is_none() && offset > 0 {
-                            source.find_in_range_with_progress(
-                                &query,
-                                0,
-                                offset,
-                                options,
-                                stopped,
-                                |pos, _| {
-                                    progress.store(pos, Ordering::Relaxed);
-                                },
-                            )
-                        } else {
-                            Ok(result)
-                        }
-                    });
+                };
                 worker.send(Job::Searched {
                     tab: id,
                     request_id,
@@ -893,6 +1061,8 @@ impl App {
 
         let in_selection = tab.search.in_selection;
         let text = editor::text(edit);
+        let rail_changed =
+            window.sync_find_overlays(edit, Some(Arc::clone(&compiled)), Some(&text), in_selection);
         let max_u16 = editor::length(edit);
         let caret = editor::selection(edit);
         let caret_start = search::utf16_to_byte(&text, caret.start);
@@ -926,7 +1096,11 @@ impl App {
                 "No matches".into()
             };
         }
-        refresh(window.hwnd);
+        if rail_changed {
+            window.layout();
+        } else {
+            refresh(window.hwnd);
+        }
     }
 
     pub(super) fn replace_query(&mut self, win_idx: usize, all: bool) {
@@ -1010,6 +1184,17 @@ impl App {
             if let (Some(new_sel), Some(tab)) = (updated_sel, self.windows[win_idx].selected_mut())
             {
                 tab.search.in_selection = Some(new_sel);
+            }
+            let win = &self.windows[win_idx];
+            if matches!(win.panel(), Panel::Find | Panel::Replace) {
+                let next_sel = win.selected().and_then(|t| t.search.in_selection);
+                let query = win.query_text();
+                let opts = win.search_options();
+                let compiled = (!query.is_empty())
+                    .then(|| CompiledQuery::compile(&query, opts).ok())
+                    .flatten()
+                    .map(Arc::new);
+                let _ = win.sync_find_overlays(edit, compiled, Some(&output), next_sel);
             }
         }
         self.windows[win_idx].notice = if in_selection.is_some() {
@@ -1142,5 +1327,21 @@ mod tests {
         assert_eq!(h.step("keep-me", true).as_deref(), Some("second"));
         assert_eq!(h.step("ignored", false).as_deref(), Some("keep-me"));
         assert!(h.draft.is_empty());
+    }
+
+    #[test]
+    fn bl155_compute_find_tick_positions_bounds_and_normalizes() {
+        let doc = "alpha beta\n".repeat(300);
+        let compiled = CompiledQuery::compile("alpha", SearchOptions::default()).unwrap();
+        let ticks = compute_find_tick_positions(&doc, &compiled, None, 200);
+        assert_eq!(ticks.len(), 200);
+        assert!(ticks.iter().all(|&p| (0.0..=1.0).contains(&p)));
+        assert_eq!(ticks[0], 0.0);
+
+        let sub = compute_find_tick_positions(&doc, &compiled, Some((0, 22)), 200);
+        assert_eq!(sub.len(), 2);
+
+        assert!(compute_find_tick_positions("", &compiled, None, 200).is_empty());
+        assert!(compute_find_tick_positions(&doc, &compiled, None, 0).is_empty());
     }
 }

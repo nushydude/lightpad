@@ -2,6 +2,34 @@
 
 use super::*;
 
+fn format_local_epoch(secs: i64, subsec_ns: u32) -> Option<String> {
+    // FILETIME epoch is 1601-01-01 (11_644_473_600 seconds before 1970-01-01).
+    const WIN_EPOCH_DELTA: i64 = 11_644_473_600;
+    let ft_secs = secs.checked_add(WIN_EPOCH_DELTA)?;
+    if ft_secs < 0 {
+        return None;
+    }
+    let utc_100ns = (ft_secs as u64)
+        .checked_mul(10_000_000)?
+        .checked_add(u64::from(subsec_ns / 100))?;
+    let utc_ft = FILETIME {
+        dwLowDateTime: utc_100ns as u32,
+        dwHighDateTime: (utc_100ns >> 32) as u32,
+    };
+    let mut local_ft: FILETIME = unsafe { zeroed() };
+    if unsafe { FileTimeToLocalFileTime(&utc_ft, &mut local_ft) } == 0 {
+        return None;
+    }
+    let local_100ns = ((local_ft.dwHighDateTime as u64) << 32) | (local_ft.dwLowDateTime as u64);
+    let local_secs = (local_100ns / 10_000_000) as i64 - WIN_EPOCH_DELTA;
+    let offset_secs = local_secs - secs;
+    Some(edit_ops::format_local_with_offset(
+        local_secs,
+        subsec_ns,
+        offset_secs,
+    ))
+}
+
 impl App {
     pub(super) fn run_save(&mut self, win_idx: usize, action: Action) {
         use Action::*;
@@ -52,9 +80,14 @@ impl App {
     }
 
     pub(super) fn run_toggle_restore_session(&mut self, win_idx: usize) {
-        self.settings.restore_session = !self.settings.restore_session;
+        let enabled = !self.settings.restore_session;
+        self.set_restore_session(win_idx, enabled);
+    }
+
+    pub(super) fn set_restore_session(&mut self, win_idx: usize, enabled: bool) {
+        self.settings.restore_session = enabled;
         self.save_settings();
-        if self.settings.restore_session {
+        if enabled {
             let _ = self.snapshot_session();
             self.windows[win_idx].notice = if self.keeps_session() {
                 "Session & draft restore enabled".into()
@@ -542,6 +575,89 @@ impl App {
                     edit_ops::transform_case(&text, s, e, matches!(action, ToUppercase));
                 Transform::Apply(None, out, ns, ne)
             }
+            StripAnsi => {
+                let (ts, te) = edit_ops::transform_target_range(&text, s, e);
+                let (cleaned, removed) = edit_ops::strip_ansi(&text[ts..te]);
+                if removed == 0 {
+                    Transform::Notice("No ANSI escape codes found".into())
+                } else {
+                    let sfx = if removed == 1 { "" } else { "s" };
+                    let mut out = String::with_capacity(text.len() - (te - ts) + cleaned.len());
+                    out.push_str(&text[..ts]);
+                    out.push_str(&cleaned);
+                    out.push_str(&text[te..]);
+                    let ne = ts + cleaned.len();
+                    Transform::Apply(
+                        Some(format!("Stripped {removed} ANSI escape sequence{sfx}")),
+                        out,
+                        ts,
+                        ne,
+                    )
+                }
+            }
+            Base64Encode => {
+                if text.is_empty() || (s < e && text[s..e].is_empty()) {
+                    Transform::Notice("Nothing to encode".into())
+                } else {
+                    let (ts, te) = edit_ops::transform_target_range(&text, s, e);
+                    let encoded = edit_ops::base64_encode_text(&text[ts..te]);
+                    let mut out = String::with_capacity(text.len() - (te - ts) + encoded.len());
+                    out.push_str(&text[..ts]);
+                    out.push_str(&encoded);
+                    out.push_str(&text[te..]);
+                    let ne = ts + encoded.len();
+                    Transform::Apply(Some("Encoded as Base64".into()), out, ts, ne)
+                }
+            }
+            Base64Decode => {
+                match edit_ops::transform_selection_or_all(
+                    &text,
+                    s,
+                    e,
+                    edit_ops::base64_decode_text,
+                ) {
+                    Ok((out, ns, ne)) => {
+                        Transform::Apply(Some("Decoded Base64".into()), out, ns, ne)
+                    }
+                    Err(msg) => Transform::Notice(msg),
+                }
+            }
+            UrlEncode => {
+                if text.is_empty() {
+                    Transform::Notice("Nothing to encode".into())
+                } else {
+                    let (ts, te) = edit_ops::transform_target_range(&text, s, e);
+                    let encoded = edit_ops::url_encode(&text[ts..te]);
+                    let mut out = String::with_capacity(text.len() - (te - ts) + encoded.len());
+                    out.push_str(&text[..ts]);
+                    out.push_str(&encoded);
+                    out.push_str(&text[te..]);
+                    let ne = ts + encoded.len();
+                    Transform::Apply(Some("URL-encoded (RFC 3986)".into()), out, ts, ne)
+                }
+            }
+            UrlDecode => {
+                match edit_ops::transform_selection_or_all(&text, s, e, edit_ops::url_decode) {
+                    Ok((out, ns, ne)) => Transform::Apply(Some("URL-decoded".into()), out, ns, ne),
+                    Err(msg) => Transform::Notice(msg),
+                }
+            }
+            JsonToYaml => {
+                match edit_ops::transform_selection_or_all(&text, s, e, edit_ops::json_to_yaml) {
+                    Ok((out, ns, ne)) => {
+                        Transform::Apply(Some("Converted JSON to YAML".into()), out, ns, ne)
+                    }
+                    Err(msg) => Transform::Notice(msg),
+                }
+            }
+            YamlToJson => {
+                match edit_ops::transform_selection_or_all(&text, s, e, edit_ops::yaml_to_json) {
+                    Ok((out, ns, ne)) => {
+                        Transform::Apply(Some("Converted YAML to JSON".into()), out, ns, ne)
+                    }
+                    Err(msg) => Transform::Notice(msg),
+                }
+            }
             _ => Transform::None,
         };
         match outcome {
@@ -612,22 +728,86 @@ impl App {
     }
 
     pub(super) fn run_toggle_live_diagnostics(&mut self, win_idx: usize) {
-        self.settings.live_diagnostics = !self.settings.live_diagnostics;
-        let enabled = self.settings.live_diagnostics;
+        let enabled = !self.settings.live_diagnostics;
+        self.set_live_diagnostics(win_idx, enabled);
+    }
+
+    pub(super) fn set_live_diagnostics(&mut self, win_idx: usize, enabled: bool) {
+        self.settings.live_diagnostics = enabled;
         self.save_settings();
         if enabled {
-            self.windows[win_idx].notice = "Live syntax diagnostics enabled".into();
-            self.run_validation_for_active(win_idx);
+            if let Some(win) = self.windows.get_mut(win_idx) {
+                win.notice = "Live syntax diagnostics enabled".into();
+            }
+            if win_idx < self.windows.len() {
+                self.run_validation_for_active(win_idx);
+            }
         } else {
             self.validation_worker.cancel_current();
             for win in &mut self.windows {
+                let prev_rail = win.chrome.edge_rail_width(win.hwnd);
                 for tab in &mut win.tabs {
                     tab.validation = ValidationState::Idle;
                 }
+                win.sync_diagnostic_and_diff_overlays();
+                if win.chrome.edge_rail_width(win.hwnd) != prev_rail {
+                    win.layout();
+                } else {
+                    refresh(win.hwnd);
+                }
             }
             self.schedule_all_stale_panes();
-            self.windows[win_idx].notice = "Live syntax diagnostics disabled".into();
-            refresh(self.windows[win_idx].hwnd);
+            if let Some(win) = self.windows.get_mut(win_idx) {
+                win.notice = "Live syntax diagnostics disabled".into();
+                refresh(win.hwnd);
+            }
+        }
+    }
+
+    pub(super) fn run_peek_modal(&mut self, win_idx: usize, action: Action) {
+        let window = &self.windows[win_idx];
+        let Some(tab) = window.selected() else {
+            return;
+        };
+        if tab.unloaded().is_some() {
+            return;
+        }
+        let hwnd = window.hwnd;
+        let edit = window.active_edit();
+        let text = editor::text(edit);
+        let sel = editor::selection(edit);
+        let s = search::utf16_to_byte(&text, sel.start);
+        let e = search::utf16_to_byte(&text, sel.end);
+        let target = edit_ops::peek_target(&text, s, e);
+
+        let (title, result) = match action {
+            Action::PeekTimestamp => (
+                "Timestamp Peek",
+                edit_ops::peek_timestamp_with_local(target, format_local_epoch),
+            ),
+            Action::PeekJwt => {
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                (
+                    "JWT Peek (Signature NOT Verified)",
+                    edit_ops::peek_jwt_with_local(target, now_secs, |secs| {
+                        format_local_epoch(secs, 0)
+                    }),
+                )
+            }
+            _ => return,
+        };
+        match result {
+            Ok(body) => {
+                self.deferred.push_back(ModalTask::Info {
+                    hwnd,
+                    title: title.into(),
+                    text: body,
+                });
+            }
+            Err(msg) => self.windows[win_idx].set_notice(msg),
         }
     }
 
@@ -886,6 +1066,7 @@ impl App {
                     "Whitespace markers hidden".into()
                 };
                 refresh(win.hwnd);
+                self.save_settings();
             }
             ToggleHighlightCurrentLine => {
                 let win = &mut self.windows[win_idx];
@@ -895,6 +1076,7 @@ impl App {
                     editor::set_visual_aids(edit, aids);
                 }
                 refresh(win.hwnd);
+                self.save_settings();
             }
             ToggleDistractionFree => {
                 let win = &mut self.windows[win_idx];
@@ -1041,6 +1223,8 @@ impl App {
             FindAll => self.run_find_all(win_idx, false),
             FindAllTabs => self.run_find_all(win_idx, true),
             FindInFolder => self.run_find_in_folder(win_idx),
+            FilterLines => self.run_filter_lines(win_idx, false),
+            FilterLinesInvert => self.run_filter_lines(win_idx, true),
             AddCursorAbove | AddCursorBelow => self.run_add_cursor_vertical(win_idx, action),
             DuplicateLine
             | DeleteLine
@@ -1061,7 +1245,15 @@ impl App {
             | DeduplicateLines
             | TrimTrailingWhitespace
             | ToUppercase
-            | ToLowercase => self.run_text_transform(win_idx, action),
+            | ToLowercase
+            | StripAnsi
+            | Base64Encode
+            | Base64Decode
+            | UrlEncode
+            | UrlDecode
+            | JsonToYaml
+            | YamlToJson => self.run_text_transform(win_idx, action),
+            PeekTimestamp | PeekJwt => self.run_peek_modal(win_idx, action),
             FindNextFromSelection | FindPrevFromSelection => {
                 let forward = matches!(action, FindNextFromSelection);
                 self.find_from_selection(win_idx, forward);
@@ -1124,6 +1316,11 @@ impl App {
             InstallUpdate => self.run_install_update(win_idx),
             ChannelStable | ChannelPreview => self.set_update_channel(win_idx, action),
             About => self.run_about(win_idx),
+            Preferences => {
+                let window_id = self.windows[win_idx].id;
+                self.deferred
+                    .push_back(ModalTask::ShowPreferences { window_id });
+            }
             _ => self.edit_action(win_idx, action),
         }
     }
