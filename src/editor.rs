@@ -39,9 +39,9 @@ use cursors::{
     CursorState, handle_multi_cursor, multi_cursor_snapshot, show_primary, store_cursors,
 };
 use history::{
-    Edit, HistoryState, IN_MOUSE, Recording, UNDO_LIMIT, delete_quickly, handle_history,
-    insert_dropped, is_alt_backspace, prepare_drag, record_message, record_unannounced,
-    report_deletion,
+    DRAG_SOURCE, Edit, HistoryState, Recording, UNDO_LIMIT, delete_quickly, finish_ime_composition,
+    handle_history, insert_dropped, is_alt_backspace, prepare_drag, prepare_ime_composition,
+    record_message, record_unannounced, report_deletion,
 };
 use ink::{COLOR_TIMER, color_visible, invalidate_ink_view, queue_colors};
 use line_index::{LineIndex, LineIndexState, invalidate_line_index, with_line_index};
@@ -55,7 +55,7 @@ use sync::{
     SyncState, begin_typing, end_typing, is_mirror, is_simple_utf16_unit, logical_line_start,
     read_line_slice, triggers_shaping_mode,
 };
-use tom::{BASE_EVENT_MASK, InvalidateOnDrop, RedrawEventGuard, SuppressState};
+use tom::{BASE_EVENT_MASK, InvalidateOnDrop, RedrawEventGuard, SuppressState, TomFreezeGuard};
 
 pub use cursors::{
     add_cursor_vertical, add_next_occurrence, box_select_step, clear_cursors, cursor_count,
@@ -181,6 +181,11 @@ unsafe extern "system" fn edit_subclass_proc(
     if let Some(result) = handle_multi_cursor(hwnd, msg, w) {
         return result;
     }
+    match msg {
+        WM_IME_STARTCOMPOSITION => prepare_ime_composition(hwnd),
+        WM_IME_ENDCOMPOSITION | WM_KILLFOCUS => finish_ime_composition(hwnd),
+        _ => {}
+    }
     if let Some(result) = handle_history(hwnd, msg, w) {
         return result;
     }
@@ -215,10 +220,15 @@ unsafe extern "system" fn edit_subclass_proc(
         begin_typing(hwnd);
     }
     let mouse = matches!(msg, WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_TIMER);
-    let was_in_mouse = IN_MOUSE.get();
-    IN_MOUSE.set(was_in_mouse || mouse);
+    let prev_drag_source = DRAG_SOURCE.get();
+    if mouse && prev_drag_source.is_null() {
+        DRAG_SOURCE.set(hwnd);
+    }
     let result = unsafe { CallWindowProcW(orig_proc, hwnd, msg, w, l) };
-    IN_MOUSE.set(was_in_mouse);
+    DRAG_SOURCE.set(prev_drag_source);
+    if msg == WM_SIZE {
+        apply_deferred_wrap(hwnd);
+    }
     if mouse {
         record_unannounced(hwnd);
     }
@@ -643,6 +653,7 @@ pub fn is_altgr_text(ctrl: bool, alt: bool, right_alt: bool, types_text: bool) -
 }
 
 pub(super) const TM_RICHTEXT: usize = 2;
+pub(super) const SCF_DEFAULT: usize = 0x0000;
 pub(super) const SCF_SELECTION: usize = 0x0001;
 pub(super) const SCF_ALL: usize = 0x0004;
 pub(super) const CFM_COLOR: u32 = 0x4000_0000;
@@ -966,9 +977,43 @@ pub fn set_padding(control: HWND, horizontal: i32, top: i32, bottom: i32) {
     }
 }
 
+fn client_width(control: HWND) -> i32 {
+    let mut rect = RECT::default();
+    if unsafe { GetClientRect(control, &mut rect) } != 0 {
+        rect.right - rect.left
+    } else {
+        0
+    }
+}
+
+fn apply_deferred_wrap(control: HWND) {
+    let should_apply = with_state(control, |state| {
+        if state.sync.wrap_wanted && !state.sync.wrap_applied && client_width(control) > 0 {
+            state.sync.wrap_applied = true;
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false);
+    if should_apply {
+        message(control, SET_TARGET, 0, 0);
+        invalidate_ink_view(control);
+    }
+}
+
 pub fn set_view(control: HWND, wrap: bool, zoom: usize) {
-    message(control, SET_TARGET, 0, isize::from(!wrap));
+    // Subclassed editors defer word wrap until they have a non-zero layout width so RichEdit
+    // avoids pathological reflow during initial creation/load. Non-subclassed preview controls
+    // receive SET_TARGET immediately.
+    let defer = wrap && client_width(control) <= 0 && with_state(control, |_| ()).is_some();
+    let apply_wrap = wrap && !defer;
+    message(control, SET_TARGET, 0, isize::from(!apply_wrap));
     message(control, SET_ZOOM, zoom, 100);
+    with_state(control, |state| {
+        state.sync.wrap_wanted = wrap;
+        state.sync.wrap_applied = apply_wrap;
+    });
     invalidate_ink_view(control);
 }
 
@@ -994,27 +1039,60 @@ pub fn paste_plain_text(control: HWND) {
 }
 
 pub fn load(control: HWND, text: &str, read_only: bool) {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    load_utf16(control, &units, read_only);
+}
+
+/// Streams UTF-16 code units directly into `control` without a UTF-16 → UTF-8 → UTF-16
+/// round-trip. Suppresses redraw/events and freezes TOM layout, applies default ink before
+/// streaming, and defers word-wrap target layout until the control has a non-zero width.
+pub fn load_utf16(control: HWND, units: &[u16], read_only: bool) {
     clear_cursors(control);
-    let dark = with_state(control, |state| {
+    let (dark, wrap_wanted) = with_state(control, |state| {
         state.overlay.ink = None;
         state.history.pending_drop_caret = None;
         state.history.pending_drop_units = None;
-        state.overlay.dark
+        state.history.composing = false;
+        (state.overlay.dark, state.sync.wrap_wanted)
     })
-    .unwrap_or(false);
+    .unwrap_or((false, false));
     let default_color = crate::highlight::default_color(dark);
-    message(control, EM_SETREADONLY, 0, 0);
-    let units: Vec<u16> = text.encode_utf16().collect();
+    let _guard = RedrawEventGuard::suppress(control, InvalidateOnDrop::IfShown);
+    let _tom = TomFreezeGuard::acquire(control);
     let _quiet = Recording::quiet(control);
-    stream_plain(control, &units, 0);
-    invalidate_line_index(control);
+    message(control, EM_SETREADONLY, 0, 0);
+    // Stream in no-wrap mode so RichEdit avoids repeated pathological line-breaking reflow on
+    // long space-free stretches and emoji-dense text; restore wrap afterwards only once width > 0.
+    if wrap_wanted {
+        message(control, SET_TARGET, 0, 1);
+    }
+    // Clear existing text first so setting default ink is O(1), then apply default ink before
+    // streaming so RichEdit never re-runs a full-document format pass over the loaded text.
+    stream_plain(control, &[], 0);
     let base_cf = CharFormatW::color(default_color);
+    message(
+        control,
+        SET_CHAR_FORMAT,
+        SCF_DEFAULT,
+        &base_cf as *const CharFormatW as isize,
+    );
     message(
         control,
         SET_CHAR_FORMAT,
         SCF_ALL,
         &base_cf as *const CharFormatW as isize,
     );
+    stream_plain(control, units, 0);
+    if wrap_wanted {
+        let has_width = client_width(control) > 0;
+        if has_width {
+            message(control, SET_TARGET, 0, 0);
+        }
+        with_state(control, |state| {
+            state.sync.wrap_applied = has_width;
+        });
+    }
+    invalidate_line_index(control);
     message(control, EM_EMPTYUNDOBUFFER, 0, 0);
     message(control, EM_SETMODIFY, 0, 0);
     message(control, EM_SETREADONLY, usize::from(read_only), 0);

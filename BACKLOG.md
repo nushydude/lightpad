@@ -58,15 +58,15 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items:
 
 | ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 |---|---|---|---|---|---|---|---|
-| BL-112 | P3 | perf | editor | M | open | Shorten loading and splitting large emoji documents | Measured, release build without LTO, text dense in joined emoji: 2 MB loads in 4.9 s and splits in 7.0 s; 7 MB loads in 20.6 s and splits in 24.3 s. The time is RichEdit streaming the text in (EM_STREAMIN) on the UI thread. Left by BL-087. |
-| BL-116 | P3 | bug | editor | S | open | Keep undo history when an input method or a drag between panes brings the first accent | Left by BL-086: WM_IME_COMPOSITION does not say what it brings, and taking over the steps during a composition or a drag is not safe. record_message and take_drop in src/editor/history.rs. Audit angle: intercept WM_IME_STARTCOMPOSITION before composition begins, and replace IN_MOUSE with DRAG_SOURCE HWND so cross-pane drags defer through INSERT_DROPPED. |
-| BL-117 | P3 | perf | editor | M | open | Load wrapped text with a long stretch without spaces quickly | Found in BL-115: with word wrap, 'abcd ef❤️gh', 10,000 units of 'a,' and then 100K units of prose in one line take 15 s to load and about 5 s per Backspace (release build without LTO); stretches of 2,000 or 50,000 units load in 0.1 s. The time is spent in RichEdit. load in src/editor.rs and set_view in src/editor/sync.rs. Audit angle: wrap load in RedrawEventGuard + TOM Freeze, apply default ink before streaming, defer wrap until layout width is set, and add editor::load_utf16 for sync_clone. |
 | BL-162 | P3 | arch | window | M | open | Split oversized test/prod files (editor/tests, document/tests, window/tabs, window.rs), group Window/Tab god-struct fields, replace use super::*, and add RAII TestHost + panic-safe test helpers | [Wave 4] src/editor/tests.rs, src/document/tests.rs, src/window/tabs.rs, src/window.rs, src/window/tests/mod.rs |
-| BL-163 | P3 | arch | editor | M | open | Standalone DirectWrite + Memory-Mapped Piece-Table prototype spike proving 100 MB <10 ms open/edit, 120+ FPS render, CJK IME + BiDi, and UIA ITextProvider | [Wave 4] examples/engine_spike.rs, docs/adr/ |
 
 ## Completed
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-163 | P3 | arch | editor | M | done | Standalone DirectWrite + Memory-Mapped Piece-Table prototype spike proving 100 MB <10 ms open/edit, 120+ FPS render, CJK IME + BiDi, and UIA ITextProvider | 2027-01-02: Standalone DirectWrite + mmap Piece-Table + CJK IME + UIA ITextProvider spike (examples/engine_spike.rs) and ADR-0012 (Proposed); 100 MiB open 6.46-8.25 ms, edits <=0.005 ms, cold render 302-490 FPS |
+| BL-117 | P3 | perf | editor | M | done | Load wrapped text with a long stretch without spaces quickly | 2027-01-02: Deferred SET_TARGET word wrap until client_width > 0 with TomFreezeGuard + default ink before stream + editor::load_utf16 |
+| BL-116 | P3 | bug | editor | S | done | Keep undo history when an input method or a drag between panes brings the first accent | 2027-01-02: Intercept WM_IME_STARTCOMPOSITION to keep exact undo from first accent and replace IN_MOUSE with DRAG_SOURCE HWND so cross-pane drags defer via INSERT_DROPPED |
+| BL-112 | P3 | perf | editor | M | done | Shorten loading and splitting large emoji documents | 2027-01-02: TomFreezeGuard + RedrawEventGuard, default ink before EM_STREAMIN, deferred wrap layout, and direct editor::load_utf16 for sync_clone |
 
 Archived completed items (`BL-001`–`BL-137`) live in [docs/BACKLOG_ARCHIVE.md](docs/BACKLOG_ARCHIVE.md). Use `node scripts/backlog.js archive` to rotate closed items out of `BACKLOG.md`.

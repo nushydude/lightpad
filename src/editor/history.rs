@@ -31,9 +31,10 @@ use super::{
 use super::{DELETE_QUICKLY, QUICK_DELETIONS};
 
 thread_local! {
-    /// RichEdit is handling the mouse in one of the editors. Dragging text out of it happens
-    /// within that.
-    pub(super) static IN_MOUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The editor whose mouse message RichEdit is currently handling. Dragging text out of it
+    /// happens within that, so a drop on the same HWND is an intra-pane drag while a drop on any
+    /// other HWND is a cross-pane drag.
+    pub(super) static DRAG_SOURCE: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) };
 }
 
 /// Exact edit delta captured for the outermost active `Recording`, avoiding a full-doc copy/diff.
@@ -62,6 +63,8 @@ pub(super) struct HistoryState {
     pub(super) pending_delta: PendingDelta,
     /// Where the caret was before text was dropped that `exact` does not have yet.
     pub(super) pending_drop_caret: Option<i32>,
+    /// Whether an IME composition is active (between `WM_IME_STARTCOMPOSITION` and end/killfocus).
+    pub(super) composing: bool,
     /// Dropped text that is inserted once the drop is over.
     pub(super) pending_drop_units: Option<Vec<u16>>,
 }
@@ -478,15 +481,17 @@ pub fn records_drops(control: HWND) -> bool {
 /// drop is over: RichEdit crashes if its undo changes during a drag.
 pub fn take_drop(control: HWND, units: Vec<u16>) -> bool {
     let sel = selection(control);
-    if IN_MOUSE.get() {
-        // The text comes from an editor, which removes it from its old place right after this, so
-        // it can't wait. `prepare_drag` has started the history if the drag stays in one editor.
+    if DRAG_SOURCE.get() == control {
+        // The text comes from this same editor, which removes it from its old place right after
+        // this, so it can't wait. `prepare_drag` has started the history if needed.
         with_state(control, |state| {
             state.history.shaping_locked |= units.iter().copied().any(triggers_shaping_mode);
             state.history.pending_drop_caret = state.history.exact.is_some().then_some(sel.start);
         });
         return false;
     }
+    // External drops and cross-pane drags (`DRAG_SOURCE != control`) defer through
+    // `INSERT_DROPPED` whenever exact history or shaping-mode protection is needed.
     let edit = Edit::Span(sel, &units);
     if records_natively(control) && !edit.unsettles(control) && !needs_exact_history(control, &edit)
     {
@@ -515,7 +520,7 @@ pub(super) fn insert_dropped(control: HWND, at: i32) {
 pub(super) fn record_unannounced(control: HWND) {
     let Some((len, dropped)) = with_state(control, |state| {
         // A move is one step, and is over once RichEdit has handled the mouse.
-        if state.history.recording_depth > 0 || IN_MOUSE.get() {
+        if state.history.recording_depth > 0 || DRAG_SOURCE.get() == control {
             return None;
         }
         let len = state.history.exact.as_ref()?.text().len();
@@ -580,9 +585,11 @@ impl Recording {
                     start_history(control);
                 }
             }
-            // Everything in it is undone, so RichEdit can start again.
+            // Everything in it is undone, so RichEdit can start again (unless IME composition is active).
             Some(false) => {
-                if !needs_exact_history(control, &edit) {
+                let composing =
+                    with_state(control, |state| state.history.composing).unwrap_or(false);
+                if !composing && !needs_exact_history(control, &edit) {
                     end_history(control);
                 }
             }
@@ -652,6 +659,44 @@ pub(super) fn record(control: HWND, before: i32, after: i32, kind: EditKind) {
         if let Some(history) = state.history.exact.as_mut() {
             history.record(now, before, after, kind);
         }
+    });
+}
+
+/// Captures exact undo history before an IME composition begins, since `WM_IME_COMPOSITION` does
+/// not reveal in advance whether it will insert a character that forces RichEdit into shaping
+/// mode and wipes its native undo stack.
+pub(super) fn prepare_ime_composition(control: HWND) {
+    if is_read_only(control) {
+        return;
+    }
+    let Some((is_mirror, recording_depth, shaping_locked, has_exact)) =
+        with_state(control, |state| {
+            (
+                state.sync.is_mirror,
+                state.history.recording_depth,
+                state.history.shaping_locked,
+                state.history.exact.is_some(),
+            )
+        })
+    else {
+        return;
+    };
+    if is_mirror || recording_depth > 0 {
+        return;
+    }
+    with_state(control, |state| {
+        state.history.composing = true;
+    });
+    if has_exact || shaping_locked {
+        return;
+    }
+    start_history(control);
+}
+
+/// Clears the active IME composition marker on `WM_IME_ENDCOMPOSITION` or `WM_KILLFOCUS`.
+pub(super) fn finish_ime_composition(control: HWND) {
+    with_state(control, |state| {
+        state.history.composing = false;
     });
 }
 

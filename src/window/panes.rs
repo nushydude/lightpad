@@ -562,8 +562,10 @@ impl Window {
             None
         } else {
             let view = (self.clone_tab == id).then(|| editor::view_state(self.split_clone));
-            editor::load(self.split_clone, &editor::text(edit), read_only);
-            // Text with half a surrogate pair does not survive the conversion to a string.
+            let units = editor::raw_utf16(edit);
+            editor::load_utf16(self.split_clone, &units, read_only);
+            // Direct UTF-16 streaming avoids the UTF-16 -> UTF-8 -> UTF-16 round-trip and
+            // preserves exact code units (including unpaired surrogates).
             agree = read_only
                 || !matches!(
                     editor::mirror(edit, self.split_clone, false),

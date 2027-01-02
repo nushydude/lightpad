@@ -60,6 +60,10 @@ pub(super) struct SyncState {
     pub(super) is_mirror: bool,
     /// An edit made by this module that `text_edited` is about to hear of.
     pub(super) noted: Option<Change>,
+    /// Whether word wrap was requested via `set_view`.
+    pub(super) wrap_wanted: bool,
+    /// Whether `SET_TARGET(0, 0)` has been applied for the current `wrap_wanted`.
+    pub(super) wrap_applied: bool,
 }
 
 /// One replaced span in UTF-16 units: `start..old_end` became `start..new_end`.

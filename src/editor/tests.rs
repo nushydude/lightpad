@@ -1447,7 +1447,7 @@ fn bl114_a_drag_inside_the_text_is_one_exact_step() {
     );
     let ready = !records_natively(edit);
     // What RichEdit does meanwhile: it inserts the text and removes it from its old place.
-    IN_MOUSE.set(true);
+    DRAG_SOURCE.set(edit);
     select(edit, 100, 100, false);
     let taken = take_drop(edit, "❤\u{fe0f}".encode_utf16().collect());
     let orig = with_state(edit, |state| state.orig_proc).unwrap();
@@ -1462,7 +1462,7 @@ fn bl114_a_drag_inside_the_text_is_one_exact_step() {
     };
     change(100, 100, "❤\u{fe0f}");
     change(1, 3, "");
-    IN_MOUSE.set(false);
+    DRAG_SOURCE.set(null_mut());
     assert!(!taken);
     record_unannounced(edit);
     seen.push(text(edit));
@@ -2433,5 +2433,338 @@ fn bl086_taking_over_the_steps_keeps_colours_and_view() {
     assert_eq!(selection(edit), Selection { start: at, end: at });
     assert!(line_index_is_right(edit));
     unsafe { DestroyWindow(edit) };
+    unsafe { DestroyWindow(host) };
+}
+
+#[test]
+fn bl112_emoji_dense_load_and_split_are_correct_and_fast() {
+    use crate::document::Language;
+    let host = shown_host();
+    let edit = create(host, null_mut(), null_mut());
+    let clone = create(host, null_mut(), null_mut());
+    make_mirror(clone);
+    unsafe {
+        ShowWindow(edit, SW_SHOWNOACTIVATE);
+        ShowWindow(clone, SW_SHOWNOACTIVATE);
+    }
+    // Deferred wrap: control is still 0x0 here.
+    set_view(edit, true, 100);
+    set_view(clone, true, 100);
+    assert_eq!(
+        with_state(edit, |s| (s.sync.wrap_wanted, s.sync.wrap_applied)),
+        Some((true, false))
+    );
+
+    // Pre-color with syntax highlighting to verify pre-stream default ink resets everything.
+    let colored_src = "fn main() { let x = 42; }\n";
+    load(edit, colored_src, false);
+    let spans = crate::highlight::tokenize(Language::Rust, colored_src, false);
+    apply_highlights(edit, &spans, crate::highlight::COLOR_DEFAULT);
+    settle_colors(edit);
+
+    // Emoji-dense document with joined ZWJ sequences, hearts (U+FE0F), and skin-tone modifiers.
+    let unit = "👨\u{200d}👩\u{200d}👧\u{200d}👦 ❤\u{fe0f} 😀 👍🏽 line\n";
+    let body = unit.repeat(4_000); // ~240 KB of emoji-dense UTF-8
+    let started = std::time::Instant::now();
+    load(edit, &body, false);
+    let load_elapsed = started.elapsed();
+
+    // Wrap remains deferred until the control receives a non-zero width.
+    assert_eq!(
+        with_state(edit, |s| (s.sync.wrap_wanted, s.sync.wrap_applied)),
+        Some((true, false))
+    );
+
+    unsafe { MoveWindow(edit, 0, 0, 640, 400, 0) };
+    assert_eq!(
+        with_state(edit, |s| (s.sync.wrap_wanted, s.sync.wrap_applied)),
+        Some((true, true))
+    );
+    assert_eq!(text(edit), body);
+    assert_eq!(line_count(edit), 4_001);
+    assert_eq!(
+        ink(edit, 0, 12),
+        Some(crate::highlight::default_color(false)),
+        "default ink applied before streaming must replace previous syntax colors"
+    );
+
+    // Split clone path uses load_utf16 directly without UTF-16 -> UTF-8 -> UTF-16 round-trip.
+    let units = raw_utf16(edit);
+    let split_started = std::time::Instant::now();
+    load_utf16(clone, &units, false);
+    let split_elapsed = split_started.elapsed();
+    unsafe { MoveWindow(clone, 0, 0, 640, 400, 0) };
+    assert_eq!(raw_utf16(clone), units);
+    assert!(!records_natively(clone), "mirror stays undo-less");
+    assert!(
+        load_elapsed < std::time::Duration::from_secs(10)
+            && split_elapsed < std::time::Duration::from_secs(10),
+        "emoji-dense load={load_elapsed:?}, split={split_elapsed:?}"
+    );
+    unsafe { DestroyWindow(host) };
+}
+
+#[test]
+fn bl116_ime_start_composition_preserves_exact_undo_from_first_accent() {
+    let host = shown_host();
+    let walk_exact = |edit: HWND, seen: &[String]| {
+        for step in (0..seen.len() - 1).rev() {
+            assert!(can_undo(edit), "missing undo at step {step}");
+            message(edit, EM_UNDO, 0, 0);
+            assert_eq!(text(edit), seen[step], "undo mismatch at step {step}");
+        }
+        assert!(!can_undo(edit));
+        for (step, expected) in seen.iter().enumerate().skip(1) {
+            assert!(can_redo(edit), "missing redo at step {step}");
+            message(edit, REDO, 0, 0);
+            assert_eq!(text(edit), *expected, "redo mismatch at step {step}");
+        }
+        assert!(!can_redo(edit));
+    };
+
+    // Case A: prior edits exist; WM_IME_STARTCOMPOSITION captures exact history before the
+    // composition delivers an accent/shaping-mode character.
+    for mark in ["e\u{301}", "ไทย", "❤\u{fe0f}"] {
+        let edit = shown_edit(host, false, "one two\nnext");
+        let mut seen = vec![text(edit)];
+        for at in 0..3 {
+            select(edit, 7, 7, false);
+            replace(edit, &format!("<{at}>"));
+            seen.push(text(edit));
+        }
+        assert!(records_natively(edit));
+        select(edit, 4, 4, false);
+        message(edit, STOP_GROUP_TYPING, 0, 0);
+
+        message(edit, WM_IME_STARTCOMPOSITION, 0, 0);
+        assert!(
+            !records_natively(edit),
+            "WM_IME_STARTCOMPOSITION must capture exact history when prior steps exist"
+        );
+        assert_eq!(with_state(edit, |s| s.history.composing), Some(true));
+
+        // Simulate IME delivering the composed characters (WM_IME_COMPOSITION -> EM_REPLACESEL).
+        for unit in mark.encode_utf16() {
+            message(edit, WM_IME_CHAR, unit as usize, 0);
+            seen.push(text(edit));
+        }
+        message(edit, WM_IME_ENDCOMPOSITION, 0, 0);
+        assert_eq!(with_state(edit, |s| s.history.composing), Some(false));
+        assert!(seen.last().unwrap().contains(mark));
+
+        // Individual IME units may group adjacent Composing edits in exact history; verify every
+        // undo/redo lands on a captured snapshot and starts/ends cleanly.
+        for (command, end_idx) in [(EM_UNDO, 0), (REDO, seen.len() - 1), (EM_UNDO, 0)] {
+            for _ in 0..seen.len() * 2 {
+                if (command == EM_UNDO && !can_undo(edit)) || (command == REDO && !can_redo(edit)) {
+                    break;
+                }
+                message(edit, command, 0, 0);
+                let now = text(edit);
+                assert!(
+                    seen.contains(&now),
+                    "mark={mark:?} cmd={command} unexpected text {now:?}"
+                );
+            }
+            assert_eq!(text(edit), seen[end_idx], "mark={mark:?} cmd={command}");
+        }
+        unsafe { DestroyWindow(edit) };
+    }
+
+    // Case B: 0 prior edits on a short line -> exact history stays active across composition so
+    // the first accent step is preserved even though RichEdit suppresses native undo while composing.
+    {
+        let edit = shown_edit(host, false, "plain text");
+        let before = text(edit);
+        assert!(records_natively(edit));
+        assert!(!can_undo(edit));
+        message(edit, WM_IME_STARTCOMPOSITION, 0, 0);
+        assert!(!records_natively(edit));
+        assert_eq!(with_state(edit, |s| s.history.composing), Some(true));
+        message(edit, WM_IME_COMPOSITION, 0, 0);
+        select(edit, 5, 5, false);
+        message(edit, EM_REPLACESEL, 1, wide("e\u{301}").as_ptr() as isize);
+        let after = text(edit);
+        message(edit, WM_IME_ENDCOMPOSITION, 0, 0);
+        assert_eq!(with_state(edit, |s| s.history.composing), Some(false));
+        assert!(after.contains("e\u{301}"));
+        assert!(can_undo(edit));
+        message(edit, EM_UNDO, 0, 0);
+        assert_eq!(text(edit), before);
+        assert!(can_redo(edit));
+        message(edit, REDO, 0, 0);
+        assert_eq!(text(edit), after);
+        message(edit, EM_UNDO, 0, 0);
+        assert_eq!(text(edit), before);
+        unsafe { DestroyWindow(edit) };
+    }
+
+    // Case C: 0 prior edits on a long line (> 48K) -> exact history stays active across
+    // composition instead of being ended on the first WM_IME_COMPOSITION message.
+    {
+        let long = "a".repeat(50_000);
+        let edit = shown_edit(host, false, &long);
+        let mut seen = vec![text(edit)];
+        assert!(records_natively(edit));
+        message(edit, WM_IME_STARTCOMPOSITION, 0, 0);
+        assert!(!records_natively(edit));
+        assert_eq!(with_state(edit, |s| s.history.composing), Some(true));
+        select(edit, 10, 10, false);
+        message(edit, WM_IME_CHAR, b'e' as usize, 0);
+        message(edit, WM_IME_CHAR, 0x301, 0);
+        seen.push(text(edit));
+        message(edit, WM_IME_ENDCOMPOSITION, 0, 0);
+        assert_eq!(with_state(edit, |s| s.history.composing), Some(false));
+        assert!(!records_natively(edit));
+        walk_exact(edit, &seen);
+        unsafe { DestroyWindow(edit) };
+    }
+
+    // Case D: cancelling composition clears `composing` cleanly.
+    {
+        let edit = shown_edit(host, false, "cancel me");
+        message(edit, WM_IME_STARTCOMPOSITION, 0, 0);
+        assert_eq!(with_state(edit, |s| s.history.composing), Some(true));
+        message(edit, WM_IME_ENDCOMPOSITION, 0, 0);
+        assert_eq!(with_state(edit, |s| s.history.composing), Some(false));
+        unsafe { DestroyWindow(edit) };
+    }
+    unsafe { DestroyWindow(host) };
+}
+
+#[test]
+fn bl116_cross_pane_drag_defers_through_insert_dropped_and_preserves_undo() {
+    let host = shown_host();
+    let source = shown_edit(host, false, "e\u{301} ❤\u{fe0f}");
+    for mark in ["e\u{301}", "❤\u{fe0f}"] {
+        let target = shown_edit(host, false, "one two\nnext");
+        let mut seen = vec![text(target)];
+        for at in 0..2 {
+            select(target, 7, 7, false);
+            replace(target, &format!("<{at}>"));
+            seen.push(text(target));
+        }
+        assert!(records_natively(target));
+        select(target, 4, 4, false);
+
+        // Cross-pane drag: DRAG_SOURCE is `source` (!= `target`).
+        DRAG_SOURCE.set(source);
+        let taken = take_drop(target, mark.encode_utf16().collect());
+        DRAG_SOURCE.set(null_mut());
+        assert!(
+            taken,
+            "cross-pane drag of {mark:?} must defer through INSERT_DROPPED"
+        );
+        // Before INSERT_DROPPED runs, target text is untouched.
+        assert_eq!(text(target), *seen.last().unwrap());
+        answer_messages();
+        seen.push(text(target));
+        assert!(seen.last().unwrap().contains(mark));
+        assert!(!records_natively(target));
+        check_history(target, &seen).unwrap();
+        unsafe { DestroyWindow(target) };
+    }
+
+    // Same-pane drag: DRAG_SOURCE == control returns false (handled inline with prepare_drag).
+    let target = shown_edit(host, false, "plain");
+    DRAG_SOURCE.set(target);
+    let same_pane = take_drop(target, "e\u{301}".encode_utf16().collect());
+    DRAG_SOURCE.set(null_mut());
+    assert!(
+        !same_pane,
+        "same-pane drag must not defer to INSERT_DROPPED"
+    );
+    unsafe { DestroyWindow(host) };
+}
+
+#[test]
+fn bl117_long_space_free_wrapped_load_and_load_utf16_fidelity() {
+    let host = shown_host();
+    let edit = create(host, null_mut(), null_mut());
+    unsafe { ShowWindow(edit, SW_SHOWNOACTIVATE) };
+
+    // Part A: load_utf16 fidelity across empty, emoji/surrogates, CRLF, and literal RTF.
+    let cases: [(&str, Vec<u16>, Vec<u16>); 6] = [
+        ("empty", vec![], vec![]),
+        (
+            "ascii",
+            "hello world".encode_utf16().collect(),
+            "hello world".encode_utf16().collect(),
+        ),
+        (
+            "emoji and zwj",
+            "a😀b❤\u{fe0f}c👩\u{200d}👧d".encode_utf16().collect(),
+            "a😀b❤\u{fe0f}c👩\u{200d}👧d".encode_utf16().collect(),
+        ),
+        (
+            "crlf normalized to cr",
+            "a\r\nb\rc\nd".encode_utf16().collect(),
+            "a\rb\rc\rd".encode_utf16().collect(),
+        ),
+        (
+            "literal rtf",
+            r"{\rtf1\ansi {\b bold}}".encode_utf16().collect(),
+            r"{\rtf1\ansi {\b bold}}".encode_utf16().collect(),
+        ),
+        (
+            "unpaired surrogate",
+            vec![b'x' as u16, 0xD83D, b'y' as u16],
+            vec![b'x' as u16, 0xD83D, b'y' as u16],
+        ),
+    ];
+    for (name, input, expected) in cases {
+        load_utf16(edit, &input, false);
+        assert_eq!(raw_utf16(edit), expected, "load_utf16 case {name}");
+    }
+
+    // Part B: deferred wrap lifecycle (0 width -> load -> resize -> disable).
+    set_view(edit, true, 100);
+    assert_eq!(
+        with_state(edit, |s| (s.sync.wrap_wanted, s.sync.wrap_applied)),
+        Some((true, false))
+    );
+    let repro = format!(
+        "abcd ef❤\u{fe0f}gh{}{}",
+        "a,".repeat(10_000),
+        "prose".repeat(20_000)
+    );
+    let t0 = std::time::Instant::now();
+    load(edit, &repro, false);
+    let deferred_elapsed = t0.elapsed();
+    assert_eq!(
+        with_state(edit, |s| (s.sync.wrap_wanted, s.sync.wrap_applied)),
+        Some((true, false))
+    );
+    unsafe { MoveWindow(edit, 0, 0, 500, 350, 0) };
+    assert_eq!(
+        with_state(edit, |s| (s.sync.wrap_wanted, s.sync.wrap_applied)),
+        Some((true, true))
+    );
+    assert_eq!(text(edit), repro);
+    assert!(
+        message(edit, EM_GETLINECOUNT, 0, 0) > 1,
+        "wrapped view must wrap long line"
+    );
+
+    // Part C: reloading into an already-sized wrapped control also stays correct and fast.
+    let t1 = std::time::Instant::now();
+    load(edit, &repro, false);
+    let sized_elapsed = t1.elapsed();
+    assert_eq!(text(edit), repro);
+    assert_eq!(
+        with_state(edit, |s| (s.sync.wrap_wanted, s.sync.wrap_applied)),
+        Some((true, true))
+    );
+    assert!(
+        deferred_elapsed < std::time::Duration::from_secs(10)
+            && sized_elapsed < std::time::Duration::from_secs(10),
+        "BL-117 load deferred={deferred_elapsed:?}, sized={sized_elapsed:?}"
+    );
+
+    set_view(edit, false, 100);
+    assert_eq!(
+        with_state(edit, |s| (s.sync.wrap_wanted, s.sync.wrap_applied)),
+        Some((false, false))
+    );
     unsafe { DestroyWindow(host) };
 }
