@@ -160,13 +160,22 @@ fn push(ops: &mut Vec<EditOp>, op: EditOp, count: usize) {
     ops.resize(ops.len() + count, op);
 }
 
-/// Appends the shortest edit from `a` to `b`, or returns false when that takes too much work.
-fn solve(mut a: &[u64], mut b: &[u64], steps: &mut usize, ops: &mut Vec<EditOp>) -> bool {
+fn trim_common<'a>(a: &'a [u64], b: &'a [u64]) -> (usize, &'a [u64], &'a [u64], usize) {
     let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    (a, b) = (&a[prefix..], &b[prefix..]);
-    let same_end = a.iter().rev().zip(b.iter().rev());
-    let suffix = same_end.take_while(|(x, y)| x == y).count();
-    (a, b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
+    let (a, b) = (&a[prefix..], &b[prefix..]);
+    let suffix = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (a, b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
+    (prefix, a, b, suffix)
+}
+
+/// Appends the shortest edit from `a` to `b`, or returns false when that takes too much work.
+fn solve(a: &[u64], b: &[u64], steps: &mut usize, ops: &mut Vec<EditOp>) -> bool {
+    let (prefix, a, b, suffix) = trim_common(a, b);
     push(ops, EditOp::Equal, prefix);
     if a.is_empty() || b.is_empty() {
         push(ops, EditOp::Remove, a.len());
@@ -253,8 +262,11 @@ fn solve_between_anchors(a: &[u64], b: &[u64], steps: &mut usize, ops: &mut Vec<
         let done = ops.len();
         if !solve(gap_a, gap_b, steps, ops) {
             ops.truncate(done);
-            push(ops, EditOp::Remove, gap_a.len());
-            push(ops, EditOp::Insert, gap_b.len());
+            let (prefix, mid_a, mid_b, suffix) = trim_common(gap_a, gap_b);
+            push(ops, EditOp::Equal, prefix);
+            push(ops, EditOp::Remove, mid_a.len());
+            push(ops, EditOp::Insert, mid_b.len());
+            push(ops, EditOp::Equal, suffix);
         }
         if to_a < a.len() {
             ops.push(EditOp::Equal);
@@ -471,5 +483,26 @@ mod tests {
             right,
             [band(DiffKind::Added, 1, 2), band(DiffKind::Changed, 3, 4)]
         );
+    }
+
+    #[test]
+    fn bl145_fallback_preserves_common_prefix_and_suffix() {
+        let mut left = vec!["hdr".to_owned(); 20];
+        let mut right = vec!["hdr".to_owned(); 20];
+        left.extend(["a", "b", "c"].repeat(4_000).into_iter().map(str::to_owned));
+        right.extend(
+            ["c", "x", "x", "b"]
+                .repeat(4_000)
+                .into_iter()
+                .map(str::to_owned),
+        );
+        left.extend(vec!["ftr".to_owned(); 15]);
+        right.extend(vec!["ftr".to_owned(); 15]);
+        let res = diff_lines(&left.join("\n"), &right.join("\n"));
+        assert_eq!(res.hunks.len(), 1);
+        assert_eq!(res.hunks[0].left_line, 21);
+        assert_eq!(res.hunks[0].right_line, 21);
+        assert_eq!((res.changed_lines, res.added_lines), (12_000, 4_000));
+        assert_eq!(rebuilt(&res, &left, &right), right);
     }
 }

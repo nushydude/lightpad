@@ -46,6 +46,12 @@ enum EncodingHint {
     Preferred(Encoding),
 }
 
+pub(super) fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 pub(super) fn read_up_to(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     let mut used = 0;
     while used < buf.len() {
@@ -189,9 +195,10 @@ fn open_large_file(
     cancelled: &impl Fn() -> bool,
     on_progress: &mut impl FnMut(u64, u64),
 ) -> io::Result<Opened> {
+    let bom = bom.min(len as usize);
     file.seek(SeekFrom::Start(bom as u64))?;
     let mut sample = vec![0; (64 * 1024).min(PAGE_BYTES as usize)];
-    let n = file.read(&mut sample)?;
+    let n = read_up_to(&mut file, &mut sample)?;
     if cancelled() {
         return Err(interrupted("Open cancelled"));
     }
@@ -236,7 +243,11 @@ fn open_large_file(
     };
     on_progress(len, len);
     // A writer may be halfway through a UTF-16 unit.
-    let odd = if utf16 { (len - bom as u64) % 2 } else { 0 };
+    let odd = if utf16 {
+        len.saturating_sub(bom as u64) % 2
+    } else {
+        0
+    };
     let mut opened = LargeFile {
         file,
         len: len - odd,
@@ -318,7 +329,7 @@ pub fn follow(path: &Path, from: &FollowFrom) -> io::Result<Followed> {
         format: from.format,
         tail: Vec::new(),
     };
-    let seen = from.len - from.tail.len() as u64;
+    let seen = from.len.saturating_sub(from.tail.len() as u64);
     let restarted = len < from.len || now.read_at(seen, from.tail.len())? != from.tail;
     if restarted {
         if !from.to_end {
@@ -330,7 +341,7 @@ pub fn follow(path: &Path, from: &FollowFrom) -> io::Result<Followed> {
             encoding => (encoding, 0),
         });
         now.encoding = encoding;
-        now.bom = bom as u64;
+        now.bom = (bom as u64).min(now.len);
         now.format = FileFormat {
             no_bom: bom == 0 && matches!(encoding, Encoding::Utf16Le | Encoding::Utf16Be),
             ..from.format.with_encoding(encoding)
@@ -345,11 +356,11 @@ pub fn follow(path: &Path, from: &FollowFrom) -> io::Result<Followed> {
     let start = if from.to_end {
         if !restarted && now.len.saturating_sub(from.start) <= ROOM {
             Some(from.start)
-        } else if now.len - now.bom <= ROOM {
+        } else if now.len.saturating_sub(now.bom) <= ROOM {
             Some(now.bom)
         } else {
             // Room for more text, so that the page does not change with every new line.
-            Some(now.line_start_after(now.len - PAGE_BYTES / 2)?)
+            Some(now.line_start_after(now.len.saturating_sub(PAGE_BYTES / 2))?)
         }
     } else {
         at_end.then_some(from.start)
@@ -375,11 +386,7 @@ pub fn save(
     } else {
         path
     };
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent_dir(path))?;
     let normalized = if text.contains('\r') {
         std::borrow::Cow::Owned(normalize(text.to_owned()))
     } else {
@@ -672,7 +679,7 @@ pub(super) fn write_in_place(
     let mut backup = tempfile::Builder::new()
         .prefix(&prefix)
         .suffix(".bak")
-        .tempfile_in(path.parent().unwrap_or(Path::new("")))?;
+        .tempfile_in(parent_dir(path))?;
     io::copy(&mut file, &mut backup)?;
     backup.as_file().sync_all()?;
     let len = new.seek(SeekFrom::End(0))?;

@@ -19,10 +19,11 @@ use super::{
     message,
     overlays::safe_boundary_step,
     preview::{SFF_SELECTION, stream_plain},
-    raw_utf16, replace_selection, select, selection, subclass_state,
+    raw_utf16, replace_selection, select, selection,
     tom::{
         EditCollection, InvalidateOnDrop, RedrawEventGuard, TOM_RESUME, TOM_SUSPEND, TextDocument,
     },
+    with_state,
 };
 
 /// Text typed in a mirror and repeated in the control that keeps the history.
@@ -239,34 +240,40 @@ pub(super) fn begin_typing(control: HWND) {
     let simple = simple_units(control, (sel.start - 1).max(0), (sel.start + 1).min(len)).is_some()
         && (end == sel.start
             || simple_units(control, (end - 1).max(0), (end + 1).min(len)).is_some());
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         state.sync.typing = Some(PendingTyping {
             before: sel,
             old_len: len,
             simple,
         });
-    }
+    });
 }
 
 pub(super) fn end_typing(control: HWND) {
     // Nobody may have been told about the change.
-    if subclass_state(control).is_some_and(|state| state.sync.typing.is_some()) {
+    if with_state(control, |state| state.sync.typing.is_some()).unwrap_or(false) {
         text_edited(control);
     }
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         state.sync.typed = None;
-    }
+    });
 }
 
 /// Brings what is kept about the text up to date after an edit that was not made by this module.
 pub fn text_edited(control: HWND) {
-    if let Some(state) = subclass_state(control) {
+    if with_state(control, |state| {
         state.cursor.box_anchor = None;
         state.cursor.box_active = None;
         if let Some(change) = state.sync.noted.take() {
             state.sync.typed = Some(change);
-            return;
+            true
+        } else {
+            false
         }
+    })
+    .unwrap_or(false)
+    {
+        return;
     }
     let change = typed_change(control);
     match change {
@@ -276,11 +283,11 @@ pub fn text_edited(control: HWND) {
             expire_colors(control);
         }
     }
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         // What was typed or pasted may be gone before the index is built again.
         state.history.has_joining_chars |= change.is_none();
         state.sync.typed = change;
-    }
+    });
 }
 
 /// Carries what is kept about the text over an edit that is known exactly. `units` is what the
@@ -295,14 +302,19 @@ pub(super) fn note_change(control: HWND, change: Change, units: Option<&[u16]>) 
                 .as_ref()
                 .is_some_and(|index| index.len as i32 - change.old_end + change.new_end == len)
     };
-    let Some(state) = subclass_state(control) else {
-        return;
-    };
-    if let Some(ink) = &mut state.overlay.ink {
-        ink.follow(change);
-    }
-    if !current(state) {
-        state.lines.dirty = true;
+    let should_splice = with_state(control, |state| {
+        if let Some(ink) = &mut state.overlay.ink {
+            ink.follow(change);
+        }
+        if !current(state) {
+            state.lines.dirty = true;
+            false
+        } else {
+            true
+        }
+    })
+    .unwrap_or(false);
+    if !should_splice {
         return;
     }
     let read = || {
@@ -315,16 +327,13 @@ pub(super) fn note_change(control: HWND, change: Change, units: Option<&[u16]>) 
         None if change.new_end - change.start <= MAX_TYPED => read(),
         None => None,
     };
-    let Some(state) = subclass_state(control) else {
-        return;
-    };
-    match (units, &mut state.lines.index) {
+    with_state(control, |state| match (units, &mut state.lines.index) {
         (Some(units), Some(index)) => {
             state.history.has_joining_chars |= !units.iter().copied().all(is_simple_utf16_unit);
             index.splice(change, &units);
         }
         _ => state.lines.dirty = true,
-    }
+    });
 }
 
 /// The edit made by the typing message being handled, known without reading the document.
@@ -333,7 +342,7 @@ pub(super) fn typed_change(control: HWND) -> Option<Change> {
         before,
         old_len,
         simple,
-    } = subclass_state(control)?.sync.typing.take()?;
+    } = with_state(control, |state| state.sync.typing.take()).flatten()?;
     let after = selection(control);
     let new_len = length(control);
     let start = before.start.min(after.start);
@@ -408,7 +417,7 @@ pub(super) fn lock_shaping_mode(control: HWND) {
     };
     let was_dirty = dirty(control);
     let view = view_state(control);
-    let index_dirty = subclass_state(control).is_none_or(|state| state.lines.dirty);
+    let index_dirty = with_state(control, |state| state.lines.dirty).unwrap_or(true);
     let _guard = RedrawEventGuard::suppress(control, InvalidateOnDrop::None);
     if doc.undo(TOM_SUSPEND) >= 0 {
         // Nothing follows the end that these could join.
@@ -419,10 +428,10 @@ pub(super) fn lock_shaping_mode(control: HWND) {
         let _ = doc.undo(TOM_RESUME);
     }
     drop(doc);
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         state.lines.dirty = index_dirty;
         state.history.shaping_locked = true;
-    }
+    });
     restore_view(control, &view, None);
     message(control, EM_SETMODIFY, usize::from(was_dirty), 0);
 }
@@ -442,11 +451,11 @@ pub(super) fn apply_change(
 ) -> bool {
     clear_cursors(control);
     if !units.iter().copied().all(is_simple_utf16_unit) {
-        if let Some(state) = subclass_state(control) {
+        with_state(control, |state| {
             state.history.has_joining_chars = true;
-        }
+        });
     }
-    let index_dirty = subclass_state(control).is_none_or(|state| state.lines.dirty);
+    let index_dirty = with_state(control, |state| state.lines.dirty).unwrap_or(true);
     let mut rewritten = false;
     let view = view_state(control);
     let right = {
@@ -478,9 +487,9 @@ pub(super) fn apply_change(
         expire_colors(control);
     } else {
         // The messages above marked the index as out of date.
-        if let Some(state) = subclass_state(control) {
+        with_state(control, |state| {
             state.lines.dirty = index_dirty;
-        }
+        });
         note_change(control, span, Some(units));
     }
     unsafe { InvalidateRect(control, null(), 0) };
@@ -530,9 +539,11 @@ pub fn replace_text(control: HWND, new: &str) -> bool {
     let _recording = Recording::begin(control, EditKind::Command, caret, Edit::Whole(&new));
     let undo_caret = records_natively(control).then_some(caret);
     apply_diff(control, change, old, &new, undo_caret);
-    if let Some(state) = subclass_state(control).filter(|state| state.sync.is_mirror) {
-        state.sync.replaced_at = Some(caret);
-    }
+    with_state(control, |state| {
+        if state.sync.is_mirror {
+            state.sync.replaced_at = Some(caret);
+        }
+    });
     true
 }
 
@@ -546,7 +557,7 @@ pub(super) fn repeat_typing(
     undo_caret: i32,
     whole: impl FnOnce(bool) -> Option<Vec<u16>>,
 ) -> bool {
-    let run = subclass_state(control).and_then(|state| state.sync.run.take());
+    let run = with_state(control, |state| state.sync.run.take()).flatten();
     let typed = change.old_end == change.start && units.len() == 1;
     let blank = |unit: Option<&u16>| {
         unit.is_none_or(|&unit| [b' ' as u16, b'\t' as u16, CR].contains(&unit))
@@ -558,14 +569,14 @@ pub(super) fn repeat_typing(
             && (!blank(run.units.last()) || blank(units.first()))
             && units[0] != CR
             // Undo is not reliable next to characters that join.
-            && subclass_state(control).is_some_and(|state| !state.history.has_joining_chars)
+            && with_state(control, |state| !state.history.has_joining_chars).unwrap_or(false)
             && can_undo(control)
             && !can_redo(control)
     };
     let (mut span, mut caret) = (change, undo_caret);
     if let Some(run) = run.filter(joins) {
         let view = view_state(control);
-        let index_dirty = subclass_state(control).is_none_or(|state| state.lines.dirty);
+        let index_dirty = with_state(control, |state| state.lines.dirty).unwrap_or(true);
         let mut guard = RedrawEventGuard::suppress(control, InvalidateOnDrop::IfShown);
         let before = length(control);
         message(control, EM_UNDO, 0, 0);
@@ -576,9 +587,9 @@ pub(super) fn repeat_typing(
         };
         let right = length(control) == before - run.units.len() as i32;
         if right {
-            if let Some(state) = subclass_state(control) {
+            with_state(control, |state| {
                 state.lines.dirty = index_dirty;
-            }
+            });
             note_change(control, undone, Some(&[]));
             span = Change {
                 start: run.start,
@@ -611,13 +622,13 @@ pub(super) fn remember_run(
     units: Vec<u16>,
     undo_caret: i32,
 ) {
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         state.sync.run = keep.then_some(TypedRun {
             start,
             units,
             undo_caret,
         });
-    }
+    });
 }
 
 /// What `mirror` did.
@@ -631,7 +642,7 @@ pub enum Mirrored {
 /// Repeats in `target` what changed in `source`. `one_edit` promises that both held the same text
 /// until the current edit, so typing does not have to compare the documents.
 pub fn mirror(source: HWND, target: HWND, one_edit: bool) -> Mirrored {
-    let replaced_at = subclass_state(source).and_then(|state| state.sync.replaced_at.take());
+    let replaced_at = with_state(source, |state| state.sync.replaced_at.take()).flatten();
     let caret = |change: Change| replaced_at.unwrap_or(change.old_end);
     let done = |change, right| {
         if right {
@@ -640,7 +651,7 @@ pub fn mirror(source: HWND, target: HWND, one_edit: bool) -> Mirrored {
             Mirrored::Differs
         }
     };
-    let typed = subclass_state(source).and_then(|state| state.sync.typed.take());
+    let typed = with_state(source, |state| state.sync.typed.take()).flatten();
     let typed = typed.filter(|_| one_edit);
     if let Some(change) = typed {
         let moved = change.old_end > change.start || change.new_end > change.start;
@@ -712,11 +723,11 @@ pub fn mirror(source: HWND, target: HWND, one_edit: bool) -> Mirrored {
 /// Marks a control that shows another control's text: it keeps no undo history of its own.
 pub fn make_mirror(control: HWND) {
     message(control, SET_UNDO_LIMIT, 0, 0);
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         state.sync.is_mirror = true;
-    }
+    });
 }
 
 pub(super) fn is_mirror(control: HWND) -> bool {
-    subclass_state(control).is_some_and(|state| state.sync.is_mirror)
+    with_state(control, |state| state.sync.is_mirror).unwrap_or(false)
 }

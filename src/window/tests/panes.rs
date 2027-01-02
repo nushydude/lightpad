@@ -1087,3 +1087,55 @@ fn bl085_bl097_one_undo_for_a_word_typed_in_the_second_pane() {
     assert_eq!(editor::text(edit), "one two\nthree\n");
     assert_eq!(editor::selection(clone).start, 5);
 }
+
+#[test]
+fn bl142_same_window_move_tab_preserves_split_and_compare_state() {
+    let mut app = TestApp::new();
+    let win = app.new_window(true, None).unwrap();
+    assert!(app.new_tab(win, None));
+    assert!(app.new_tab(win, None));
+    let id0 = app.windows[win].tabs[0].id;
+    let id1 = app.windows[win].tabs[1].id;
+    let id2 = app.windows[win].tabs[2].id;
+    editor::load(app.windows[win].tabs[0].edit, "alpha\n", false);
+    editor::load(app.windows[win].tabs[1].edit, "beta\n", false);
+    editor::load(app.windows[win].tabs[2].edit, "gamma\n", false);
+
+    // Split mode: tab 0 on left, tab 2 active on right.
+    app.windows[win].activate(2);
+    app.windows[win].split_left = Some(id0);
+    app.windows[win].split_mode = SplitMode::SplitEditor { right_tab_id: id2 };
+    app.windows[win].layout();
+    assert_eq!(app.windows[win].selected().unwrap().id, id2);
+
+    // Reorder tab 2 to index 0 within the same window: active tab, split_left, and split_mode stay intact.
+    app.move_tab(win, 2, win, Some(0));
+    assert_eq!(app.windows[win].tabs[0].id, id2);
+    assert_eq!(app.windows[win].selected().unwrap().id, id2);
+    assert_eq!(app.windows[win].split_left, Some(id0));
+    assert_eq!(
+        app.windows[win].split_mode,
+        SplitMode::SplitEditor { right_tab_id: id2 }
+    );
+
+    // Compare mode: tab 0 vs tab 1, reorder tab 1 to index 2.
+    let pos1 = app.windows[win].tab_pos(id1).unwrap();
+    app.windows[win].activate(pos1);
+    app.windows[win].split_left = Some(id0);
+    app.windows[win].split_mode = SplitMode::Compare {
+        right_tab_id: id1,
+        hunk_index: 0,
+    };
+    app.windows[win].layout();
+
+    app.move_tab(win, pos1, win, Some(2));
+    assert_eq!(app.windows[win].selected().unwrap().id, id1);
+    assert_eq!(app.windows[win].split_left, Some(id0));
+    assert_eq!(
+        app.windows[win].split_mode,
+        SplitMode::Compare {
+            right_tab_id: id1,
+            hunk_index: 0,
+        }
+    );
+}

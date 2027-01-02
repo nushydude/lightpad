@@ -12,13 +12,14 @@ use crate::multi_cursor::{self, Cursors, Op, Outcome, Sel};
 use super::{
     CF_UNICODETEXT, CR, EX_SET_SEL, LF, PASTE_SPECIAL, REDO, SET_TEXT, Selection,
     WM_APP_CLIPBOARD_FAILED, ctrl_alt_types_text,
-    history::{Edit, LONG_LINE_HISTORY_THRESHOLD, Recording},
+    history::{Edit, LONG_LINE_HISTORY_THRESHOLD, Recording, is_alt_backspace},
     invalidate_parent, invalidate_with_parent, is_high_surrogate, is_low_surrogate, is_read_only,
     key_down, length, line_count,
     line_index::invalidate_line_index,
-    message, raw_utf16, replace_selection, select, selection, subclass_state,
+    message, raw_utf16, replace_selection, select, selection,
     sync::triggers_shaping_mode,
     tom::{EditCollection, InvalidateOnDrop, RedrawEventGuard},
+    with_state,
 };
 
 #[derive(Default)]
@@ -44,34 +45,34 @@ pub(super) fn cursors_match_control(control: HWND, cursors: &Cursors, expected_l
 
 /// Takes the stored cursors out of the state if they still describe the control's contents.
 pub(super) fn take_cursors(control: HWND) -> Option<Cursors> {
-    let (cursors, expected) = {
-        let state = subclass_state(control)?;
-        (state.cursor.cursors.take()?, state.cursor.cursors_len)
-    };
+    let (cursors, expected) = with_state(control, |state| {
+        Some((state.cursor.cursors.take()?, state.cursor.cursors_len))
+    })
+    .flatten()?;
     cursors_match_control(control, &cursors, expected).then_some(cursors)
 }
 
 /// Copies the stored cursors (without consuming them) when more than one is active.
 pub(super) fn multi_cursor_snapshot(control: HWND) -> Option<(Cursors, bool)> {
-    let (cursors, expected, dark) = {
-        let state = subclass_state(control)?;
+    let (cursors, expected, dark) = with_state(control, |state| {
         let cursors = state
             .cursor
             .cursors
             .as_ref()
             .filter(|c| c.is_multi())?
             .clone();
-        (cursors, state.cursor.cursors_len, state.overlay.dark)
-    };
+        Some((cursors, state.cursor.cursors_len, state.overlay.dark))
+    })
+    .flatten()?;
     cursors_match_control(control, &cursors, expected).then_some((cursors, dark))
 }
 
 pub(super) fn store_cursors(control: HWND, cursors: Cursors) {
     let len = length(control);
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         state.cursor.cursors = Some(cursors);
         state.cursor.cursors_len = len;
-    }
+    });
 }
 
 pub(super) fn show_primary(control: HWND, cursors: &Cursors, scroll: bool) {
@@ -99,10 +100,10 @@ pub(super) fn update_cursors<R>(
             (sel.end.max(0) as usize).min(units.len()),
         ))
     });
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         state.cursor.box_anchor = None;
         state.cursor.box_active = None;
-    }
+    });
     let out = command(&mut cursors, &units);
     show_primary(control, &cursors, true);
     let count = cursors.sels.len();
@@ -157,9 +158,20 @@ pub fn box_select_step(control: HWND, key: u16) -> usize {
     let units = raw_utf16(control);
     let max_line = (line_count(control) - 1).max(0) as usize;
     let (anchor, mut active) = {
-        let existing =
-            subclass_state(control).and_then(|s| s.cursor.box_anchor.zip(s.cursor.box_active));
-        if let Some(pair) = existing {
+        let existing = with_state(control, |s| {
+            let pair = s.cursor.box_anchor.zip(s.cursor.box_active)?;
+            let cursor_info = s.cursor.cursors.clone().map(|c| (c, s.cursor.cursors_len));
+            Some((pair, cursor_info))
+        })
+        .flatten();
+        let valid_pair = existing.and_then(|(pair, cursor_info)| {
+            let valid = match cursor_info {
+                Some((cursors, len)) => cursors_match_control(control, &cursors, len),
+                None => false,
+            };
+            valid.then_some(pair)
+        });
+        if let Some(pair) = valid_pair {
             pair
         } else {
             let sel = selection(control);
@@ -175,10 +187,10 @@ pub fn box_select_step(control: HWND, key: u16) -> usize {
         VK_RIGHT => active.1 = active.1.saturating_add(1),
         _ => return cursor_count(control),
     }
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         state.cursor.box_anchor = Some(anchor);
         state.cursor.box_active = Some(active);
-    }
+    });
     let cursors =
         crate::multi_cursor::box_select(&units, anchor.0, anchor.1, active.0, active.1, 4);
     show_primary(control, &cursors, true);
@@ -189,22 +201,21 @@ pub fn box_select_step(control: HWND, key: u16) -> usize {
 }
 
 pub fn has_box_selection(control: HWND) -> bool {
-    subclass_state(control).is_some_and(|s| s.cursor.box_anchor.is_some())
+    with_state(control, |s| s.cursor.box_anchor.is_some()).unwrap_or(false)
 }
 
 /// Drops every extra cursor, leaving RichEdit's own selection untouched.
 pub fn clear_cursors(control: HWND) {
-    let had_multi = subclass_state(control)
-        .map(|state| {
-            state.cursor.box_anchor = None;
-            state.cursor.box_active = None;
-            state
-                .cursor
-                .cursors
-                .take()
-                .is_some_and(|cursors| cursors.is_multi())
-        })
-        .unwrap_or(false);
+    let had_multi = with_state(control, |state| {
+        state.cursor.box_anchor = None;
+        state.cursor.box_active = None;
+        state
+            .cursor
+            .cursors
+            .take()
+            .is_some_and(|cursors| cursors.is_multi())
+    })
+    .unwrap_or(false);
     if had_multi {
         invalidate_with_parent(control);
     }
@@ -229,22 +240,101 @@ pub(super) fn notify_change(control: HWND) {
     }
 }
 
-pub(super) fn apply_cursor_ops(control: HWND, cursors: Cursors, ops: Vec<Op>) {
-    if ops.is_empty() || is_read_only(control) {
+/// Returns `true` when `ops` are strictly ordered, non-overlapping, and fit within `buf_len`.
+pub(super) fn ops_fit_buffer(buf_len: usize, ops: &[Op]) -> bool {
+    let mut prev_end = 0usize;
+    for op in ops {
+        if op.start < prev_end || op.start > op.end || op.end > buf_len {
+            return false;
+        }
+        prev_end = op.end;
+    }
+    true
+}
+
+/// Clamps all cursor offsets to `len` and normalizes overlaps (e.g. after `EDIT_LIMIT` truncation).
+pub(super) fn clamp_cursors_to_len(cursors: &mut Cursors, len: usize) {
+    let mut clamped = false;
+    for sel in &mut cursors.sels {
+        if sel.anchor > len {
+            sel.anchor = len;
+            clamped = true;
+        }
+        if sel.active > len {
+            sel.active = len;
+            clamped = true;
+        }
+    }
+    if clamped {
+        cursors.normalize();
+    }
+}
+
+/// Whether a message received while a single-row box selection is active should clear `box_anchor`.
+pub(super) fn clears_single_row_box(
+    msg: u32,
+    w: WPARAM,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+) -> bool {
+    match msg {
+        WM_COPY => false,
+        WM_CHAR | WM_CUT | WM_PASTE | PASTE_SPECIAL | WM_CLEAR => true,
+        WM_KEYDOWN => {
+            let key = w as u16;
+            if matches!(key, VK_CONTROL | VK_SHIFT | VK_MENU | VK_LWIN | VK_RWIN) {
+                return false;
+            }
+            !matches!(
+                classify_clipboard_cmd(msg, w, ctrl, shift, alt),
+                Some(ClipboardCmd {
+                    action: ClipboardAction::Copy,
+                    ..
+                })
+            )
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn apply_cursor_ops(control: HWND, mut cursors: Cursors, ops: Vec<Op>) {
+    if ops.is_empty() {
+        let buf_len = length(control).max(0) as usize;
+        clamp_cursors_to_len(&mut cursors, buf_len);
         show_primary(control, &cursors, true);
         store_cursors(control, cursors);
         return;
     }
-    let added = ops.iter().map(|op| op.text.len()).sum::<usize>();
+    if is_read_only(control) {
+        return;
+    }
+    let buf_len = length(control).max(0) as usize;
+    if !ops_fit_buffer(buf_len, &ops) {
+        clear_cursors(control);
+        return;
+    }
+    let added = ops
+        .iter()
+        .fold(0usize, |acc, op| acc.saturating_add(op.text.len()));
     let unsettles = |op: &Op| op.text.iter().copied().any(triggers_shaping_mode);
-    let long = length(control) as usize + added > LONG_LINE_HISTORY_THRESHOLD as usize;
+    let long = buf_len.saturating_add(added) > LONG_LINE_HISTORY_THRESHOLD as usize;
     let new = if long || ops.iter().any(unsettles) {
-        multi_cursor::apply_ops(&raw_utf16(control), &ops)
+        let current = raw_utf16(control);
+        if ops_fit_buffer(current.len(), &ops) {
+            multi_cursor::apply_ops(&current, &ops)
+        } else {
+            clear_cursors(control);
+            return;
+        }
     } else {
         Vec::new()
     };
     let caret = selection(control).start;
     let recording = Recording::begin(control, EditKind::Command, caret, Edit::Whole(&new));
+    with_state(control, |state| {
+        state.sync.run = None;
+    });
     invalidate_line_index(control);
     {
         let _guard = RedrawEventGuard::suppress(control, InvalidateOnDrop::None);
@@ -259,6 +349,8 @@ pub(super) fn apply_cursor_ops(control: HWND, cursors: Cursors, ops: Vec<Op>) {
         }
     }
     invalidate_line_index(control);
+    let post_len = length(control).max(0) as usize;
+    clamp_cursors_to_len(&mut cursors, post_len);
     show_primary(control, &cursors, true);
     store_cursors(control, cursors);
     drop(recording);
@@ -512,23 +604,39 @@ pub(super) fn handle_multi_cursor(hwnd: HWND, msg: u32, w: WPARAM) -> Option<LRE
             clear_cursors(hwnd);
             return None;
         }
+        WM_SYSKEYDOWN if is_alt_backspace(msg, w, key_down(VK_CONTROL), key_down(VK_SHIFT)) => {
+            clear_cursors(hwnd);
+            return None;
+        }
         WM_KEYDOWN | WM_CHAR | WM_COPY | WM_CUT | WM_PASTE | PASTE_SPECIAL | WM_CLEAR => {}
         _ => return None,
     }
     let swallow =
-        subclass_state(hwnd).is_some_and(|state| std::mem::take(&mut state.cursor.swallow_char));
+        with_state(hwnd, |state| std::mem::take(&mut state.cursor.swallow_char)).unwrap_or(false);
     if msg == WM_CHAR && swallow {
         return Some(0);
     }
-    let multi = subclass_state(hwnd)
-        .is_some_and(|state| state.cursor.cursors.as_ref().is_some_and(Cursors::is_multi));
+    let multi = with_state(hwnd, |state| {
+        state.cursor.cursors.as_ref().is_some_and(Cursors::is_multi)
+    })
+    .unwrap_or(false);
     if !multi {
-        if msg == WM_KEYDOWN && w as u16 == VK_ESCAPE && has_box_selection(hwnd) {
-            clear_cursors(hwnd);
-            if let Some(state) = subclass_state(hwnd) {
-                state.cursor.swallow_char = true;
+        if has_box_selection(hwnd) {
+            if msg == WM_KEYDOWN && w as u16 == VK_ESCAPE {
+                clear_cursors(hwnd);
+                with_state(hwnd, |state| {
+                    state.cursor.swallow_char = true;
+                });
+                return Some(0);
             }
-            return Some(0);
+            let (ctrl, shift, alt) = if msg == WM_KEYDOWN {
+                (key_down(VK_CONTROL), key_down(VK_SHIFT), key_down(VK_MENU))
+            } else {
+                (false, false, false)
+            };
+            if clears_single_row_box(msg, w, ctrl, shift, alt) {
+                clear_cursors(hwnd);
+            }
         }
         return None;
     }
@@ -536,6 +644,7 @@ pub(super) fn handle_multi_cursor(hwnd: HWND, msg: u32, w: WPARAM) -> Option<LRE
         unsafe { InvalidateRect(hwnd, null(), 0) };
         return None;
     };
+    let read_only = is_read_only(hwnd);
     let units = LazyCell::new(|| raw_utf16(hwnd));
     let mut swallow_next = false;
     let (ctrl, shift, alt) = if msg == WM_KEYDOWN {
@@ -544,21 +653,34 @@ pub(super) fn handle_multi_cursor(hwnd: HWND, msg: u32, w: WPARAM) -> Option<LRE
         (false, false, false)
     };
     let ops = if let Some(cmd) = classify_clipboard_cmd(msg, w, ctrl, shift, alt) {
-        let res = execute_clipboard_cmd(
-            cmd,
-            &mut cursors,
-            &units,
-            || clipboard_text(hwnd),
-            |clip| set_clipboard_text(hwnd, clip),
-        );
-        swallow_next = res.swallow_next;
-        if res.clipboard_failed {
-            notify_clipboard_failed(hwnd);
+        if read_only && matches!(cmd.action, ClipboardAction::Cut | ClipboardAction::Paste) {
+            swallow_next = cmd.swallow_char;
+            Some(Vec::new())
+        } else {
+            let res = execute_clipboard_cmd(
+                cmd,
+                &mut cursors,
+                &units,
+                || clipboard_text(hwnd),
+                |clip| set_clipboard_text(hwnd, clip),
+            );
+            swallow_next = res.swallow_next;
+            if res.clipboard_failed {
+                notify_clipboard_failed(hwnd);
+            }
+            Some(res.ops)
         }
-        Some(res.ops)
     } else if msg == WM_CLEAR {
-        Some(cursors.insert(&[]))
+        Some(if read_only {
+            Vec::new()
+        } else {
+            cursors.insert(&[])
+        })
     } else if msg == WM_CHAR {
+        if read_only {
+            store_cursors(hwnd, cursors);
+            return Some(0);
+        }
         match handle_multi_cursor_char(hwnd, &mut cursors, w) {
             MultiCursorChar::Consumed => {
                 store_cursors(hwnd, cursors);
@@ -566,6 +688,9 @@ pub(super) fn handle_multi_cursor(hwnd: HWND, msg: u32, w: WPARAM) -> Option<LRE
             }
             MultiCursorChar::Ops(ops) => Some(ops),
         }
+    } else if read_only && !alt && matches!(w as u16, VK_BACK | VK_DELETE | VK_RETURN | VK_TAB) {
+        swallow_next = matches!(w as u16, VK_BACK | VK_RETURN | VK_TAB);
+        Some(Vec::new())
     } else {
         match handle_multi_cursor_keydown(
             hwnd,
@@ -589,21 +714,21 @@ pub(super) fn handle_multi_cursor(hwnd: HWND, msg: u32, w: WPARAM) -> Option<LRE
         }
         Some(ops) => {
             let collapsed = !cursors.is_multi();
-            if let Some(state) = subclass_state(hwnd) {
+            with_state(hwnd, |state| {
                 state.cursor.box_anchor = None;
                 state.cursor.box_active = None;
                 if msg != WM_CHAR {
                     state.sync.high_surrogate = None;
                 }
-            }
+            });
             apply_cursor_ops(hwnd, cursors, ops);
             if collapsed {
                 invalidate_parent(hwnd);
             }
             if swallow_next {
-                if let Some(state) = subclass_state(hwnd) {
+                with_state(hwnd, |state| {
                     state.cursor.swallow_char = true;
-                }
+                });
             }
             Some(0)
         }
@@ -618,12 +743,12 @@ enum MultiCursorChar {
 fn handle_multi_cursor_char(hwnd: HWND, cursors: &mut Cursors, w: WPARAM) -> MultiCursorChar {
     let unit = w as u16;
     if is_high_surrogate(unit) {
-        if let Some(state) = subclass_state(hwnd) {
+        with_state(hwnd, |state| {
             state.sync.high_surrogate = Some(w);
-        }
+        });
         return MultiCursorChar::Consumed;
     }
-    let high = subclass_state(hwnd).and_then(|state| state.sync.high_surrogate.take());
+    let high = with_state(hwnd, |state| state.sync.high_surrogate.take()).flatten();
     let ops = if is_low_surrogate(unit) {
         match high {
             Some(high) => cursors.insert(&[high as u16, unit]),
@@ -691,11 +816,11 @@ fn handle_multi_cursor_keydown(
         _ if ctrl || alt || matches!(key, VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT) => {
             // Vertical moves, Ctrl+A, Ctrl+Home, ... fall back to a single cursor.
             cursors.collapse();
-            if let Some(state) = subclass_state(hwnd) {
+            with_state(hwnd, |state| {
                 state.cursor.box_anchor = None;
                 state.cursor.box_active = None;
                 state.sync.high_surrogate = None;
-            }
+            });
             show_primary(hwnd, cursors, false);
             store_cursors(
                 hwnd,
@@ -711,5 +836,110 @@ fn handle_multi_cursor_keydown(
             MultiCursorKey::PassThrough
         }
         _ => MultiCursorKey::StoreAndPass,
+    }
+}
+
+#[cfg(test)]
+mod bl141_tests {
+    use super::*;
+
+    #[test]
+    fn bl141_ops_fit_buffer_and_clamp_cursors() {
+        let valid = [
+            Op {
+                start: 1,
+                end: 2,
+                text: vec![b'x' as u16],
+            },
+            Op {
+                start: 4,
+                end: 5,
+                text: vec![],
+            },
+        ];
+        assert!(ops_fit_buffer(5, &valid));
+        assert!(!ops_fit_buffer(4, &valid));
+        let overlapping = [
+            Op {
+                start: 1,
+                end: 4,
+                text: vec![],
+            },
+            Op {
+                start: 3,
+                end: 5,
+                text: vec![],
+            },
+        ];
+        assert!(!ops_fit_buffer(10, &overlapping));
+        let reversed = [Op {
+            start: 4,
+            end: 2,
+            text: vec![],
+        }];
+        assert!(!ops_fit_buffer(10, &reversed));
+
+        let mut cursors = Cursors {
+            sels: vec![Sel::range(2, 10), Sel::caret(12)],
+            whole_word: false,
+            preferred_col: None,
+        };
+        clamp_cursors_to_len(&mut cursors, 5);
+        assert_eq!(cursors.sels, vec![Sel::range(2, 5)]);
+    }
+
+    #[test]
+    fn bl141_single_row_box_anchor_clear_classification() {
+        // Modifier keys and copy commands preserve single-row box_anchor.
+        for mod_key in [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN] {
+            assert!(!clears_single_row_box(
+                WM_KEYDOWN,
+                mod_key as usize,
+                false,
+                false,
+                false
+            ));
+        }
+        assert!(!clears_single_row_box(WM_COPY, 0, false, false, false));
+        assert!(!clears_single_row_box(
+            WM_KEYDOWN,
+            b'C' as usize,
+            true,
+            false,
+            false
+        ));
+        assert!(!clears_single_row_box(
+            WM_KEYDOWN,
+            VK_INSERT as usize,
+            true,
+            false,
+            false
+        ));
+
+        // Navigation, typing, and editing commands clear single-row box_anchor.
+        assert!(clears_single_row_box(
+            WM_KEYDOWN,
+            VK_RIGHT as usize,
+            false,
+            false,
+            false
+        ));
+        assert!(clears_single_row_box(
+            WM_KEYDOWN,
+            VK_BACK as usize,
+            false,
+            false,
+            false
+        ));
+        assert!(clears_single_row_box(
+            WM_CHAR,
+            b'a' as usize,
+            false,
+            false,
+            false
+        ));
+        assert!(clears_single_row_box(WM_PASTE, 0, false, false, false));
+        assert!(clears_single_row_box(WM_CUT, 0, false, false, false));
+        assert!(clears_single_row_box(WM_CLEAR, 0, false, false, false));
     }
 }

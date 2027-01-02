@@ -236,6 +236,7 @@ fn validate_xml(input: &str) -> Result<(), Diagnostic> {
         };
     let mut reader = quick_xml::Reader::from_str(input);
     let mut open_tags: Vec<(String, usize)> = Vec::new();
+    let mut seen_root = false;
     loop {
         let before = reader.buffer_position() as usize;
         match reader.read_event() {
@@ -243,17 +244,64 @@ fn validate_xml(input: &str) -> Result<(), Diagnostic> {
                 if let Some((tag, pos)) = open_tags.pop() {
                     return Err(diag_at(pos, format!("Unclosed tag <{tag}>")));
                 }
+                if !seen_root {
+                    return Err(diag_at(0, "Missing root element".into()));
+                }
                 return Ok(());
             }
             Ok(quick_xml::events::Event::Start(e)) => {
                 check_attrs(&e, reader.error_position() as usize)?;
+                if open_tags.is_empty() {
+                    if seen_root {
+                        return Err(diag_at(
+                            before,
+                            "Multiple root elements are not allowed in XML".into(),
+                        ));
+                    }
+                    seen_root = true;
+                }
                 open_tags.push((e.name().0.to_owned(), before));
             }
             Ok(quick_xml::events::Event::Empty(e)) => {
                 check_attrs(&e, reader.error_position() as usize)?;
+                if open_tags.is_empty() {
+                    if seen_root {
+                        return Err(diag_at(
+                            before,
+                            "Multiple root elements are not allowed in XML".into(),
+                        ));
+                    }
+                    seen_root = true;
+                }
             }
             Ok(quick_xml::events::Event::End(_)) => {
-                open_tags.pop();
+                if open_tags.pop().is_none() {
+                    return Err(diag_at(before, "Unexpected closing tag".into()));
+                }
+            }
+            Ok(quick_xml::events::Event::Text(e)) if open_tags.is_empty() => {
+                let raw: &str = e.as_ref();
+                if !raw
+                    .bytes()
+                    .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                {
+                    return Err(diag_at(
+                        before,
+                        "Unexpected text outside the root element".into(),
+                    ));
+                }
+            }
+            Ok(quick_xml::events::Event::CData(_)) if open_tags.is_empty() => {
+                return Err(diag_at(
+                    before,
+                    "Unexpected CDATA outside the root element".into(),
+                ));
+            }
+            Ok(quick_xml::events::Event::GeneralRef(_)) if open_tags.is_empty() => {
+                return Err(diag_at(
+                    before,
+                    "Unexpected entity reference outside the root element".into(),
+                ));
             }
             Ok(_) => {}
             Err(err) => return Err(diag_at(reader.error_position() as usize, err.to_string())),
@@ -720,7 +768,9 @@ pub fn can_pretty_slice(language: Language) -> bool {
 /// large-file viewer. Never fails on truncated start/end tags or objects.
 pub fn pretty_slice(language: Language, input: &str, indent: Indent) -> String {
     catch_panic(input, |input| match language {
-        Language::Xml | Language::Html => pretty_markup_slice(input, indent.unit()),
+        Language::Xml | Language::Html => {
+            pretty_markup_slice(input, indent.unit(), language == Language::Html)
+        }
         Language::Json | Language::Jsonc => {
             layout_json(input, indent.unit(), true, None, Some(64)).unwrap_or_else(|_| input.into())
         }
@@ -729,13 +779,44 @@ pub fn pretty_slice(language: Language, input: &str, indent: Indent) -> String {
     .unwrap_or_else(|| input.to_owned())
 }
 
+fn is_html_void_tag(tag: &str) -> bool {
+    let Some(rest) = tag.strip_prefix('<') else {
+        return false;
+    };
+    let name_end = rest
+        .bytes()
+        .position(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+        .unwrap_or(rest.len());
+    if name_end == 0 {
+        return false;
+    }
+    let name = &rest[..name_end];
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
 fn push_indent(out: &mut String, depth: usize, unit: &str) {
     for _ in 0..depth.min(64) {
         out.push_str(unit);
     }
 }
 
-fn pretty_markup_slice(input: &str, unit: &str) -> String {
+fn pretty_markup_slice(input: &str, unit: &str, html: bool) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len() + input.len() / 8);
     let mut depth = 0usize;
@@ -762,7 +843,7 @@ fn pretty_markup_slice(input: &str, unit: &str) -> String {
             let tag = &input[i..end];
             let is_close = tag.starts_with("</");
             let is_decl = tag.starts_with("<?") || tag.starts_with("<!");
-            let is_self_close = tag.ends_with("/>") || is_decl;
+            let is_self_close = tag.ends_with("/>") || is_decl || (html && is_html_void_tag(tag));
 
             if is_close {
                 depth = depth.saturating_sub(1);
@@ -998,5 +1079,42 @@ mod tests {
         assert!(pretty.contains("// hello world, keep {spaces}"));
         assert!(pretty.contains("/* block comment */"));
         assert!(pretty.contains("\"a\": /* block comment */ 1"));
+    }
+
+    #[test]
+    fn bl143_validate_xml_single_root_and_outside_root_text() {
+        assert!(validate_document(Language::Xml, None, "<?xml version=\"1.0\"?><root/>").is_ok());
+        assert!(
+            validate_document(Language::Xml, None, "<!-- ok -->\n<root/>\n<!-- ok -->").is_ok()
+        );
+        assert!(validate_document(Language::Xml, None, "<a/><b/>").is_err());
+        assert!(validate_document(Language::Xml, None, "<a></a><b></b>").is_err());
+        assert!(validate_document(Language::Xml, None, "<!-- comment only -->").is_err());
+        assert!(validate_document(Language::Xml, None, "junk<root/>").is_err());
+        assert!(validate_document(Language::Xml, None, "<root/>junk").is_err());
+        assert!(validate_document(Language::Xml, None, "<![CDATA[x]]><root/>").is_err());
+        assert!(validate_document(Language::Xml, None, "&amp;<root/>").is_err());
+    }
+
+    #[test]
+    fn bl143_pretty_markup_slice_handles_html5_void_tags() {
+        let html = "<div><meta charset=\"utf-8\"><link rel=\"stylesheet\"><br><img src=\"a\"><input type=\"text\"><p>hi</p></div>";
+        let out = pretty_slice(Language::Html, html, Indent::Spaces2);
+        assert!(
+            out.contains("\n  <p>hi</p>\n</div>"),
+            "unexpected HTML layout:\n{out}"
+        );
+        assert!(
+            out.ends_with("</div>"),
+            "closing div must stay at depth 0:\n{out}"
+        );
+
+        // XML treats <link> as a normal paired element, not an HTML void tag.
+        let xml = "<feed><link>https://example.com</link></feed>";
+        let xml_out = pretty_slice(Language::Xml, xml, Indent::Spaces2);
+        assert!(
+            xml_out.contains("  <link>https://example.com</link>\n</feed>"),
+            "{xml_out}"
+        );
     }
 }

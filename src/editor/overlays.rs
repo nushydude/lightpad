@@ -14,9 +14,9 @@ use super::{
     ink::Ink,
     length,
     line_index::with_line_index,
-    message, read_range, read_range_into, select, selection, subclass_state,
+    message, read_range, read_range_into, select, selection,
     sync::{is_simple_utf16_unit, unit_at},
-    zoom,
+    with_state, zoom,
 };
 
 /// Visual overlay options for an editor control (BL-027..BL-030).
@@ -166,7 +166,7 @@ pub(super) struct OverlayState {
 }
 
 pub fn set_visual_aids(control: HWND, aids: VisualAids) {
-    if let Some(state) = subclass_state(control) {
+    if with_state(control, |state| {
         state.overlay.visual_aids = aids;
         if !aids.highlight_brackets {
             state.overlay.bracket_pair = None;
@@ -174,28 +174,37 @@ pub fn set_visual_aids(control: HWND, aids: VisualAids) {
         if !aids.highlight_occurrences {
             state.overlay.occurrence_hits.clear();
         }
+    })
+    .is_some()
+    {
         unsafe { InvalidateRect(control, null(), 0) };
     }
 }
 
 /// Colors the lines that differ from the other pane, in ascending order.
 pub fn set_diff_bands(control: HWND, bands: Vec<DiffBand>) {
-    if let Some(state) = subclass_state(control) {
+    let changed = with_state(control, |state| {
         if state.overlay.diff_bands != bands {
             state.overlay.diff_bands = bands;
-            unsafe { InvalidateRect(control, null(), 0) };
+            true
+        } else {
+            false
         }
+    })
+    .unwrap_or(false);
+    if changed {
+        unsafe { InvalidateRect(control, null(), 0) };
     }
 }
 
 #[cfg(test)]
 pub fn diff_bands(control: HWND) -> Vec<DiffBand> {
-    subclass_state(control).map_or_else(Vec::new, |state| state.overlay.diff_bands.clone())
+    with_state(control, |state| state.overlay.diff_bands.clone()).unwrap_or_default()
 }
 
 /// The visible rows that differ: their kind, top and bottom.
 pub(super) fn visible_diff_rows(control: HWND, height: i32) -> Vec<(DiffKind, i32, i32)> {
-    if subclass_state(control).is_none_or(|state| state.overlay.diff_bands.is_empty()) {
+    if !with_state(control, |state| !state.overlay.diff_bands.is_empty()).unwrap_or(false) {
         return Vec::new();
     }
     let (_, rows, end) = collect_visible_rows(control, height);
@@ -209,19 +218,19 @@ pub(super) fn visible_diff_rows(control: HWND, height: i32) -> Vec<(DiffKind, i3
         rows.iter().map(line).collect()
     });
     let bottoms = rows.iter().skip(1).map(|&(_, y)| y).chain([end]);
-    let Some(state) = subclass_state(control) else {
-        return Vec::new();
-    };
-    let bands = &state.overlay.diff_bands;
-    lines
-        .into_iter()
-        .zip(&rows)
-        .zip(bottoms)
-        .filter_map(|((line, &(_, top)), bottom)| {
-            let band = bands.get(bands.partition_point(|band| band.end <= line))?;
-            (band.start <= line).then_some((band.kind, top, bottom))
-        })
-        .collect()
+    with_state(control, |state| {
+        let bands = &state.overlay.diff_bands;
+        lines
+            .into_iter()
+            .zip(&rows)
+            .zip(bottoms)
+            .filter_map(|((line, &(_, top)), bottom)| {
+                let band = bands.get(bands.partition_point(|band| band.end <= line))?;
+                (band.start <= line).then_some((band.kind, top, bottom))
+            })
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 pub(super) fn safe_boundary_step(control: HWND, at: i32, len: i32) -> Option<bool> {
@@ -282,7 +291,7 @@ pub(super) fn occurrences_of(control: HWND, sel: Selection) -> Vec<(usize, usize
 
 /// Recomputes bracket-match and selection-occurrence overlays for `control`.
 pub fn refresh_selection_overlays(control: HWND, allow_brackets: bool) {
-    let Some((aids, is_multi)) = subclass_state(control).map(|state| {
+    let Some((aids, is_multi)) = with_state(control, |state| {
         (
             state.overlay.visual_aids,
             state.cursor.cursors.as_ref().is_some_and(Cursors::is_multi),
@@ -302,13 +311,15 @@ pub fn refresh_selection_overlays(control: HWND, allow_brackets: bool) {
         Vec::new()
     };
 
-    let Some(state) = subclass_state(control) else {
+    let Some(changed) = with_state(control, |state| {
+        let changed = state.overlay.bracket_pair != new_bracket
+            || state.overlay.occurrence_hits != new_occurrences;
+        state.overlay.bracket_pair = new_bracket;
+        state.overlay.occurrence_hits = new_occurrences;
+        changed
+    }) else {
         return;
     };
-    let changed = state.overlay.bracket_pair != new_bracket
-        || state.overlay.occurrence_hits != new_occurrences;
-    state.overlay.bracket_pair = new_bracket;
-    state.overlay.occurrence_hits = new_occurrences;
     if changed || aids.highlight_current_line {
         unsafe { InvalidateRect(control, null(), 0) };
     }
@@ -422,14 +433,16 @@ pub(super) unsafe fn paint_with_cursors(
     l: LPARAM,
 ) -> LRESULT {
     let multi = multi_cursor_snapshot(hwnd);
-    let (aids, dark, bracket_pair, occurrences, comparing) = match subclass_state(hwnd) {
-        Some(state) => (
+    let (aids, dark, bracket_pair, occurrences, comparing) = match with_state(hwnd, |state| {
+        (
             state.overlay.visual_aids,
             state.overlay.dark,
             state.overlay.bracket_pair,
             state.overlay.occurrence_hits.clone(),
             !state.overlay.diff_bands.is_empty(),
-        ),
+        )
+    }) {
+        Some(snapshot) => snapshot,
         None => {
             return unsafe { CallWindowProcW(orig, hwnd, WM_PAINT, w, l) };
         }

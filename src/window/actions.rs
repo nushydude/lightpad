@@ -85,6 +85,7 @@ impl App {
                         continue;
                     }
                     tab.draft_id = None;
+                    sync_dirty_tab(tab);
                     had_conflict |= std::mem::take(&mut tab.disk_conflict);
                 }
                 if had_conflict {
@@ -658,6 +659,14 @@ impl App {
     }
 
     pub(super) fn run_install_update(&mut self, win_idx: usize) {
+        if self.installing_update {
+            return;
+        }
+        if let Some(exe) = self.pending_relaunch_exe.clone() {
+            let window_id = self.windows[win_idx].id;
+            self.begin_update_restart(window_id, exe);
+            return;
+        }
         if let Some(info) = self.available_update.clone() {
             let window_id = self.windows[win_idx].id;
             let hwnd = self.windows[win_idx].hwnd;
@@ -678,7 +687,9 @@ impl App {
         };
         if self.update_channel != channel {
             self.update_channel = channel;
-            self.available_update = None;
+            if !self.installing_update && self.pending_relaunch_exe.is_none() {
+                self.available_update = None;
+            }
             let id = self.windows[win_idx].id;
             self.windows[win_idx].notice =
                 format!("Switched to {} update channel", channel.label());

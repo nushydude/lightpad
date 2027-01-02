@@ -202,7 +202,43 @@ pub(super) fn acquire_or_handoff(launch: &LaunchArgs) -> Option<SingleInstanceGu
     Some(SingleInstanceGuard::unowned(mutex))
 }
 
+fn should_claim_handoff_title(owns_session: bool) -> bool {
+    owns_session
+}
+
+#[cfg(test)]
+const TEST_NOTIFY_WINDOW_TITLE: *const u16 = w!("Lightpad.SingleInstance.Test");
+
+fn notify_title_for(owns_session: bool) -> *const u16 {
+    if should_claim_handoff_title(owns_session) {
+        #[cfg(test)]
+        {
+            TEST_NOTIFY_WINDOW_TITLE
+        }
+        #[cfg(not(test))]
+        {
+            NOTIFY_WINDOW_TITLE
+        }
+    } else {
+        w!("")
+    }
+}
+
 impl App {
+    pub(super) fn claim_handoff_title(&self) {
+        let owns = self
+            .instance_guard
+            .as_ref()
+            .is_some_and(SingleInstanceGuard::owns_session);
+        if should_claim_handoff_title(owns)
+            && !self.notify_hwnd.is_null()
+            && unsafe { IsWindow(self.notify_hwnd) != 0 }
+        {
+            let title = notify_title_for(owns);
+            unsafe { SetWindowTextW(self.notify_hwnd, title) };
+        }
+    }
+
     pub(super) fn handle_handoff(&mut self, paths: Vec<PathBuf>) {
         let Some(win_idx) = self
             .last_active_window
@@ -228,18 +264,25 @@ impl App {
     }
 
     pub(super) fn ensure_handoff_alive(&mut self) {
+        if self.instance_guard.is_none() {
+            let mutex = unsafe { CreateMutexW(null(), 1, SINGLE_INSTANCE_MUTEX) };
+            if !mutex.is_null() {
+                let err = unsafe { GetLastError() };
+                if err != ERROR_ALREADY_EXISTS || wait_for_mutex(mutex, 100) {
+                    self.instance_guard = Some(SingleInstanceGuard::owned(mutex));
+                } else {
+                    unsafe { CloseHandle(mutex) };
+                }
+            }
+        }
         let valid_notify =
             !self.notify_hwnd.is_null() && unsafe { IsWindow(self.notify_hwnd) != 0 };
         if !valid_notify {
-            #[cfg(test)]
-            let notify_title = w!("");
-            #[cfg(not(test))]
-            let notify_title = NOTIFY_WINDOW_TITLE;
             self.notify_hwnd = unsafe {
                 CreateWindowExW(
                     0,
                     NOTIFY_CLASS_NAME,
-                    notify_title,
+                    w!(""),
                     0,
                     0,
                     0,
@@ -252,17 +295,7 @@ impl App {
                 )
             };
         }
-        if self.instance_guard.is_none() {
-            let mutex = unsafe { CreateMutexW(null(), 1, SINGLE_INSTANCE_MUTEX) };
-            if !mutex.is_null() {
-                let err = unsafe { GetLastError() };
-                if err != ERROR_ALREADY_EXISTS || wait_for_mutex(mutex, 100) {
-                    self.instance_guard = Some(SingleInstanceGuard::owned(mutex));
-                } else {
-                    unsafe { CloseHandle(mutex) };
-                }
-            }
-        }
+        self.claim_handoff_title();
     }
 }
 
@@ -317,11 +350,10 @@ pub(super) fn end_session_message(hwnd: HWND, msg: u32, w: WPARAM) -> LRESULT {
     if msg == WM_ENDSESSION {
         with_app(|app| {
             if w != 0 {
-                if !app.session_saved_for_shutdown {
-                    app.save_settings();
-                    if app.snapshot_session() == SnapshotOutcome::Ok {
-                        app.session_saved_for_shutdown = true;
-                    }
+                app.save_settings();
+                if !app.session_saved_for_shutdown && app.snapshot_session() == SnapshotOutcome::Ok
+                {
+                    app.session_saved_for_shutdown = true;
                 }
             } else {
                 app.session_saved_for_shutdown = false;
@@ -341,4 +373,56 @@ pub(super) fn end_session_message(hwnd: HWND, msg: u32, w: WPARAM) -> LRESULT {
         return 0;
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claim_handoff_title_sets_notify_title_only_when_owned() {
+        let mut app = App::new().unwrap();
+        assert!(!app.notify_hwnd.is_null());
+
+        // No guard -> does not claim title.
+        app.instance_guard = None;
+        app.claim_handoff_title();
+        assert_eq!(ui_text(app.notify_hwnd), "");
+
+        // Unowned guard -> does not claim title.
+        app.instance_guard = Some(SingleInstanceGuard::unowned(null_mut()));
+        app.claim_handoff_title();
+        assert_eq!(ui_text(app.notify_hwnd), "");
+
+        // Owned guard -> claims the notify window title.
+        app.instance_guard = Some(SingleInstanceGuard::owned(null_mut()));
+        app.claim_handoff_title();
+        assert_eq!(ui_text(app.notify_hwnd), "Lightpad.SingleInstance.Test");
+
+        unsafe { DestroyWindow(app.notify_hwnd) };
+        app.notify_hwnd = null_mut();
+    }
+
+    #[test]
+    fn wm_endsession_saves_settings_even_when_session_already_saved() {
+        let mut app = App::new().unwrap();
+        let hwnd = app.new_window(true, None).unwrap();
+        let win_hwnd = app.windows[hwnd].hwnd;
+        app.windows[hwnd].wrap = !app.settings.wrap;
+        app.session_saved_for_shutdown = true;
+        let expected_wrap = app.windows[hwnd].wrap;
+
+        APP.with(|slot| slot.replace(Some(app)));
+        let res = end_session_message(win_hwnd, WM_ENDSESSION, 1);
+        let mut app = APP.with(|slot| slot.borrow_mut().take()).unwrap();
+        assert_eq!(res, 0);
+        assert_eq!(app.settings.wrap, expected_wrap);
+
+        while !app.windows.is_empty() {
+            app.destroy_window(0);
+        }
+        if !app.notify_hwnd.is_null() {
+            unsafe { DestroyWindow(app.notify_hwnd) };
+        }
+    }
 }

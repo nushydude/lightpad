@@ -68,6 +68,7 @@ impl App {
                     }
                 }
                 tab.saved_draft_seq = tab.draft_seq;
+                sync_dirty_tab(tab);
                 let reloaded_tab_id = tab.id;
                 win.notice = match spec.follow {
                     Some(true) => format!("Following {} (read-only)", tab.label),
@@ -345,7 +346,10 @@ impl App {
                         hits.push(SearchHit {
                             tab_id: id,
                             doc_revision,
-                            target: MatchTarget::Large { offset: m.offset },
+                            target: MatchTarget::Large {
+                                offset: m.offset,
+                                byte_len: m.byte_len,
+                            },
                         });
                     }
                     let mode_tag = if options.regex { " (regex)" } else { "" };
@@ -510,6 +514,9 @@ impl App {
             return;
         }
         self.checking_update = false;
+        if self.installing_update || self.pending_relaunch_exe.is_some() {
+            return;
+        }
         let target = window
             .and_then(|id| self.index_by_id(id))
             .or_else(|| (!self.windows.is_empty()).then_some(0));
@@ -566,6 +573,7 @@ impl App {
             .or_else(|| (!self.windows.is_empty()).then_some(0));
         match result {
             Ok(exe) => {
+                self.pending_relaunch_exe = Some(exe.clone());
                 let target_id = target.map_or(window, |idx| self.windows[idx].id);
                 self.begin_update_restart(target_id, exe);
             }
@@ -728,11 +736,18 @@ impl App {
         if self.checking_update || self.installing_update {
             return;
         }
+        if self.pending_relaunch_exe.is_some() {
+            if let Some(idx) = self.index_by_id(window_id) {
+                self.windows[idx]
+                    .set_notice("Update already installed — restart Lightpad to finish");
+            }
+            return;
+        }
         self.start_update_check(window_id, true);
     }
 
     pub(super) fn start_update_check(&mut self, window_id: u64, manual: bool) {
-        if self.installing_update {
+        if self.installing_update || self.pending_relaunch_exe.is_some() {
             return;
         }
         self.update_check_id += 1;
@@ -762,11 +777,18 @@ impl App {
         if self.installing_update {
             return;
         }
+        if let Some(exe) = self.pending_relaunch_exe.clone() {
+            self.begin_update_restart(window_id, exe);
+            return;
+        }
         self.installing_update = true;
         self.refresh_all();
         let worker = self.worker();
         thread::spawn(move || {
-            let result = update::install_update(&info);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                update::install_update(&info)
+            }))
+            .unwrap_or_else(|_| Err("Update installer panicked unexpectedly.".into()));
             worker.send(Job::UpdateInstalled {
                 window: window_id,
                 result,

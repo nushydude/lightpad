@@ -111,7 +111,11 @@ impl Writer {
             Tag::Strikethrough => table.strike += 1,
             Tag::Link { dest_url, .. } => table.link_stack.push(dest_url.into_string()),
             Tag::Image { dest_url, .. } => {
-                let url = dest_url.into_string();
+                let url = table
+                    .link_stack
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| dest_url.into_string());
                 table.link_stack.push(url.clone());
                 table.push_text("🖼 ", Some(url));
             }

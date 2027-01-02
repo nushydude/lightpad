@@ -72,6 +72,37 @@ pub struct MatchLineInfo {
     pub snippet: String,
 }
 
+pub struct EndAnchorGuard {
+    has_text_end_anchor: bool,
+    has_crlf_end_anchor: bool,
+    no_end_re: Option<Regex>,
+    no_text_end_re: Option<Regex>,
+    word_no_end_re: Option<Regex>,
+    word_no_text_end_re: Option<Regex>,
+}
+
+impl EndAnchorGuard {
+    fn can_short_circuit_newline(&self, text: &str, range_end: usize) -> bool {
+        !self.has_text_end_anchor
+            && !self.has_crlf_end_anchor
+            && text.as_bytes().get(range_end) == Some(&b'\n')
+    }
+
+    fn fallback_re(&self, at_newline: bool, is_word: bool) -> Option<&Regex> {
+        if at_newline && !self.has_crlf_end_anchor {
+            if is_word {
+                self.word_no_text_end_re.as_ref()
+            } else {
+                self.no_text_end_re.as_ref()
+            }
+        } else if is_word {
+            self.word_no_end_re.as_ref()
+        } else {
+            self.no_end_re.as_ref()
+        }
+    }
+}
+
 pub enum CompiledQuery {
     Literal {
         needle: String,
@@ -83,6 +114,7 @@ pub enum CompiledQuery {
         re: Regex,
         word_re: Option<Regex>,
         whole_word: bool,
+        end_anchor: Option<Box<EndAnchorGuard>>,
     },
 }
 
@@ -92,19 +124,46 @@ impl CompiledQuery {
             return Err("Search pattern is empty".into());
         }
         if options.regex {
-            let re = RegexBuilder::new(pattern)
-                .case_insensitive(!options.match_case)
-                .multi_line(true)
-                .size_limit(REGEX_SIZE_LIMIT)
-                .build()
-                .map_err(|err| format_regex_error(&err))?;
-            let word_re = if options.whole_word {
-                RegexBuilder::new(&format!(r"(?:\b(?:{pattern})\b)"))
+            let build = |pat: &str| {
+                RegexBuilder::new(pat)
                     .case_insensitive(!options.match_case)
                     .multi_line(true)
                     .size_limit(REGEX_SIZE_LIMIT)
                     .build()
-                    .ok()
+            };
+            let re = build(pattern).map_err(|err| format_regex_error(&err))?;
+            let word_re = if options.whole_word {
+                build(&format!(r"(?:\b(?:{pattern})\b)")).ok()
+            } else {
+                None
+            };
+            let analysis = analyze_end_anchors(pattern);
+            let end_anchor = if analysis.has_end_anchor {
+                let no_end_re = build(&analysis.no_end_pattern).ok();
+                let word_no_end_re = if options.whole_word {
+                    build(&format!(r"(?:\b(?:{})\b)", analysis.no_end_pattern)).ok()
+                } else {
+                    None
+                };
+                let (no_text_end_re, word_no_text_end_re) = if analysis.has_text_end_anchor {
+                    let base = build(&analysis.no_text_end_pattern).ok();
+                    let word = if options.whole_word {
+                        build(&format!(r"(?:\b(?:{})\b)", analysis.no_text_end_pattern)).ok()
+                    } else {
+                        None
+                    };
+                    (base, word)
+                } else {
+                    (None, None)
+                };
+                Some(Box::new(EndAnchorGuard {
+                    has_text_end_anchor: analysis.has_text_end_anchor,
+                    has_crlf_end_anchor: analysis.has_crlf_end_anchor,
+                    no_end_re,
+                    no_text_end_re,
+                    word_no_end_re,
+                    word_no_text_end_re,
+                }))
             } else {
                 None
             };
@@ -112,6 +171,7 @@ impl CompiledQuery {
                 re,
                 word_re,
                 whole_word: options.whole_word,
+                end_anchor,
             })
         } else {
             let ci_regex = if options.match_case {
@@ -162,6 +222,7 @@ impl CompiledQuery {
                 re,
                 word_re,
                 whole_word,
+                end_anchor,
             } => regex_for_each_in_range(
                 re,
                 word_re.as_ref(),
@@ -169,13 +230,14 @@ impl CompiledQuery {
                 s,
                 e,
                 *whole_word,
+                end_anchor.as_deref(),
                 &mut on_match,
             ),
             Self::Literal {
                 ci_regex: Some(re),
                 whole_word,
                 ..
-            } => regex_for_each_in_range(re, None, text, s, e, *whole_word, &mut on_match),
+            } => regex_for_each_in_range(re, None, text, s, e, *whole_word, None, &mut on_match),
             Self::Literal {
                 needle,
                 match_case: true,
@@ -394,13 +456,58 @@ impl CompiledQuery {
         }
         let haystack = &text[..bound];
         match self {
-            Self::Regex { re, word_re, .. } => {
-                let exact = |regex: &Regex| {
-                    regex
-                        .find_at(haystack, range.byte_start)
-                        .is_some_and(|m| m.start() == range.byte_start && m.end() == range.byte_end)
+            Self::Regex {
+                re,
+                word_re,
+                end_anchor,
+                ..
+            } => {
+                let exact = |regex: &Regex, is_word: bool| {
+                    let matched = regex.find_at(haystack, range.byte_start).is_some_and(|m| {
+                        m.start() == range.byte_start && m.end() == range.byte_end
+                    });
+                    if matched {
+                        let Some(guard) = end_anchor.as_deref() else {
+                            return true;
+                        };
+                        if range.byte_end < bound || bound == text.len() {
+                            return true;
+                        }
+                        if guard.can_short_circuit_newline(text, bound) {
+                            return true;
+                        }
+                        if regex.find_at(text, range.byte_start).is_some_and(|fm| {
+                            fm.start() == range.byte_start && fm.end() == range.byte_end
+                        }) {
+                            return true;
+                        }
+                        let at_newline = text.as_bytes()[bound] == b'\n';
+                        return guard
+                            .fallback_re(at_newline, is_word)
+                            .and_then(|fb| fb.find_at(haystack, range.byte_start))
+                            .is_some_and(|fm| {
+                                fm.start() == range.byte_start && fm.end() == range.byte_end
+                            });
+                    }
+                    // When an end-anchor branch falsely won on `haystack` (e.g. `foo$|f` on
+                    // `"foobar"` `0..3`), check whether the boundary-stripped fallback matches
+                    // this exact shorter span.
+                    if bound < text.len() {
+                        if let Some(guard) = end_anchor.as_deref() {
+                            if !guard.can_short_circuit_newline(text, bound) {
+                                let at_newline = text.as_bytes()[bound] == b'\n';
+                                return guard
+                                    .fallback_re(at_newline, is_word)
+                                    .and_then(|fb| fb.find_at(haystack, range.byte_start))
+                                    .is_some_and(|fm| {
+                                        fm.start() == range.byte_start && fm.end() == range.byte_end
+                                    });
+                            }
+                        }
+                    }
+                    false
                 };
-                exact(re) || word_re.as_ref().is_some_and(exact)
+                exact(re, false) || word_re.as_ref().is_some_and(|wre| exact(wre, true))
             }
             Self::Literal {
                 ci_regex: Some(re), ..
@@ -444,7 +551,12 @@ impl CompiledQuery {
         };
         match self {
             Self::Literal { .. } => replacement.to_owned(),
-            Self::Regex { re, word_re, .. } => {
+            Self::Regex {
+                re,
+                word_re,
+                end_anchor,
+                ..
+            } => {
                 let template = prepare_regex_replacement(replacement);
                 let exact_caps = |regex: &Regex| {
                     regex
@@ -455,8 +567,21 @@ impl CompiledQuery {
                             })
                         })
                 };
+                let fallback_caps = |is_word: bool| {
+                    if bound >= text.len() {
+                        return None;
+                    }
+                    let guard = end_anchor.as_deref()?;
+                    if guard.can_short_circuit_newline(text, bound) {
+                        return None;
+                    }
+                    let at_newline = text.as_bytes()[bound] == b'\n';
+                    guard.fallback_re(at_newline, is_word).and_then(exact_caps)
+                };
                 let caps = exact_caps(re)
                     .or_else(|| word_re.as_ref().and_then(exact_caps))
+                    .or_else(|| fallback_caps(false))
+                    .or_else(|| fallback_caps(true))
                     .or_else(|| re.captures_at(haystack, range.byte_start));
                 if let Some(caps) = caps {
                     let mut out = String::new();
@@ -514,8 +639,10 @@ impl CompiledQuery {
                 re,
                 word_re,
                 whole_word,
+                end_anchor,
             } => {
                 let haystack = &text[..range_end];
+                let guard = end_anchor.as_deref();
                 let mut parsed_template: Option<(String, Vec<ReplSegment>)> = None;
                 let mut cached_word: Option<Option<regex::Captures<'_>>> = None;
                 let mut pos = range_start;
@@ -526,6 +653,42 @@ impl CompiledQuery {
                     let Some(mut m) = caps.get(0) else {
                         break;
                     };
+                    if let Some(guard) = guard {
+                        if m.end() == range_end && range_end < text.len() {
+                            match check_end_anchor_caps(
+                                re,
+                                guard,
+                                false,
+                                text,
+                                haystack,
+                                range_end,
+                                m.start(),
+                                m.end(),
+                            ) {
+                                EndAnchorCaps::Accept => {}
+                                EndAnchorCaps::Replace(fc) => {
+                                    m = fc.get(0).unwrap();
+                                    caps = fc;
+                                }
+                                EndAnchorCaps::Break => break,
+                                EndAnchorCaps::Jump(next) => {
+                                    pos = next;
+                                    continue;
+                                }
+                                EndAnchorCaps::Step => {
+                                    if m.start() < range_end {
+                                        let step = text[m.start()..]
+                                            .chars()
+                                            .next()
+                                            .map_or(1, char::len_utf8);
+                                        pos = m.start() + step;
+                                        continue;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     if *whole_word && !is_whole_word_match(text, m.start(), m.end()) {
                         let word_hit = word_re.as_ref().and_then(|wre| {
                             let stale = match &cached_word {
@@ -551,8 +714,50 @@ impl CompiledQuery {
                             }
                         });
                         if let Some(wc) = word_hit {
-                            m = wc.get(0).unwrap();
-                            caps = wc;
+                            let mut wm = wc.get(0).unwrap();
+                            let mut wc = wc;
+                            let mut word_ok = true;
+                            if let (Some(guard), Some(wre)) = (guard, word_re.as_ref()) {
+                                if wm.end() == range_end && range_end < text.len() {
+                                    match check_end_anchor_caps(
+                                        wre,
+                                        guard,
+                                        true,
+                                        text,
+                                        haystack,
+                                        range_end,
+                                        wm.start(),
+                                        wm.end(),
+                                    ) {
+                                        EndAnchorCaps::Accept => {}
+                                        EndAnchorCaps::Replace(fc) => {
+                                            let fm = fc.get(0).unwrap();
+                                            if is_whole_word_match(text, fm.start(), fm.end()) {
+                                                wm = fm;
+                                                wc = fc;
+                                            } else {
+                                                word_ok = false;
+                                            }
+                                        }
+                                        EndAnchorCaps::Break
+                                        | EndAnchorCaps::Jump(_)
+                                        | EndAnchorCaps::Step => {
+                                            word_ok = false;
+                                        }
+                                    }
+                                }
+                            }
+                            if word_ok {
+                                m = wm;
+                                caps = wc;
+                            } else if m.start() < range_end {
+                                let step =
+                                    text[m.start()..].chars().next().map_or(1, char::len_utf8);
+                                pos = m.start() + step;
+                                continue;
+                            } else {
+                                break;
+                            }
                         } else if m.start() < range_end {
                             let step = text[m.start()..].chars().next().map_or(1, char::len_utf8);
                             pos = m.start() + step;
@@ -778,6 +983,351 @@ pub(crate) fn cached_word_match<'t>(
         .filter(|wm| wm.start() == at && is_whole_word_match(full_text, wm.start(), wm.end()))
 }
 
+enum EndAnchorCheck<'t> {
+    Accept,
+    Replace(regex::Match<'t>),
+    Break,
+    Jump(usize),
+    Step,
+}
+
+enum EndAnchorCaps<'t> {
+    Accept,
+    Replace(regex::Captures<'t>),
+    Break,
+    Jump(usize),
+    Step,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_end_anchor_match<'t>(
+    re: &Regex,
+    guard: &EndAnchorGuard,
+    is_word: bool,
+    text: &'t str,
+    haystack: &'t str,
+    range_end: usize,
+    m_start: usize,
+    m_end: usize,
+) -> EndAnchorCheck<'t> {
+    if guard.can_short_circuit_newline(text, range_end) {
+        return EndAnchorCheck::Accept;
+    }
+    let full = re.find_at(text, m_start);
+    if let Some(fm) = full {
+        if fm.start() == m_start && fm.end() == m_end {
+            return EndAnchorCheck::Accept;
+        }
+    }
+    let at_newline = text.as_bytes()[range_end] == b'\n';
+    let fb = guard
+        .fallback_re(at_newline, is_word)
+        .and_then(|f| f.find_at(haystack, m_start));
+    if let Some(fm) = fb {
+        if fm.start() == m_start {
+            return EndAnchorCheck::Replace(fm);
+        }
+    }
+    match (full, fb) {
+        (None, None) => EndAnchorCheck::Break,
+        (Some(fm), None) if fm.start() >= range_end => EndAnchorCheck::Break,
+        (Some(fm), Some(fbm)) => {
+            let next = fm.start().min(fbm.start());
+            if next >= range_end {
+                EndAnchorCheck::Break
+            } else if next > m_start {
+                EndAnchorCheck::Jump(next)
+            } else {
+                EndAnchorCheck::Step
+            }
+        }
+        (Some(fm), None) if fm.start() > m_start => EndAnchorCheck::Jump(fm.start()),
+        (None, Some(fbm)) if fbm.start() > m_start => EndAnchorCheck::Jump(fbm.start()),
+        _ => EndAnchorCheck::Step,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_end_anchor_caps<'t>(
+    re: &Regex,
+    guard: &EndAnchorGuard,
+    is_word: bool,
+    text: &'t str,
+    haystack: &'t str,
+    range_end: usize,
+    m_start: usize,
+    m_end: usize,
+) -> EndAnchorCaps<'t> {
+    if guard.can_short_circuit_newline(text, range_end) {
+        return EndAnchorCaps::Accept;
+    }
+    let full = re.find_at(text, m_start);
+    if let Some(fm) = full {
+        if fm.start() == m_start && fm.end() == m_end {
+            return EndAnchorCaps::Accept;
+        }
+    }
+    let at_newline = text.as_bytes()[range_end] == b'\n';
+    let fb = guard
+        .fallback_re(at_newline, is_word)
+        .and_then(|f| f.captures_at(haystack, m_start));
+    if let Some(fc) = fb {
+        let fb_start = fc.get(0).map_or(usize::MAX, |m| m.start());
+        if fb_start == m_start {
+            return EndAnchorCaps::Replace(fc);
+        }
+        let next = full.map_or(fb_start, |fm| fm.start().min(fb_start));
+        return if next >= range_end {
+            EndAnchorCaps::Break
+        } else if next > m_start {
+            EndAnchorCaps::Jump(next)
+        } else {
+            EndAnchorCaps::Step
+        };
+    }
+    match full {
+        None => EndAnchorCaps::Break,
+        Some(fm) if fm.start() >= range_end => EndAnchorCaps::Break,
+        Some(fm) if fm.start() > m_start => EndAnchorCaps::Jump(fm.start()),
+        Some(_) => EndAnchorCaps::Step,
+    }
+}
+
+struct EndAnchorAnalysis {
+    has_end_anchor: bool,
+    has_text_end_anchor: bool,
+    has_crlf_end_anchor: bool,
+    no_end_pattern: String,
+    no_text_end_pattern: String,
+}
+
+#[derive(Clone, Copy)]
+struct FlagFrame {
+    multiline: bool,
+    extended: bool,
+    crlf: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassStart {
+    AfterOpen,
+    AfterCaret,
+    Body,
+}
+
+/// Scans `pattern` respecting escapes, `\Q...\E`, nested character classes (including leading `]`
+/// and `^]`), inline flags `(?...)`, and `(?x)` `#` comments. Produces rewritten variants with
+/// end anchors replaced by the never-matching non-capturing group `(?:[^\s\S])`.
+fn analyze_end_anchors(pattern: &str) -> EndAnchorAnalysis {
+    const NEVER: &str = "(?:[^\\s\\S])";
+    let mut frames = vec![FlagFrame {
+        multiline: true,
+        extended: false,
+        crlf: false,
+    }];
+    let mut class_depth = 0usize;
+    let mut class_start = ClassStart::Body;
+    let mut in_quote = false;
+    let mut has_end_anchor = false;
+    let mut has_text_end_anchor = false;
+    let mut has_crlf_end_anchor = false;
+    let mut no_end_pattern = String::with_capacity(pattern.len());
+    let mut no_text_end_pattern = String::with_capacity(pattern.len());
+
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quote {
+            if ch == '\\' && chars.peek() == Some(&'E') {
+                chars.next();
+                in_quote = false;
+                no_end_pattern.push_str("\\E");
+                no_text_end_pattern.push_str("\\E");
+            } else {
+                no_end_pattern.push(ch);
+                no_text_end_pattern.push(ch);
+            }
+            continue;
+        }
+        if class_depth > 0 {
+            match ch {
+                '\\' => {
+                    no_end_pattern.push('\\');
+                    no_text_end_pattern.push('\\');
+                    if let Some(next) = chars.next() {
+                        no_end_pattern.push(next);
+                        no_text_end_pattern.push(next);
+                        if next == 'Q' {
+                            in_quote = true;
+                        }
+                        class_start = ClassStart::Body;
+                    }
+                }
+                '[' => {
+                    class_depth += 1;
+                    class_start = ClassStart::AfterOpen;
+                    no_end_pattern.push('[');
+                    no_text_end_pattern.push('[');
+                }
+                '^' if class_start == ClassStart::AfterOpen => {
+                    class_start = ClassStart::AfterCaret;
+                    no_end_pattern.push('^');
+                    no_text_end_pattern.push('^');
+                }
+                ']' if class_start != ClassStart::Body => {
+                    class_start = ClassStart::Body;
+                    no_end_pattern.push(']');
+                    no_text_end_pattern.push(']');
+                }
+                ']' => {
+                    class_depth -= 1;
+                    no_end_pattern.push(']');
+                    no_text_end_pattern.push(']');
+                }
+                _ => {
+                    class_start = ClassStart::Body;
+                    no_end_pattern.push(ch);
+                    no_text_end_pattern.push(ch);
+                }
+            }
+            continue;
+        }
+
+        let current = *frames.last().unwrap();
+        if current.extended && ch == '#' {
+            no_end_pattern.push('#');
+            no_text_end_pattern.push('#');
+            for c in chars.by_ref() {
+                no_end_pattern.push(c);
+                no_text_end_pattern.push(c);
+                if c == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\\' => match chars.next() {
+                Some('Q') => {
+                    in_quote = true;
+                    no_end_pattern.push_str("\\Q");
+                    no_text_end_pattern.push_str("\\Q");
+                }
+                Some('z' | 'Z') => {
+                    has_end_anchor = true;
+                    has_text_end_anchor = true;
+                    no_end_pattern.push_str(NEVER);
+                    no_text_end_pattern.push_str(NEVER);
+                }
+                Some(next) => {
+                    no_end_pattern.push('\\');
+                    no_end_pattern.push(next);
+                    no_text_end_pattern.push('\\');
+                    no_text_end_pattern.push(next);
+                }
+                None => {
+                    no_end_pattern.push('\\');
+                    no_text_end_pattern.push('\\');
+                }
+            },
+            '[' => {
+                class_depth = 1;
+                class_start = ClassStart::AfterOpen;
+                no_end_pattern.push('[');
+                no_text_end_pattern.push('[');
+            }
+            '(' => {
+                no_end_pattern.push('(');
+                no_text_end_pattern.push('(');
+                if chars.peek() == Some(&'?') {
+                    chars.next();
+                    no_end_pattern.push('?');
+                    no_text_end_pattern.push('?');
+                    let is_flag_char =
+                        |c: &char| matches!(c, 'i' | 'm' | 's' | 'u' | 'x' | 'R' | 'U' | '-');
+                    if chars.peek().is_some_and(is_flag_char) {
+                        let mut updated = current;
+                        let mut neg = false;
+                        while let Some(&fc) = chars.peek().filter(|c| is_flag_char(c)) {
+                            chars.next();
+                            no_end_pattern.push(fc);
+                            no_text_end_pattern.push(fc);
+                            match fc {
+                                '-' => neg = true,
+                                'm' => updated.multiline = !neg,
+                                'x' => updated.extended = !neg,
+                                'R' => updated.crlf = !neg,
+                                _ => {}
+                            }
+                        }
+                        match chars.peek().copied() {
+                            Some(')') => {
+                                chars.next();
+                                no_end_pattern.push(')');
+                                no_text_end_pattern.push(')');
+                                *frames.last_mut().unwrap() = updated;
+                            }
+                            Some(':') => {
+                                chars.next();
+                                no_end_pattern.push(':');
+                                no_text_end_pattern.push(':');
+                                frames.push(updated);
+                            }
+                            _ => frames.push(current),
+                        }
+                    } else {
+                        frames.push(current);
+                    }
+                } else {
+                    frames.push(current);
+                }
+            }
+            ')' => {
+                no_end_pattern.push(')');
+                no_text_end_pattern.push(')');
+                if frames.len() > 1 {
+                    frames.pop();
+                }
+            }
+            '$' => {
+                has_end_anchor = true;
+                if !current.multiline {
+                    has_text_end_anchor = true;
+                }
+                if current.crlf {
+                    has_crlf_end_anchor = true;
+                }
+                no_end_pattern.push_str(NEVER);
+                if current.multiline {
+                    no_text_end_pattern.push('$');
+                } else {
+                    no_text_end_pattern.push_str(NEVER);
+                }
+            }
+            _ => {
+                no_end_pattern.push(ch);
+                no_text_end_pattern.push(ch);
+            }
+        }
+    }
+
+    EndAnchorAnalysis {
+        has_end_anchor,
+        has_text_end_anchor,
+        has_crlf_end_anchor,
+        no_end_pattern,
+        no_text_end_pattern,
+    }
+}
+
+/// Conservatively reports whether `pattern` contains an unescaped `$`, `\z`, or `\Z`
+/// outside a character class `[...]`, `\Q...\E` literal quote, or `(?x)` comment.
+#[cfg(test)]
+fn pattern_uses_end_anchor(pattern: &str) -> bool {
+    analyze_end_anchors(pattern).has_end_anchor
+}
+
+#[allow(clippy::too_many_arguments)]
 fn regex_for_each_in_range(
     re: &Regex,
     word_re: Option<&Regex>,
@@ -785,6 +1335,7 @@ fn regex_for_each_in_range(
     range_start: usize,
     range_end: usize,
     whole_word: bool,
+    end_anchor: Option<&EndAnchorGuard>,
     on_match: &mut impl FnMut(TextMatch) -> bool,
 ) {
     let haystack = &text[..range_end];
@@ -794,11 +1345,80 @@ fn regex_for_each_in_range(
         let Some(mut m) = re.find_at(haystack, pos) else {
             break;
         };
+        if let Some(guard) = end_anchor {
+            if m.end() == range_end && range_end < text.len() {
+                match check_end_anchor_match(
+                    re,
+                    guard,
+                    false,
+                    text,
+                    haystack,
+                    range_end,
+                    m.start(),
+                    m.end(),
+                ) {
+                    EndAnchorCheck::Accept => {}
+                    EndAnchorCheck::Replace(fm) => {
+                        m = fm;
+                    }
+                    EndAnchorCheck::Break => break,
+                    EndAnchorCheck::Jump(next) => {
+                        pos = next;
+                        continue;
+                    }
+                    EndAnchorCheck::Step => {
+                        if m.start() < range_end {
+                            let step = text[m.start()..].chars().next().map_or(1, char::len_utf8);
+                            pos = m.start() + step;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
         if whole_word && !is_whole_word_match(text, m.start(), m.end()) {
-            if let Some(wm) =
+            if let Some(mut wm) =
                 cached_word_match(word_re, haystack, text, m.start(), &mut cached_word)
             {
-                m = wm;
+                let mut word_ok = true;
+                if let (Some(guard), Some(wre)) = (end_anchor, word_re) {
+                    if wm.end() == range_end && range_end < text.len() {
+                        match check_end_anchor_match(
+                            wre,
+                            guard,
+                            true,
+                            text,
+                            haystack,
+                            range_end,
+                            wm.start(),
+                            wm.end(),
+                        ) {
+                            EndAnchorCheck::Accept => {}
+                            EndAnchorCheck::Replace(fm) => {
+                                if is_whole_word_match(text, fm.start(), fm.end()) {
+                                    wm = fm;
+                                } else {
+                                    word_ok = false;
+                                }
+                            }
+                            EndAnchorCheck::Break
+                            | EndAnchorCheck::Jump(_)
+                            | EndAnchorCheck::Step => {
+                                word_ok = false;
+                            }
+                        }
+                    }
+                }
+                if word_ok {
+                    m = wm;
+                } else if m.start() < range_end {
+                    let step = text[m.start()..].chars().next().map_or(1, char::len_utf8);
+                    pos = m.start() + step;
+                    continue;
+                } else {
+                    break;
+                }
             } else if m.start() < range_end {
                 let step = text[m.start()..].chars().next().map_or(1, char::len_utf8);
                 pos = m.start() + step;

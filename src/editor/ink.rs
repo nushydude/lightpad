@@ -14,8 +14,9 @@ use super::{
     Change, CharFormatW, EX_LINE_FROM_CHAR, EditSubclassState, SCF_ALL, SET_CHAR_FORMAT,
     char_from_pos, dirty, is_read_only, length, message,
     overlays::char_pos,
-    scroll_pos, set_scroll_pos, subclass_state,
+    scroll_pos, set_scroll_pos,
     tom::{InvalidateOnDrop, RedrawEventGuard, TomFreezeUndoGuard},
+    with_state,
 };
 
 /// Syntax colors of a document. RichEdit slows down with the number of colored spans it holds,
@@ -66,9 +67,9 @@ pub fn apply_highlights(control: HWND, spans: &[HighlightSpan], default_color: u
         queued: false,
     });
     let plain = ink.is_none();
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         state.overlay.ink = ink;
-    }
+    });
     if plain {
         set_colors(control, default_color, &[]);
     } else {
@@ -146,16 +147,27 @@ pub(super) fn covers(outer: &[(i32, i32)], inner: &[(i32, i32)]) -> bool {
 /// right away because RichEdit can paint in the middle of its own work.
 pub(super) fn queue_colors(control: HWND) {
     let waiting = |ink: &Ink| !ink.stale && !ink.queued;
-    if !subclass_state(control).is_some_and(|state| state.overlay.ink.as_ref().is_some_and(waiting))
+    if !with_state(control, |state| {
+        state.overlay.ink.as_ref().is_some_and(waiting)
+    })
+    .unwrap_or(false)
     {
         return;
     }
     let view = text_in_view(control, false);
-    let Some(ink) = subclass_state(control).and_then(|state| state.overlay.ink.as_mut()) else {
-        return;
-    };
-    if !covers(&ink.colored, &view) {
-        ink.queued = true;
+    let needs_timer = with_state(control, |state| {
+        let Some(ink) = state.overlay.ink.as_mut() else {
+            return false;
+        };
+        if !covers(&ink.colored, &view) {
+            ink.queued = true;
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false);
+    if needs_timer {
         unsafe { SetTimer(control, COLOR_TIMER, USER_TIMER_MINIMUM, None) };
     }
 }
@@ -177,46 +189,52 @@ pub(super) fn spans_in(spans: &[HighlightSpan], ranges: &[(i32, i32)]) -> Vec<Hi
 
 /// Moves the syntax colors to the text on screen.
 pub(super) fn color_visible(control: HWND) {
-    let should_color = subclass_state(control).is_some_and(|state| {
+    let should_color = with_state(control, |state| {
         if let Some(ink) = state.overlay.ink.as_mut() {
             ink.queued = false;
             !ink.stale
         } else {
             false
         }
-    });
+    })
+    .unwrap_or(false);
     if !should_color {
         return;
     }
     let view = text_in_view(control, false);
-    let mut ranges = text_in_view(control, true);
-    let Some(ink) = subclass_state(control).and_then(|state| state.overlay.ink.as_mut()) else {
+    let ranges = text_in_view(control, true);
+    let Some((default_color, parts)) = with_state(control, |state| {
+        let ink = state.overlay.ink.as_mut()?;
+        if ink.stale {
+            return None;
+        }
+        let mut ranges = ranges;
+        let mut parts = spans_in(&ink.spans, &ranges);
+        if parts.len() > MAX_COLORED || !covers(&ranges, &view) {
+            parts = spans_in(&ink.spans, &view);
+            ranges = view;
+        }
+        let default_color = ink.default_color;
+        ink.colored = ranges;
+        Some((default_color, parts))
+    })
+    .flatten() else {
         return;
     };
-    if ink.stale {
-        return;
-    }
-    let mut parts = spans_in(&ink.spans, &ranges);
-    if parts.len() > MAX_COLORED || !covers(&ranges, &view) {
-        parts = spans_in(&ink.spans, &view);
-        ranges = view;
-    }
-    let default_color = ink.default_color;
-    ink.colored = ranges;
     set_colors(control, default_color, &parts);
 }
 
 /// Gives the whole text `default_color` and then `spans` their own. This is no edit: selection,
 /// scroll position, undo history and the modified flag stay as they are.
 pub(super) fn set_colors(control: HWND, default_color: u32, spans: &[HighlightSpan]) {
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         let other = state
             .overlay
             .base_ink
             .is_some_and(|ink| ink != default_color);
         state.overlay.mixed_ink |= other || !spans.is_empty();
         state.overlay.base_ink = Some(default_color);
-    }
+    });
     let was_dirty = dirty(control);
     let was_readonly = is_read_only(control);
     let scroll = scroll_pos(control);
@@ -250,24 +268,27 @@ pub fn restore_default_ink(control: HWND, default_color: u32) {
     let plain = |state: &mut EditSubclassState| {
         !state.overlay.mixed_ink && state.overlay.base_ink == Some(default_color)
     };
-    if !subclass_state(control).is_some_and(plain) {
+    if !with_state(control, plain).unwrap_or(false) {
         apply_highlights(control, &[], default_color);
     }
 }
 
 pub(super) fn expire_colors(control: HWND) {
-    if let Some(ink) = subclass_state(control).and_then(|state| state.overlay.ink.as_mut()) {
-        ink.stale = true;
-    }
+    with_state(control, |state| {
+        if let Some(ink) = state.overlay.ink.as_mut() {
+            ink.stale = true;
+        }
+    });
 }
 
 /// Paints the control and lets it color what that showed, as the message loop would.
 #[cfg(test)]
 pub fn settle_colors(control: HWND) {
     let queued = || {
-        subclass_state(control)
-            .and_then(|state| state.overlay.ink.as_ref())
-            .is_some_and(|ink| ink.queued)
+        with_state(control, |state| {
+            state.overlay.ink.as_ref().is_some_and(|ink| ink.queued)
+        })
+        .unwrap_or(false)
     };
     for turn in 0.. {
         assert!(turn < 3, "coloring asks for more coloring");

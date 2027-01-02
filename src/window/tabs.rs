@@ -321,6 +321,7 @@ impl Tab {
                 *stamp = warned;
                 self.draft_seq += 1;
                 message(self.edit, EM_SETMODIFY, 1, 0);
+                sync_dirty_tab(self);
             }
         }
         // Whatever was written since the warning needs a warning of its own.
@@ -468,6 +469,7 @@ impl Tab {
 
 impl Drop for Tab {
     fn drop(&mut self) {
+        unregister_dirty_tab(self.id);
         if let Mode::View { cancelled, .. } = &self.mode {
             cancelled.store(true, Ordering::Relaxed);
         }
@@ -917,10 +919,13 @@ impl App {
         };
         unloaded.saved.dirty = false;
         tab.draft_id = None;
+        sync_dirty_tab(tab);
         self.preserved_draft_ids.insert(id);
         if let Some(dir) = &self.session_dir {
             // The next snapshot no longer says which file the draft belongs to.
-            let _ = session::backup_manifest(dir);
+            if session::backup_manifest(dir).is_err() {
+                self.manifest_backup_failed = true;
+            }
         }
         window.ensure_loaded(active);
         window.show_tab(active, window.split_left);
@@ -1131,6 +1136,7 @@ impl App {
                 window.closed_tabs.remove(0);
             }
         }
+        unregister_dirty_tab(removed.id);
         if !removed.edit.is_null() {
             unsafe { DestroyWindow(removed.edit) };
         }
@@ -1168,6 +1174,7 @@ impl App {
                     tab.draft_seq = 1;
                     tab.saved_draft_seq = 0;
                     tab.edit_seq += 1;
+                    sync_dirty_tab(tab);
                 }
                 win.update_title();
                 win.layout();
@@ -1231,14 +1238,34 @@ impl App {
         }
         if from == to {
             let window = &mut self.windows[from];
-            let target = insert.unwrap_or_else(|| window.tabs.len().saturating_sub(1));
+            let moving_pinned = window.tabs[tab_idx].pinned;
+            let pinned_remaining = window
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|&(i, t)| i != tab_idx && t.pinned)
+                .count();
+            let raw_target = insert.unwrap_or_else(|| window.tabs.len().saturating_sub(1));
+            let target = clamp_tab_insert(
+                moving_pinned,
+                pinned_remaining,
+                window.tabs.len().saturating_sub(1),
+                raw_target,
+            );
             if target != tab_idx {
+                let active_id = window.selected().map(|t| t.id);
+                let split_left = window.split_left;
                 window.save_active_search_ui();
                 let tab = window.tabs.remove(tab_idx);
-                let target = target.min(window.tabs.len());
                 window.tabs.insert(target, tab);
-                window.active = usize::MAX;
-                window.activate(target);
+                // Reordering never changes which tab is active or which tabs sit in Split/Compare panes.
+                window.active = active_id
+                    .and_then(|id| window.tab_pos(id))
+                    .unwrap_or(target);
+                window.split_left = split_left;
+                window.settle_split();
+                window.layout();
+                window.update_title();
                 self.schedule_autosave(from);
             }
             return;
@@ -1289,7 +1316,9 @@ impl App {
         if has_moved_reqs {
             target.start_progress_timer();
         }
-        let new_index = insert.unwrap_or(target.tabs.len()).min(target.tabs.len());
+        let pinned_count = target.tabs.iter().filter(|t| t.pinned).count();
+        let raw_insert = insert.unwrap_or(target.tabs.len());
+        let new_index = clamp_tab_insert(tab.pinned, pinned_count, target.tabs.len(), raw_insert);
         if target.active >= new_index && !target.tabs.is_empty() {
             target.active += 1;
         }
@@ -1382,6 +1411,20 @@ impl App {
     }
 }
 
+/// Clamps a destination index so pinned tabs stay grouped in `0..pinned_count`.
+fn clamp_tab_insert(
+    is_pinned: bool,
+    pinned_count: usize,
+    total_without_tab: usize,
+    raw: usize,
+) -> usize {
+    if is_pinned {
+        raw.min(pinned_count).min(total_without_tab)
+    } else {
+        raw.clamp(pinned_count, total_without_tab)
+    }
+}
+
 pub(super) fn build_tab_picker<'a, T>(
     rows: impl IntoIterator<Item = (&'a Tab, Option<String>, T)>,
 ) -> (Vec<PickerItem>, Vec<T>) {
@@ -1461,7 +1504,7 @@ pub(super) fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Ind
     tab.draft_id = None;
     tab.draft_seq += 1;
     tab.edit_seq += 1;
-    match loaded {
+    let auto_wrap = match loaded {
         Loaded::Text {
             text,
             format,
@@ -1504,7 +1547,9 @@ pub(super) fn fill_tab(tab: &mut Tab, path: PathBuf, loaded: Loaded, indent: Ind
             };
             very_long
         }
-    }
+    };
+    sync_dirty_tab(tab);
+    auto_wrap
 }
 
 fn restore_caret(edit: HWND, saved: &SavedTab) {
@@ -1557,4 +1602,31 @@ pub(super) fn fill_draft_tab(
     }
     highlight_tab_now(tab, syntax_highlight, dark);
     restore_caret(tab.edit, &saved);
+    sync_dirty_tab(tab);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_tab_insert_respects_pinned_boundary() {
+        // Same window [P0, P1, U2, U3]: removing P0 leaves pinned_count=1, total_without=3.
+        assert_eq!(clamp_tab_insert(true, 1, 3, 0), 0);
+        assert_eq!(clamp_tab_insert(true, 1, 3, 3), 1);
+
+        // Same window [P0, P1, U2, U3]: removing U3 leaves pinned_count=2, total_without=3.
+        assert_eq!(clamp_tab_insert(false, 2, 3, 0), 2);
+        assert_eq!(clamp_tab_insert(false, 2, 3, 1), 2);
+        assert_eq!(clamp_tab_insert(false, 2, 3, 3), 3);
+
+        // Cross-window into [P0, U1]: pinned_count=1, total=2.
+        assert_eq!(clamp_tab_insert(true, 1, 2, 2), 1);
+        assert_eq!(clamp_tab_insert(false, 1, 2, 0), 1);
+        assert_eq!(clamp_tab_insert(false, 1, 2, 2), 2);
+
+        // No pinned tabs: full range.
+        assert_eq!(clamp_tab_insert(false, 0, 3, 0), 0);
+        assert_eq!(clamp_tab_insert(false, 0, 3, 9), 3);
+    }
 }

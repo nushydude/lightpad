@@ -19,12 +19,13 @@ use super::{
     line_index::with_line_index,
     load, message,
     preview::STREAM_IN,
-    raw_utf16, replace_with_units, select, selection, subclass_state,
+    raw_utf16, replace_with_units, select, selection,
     sync::{
         Change, apply_diff, changed_span, is_simple_utf16_unit, lock_shaping_mode, restore_view,
         triggers_shaping_mode, view_state,
     },
     tom::{InvalidateOnDrop, RedrawEventGuard},
+    with_state,
 };
 #[cfg(test)]
 use super::{DELETE_QUICKLY, QUICK_DELETIONS};
@@ -69,7 +70,7 @@ impl Edit<'_> {
     /// Whether it makes the control enter shaping mode permanently (see `triggers_shaping_mode`).
     fn unsettles(&self, control: HWND) -> bool {
         let (Edit::Span(_, units) | Edit::Whole(units) | Edit::Moved(units)) = self;
-        subclass_state(control).is_some_and(|state| !state.history.shaping_locked)
+        with_state(control, |state| !state.history.shaping_locked).unwrap_or(false)
             && units.iter().copied().any(triggers_shaping_mode)
     }
 }
@@ -113,15 +114,17 @@ pub(super) fn needs_exact_history(control: HWND, edit: &Edit) -> bool {
             Some(inserted.max(head + tail))
         }
     });
-    let has_joining = subclass_state(control).is_some_and(|state| state.history.has_joining_chars);
+    let has_joining = with_state(control, |state| state.history.has_joining_chars).unwrap_or(false);
     longest > Some(LONG_LINE_HISTORY_THRESHOLD)
         && (has_joining || !units.iter().copied().all(is_simple_utf16_unit))
 }
 
 /// Whether RichEdit keeps the history of what is edited now.
 pub(super) fn records_natively(control: HWND) -> bool {
-    subclass_state(control)
-        .is_some_and(|state| !state.sync.is_mirror && state.history.exact.is_none())
+    with_state(control, |state| {
+        !state.sync.is_mirror && state.history.exact.is_none()
+    })
+    .unwrap_or(false)
 }
 
 /// How many steps RichEdit keeps.
@@ -138,7 +141,7 @@ pub(super) fn start_history(control: HWND) {
         let started = std::time::Instant::now();
         let was_dirty = dirty(control);
         let view = view_state(control);
-        let ink = subclass_state(control).and_then(|state| state.overlay.ink.take());
+        let ink = with_state(control, |state| state.overlay.ink.take()).flatten();
         let _guard = RedrawEventGuard::suppress(control, InvalidateOnDrop::IfShown);
         let (mut new, mut after) = (text.clone(), view.selection.start);
         while can_undo(control) && started.elapsed() < TAKE_OVER {
@@ -153,31 +156,31 @@ pub(super) fn start_history(control: HWND) {
         if let Some(change) = changed_span(&new, &text) {
             apply_diff(control, change, new, &text, None);
         }
-        if let Some(state) = subclass_state(control) {
+        with_state(control, |state| {
             // The text is the same again, but what came back has no colors.
             state.overlay.ink = ink.map(|ink| Ink {
                 colored: Vec::new(),
                 ..ink
             });
-        }
+        });
         restore_view(control, &view, None);
         message(control, EM_SETMODIFY, usize::from(was_dirty), 0);
     }
     message(control, SET_UNDO_LIMIT, 0, 0);
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         state.history.exact = Some(history);
         state.history.has_joining_chars = true;
-    }
+    });
 }
 
 /// Whether the control holds a line for which an exact history is kept, here or in the other pane.
 pub(super) fn in_exact_line(control: HWND) -> bool {
-    let Some(state) = subclass_state(control) else {
+    let Some((has_exact, is_mirror)) = with_state(control, |state| {
+        (state.history.exact.is_some(), state.sync.is_mirror)
+    }) else {
         return false;
     };
-    state.history.exact.is_some()
-        || (state.sync.is_mirror
-            && needs_exact_history(control, &Edit::Span(selection(control), &[])))
+    has_exact || (is_mirror && needs_exact_history(control, &Edit::Span(selection(control), &[])))
 }
 
 /// Whether RichEdit takes longer to delete `start..end` than `delete_quickly`. Once it has entered
@@ -190,7 +193,7 @@ pub(super) fn slow_stretch(control: HWND, text: &[u16], start: usize, end: usize
     if let Some(quick) = DELETE_QUICKLY.get() {
         return quick;
     }
-    if !subclass_state(control).is_some_and(|state| state.history.shaping_locked) {
+    if !with_state(control, |state| state.history.shaping_locked).unwrap_or(false) {
         return false;
     }
     let solid = |unit: &&u16| !matches!(**unit, 0x09 | 0x0A | 0x0D | 0x20);
@@ -265,7 +268,7 @@ pub(super) fn try_deletion(
         return None;
     }
     // Some rules are different once a control has entered shaping mode.
-    if subclass_state(control).is_some_and(|state| state.history.shaping_locked) {
+    if with_state(control, |state| state.history.shaping_locked).unwrap_or(false) {
         lock_shaping_mode(trial);
     }
     let removed = [64, 1_024].into_iter().find_map(|reach| {
@@ -335,14 +338,14 @@ pub(super) fn delete_quickly(control: HWND, msg: u32, w: WPARAM) -> bool {
     let swallow_next_char =
         msg == WM_KEYDOWN && (key == VK_BACK || (key == b'X' as u16 && ctrl && !shift));
     if cut {
-        let orig_proc = subclass_state(control).and_then(|state| state.orig_proc);
+        let orig_proc = with_state(control, |state| state.orig_proc).flatten();
         let copies = unsafe { GetClipboardSequenceNumber() };
         unsafe { CallWindowProcW(orig_proc, control, WM_COPY, 0, 0) };
         if unsafe { GetClipboardSequenceNumber() } == copies {
             if swallow_next_char {
-                if let Some(state) = subclass_state(control) {
+                with_state(control, |state| {
                     state.cursor.swallow_char = true;
-                }
+                });
             }
             notify_clipboard_failed(control);
             return true;
@@ -355,18 +358,18 @@ pub(super) fn delete_quickly(control: HWND, msg: u32, w: WPARAM) -> bool {
         old_end: end as i32,
         new_end: start as i32,
     };
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         state.sync.run = None;
-    }
+    });
     apply_diff(control, change, old, &new, None);
     select(control, change.start, change.start, true);
     message(control, EM_SETMODIFY, 1, 0);
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         state.sync.noted = Some(change);
         if swallow_next_char {
             state.cursor.swallow_char = true;
         }
-    }
+    });
     #[cfg(test)]
     QUICK_DELETIONS.set(QUICK_DELETIONS.get() + 1);
     true
@@ -375,14 +378,14 @@ pub(super) fn delete_quickly(control: HWND, msg: u32, w: WPARAM) -> bool {
 /// Tells the window about what `delete_quickly` did, once it is recorded.
 pub(super) fn report_deletion(control: HWND) {
     // A failed cut changes nothing.
-    if subclass_state(control).is_none_or(|state| state.sync.noted.is_none()) {
+    if !with_state(control, |state| state.sync.noted.is_some()).unwrap_or(false) {
         return;
     }
     notify_change(control);
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         state.sync.noted = None;
         state.sync.typed = None;
-    }
+    });
 }
 
 /// Starts a `History` if dragging the selection away could need one. RichEdit's steps can't be
@@ -410,8 +413,10 @@ pub(super) fn prepare_drag(control: HWND, at: POINT) {
 /// Whether dropping text on the control concerns its history. Pasting asks the same callback, but
 /// records what it does itself.
 pub fn records_drops(control: HWND) -> bool {
-    subclass_state(control)
-        .is_some_and(|state| !state.sync.is_mirror && state.history.recording_depth == 0)
+    with_state(control, |state| {
+        !state.sync.is_mirror && state.history.recording_depth == 0
+    })
+    .unwrap_or(false)
         && !is_read_only(control)
 }
 
@@ -423,10 +428,10 @@ pub fn take_drop(control: HWND, units: Vec<u16>) -> bool {
     if IN_MOUSE.get() {
         // The text comes from an editor, which removes it from its old place right after this, so
         // it can't wait. `prepare_drag` has started the history if the drag stays in one editor.
-        if let Some(state) = subclass_state(control) {
+        with_state(control, |state| {
             state.history.shaping_locked |= units.iter().copied().any(triggers_shaping_mode);
             state.history.pending_drop_caret = state.history.exact.is_some().then_some(sel.start);
-        }
+        });
         return false;
     }
     let edit = Edit::Span(sel, &units);
@@ -434,42 +439,39 @@ pub fn take_drop(control: HWND, units: Vec<u16>) -> bool {
     {
         return false;
     }
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         state.history.pending_drop_units = Some(units);
-    }
+    });
     unsafe { PostMessageW(control, INSERT_DROPPED, sel.start as WPARAM, 0) != 0 }
 }
 
 /// Inserts what `take_drop` kept, and selects it as RichEdit does.
 pub(super) fn insert_dropped(control: HWND, at: i32) {
     let Some(units) =
-        subclass_state(control).and_then(|state| state.history.pending_drop_units.take())
+        with_state(control, |state| state.history.pending_drop_units.take()).flatten()
     else {
         return;
     };
-    select(control, at, at, false);
+    let clamped = at.clamp(0, length(control));
+    select(control, clamped, clamped, false);
     replace_with_units(control, units);
-    select(control, at, selection(control).end, true);
+    select(control, clamped, selection(control).end, true);
 }
 
 /// Records dropped or dragged text, which arrives and leaves without a message.
 pub(super) fn record_unannounced(control: HWND) {
-    let Some(state) = subclass_state(control) else {
+    let Some((len, dropped)) = with_state(control, |state| {
+        // A move is one step, and is over once RichEdit has handled the mouse.
+        if state.history.recording_depth > 0 || IN_MOUSE.get() {
+            return None;
+        }
+        let len = state.history.exact.as_ref()?.text().len();
+        let dropped = state.history.pending_drop_caret.take();
+        Some((len, dropped))
+    })
+    .flatten() else {
         return;
     };
-    // A move is one step, and is over once RichEdit has handled the mouse.
-    if state.history.recording_depth > 0 || IN_MOUSE.get() {
-        return;
-    }
-    let Some(len) = state
-        .history
-        .exact
-        .as_ref()
-        .map(|history| history.text().len())
-    else {
-        return;
-    };
-    let dropped = state.history.pending_drop_caret.take();
     if dropped.is_some() || length(control) as usize != len {
         let caret = selection(control).start;
         record(control, dropped.unwrap_or(caret), caret, EditKind::Command);
@@ -487,9 +489,9 @@ pub(super) struct Recording {
 impl Recording {
     /// Records nothing, and keeps the messages sent meanwhile from being recorded.
     pub(super) fn quiet(control: HWND) -> Self {
-        if let Some(state) = subclass_state(control) {
+        with_state(control, |state| {
             state.history.recording_depth += 1;
-        }
+        });
         Self {
             control,
             kind: EditKind::Command,
@@ -499,8 +501,10 @@ impl Recording {
     }
 
     pub(super) fn begin(control: HWND, kind: EditKind, caret: i32, edit: Edit) -> Self {
-        let outer = subclass_state(control)
-            .is_some_and(|state| state.history.recording_depth == 0 && !state.sync.is_mirror)
+        let outer = with_state(control, |state| {
+            state.history.recording_depth == 0 && !state.sync.is_mirror
+        })
+        .unwrap_or(false)
             && !is_read_only(control);
         if outer {
             record_unannounced(control);
@@ -513,7 +517,7 @@ impl Recording {
         recording.before = caret;
         let steps =
             |state: &mut EditSubclassState| state.history.exact.as_deref().map(History::has_undo);
-        match subclass_state(control).and_then(steps) {
+        match with_state(control, steps).flatten() {
             Some(true) => {}
             None => {
                 if forgets_steps(control, &edit) || needs_exact_history(control, &edit) {
@@ -541,11 +545,12 @@ impl Recording {
 
 impl Drop for Recording {
     fn drop(&mut self) {
-        let Some(state) = subclass_state(self.control) else {
-            return;
-        };
-        state.history.recording_depth -= 1;
-        if state.history.recording_depth == 0 && self.before >= 0 {
+        let should_record = with_state(self.control, |state| {
+            state.history.recording_depth = state.history.recording_depth.saturating_sub(1);
+            state.history.recording_depth == 0 && self.before >= 0
+        })
+        .unwrap_or(false);
+        if should_record {
             let after = self.after.unwrap_or_else(|| selection(self.control).start);
             record(self.control, self.before, after, self.kind);
         }
@@ -553,7 +558,7 @@ impl Drop for Recording {
 }
 
 pub(super) fn end_history(control: HWND) {
-    if subclass_state(control).is_some_and(|state| state.history.exact.take().is_some()) {
+    if with_state(control, |state| state.history.exact.take().is_some()).unwrap_or(false) {
         message(control, SET_UNDO_LIMIT, UNDO_LIMIT, 0);
     }
 }
@@ -564,9 +569,11 @@ pub(super) fn record(control: HWND, before: i32, after: i32, kind: EditKind) {
         return;
     }
     let now = raw_utf16(control);
-    if let Some(history) = subclass_state(control).and_then(|state| state.history.exact.as_mut()) {
-        history.record(now, before, after, kind);
-    }
+    with_state(control, |state| {
+        if let Some(history) = state.history.exact.as_mut() {
+            history.record(now, before, after, kind);
+        }
+    });
 }
 
 /// Starts recording the edit that a message makes.
@@ -578,9 +585,11 @@ pub(super) fn record_message(control: HWND, msg: u32, w: WPARAM, l: LPARAM) -> O
     if undoes || msg == STREAM_IN || !(is_typing_message(msg, w) || is_mutating_message(msg, w)) {
         return None;
     }
-    if subclass_state(control)
-        .is_none_or(|state| state.sync.is_mirror || state.history.recording_depth > 0)
-    {
+    let skip = with_state(control, |state| {
+        state.sync.is_mirror || state.history.recording_depth > 0
+    })
+    .unwrap_or(true);
+    if skip {
         return None;
     }
     let (kind, units) = match msg {
@@ -625,13 +634,37 @@ pub(super) fn record_message(control: HWND, msg: u32, w: WPARAM, l: LPARAM) -> O
     ))
 }
 
+/// Whether a window message should seal the current exact `History` typing/composition group.
+pub(super) fn should_seal_exact_history(msg: u32) -> bool {
+    matches!(
+        msg,
+        STOP_GROUP_TYPING
+            | WM_IME_STARTCOMPOSITION
+            | WM_IME_ENDCOMPOSITION
+            | WM_LBUTTONDOWN
+            | WM_KILLFOCUS
+    )
+}
+
+/// Whether a message is plain `Alt+Backspace` (Undo), excluding `Ctrl+Alt+Backspace` and
+/// `Shift+Alt+Backspace`.
+pub(super) fn is_alt_backspace(msg: u32, w: WPARAM, ctrl: bool, shift: bool) -> bool {
+    msg == WM_SYSKEYDOWN && w as u16 == VK_BACK && !ctrl && !shift
+}
+
 /// Answers the messages about undo while the control has a `History`.
 pub(super) fn handle_history(control: HWND, msg: u32, w: WPARAM) -> Option<LRESULT> {
     if matches!(msg, EM_CANUNDO | CAN_REDO) {
         record_unannounced(control);
     }
-    let state = subclass_state(control)?;
-    let history = state.history.exact.as_mut()?;
+    let (has_undo, has_redo, recording_depth) = with_state(control, |state| {
+        let history = state.history.exact.as_ref()?;
+        Some((
+            history.has_undo(),
+            history.has_redo(),
+            state.history.recording_depth,
+        ))
+    })??;
     let ctrl_key = |key: u8| {
         msg == WM_KEYDOWN
             && w == key as usize
@@ -640,22 +673,28 @@ pub(super) fn handle_history(control: HWND, msg: u32, w: WPARAM) -> Option<LRESU
             && !key_down(VK_MENU)
     };
     match msg {
-        EM_CANUNDO => Some(history.has_undo() as LRESULT),
-        CAN_REDO => Some(history.has_redo() as LRESULT),
+        EM_CANUNDO => Some(has_undo as LRESULT),
+        CAN_REDO => Some(has_redo as LRESULT),
         EM_UNDO | WM_UNDO => Some(step_history(control, false) as LRESULT),
         REDO => Some(step_history(control, true) as LRESULT),
         WM_KEYDOWN if ctrl_key(b'Z') || ctrl_key(b'Y') => {
-            state.cursor.swallow_char = true;
+            with_state(control, |state| {
+                state.cursor.swallow_char = true;
+            });
             step_history(control, w == b'Y' as usize);
             Some(0)
         }
-        WM_SYSKEYDOWN if w as u16 == VK_BACK => {
+        _ if is_alt_backspace(msg, w, key_down(VK_CONTROL), key_down(VK_SHIFT)) => {
             step_history(control, false);
             Some(0)
         }
         // Making an edit sends it too, which must not end the group that the edit is part of.
-        STOP_GROUP_TYPING if state.history.recording_depth == 0 => {
-            history.seal();
+        _ if should_seal_exact_history(msg) && recording_depth == 0 => {
+            with_state(control, |state| {
+                if let Some(history) = state.history.exact.as_mut() {
+                    history.seal();
+                }
+            });
             None
         }
         EM_EMPTYUNDOBUFFER => {
@@ -669,7 +708,7 @@ pub(super) fn handle_history(control: HWND, msg: u32, w: WPARAM) -> Option<LRESU
 /// Undoes or redoes one step of a control with a `History`.
 pub(super) fn step_history(control: HWND, redo: bool) -> bool {
     if is_read_only(control)
-        || subclass_state(control).is_none_or(|state| state.history.recording_depth > 0)
+        || with_state(control, |state| state.history.recording_depth > 0).unwrap_or(true)
     {
         return false;
     }
@@ -677,12 +716,13 @@ pub(super) fn step_history(control: HWND, redo: bool) -> bool {
     let caret = selection(control).start;
     record(control, caret, caret, EditKind::Command);
     let _quiet = Recording::quiet(control);
-    let Some(history) = subclass_state(control).and_then(|state| state.history.exact.as_mut())
-    else {
-        return false;
-    };
-    let old = history.text().to_vec();
-    let Some(target) = (if redo { history.redo() } else { history.undo() }) else {
+    let Some((old, target)) = with_state(control, |state| {
+        let history = state.history.exact.as_mut()?;
+        let old = history.text().to_vec();
+        let target = if redo { history.redo() } else { history.undo() }?;
+        Some((old, target))
+    })
+    .flatten() else {
         return false;
     };
     if !apply_diff(control, target.change, old, &target.text, None) {
@@ -693,4 +733,55 @@ pub(super) fn step_history(control: HWND, redo: bool) -> bool {
     message(control, EM_SETMODIFY, 1, 0);
     notify_change(control);
     true
+}
+
+#[cfg(test)]
+mod bl141_tests {
+    use super::*;
+
+    #[test]
+    fn bl141_exact_history_seal_messages_and_alt_backspace() {
+        for msg in [
+            STOP_GROUP_TYPING,
+            WM_IME_STARTCOMPOSITION,
+            WM_IME_ENDCOMPOSITION,
+            WM_LBUTTONDOWN,
+            WM_KILLFOCUS,
+        ] {
+            assert!(should_seal_exact_history(msg), "msg {msg:#x} should seal");
+        }
+        assert!(!should_seal_exact_history(WM_CHAR));
+        assert!(!should_seal_exact_history(WM_MOUSEMOVE));
+
+        assert!(is_alt_backspace(
+            WM_SYSKEYDOWN,
+            VK_BACK as usize,
+            false,
+            false
+        ));
+        assert!(!is_alt_backspace(
+            WM_SYSKEYDOWN,
+            VK_BACK as usize,
+            true,
+            false
+        ));
+        assert!(!is_alt_backspace(
+            WM_SYSKEYDOWN,
+            VK_BACK as usize,
+            false,
+            true
+        ));
+        assert!(!is_alt_backspace(
+            WM_KEYDOWN,
+            VK_BACK as usize,
+            false,
+            false
+        ));
+        assert!(!is_alt_backspace(
+            WM_SYSKEYDOWN,
+            VK_DELETE as usize,
+            false,
+            false
+        ));
+    }
 }

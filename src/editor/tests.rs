@@ -1450,7 +1450,7 @@ fn bl114_a_drag_inside_the_text_is_one_exact_step() {
     IN_MOUSE.set(true);
     select(edit, 100, 100, false);
     let taken = take_drop(edit, "❤\u{fe0f}".encode_utf16().collect());
-    let orig = subclass_state(edit).unwrap().orig_proc;
+    let orig = with_state(edit, |state| state.orig_proc).unwrap();
     let change = |start: i32, end: i32, units: &str| {
         let range = Selection { start, end };
         let units = wide(units);
@@ -2223,7 +2223,7 @@ fn bl066_diff_rows_are_painted_in_both_themes() {
                 end: 3,
             });
             set_diff_bands(edit, bands.into_iter().collect());
-            let aids = subclass_state(edit).unwrap().overlay.visual_aids;
+            let aids = with_state(edit, |state| state.overlay.visual_aids).unwrap();
             let tinter = AlphaTinter::new(mem);
             draw_visual_overlays(edit, mem, tinter.as_ref(), aids, dark, None, &[], false);
             let colors = [1, 2, 3].map(|line| GetPixel(mem, 250, top(line) + 3));

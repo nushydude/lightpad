@@ -694,34 +694,29 @@ impl Window {
         if !force && self.preview_cache_key == Some(key) {
             return;
         }
-        let u16_len = editor::length(edit).max(0) as usize;
-        if u16_len > markdown_preview::MAX_PREVIEW_BYTES {
-            self.clear_preview_cache();
-            self.preview_cache_key = Some(key);
-            self.notice = "Markdown preview paused for documents over 2 MiB".into();
-            refresh(self.hwnd);
-            return;
-        }
-        let text = editor::text(edit);
-        if text.len() > markdown_preview::MAX_PREVIEW_BYTES {
-            self.clear_preview_cache();
-            self.preview_cache_key = Some(key);
-            self.notice = "Markdown preview paused for documents over 2 MiB".into();
-            refresh(self.hwnd);
-            return;
-        }
         let opts = RenderOptions {
             dark: self.dark,
             content_twips,
             base_half_pts: 22,
         };
-        let mut rendered = markdown_preview::render(&text, opts);
+        let u16_len = editor::length(edit).max(0) as usize;
+        let mut rendered = if u16_len > markdown_preview::MAX_PREVIEW_BYTES {
+            self.notice = markdown_preview::MAX_PREVIEW_NOTICE.into();
+            markdown_preview::oversized_notice(opts)
+        } else {
+            let text = editor::text(edit);
+            if text.len() > markdown_preview::MAX_PREVIEW_BYTES {
+                self.notice = markdown_preview::MAX_PREVIEW_NOTICE.into();
+            }
+            markdown_preview::render(&text, opts)
+        };
         editor::render_preview(self.preview, &rendered);
         rendered.rtf = String::new();
         self.preview_cache_key = Some(key);
         self.preview_has_content = true;
         self.preview_rendered = rendered;
         self.sync_preview_scroll();
+        refresh(self.hwnd);
     }
 
     pub(super) fn sync_preview_scroll(&self) {
@@ -1075,7 +1070,7 @@ impl App {
             first_tab: window.first_tab,
             can_format: snap.can_format,
             has_parse: snap.parse_badge.is_some(),
-            has_update: self.available_update.is_some(),
+            has_update: self.available_update.is_some() || self.pending_relaunch_exe.is_some(),
             show_language: snap.show_language,
             banner: &banner,
             status: &snap.status,

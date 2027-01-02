@@ -105,6 +105,37 @@ pub(super) fn format_local_datetime() -> String {
     format_filetime_100ns(local_100ns)
 }
 
+fn in_results_controls(controls: &Controls, target: HWND) -> bool {
+    target == controls.results_list
+        || target == controls.results_refresh
+        || target == controls.results_close
+        || target == controls.results_header
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scope_matches(
+    scope: Scope,
+    in_panel: bool,
+    in_panel_input: bool,
+    in_results: bool,
+    in_preview: bool,
+    viewing: bool,
+    one_cursor: impl FnOnce() -> bool,
+    selected_multiline: impl FnOnce() -> bool,
+) -> bool {
+    match scope {
+        Scope::Anywhere => true,
+        Scope::OutsideInputs => !in_panel_input && !in_results && !in_preview,
+        Scope::OutsidePanel => !in_panel && !in_results && !in_preview,
+        Scope::Preview => in_preview,
+        Scope::Paged => viewing,
+        Scope::NotPaged => !viewing,
+        Scope::OneCursor => !in_results && !in_preview && one_cursor(),
+        Scope::SelectedLines => !in_results && !in_preview && one_cursor() && selected_multiline(),
+        Scope::Native => false,
+    }
+}
+
 impl App {
     pub(super) fn go_to(&mut self, win_idx: usize) {
         let wrap = self.windows[win_idx].wrap;
@@ -367,6 +398,8 @@ impl App {
         window.focus_pane(msg.hwnd);
         let in_panel_input = window.controls.is_text_input(msg.hwnd);
         let in_panel = window.controls.contains(msg.hwnd);
+        let in_results = in_results_controls(&window.controls, msg.hwnd);
+        let in_preview = window.right_pane_shown && msg.hwnd == window.preview;
 
         if window.chord_pending {
             return self.shortcut_chord(index, pressed);
@@ -404,10 +437,25 @@ impl App {
         ) {
             return true;
         }
-        if self.shortcut_navigation_and_menus(index, key, control, shift, alt, in_panel) {
+        if self.shortcut_navigation_and_menus(
+            index,
+            key,
+            control,
+            shift,
+            alt,
+            in_panel || in_results || in_preview,
+        ) {
             return true;
         }
-        self.shortcut_command_table(index, msg.hwnd, pressed, in_panel, in_panel_input)
+        self.shortcut_command_table(
+            index,
+            msg.hwnd,
+            pressed,
+            in_panel,
+            in_panel_input,
+            in_results,
+            in_preview,
+        )
     }
 
     fn clear_keyboard_modes(&mut self) {
@@ -717,13 +765,16 @@ impl App {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn shortcut_command_table(
         &mut self,
         win_idx: usize,
-        target: HWND,
+        _target: HWND,
         pressed: Key,
         in_panel: bool,
         in_panel_input: bool,
+        in_results: bool,
+        in_preview: bool,
     ) -> bool {
         let window = &self.windows[win_idx];
         let viewing = window.selected().is_some_and(Tab::is_read_only);
@@ -733,23 +784,166 @@ impl App {
                 && !window.tabs.is_empty()
                 && editor::cursor_count(window.active_edit()) <= 1
         };
-        let action = commands::for_key(pressed, |scope| match scope {
-            Scope::Anywhere => true,
-            Scope::OutsideInputs => !in_panel_input,
-            Scope::OutsidePanel => !in_panel,
-            Scope::Preview => window.right_pane_shown && target == window.preview,
-            Scope::Paged => viewing,
-            Scope::NotPaged => !viewing,
-            Scope::OneCursor => one_cursor(),
-            Scope::SelectedLines => {
-                one_cursor() && editor::selected_text(window.active_edit()).contains('\n')
-            }
-            Scope::Native => false,
+        let action = commands::for_key(pressed, |scope| {
+            scope_matches(
+                scope,
+                in_panel,
+                in_panel_input,
+                in_results,
+                in_preview,
+                viewing,
+                one_cursor,
+                || editor::selected_text(window.active_edit()).contains('\n'),
+            )
         });
         let Some(action) = action else {
             return false;
         };
         self.action(win_idx, action);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_matches_blocks_editor_actions_from_preview_and_results() {
+        // Focus in editor: editor scopes allowed, Preview scope blocked.
+        assert!(scope_matches(
+            Scope::OutsideInputs,
+            false,
+            false,
+            false,
+            false,
+            false,
+            || true,
+            || true,
+        ));
+        assert!(scope_matches(
+            Scope::OutsidePanel,
+            false,
+            false,
+            false,
+            false,
+            false,
+            || true,
+            || true,
+        ));
+        assert!(!scope_matches(
+            Scope::Preview,
+            false,
+            false,
+            false,
+            false,
+            false,
+            || true,
+            || true,
+        ));
+
+        // Focus in Markdown preview: only Anywhere and Preview match.
+        assert!(scope_matches(
+            Scope::Anywhere,
+            false,
+            false,
+            false,
+            true,
+            false,
+            || true,
+            || true,
+        ));
+        assert!(scope_matches(
+            Scope::Preview,
+            false,
+            false,
+            false,
+            true,
+            false,
+            || true,
+            || true,
+        ));
+        assert!(!scope_matches(
+            Scope::OutsideInputs,
+            false,
+            false,
+            false,
+            true,
+            false,
+            || true,
+            || true,
+        ));
+        assert!(!scope_matches(
+            Scope::OutsidePanel,
+            false,
+            false,
+            false,
+            true,
+            false,
+            || true,
+            || true,
+        ));
+        assert!(!scope_matches(
+            Scope::OneCursor,
+            false,
+            false,
+            false,
+            true,
+            false,
+            || true,
+            || true,
+        ));
+        assert!(!scope_matches(
+            Scope::SelectedLines,
+            false,
+            false,
+            false,
+            true,
+            false,
+            || true,
+            || true,
+        ));
+
+        // Focus in Search Results: editor-editing scopes are blocked.
+        assert!(!scope_matches(
+            Scope::OutsideInputs,
+            false,
+            false,
+            true,
+            false,
+            false,
+            || true,
+            || true,
+        ));
+        assert!(!scope_matches(
+            Scope::OutsidePanel,
+            false,
+            false,
+            true,
+            false,
+            false,
+            || true,
+            || true,
+        ));
+        assert!(!scope_matches(
+            Scope::OneCursor,
+            false,
+            false,
+            true,
+            false,
+            false,
+            || true,
+            || true,
+        ));
+        assert!(scope_matches(
+            Scope::Anywhere,
+            false,
+            false,
+            true,
+            false,
+            false,
+            || true,
+            || true,
+        ));
     }
 }

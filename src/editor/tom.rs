@@ -7,7 +7,7 @@ use windows_sys::Win32::{
 
 use crate::highlight::HighlightSpan;
 
-use super::{GET_EVENT_MASK, GET_OLE_INTERFACE, SET_EVENT_MASK, message};
+use super::{GET_EVENT_MASK, GET_OLE_INTERFACE, SET_EVENT_MASK, message, with_state};
 pub(super) const TOM_SUSPEND: i32 = -9_999_995;
 pub(super) const TOM_RESUME: i32 = -9_999_994;
 pub(super) const ENM_CHANGE: isize = 0x0000_0001;
@@ -225,18 +225,92 @@ impl Drop for TomFreezeUndoGuard {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum InvalidateOnDrop {
+    #[default]
     None,
     Always(i32),
     IfShown,
 }
 
+impl InvalidateOnDrop {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Always(a), Self::Always(b)) => Self::Always(a.max(b)),
+            (Self::Always(a), _) | (_, Self::Always(a)) => Self::Always(a),
+            (Self::IfShown, _) | (_, Self::IfShown) => Self::IfShown,
+            (Self::None, Self::None) => Self::None,
+        }
+    }
+}
+
+/// Per-control reference-counted redraw/event suppression state so nested `RedrawEventGuard`s
+/// never prematurely re-enable redraw or overwrite the outer guard's saved event mask.
+#[derive(Default)]
+pub(super) struct SuppressState {
+    pub(super) event_depth: u32,
+    pub(super) saved_event_mask: isize,
+    pub(super) redraw_depth: u32,
+    pub(super) redraw_was_shown: bool,
+    pub(super) pending_invalidate: InvalidateOnDrop,
+}
+
+impl SuppressState {
+    /// Records entering an event-suppression scope. Returns `true` when transitioning `0 -> 1`.
+    fn acquire_events(&mut self, restore_mask: isize) -> bool {
+        let first = self.event_depth == 0;
+        if first {
+            self.saved_event_mask = restore_mask;
+        }
+        self.event_depth = self.event_depth.saturating_add(1);
+        first
+    }
+
+    /// Records leaving an event-suppression scope. Returns the mask to restore when hitting `0`.
+    fn release_events(&mut self) -> Option<isize> {
+        if self.event_depth == 0 {
+            return None;
+        }
+        self.event_depth -= 1;
+        (self.event_depth == 0).then_some(self.saved_event_mask)
+    }
+
+    /// Records entering a redraw-suppression scope. Returns `true` when redraw should be disabled.
+    fn acquire_redraw(&mut self, shown: bool) -> bool {
+        let first = self.redraw_depth == 0;
+        if first {
+            self.redraw_was_shown = shown;
+            self.pending_invalidate = InvalidateOnDrop::None;
+        }
+        self.redraw_depth = self.redraw_depth.saturating_add(1);
+        first && shown
+    }
+
+    /// Records leaving a redraw-suppression scope. Returns `(was_shown, invalidate)` when hitting `0`.
+    fn release_redraw(&mut self, invalidate: InvalidateOnDrop) -> Option<(bool, InvalidateOnDrop)> {
+        self.pending_invalidate = self.pending_invalidate.merge(invalidate);
+        if self.redraw_depth == 0 {
+            return None;
+        }
+        self.redraw_depth -= 1;
+        if self.redraw_depth == 0 {
+            let was_shown = std::mem::take(&mut self.redraw_was_shown);
+            let inv = std::mem::replace(&mut self.pending_invalidate, InvalidateOnDrop::None);
+            Some((was_shown, inv))
+        } else {
+            None
+        }
+    }
+}
+
 /// Suppresses RichEdit redraw and event notifications until dropped (or `restore_events` is called).
 /// Leaves hidden controls untouched so resuming redraw never makes a background tab visible.
+/// Refcounted in `EditSubclassState::suppress` so nested guards only restore when the outermost
+/// guard releases.
 pub(super) struct RedrawEventGuard {
     control: HWND,
-    mask: isize,
+    has_state: bool,
+    fallback_mask: isize,
     events_suppressed: bool,
     shown: bool,
     invalidate: InvalidateOnDrop,
@@ -254,13 +328,25 @@ impl RedrawEventGuard {
         invalidate: InvalidateOnDrop,
     ) -> Self {
         let shown = unsafe { GetWindowLongW(control, GWL_STYLE) } as u32 & WS_VISIBLE != 0;
-        if shown {
+        let state_res = with_state(control, |state| {
+            let disable_redraw = state.suppress.acquire_redraw(shown);
+            let disable_events = state.suppress.acquire_events(restore_mask);
+            (disable_redraw, disable_events)
+        });
+        let (has_state, disable_redraw, disable_events) = match state_res {
+            Some((disable_redraw, disable_events)) => (true, disable_redraw, disable_events),
+            None => (false, shown, true),
+        };
+        if disable_redraw {
             message(control, WM_SETREDRAW, 0, 0);
         }
-        message(control, SET_EVENT_MASK, 0, 0);
+        if disable_events {
+            message(control, SET_EVENT_MASK, 0, 0);
+        }
         Self {
             control,
-            mask: restore_mask,
+            has_state,
+            fallback_mask: restore_mask,
             events_suppressed: true,
             shown,
             invalidate,
@@ -268,9 +354,17 @@ impl RedrawEventGuard {
     }
 
     pub(super) fn restore_events(&mut self) {
-        if self.events_suppressed {
-            message(self.control, SET_EVENT_MASK, 0, self.mask);
-            self.events_suppressed = false;
+        if !self.events_suppressed {
+            return;
+        }
+        self.events_suppressed = false;
+        let restore_mask = if self.has_state {
+            with_state(self.control, |state| state.suppress.release_events()).flatten()
+        } else {
+            Some(self.fallback_mask)
+        };
+        if let Some(mask) = restore_mask {
+            message(self.control, SET_EVENT_MASK, 0, mask);
         }
     }
 }
@@ -278,18 +372,76 @@ impl RedrawEventGuard {
 impl Drop for RedrawEventGuard {
     fn drop(&mut self) {
         self.restore_events();
-        if self.shown {
+        let finish = if self.has_state {
+            with_state(self.control, |state| {
+                state.suppress.release_redraw(self.invalidate)
+            })
+            .flatten()
+        } else {
+            Some((self.shown, self.invalidate))
+        };
+        let Some((was_shown, invalidate)) = finish else {
+            return;
+        };
+        if was_shown {
             message(self.control, WM_SETREDRAW, 1, 0);
         }
-        match self.invalidate {
+        match invalidate {
             InvalidateOnDrop::None => {}
             InvalidateOnDrop::Always(erase) => unsafe {
                 InvalidateRect(self.control, null(), erase);
             },
-            InvalidateOnDrop::IfShown if self.shown => unsafe {
+            InvalidateOnDrop::IfShown if was_shown => unsafe {
                 InvalidateRect(self.control, null(), 0);
             },
             InvalidateOnDrop::IfShown => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bl141_suppress_state_refcounts_nested_guards_and_early_event_restore() {
+        let mut s = SuppressState::default();
+
+        // Outer guard suppresses both redraw (shown) and events (mask 0x80005).
+        assert!(s.acquire_redraw(true));
+        assert!(s.acquire_events(0x80005));
+
+        // Inner guard sees mask 0 and hidden=false, must keep outer's saved values.
+        assert!(!s.acquire_redraw(false));
+        assert!(!s.acquire_events(0));
+
+        // Dropping inner guard must NOT re-enable redraw or events.
+        assert_eq!(s.release_events(), None);
+        assert_eq!(s.release_redraw(InvalidateOnDrop::Always(0)), None);
+
+        // Dropping outer guard restores original mask, was_shown=true, and merged invalidate.
+        assert_eq!(s.release_events(), Some(0x80005));
+        assert_eq!(
+            s.release_redraw(InvalidateOnDrop::IfShown),
+            Some((true, InvalidateOnDrop::Always(0)))
+        );
+
+        // Early restore_events pattern (as in sync.rs): events re-enter while redraw stays off.
+        assert!(s.acquire_redraw(true));
+        assert!(s.acquire_events(0x111));
+        assert_eq!(s.release_events(), Some(0x111));
+        // Nested guard inside early-restored region toggles events without ending redraw.
+        assert!(!s.acquire_redraw(true));
+        assert!(s.acquire_events(0x222));
+        assert_eq!(s.release_events(), Some(0x222));
+        assert_eq!(s.release_redraw(InvalidateOnDrop::None), None);
+        assert_eq!(
+            s.release_redraw(InvalidateOnDrop::IfShown),
+            Some((true, InvalidateOnDrop::IfShown))
+        );
+
+        // Extra release calls never underflow.
+        assert_eq!(s.release_events(), None);
+        assert_eq!(s.release_redraw(InvalidateOnDrop::None), None);
     }
 }

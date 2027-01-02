@@ -6,7 +6,7 @@ use crate::window::search_ui::{PagedSearchHandle, clamped_selection_bytes};
 #[derive(Clone, Copy)]
 pub(super) enum MatchTarget {
     Edit { start: i32, end: i32 },
-    Large { offset: u64 },
+    Large { offset: u64, byte_len: usize },
 }
 
 #[derive(Clone)]
@@ -225,6 +225,7 @@ impl App {
             }
             for tab in &mut win.tabs {
                 if tab.id == tab_id {
+                    tab.search.in_selection = None;
                     if let Some(res) = &mut tab.search.results {
                         if res.mark_stale()
                             && win.cross_tab_results.is_none()
@@ -346,10 +347,10 @@ impl App {
                 editor::select(edit, start.min(max), end.min(max), true);
                 unsafe { SetFocus(edit) };
             }
-            MatchTarget::Large { offset } => {
+            MatchTarget::Large { offset, byte_len } => {
                 let found = PageMatch {
                     offset,
-                    matched_bytes: None,
+                    matched_bytes: Some(byte_len),
                     query,
                     options,
                 };

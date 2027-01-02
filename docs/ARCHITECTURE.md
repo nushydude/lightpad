@@ -20,7 +20,7 @@ Lightpad is a native Windows text editor written in Rust that compiles into a si
 ```mermaid
 flowchart TB
     subgraph Entry["Entry & Orchestration"]
-        Main["src/main.rs (WinMain entry, old-binary cleanup)"]
+        Main["src/main.rs (WinMain entry)"]
         Window["src/window.rs (Core App/Window state, lifecycle, timers, Win32 helpers)"]
         WinParts["src/window/: actions, chrome_view, describe, dialogs, dialogs_custom, flows, handoff, input, inspect, jobs, menus, messages, paging, panes, save, search_results, search_ui, session_flow, tabs, validation, worker"]
     end
@@ -108,8 +108,8 @@ sequenceDiagram
 
 | File | Responsibility |
 | --- | --- |
-| `src/main.rs` | Application entry point; cleans up `.old` update artifacts and starts `window::run()`. |
-| `src/window.rs` | Core `App` and `Window` structs, Win32 message loop (`run`), request-ID cancellation (`active_requests`), window creation (`new_window`), theme/settings sync, one helper after every edit (`App::text_changed`), and shared Win32 helpers. All feature-specific `App` and `Window` methods live in focused `src/window/*.rs` submodules. |
+| `src/main.rs` | Application entry point; starts `window::run()`. |
+| `src/window.rs` | Core `App` and `Window` structs, Win32 message loop (`run`), single-instance `.old` update cleanup (only when owning the session mutex), panic hook + Windows SEH crash logger (`crash.log`) with best-effort UI-thread emergency draft flush, request-ID cancellation (`active_requests`), window creation (`new_window`), theme/settings sync, one helper after every edit (`App::text_changed`), and shared Win32 helpers. All feature-specific `App` and `Window` methods live in focused `src/window/*.rs` submodules. |
 | `src/window/actions.rs` | `App::action`, `App::press_banner_button`, and the menu/keyboard command handlers, one focused method per group. |
 | `src/window/chrome_view.rs` | `Window` chrome layout (`layout_find_panel`, `layout_editor_panes`, `layout_results_pane`), double-buffered painting, banners (`BannerKind`), `ParseBadge`, Markdown preview rendering/scroll sync, DPI changes, theming, and hit-testing. |
 | `src/window/messages.rs` | `window_proc`, `App::window_message`, timer dispatch (`on_timer`), mouse/button/cursor/command/notify/context-menu/drop handlers. |
@@ -151,12 +151,23 @@ sequenceDiagram
 | `src/settings.rs` | Atomic `settings.json` persistence via `session::atomic_write`, `live_diagnostics` toggle (default `false`), recent files (each window merges only the settings it changed), and Windows light/dark theme detection. |
 | `src/session.rs` | Hot Exit persistence (drafts, then `session.json`, then pruning, each flushed), persisted `disk_encoding`, `pinned` and `canonical` path per tab, monotonic `new_draft_id`, `SessionLoad` status classification, `list_draft_ids`, and `quarantine_manifest` (`session.recovered-backup.json`). |
 | `src/shell_assoc.rs` | Zero-admin `HKCU` file-type registration (15 `Lightpad.<type>` ProgIDs), `DefaultIcon` mapping, Explorer context menu toggle, Default Apps launch, Reveal in Explorer (`SHOpenFolderAndSelectItems` on its own thread), and moved-EXE healing. |
-| `src/update.rs` + `src/update/` | Stable/Preview GitHub Releases feed polling, SemVer comparison, and atomic self-replacement, split with `changelog.rs` (Markdown release-note & commit-history formatting) and `http.rs` (WinHTTP HTTPS client with `UrlPolicy` + Windows CNG `BCrypt` SHA-256). |
+| `src/update.rs` + `src/update/` | Stable/Preview GitHub Releases feed polling, strict SemVer 2.0.0 validation, atomic self-replacement with `.old` cleanup retries and post-swap `pending_relaunch_exe` tracking, split with `changelog.rs` (Markdown release-note & commit-history formatting) and `http.rs` (WinHTTP HTTPS client with manual redirect validation against `UrlPolicy` + streaming Windows CNG `BCrypt` SHA-256). |
+| `src/proptests.rs` | Tests only: deterministic `proptest` suites covering `document::codec`, `search`, `diff`, `highlight`, `markdown_preview`, `multi_cursor`, and `edit_history` invariants. |
 | `build.rs` | Embeds manifest, version metadata, app icon (`#1`), and 15 document icons (`#101`–`#115`) into `lightpad.exe`. |
 | `scripts/generate-file-icons.py` | Deterministic Pillow/NumPy generator for the 15 multi-resolution `.ico` assets under `assets/icons/`. |
 | `scripts/bump-version.mjs` | Synchronizes and checks semantic versions across `Cargo.toml` and `Cargo.lock`. |
 | `scripts/generate-release-notes.mjs` | Generates structured Markdown release notes for GitHub Releases. |
 | `scripts/cleanup-generated.ps1` | Safely previews and cleans regenerable build caches (`target/`, `dist/`, `.agent/scratch/`, aligned with `.gitignore`). |
+| `scripts/capture-screenshots.ps1` | Isolated temporary-`APPDATA` screenshot capture script reproducing all 6 `docs/screenshots/` scenes via `PrintWindow` (refuses to run if a user `lightpad.exe` is running). |
 | `BACKLOG.md` | Canonical, git-tracked backlog table (`Active Backlog` and `Completed`) and agent execution contract for `BL-###` items. |
-| `scripts/backlog.js` | Node CLI (`list`, `add`, `status`, `check`) enforcing backlog schema, enums, atomic writes, and sequential IDs. |
-| `test/backlog.test.js` | `node:test` suite verifying `BACKLOG.md` validity and `scripts/backlog.js` lifecycle, filtering, and error checks. |
+| `docs/BACKLOG_ARCHIVE.md` | Archived completed backlog items (`BL-001`–`BL-137`) rotated out of `BACKLOG.md` via `node scripts/backlog.js archive`. |
+| `scripts/backlog.js` | Node CLI (`list`, `add`, `status`, `archive`, `check`) enforcing backlog schema, enums, atomic writes, cross-archive ID uniqueness, and sequential IDs. |
+| `test/backlog.test.js` | `node:test` suite verifying `BACKLOG.md` validity and `scripts/backlog.js` lifecycle, filtering, archive, and error checks. |
+| `test/release-scripts.test.js` | `node:test` suite verifying `scripts/bump-version.mjs` and `scripts/generate-release-notes.mjs`. |
+
+## Key Build & Test Invariants
+
+- **Do not enable `panic = "abort"` in `[profile.release]`:** `format::catch_panic` (`src/format.rs`) relies on stack unwinding (`std::panic::catch_unwind`) to isolate panics from third-party formatters/parsers.
+- **Win32/RichEdit test serialization:** Tests that create windows or touch the clipboard must run through `serialize_richedit_tests()` / `test_turn::Turn` (`src/test_turn.rs`, acquiring `Local\Lightpad.Tests` and restoring clipboard text).
+- **Worker wait timeout:** `worker::QUICK` (`src/window/worker.rs`) is `20 s` under `cfg(test)` and `150 ms` in production.
+- **Backlog archive:** Historical closed items live in `docs/BACKLOG_ARCHIVE.md` so `BACKLOG.md` stays compact; `scripts/backlog.js add` and `check` automatically validate IDs across both files.

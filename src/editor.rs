@@ -40,7 +40,8 @@ use cursors::{
 };
 use history::{
     Edit, HistoryState, IN_MOUSE, Recording, UNDO_LIMIT, delete_quickly, handle_history,
-    insert_dropped, prepare_drag, record_message, record_unannounced, report_deletion,
+    insert_dropped, is_alt_backspace, prepare_drag, record_message, record_unannounced,
+    report_deletion,
 };
 use ink::{COLOR_TIMER, color_visible, queue_colors};
 use line_index::{LineIndex, LineIndexState, invalidate_line_index, with_line_index};
@@ -50,7 +51,7 @@ use sync::{
     SyncState, begin_typing, end_typing, is_mirror, is_simple_utf16_unit, logical_line_start,
     triggers_shaping_mode,
 };
-use tom::{BASE_EVENT_MASK, InvalidateOnDrop, RedrawEventGuard};
+use tom::{BASE_EVENT_MASK, InvalidateOnDrop, RedrawEventGuard, SuppressState};
 
 pub use cursors::{
     add_cursor_vertical, add_next_occurrence, box_select_step, clear_cursors, cursor_count,
@@ -120,14 +121,15 @@ struct ClickState {
 
 struct EditSubclassState {
     orig_proc: WNDPROC,
-    /// Never read, but the control uses it until it is gone.
-    _drops: Box<crate::ole_drop::Callback>,
+    /// Keeps the OLE drop callback alive and refcounted while the control exists.
+    _drops: crate::ole_drop::CallbackHandle,
     click: ClickState,
     cursor: CursorState,
     lines: LineIndexState,
     sync: SyncState,
     history: HistoryState,
     overlay: OverlayState,
+    suppress: SuppressState,
 }
 
 unsafe extern "system" fn edit_subclass_proc(
@@ -151,7 +153,9 @@ unsafe extern "system" fn edit_subclass_proc(
         }
     }
 
-    let orig_proc = unsafe { (*raw_ptr).orig_proc };
+    let Some(orig_proc) = with_state(hwnd, |state| state.orig_proc) else {
+        return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+    };
     if msg == WM_PAINT {
         let result = unsafe { paint_with_cursors(hwnd, orig_proc, w, l) };
         queue_colors(hwnd);
@@ -181,20 +185,19 @@ unsafe extern "system" fn edit_subclass_proc(
     let typing = is_typing_message(msg, w);
     let mutates_text = !typing && is_mutating_message(msg, w);
     if typing || mutates_text {
-        unsafe { (*raw_ptr).sync.run = None };
+        with_state(hwnd, |state| {
+            state.sync.run = None;
+        });
     }
     if mutates_text {
         invalidate_line_index(hwnd);
     }
 
-    if let Some(result) = unsafe { dispatch_subclass_event(hwnd, orig_proc, raw_ptr, msg, w, l) } {
+    if let Some(result) = unsafe { dispatch_subclass_event(hwnd, orig_proc, msg, w, l) } {
         return result;
     }
 
-    if msg == WM_CHAR
-        && is_mirror(hwnd)
-        && unsafe { handle_mirror_char(hwnd, orig_proc, raw_ptr, w, l) }
-    {
+    if msg == WM_CHAR && is_mirror(hwnd) && unsafe { handle_mirror_char(hwnd, orig_proc, w, l) } {
         return 0;
     }
 
@@ -222,7 +225,6 @@ unsafe extern "system" fn edit_subclass_proc(
 unsafe fn dispatch_subclass_event(
     hwnd: HWND,
     orig_proc: WNDPROC,
-    raw_ptr: *mut EditSubclassState,
     msg: u32,
     w: WPARAM,
     l: LPARAM,
@@ -231,34 +233,53 @@ unsafe fn dispatch_subclass_event(
         WM_LBUTTONDBLCLK => {
             let pt = point_from_lparam(l);
             let now = unsafe { GetMessageTime() as u32 };
-            unsafe {
-                let click = &mut (*raw_ptr).click;
+            with_state(hwnd, |state| {
+                let click = &mut state.click;
                 click.last_dblclk_time = now;
                 click.last_dblclk_pt = pt;
                 click.has_dblclk = true;
                 click.swallow_lbutton_up = false;
-            }
+            });
         }
         WM_LBUTTONDOWN => {
-            if unsafe { handle_lbutton_down(hwnd, raw_ptr, l) } {
+            if unsafe { handle_lbutton_down(hwnd, l) } {
                 return Some(0);
             }
         }
-        WM_MOUSEMOVE if unsafe { (*raw_ptr).cursor.box_dragging } => {
-            unsafe { handle_box_drag_move(hwnd, raw_ptr, l) };
-            return Some(0);
-        }
-        WM_MOUSEMOVE if unsafe { (*raw_ptr).click.swallow_lbutton_up } => {
-            return Some(0);
+        WM_MOUSEMOVE => {
+            let (box_dragging, swallow_up) = with_state(hwnd, |state| {
+                (state.cursor.box_dragging, state.click.swallow_lbutton_up)
+            })
+            .unwrap_or((false, false));
+            if box_dragging {
+                unsafe { handle_box_drag_move(hwnd, l) };
+                return Some(0);
+            }
+            if swallow_up {
+                return Some(0);
+            }
         }
         WM_LBUTTONUP => {
-            if unsafe { std::mem::take(&mut (*raw_ptr).cursor.box_dragging) } {
+            let (was_box_dragging, swallow_up) = with_state(hwnd, |state| {
+                (
+                    std::mem::take(&mut state.cursor.box_dragging),
+                    std::mem::take(&mut state.click.swallow_lbutton_up),
+                )
+            })
+            .unwrap_or((false, false));
+            if was_box_dragging {
                 unsafe { ReleaseCapture() };
                 return Some(0);
             }
-            if unsafe { std::mem::take(&mut (*raw_ptr).click.swallow_lbutton_up) } {
+            if swallow_up {
                 return Some(0);
             }
+        }
+        WM_CAPTURECHANGED if l != hwnd as LPARAM => {
+            // Capture moved elsewhere (e.g. Alt+Tab or system dialog); do not call ReleaseCapture.
+            with_state(hwnd, |state| {
+                state.cursor.box_dragging = false;
+            });
         }
         WM_KEYDOWN
             if w as u16 == VK_RETURN
@@ -266,7 +287,7 @@ unsafe fn dispatch_subclass_event(
                 && !key_down(VK_CONTROL)
                 && !key_down(VK_MENU) =>
         {
-            if unsafe { handle_return_keydown(hwnd, orig_proc, raw_ptr) } {
+            if unsafe { handle_return_keydown(hwnd, orig_proc) } {
                 return Some(0);
             }
         }
@@ -282,21 +303,23 @@ unsafe fn dispatch_subclass_event(
                 paste_plain_text(hwnd);
             }
             if paste || is_format_shortcut(key, ctrl, shift, alt) {
-                unsafe {
-                    (*raw_ptr).cursor.swallow_char = (b'A' as u16..=b'Z' as u16).contains(&key);
-                }
+                with_state(hwnd, |state| {
+                    state.cursor.swallow_char = (b'A' as u16..=b'Z' as u16).contains(&key);
+                });
                 return Some(0);
             }
         }
-        WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_KILLFOCUS => unsafe {
-            let state = &mut *raw_ptr;
-            state.click.has_dblclk = false;
-            state.click.swallow_lbutton_up = false;
-            if state.cursor.box_dragging {
-                state.cursor.box_dragging = false;
-                ReleaseCapture();
+        WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_KILLFOCUS => {
+            let release = with_state(hwnd, |state| {
+                state.click.has_dblclk = false;
+                state.click.swallow_lbutton_up = false;
+                std::mem::take(&mut state.cursor.box_dragging)
+            })
+            .unwrap_or(false);
+            if release {
+                unsafe { ReleaseCapture() };
             }
-        },
+        }
         WM_CONTEXTMENU => {
             let parent = unsafe { GetParent(hwnd) };
             if !parent.is_null() {
@@ -309,7 +332,7 @@ unsafe fn dispatch_subclass_event(
     None
 }
 
-unsafe fn handle_lbutton_down(hwnd: HWND, raw_ptr: *mut EditSubclassState, l: LPARAM) -> bool {
+unsafe fn handle_lbutton_down(hwnd: HWND, l: LPARAM) -> bool {
     let pt = point_from_lparam(l);
     if key_down(VK_MENU) && !key_down(VK_CONTROL) && !key_down(VK_SHIFT) {
         unsafe {
@@ -319,15 +342,18 @@ unsafe fn handle_lbutton_down(hwnd: HWND, raw_ptr: *mut EditSubclassState, l: LP
         let char_u16 = char_from_pos(hwnd, pt) as usize;
         let units = raw_utf16(hwnd);
         let anchor = crate::multi_cursor::line_and_visual_col(&units, char_u16, 4);
-        unsafe {
-            let state = &mut *raw_ptr;
+        with_state(hwnd, |state| {
             state.cursor.box_anchor = Some(anchor);
             state.cursor.box_active = Some(anchor);
             state.cursor.box_dragging = true;
             state.click.has_dblclk = false;
-        }
-        let pos = char_u16.min(units.len()) as i32;
-        select(hwnd, pos, pos, false);
+        });
+        let pos = char_u16.min(units.len());
+        select(hwnd, pos as i32, pos as i32, false);
+        store_cursors(
+            hwnd,
+            crate::multi_cursor::Cursors::single(crate::multi_cursor::Sel::caret(pos)),
+        );
         return true;
     }
     let now = unsafe { GetMessageTime() as u32 };
@@ -338,8 +364,8 @@ unsafe fn handle_lbutton_down(hwnd: HWND, raw_ptr: *mut EditSubclassState, l: LP
             GetDoubleClickTime(),
         )
     };
-    let is_triple = unsafe {
-        let click = &mut (*raw_ptr).click;
+    let is_triple = with_state(hwnd, |state| {
+        let click = &mut state.click;
         let hit = click.has_dblclk
             && now.wrapping_sub(click.last_dblclk_time) <= max_dt
             && (pt.x - click.last_dblclk_pt.x).abs() <= max_dx
@@ -349,7 +375,8 @@ unsafe fn handle_lbutton_down(hwnd: HWND, raw_ptr: *mut EditSubclassState, l: LP
             click.swallow_lbutton_up = true;
         }
         hit
-    };
+    })
+    .unwrap_or(false);
     if is_triple {
         unsafe { SetFocus(hwnd) };
         let char_u16 = char_from_pos(hwnd, pt);
@@ -370,16 +397,18 @@ unsafe fn handle_lbutton_down(hwnd: HWND, raw_ptr: *mut EditSubclassState, l: LP
     false
 }
 
-unsafe fn handle_box_drag_move(hwnd: HWND, raw_ptr: *mut EditSubclassState, l: LPARAM) {
+unsafe fn handle_box_drag_move(hwnd: HWND, l: LPARAM) {
     let pt = point_from_lparam(l);
     let char_u16 = char_from_pos(hwnd, pt) as usize;
     let units = raw_utf16(hwnd);
     let active = crate::multi_cursor::line_and_visual_col(&units, char_u16, 4);
-    let (changed, anchor) = unsafe {
-        let cursor = &mut (*raw_ptr).cursor;
+    let Some((changed, anchor)) = with_state(hwnd, |state| {
+        let cursor = &mut state.cursor;
         let changed = cursor.box_active != Some(active);
         cursor.box_active = Some(active);
         (changed, cursor.box_anchor.unwrap_or(active))
+    }) else {
+        return;
     };
     if changed {
         let cursors =
@@ -390,11 +419,7 @@ unsafe fn handle_box_drag_move(hwnd: HWND, raw_ptr: *mut EditSubclassState, l: L
     }
 }
 
-unsafe fn handle_return_keydown(
-    hwnd: HWND,
-    orig_proc: WNDPROC,
-    raw_ptr: *mut EditSubclassState,
-) -> bool {
+unsafe fn handle_return_keydown(hwnd: HWND, orig_proc: WNDPROC) -> bool {
     // RichEdit's own Shift+Enter inserts a 0x0B "soft" break, so it is handled here too.
     let shift = key_down(VK_SHIFT);
     let sel = selection(hwnd);
@@ -414,25 +439,21 @@ unsafe fn handle_return_keydown(
     unsafe { CallWindowProcW(orig_proc, hwnd, EM_REPLACESEL, 1, payload.as_ptr() as isize) };
     end_typing(hwnd);
     message(hwnd, STOP_GROUP_TYPING, 0, 0);
-    unsafe {
-        (*raw_ptr).cursor.swallow_char = true;
-    }
+    with_state(hwnd, |state| {
+        state.cursor.swallow_char = true;
+    });
     true
 }
 
-unsafe fn handle_mirror_char(
-    hwnd: HWND,
-    orig_proc: WNDPROC,
-    raw_ptr: *mut EditSubclassState,
-    w: WPARAM,
-    l: LPARAM,
-) -> bool {
+unsafe fn handle_mirror_char(hwnd: HWND, orig_proc: WNDPROC, w: WPARAM, l: LPARAM) -> bool {
     let unit = w as u16;
     if is_high_surrogate(unit) {
-        unsafe { (*raw_ptr).sync.high_surrogate = Some(w) };
+        with_state(hwnd, |state| {
+            state.sync.high_surrogate = Some(w);
+        });
         return true;
     }
-    let high = unsafe { (*raw_ptr).sync.high_surrogate.take() };
+    let high = with_state(hwnd, |state| state.sync.high_surrogate.take()).flatten();
     if let Some(high) = high.filter(|_| is_low_surrogate(unit)) {
         // Only the second half reports a change, so the document gets the whole character.
         let mask = message(hwnd, GET_EVENT_MASK, 0, 0);
@@ -731,9 +752,9 @@ pub fn set_control_dark_theme(control: HWND, dark: bool) {
 }
 
 pub fn set_background(control: HWND, color: u32, dark: bool) {
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         state.overlay.dark = dark;
-    }
+    });
     message(control, SET_BACKGROUND, 0, color as isize);
     set_control_dark_theme(control, dark);
     unsafe { InvalidateRect(control, null(), 1) };
@@ -831,6 +852,7 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
             sync: SyncState::default(),
             history: HistoryState::default(),
             overlay: OverlayState::default(),
+            suppress: SuppressState::default(),
         });
         let state_ptr = Box::into_raw(state);
         unsafe { SetPropW(control, SUBCLASS_PROP, state_ptr as HANDLE) };
@@ -881,10 +903,13 @@ pub fn paste_plain_text(control: HWND) {
 
 pub fn load(control: HWND, text: &str, read_only: bool) {
     clear_cursors(control);
-    let dark = subclass_state(control).is_some_and(|state| {
+    let dark = with_state(control, |state| {
         state.overlay.ink = None;
+        state.history.pending_drop_caret = None;
+        state.history.pending_drop_units = None;
         state.overlay.dark
-    });
+    })
+    .unwrap_or(false);
     let default_color = crate::highlight::default_color(dark);
     message(control, EM_SETREADONLY, 0, 0);
     let units: Vec<u16> = text.encode_utf16().collect();
@@ -901,11 +926,11 @@ pub fn load(control: HWND, text: &str, read_only: bool) {
     message(control, EM_EMPTYUNDOBUFFER, 0, 0);
     message(control, EM_SETMODIFY, 0, 0);
     message(control, EM_SETREADONLY, usize::from(read_only), 0);
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         state.history.shaping_locked |= units.iter().copied().any(triggers_shaping_mode);
         state.overlay.base_ink = Some(default_color);
         state.overlay.mixed_ink = false;
-    }
+    });
 }
 
 /// Adds `text` to the end of a read-only control. The view stays where it is, and so does the
@@ -1125,10 +1150,16 @@ pub(super) fn replace_with_units(control: HWND, units: Vec<u16>) {
 pub(super) const CR: u16 = b'\r' as u16;
 pub(super) const LF: u16 = b'\n' as u16;
 
-fn subclass_state<'a>(control: HWND) -> Option<&'a mut EditSubclassState> {
+/// Scoped access to `control`'s subclass state so borrows cannot escape across re-entrant Win32
+/// `SendMessageW` calls.
+fn with_state<R>(control: HWND, f: impl FnOnce(&mut EditSubclassState) -> R) -> Option<R> {
     let ptr = unsafe { GetPropW(control, SUBCLASS_PROP) } as *mut EditSubclassState;
-    // Callers keep this borrow short and never send messages while holding it.
-    (!ptr.is_null()).then(|| unsafe { &mut *ptr })
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr` stays valid until `WM_NCDESTROY`, and the closure cannot return references
+    // into `EditSubclassState`. Callers must not send re-entrant messages to `control` inside `f`.
+    Some(unsafe { f(&mut *ptr) })
 }
 pub(super) fn is_mutating_keydown(w: WPARAM) -> bool {
     let key = w as u16;
@@ -1163,7 +1194,7 @@ pub(super) fn is_mutating_message(msg: u32, w: WPARAM) -> bool {
             | WM_IME_COMPOSITION
     ) || (msg == WM_CHAR && (w >= 0x20 || matches!(w as u16, 0x08 | 0x09 | 0x0D)))
         || (msg == WM_KEYDOWN && is_mutating_keydown(w))
-        || (msg == WM_SYSKEYDOWN && w as u16 == VK_BACK)
+        || is_alt_backspace(msg, w, key_down(VK_CONTROL), key_down(VK_SHIFT))
 }
 
 /// Keys whose edit lies between the selection before and after them, unless characters that join

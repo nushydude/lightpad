@@ -400,6 +400,8 @@ fn aud006_request_id_cancellation_isolates_batches_and_returns_large_file_handle
             result: Ok(document::LargeSearchAll {
                 matches: vec![document::LargeMatch {
                     offset: 500_000,
+                    byte_len: 6,
+                    utf16_len: 6,
                     snippet: "needle".into(),
                 }],
                 total: 1,

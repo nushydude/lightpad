@@ -734,9 +734,17 @@ impl App {
     fn build_help_menu(&self, menu: &Popup) {
         use Action::*;
         if let Some(info) = &self.available_update {
+            let label = if self.pending_relaunch_exe.is_some() {
+                format!("Restart to finish update v{}…", info.version)
+            } else {
+                format!("Install update v{}…", info.version)
+            };
+            menu.labelled(InstallUpdate, &label, grayed(self.installing_update));
+            menu.separator();
+        } else if self.pending_relaunch_exe.is_some() {
             menu.labelled(
                 InstallUpdate,
-                &format!("Install update v{}…", info.version),
+                "Restart to finish update…",
                 grayed(self.installing_update),
             );
             menu.separator();

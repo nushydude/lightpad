@@ -386,6 +386,7 @@ impl App {
         tab.mode = Mode::Edit { stamp: Some(stamp) };
         tab.reload_token += 1;
         message(tab.edit, EM_SETMODIFY, usize::from(!clean), 0);
+        sync_dirty_tab(tab);
         window.notice = if !clean {
             format!(
                 "Saved {} as {} ({lossy_count} character{} replaced with '?' on disk — buffer still differs)",
@@ -490,6 +491,7 @@ impl App {
         tab.format = tab.format.with_encoding(encoding);
         tab.draft_seq += 1;
         message(tab.edit, EM_SETMODIFY, 1, 0);
+        sync_dirty_tab(tab);
         self.windows[index].notice = format!("Encoding set to {}", encoding.label());
         self.windows[index].update_title();
         self.schedule_autosave(index);
@@ -514,6 +516,7 @@ impl App {
         tab.format = tab.format.with_eol(eol);
         tab.draft_seq += 1;
         message(tab.edit, EM_SETMODIFY, 1, 0);
+        sync_dirty_tab(tab);
         window.notice = format!("Line endings set to {}", eol.label());
         window.update_title();
         self.schedule_autosave(win_idx);
