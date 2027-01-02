@@ -406,6 +406,55 @@ pub(super) fn centered_origin(owner: RECT, dialog: RECT, work: Option<RECT>) -> 
     (x, y)
 }
 
+/// Computes DPI-scaled `(x, y, width, height)` for a modal dialog, clamping size to the monitor
+/// work area and centering on the work area when the owner is missing or minimized (`IsIconic`).
+pub(super) fn modal_dialog_bounds(
+    base_w: i32,
+    base_h: i32,
+    dpi: u32,
+    owner_rect: Option<RECT>,
+    owner_minimized: bool,
+    work: Option<RECT>,
+) -> (i32, i32, i32, i32) {
+    let eff_dpi = if dpi == 0 { 96 } else { dpi };
+    let scale = |v: i32| ((v as i64 * eff_dpi as i64 + 48) / 96).max(1) as i32;
+    let mut win_w = scale(base_w);
+    let mut win_h = scale(base_h);
+    if let Some(w) = work {
+        let work_w = (w.right - w.left).max(1);
+        let work_h = (w.bottom - w.top).max(1);
+        let margin = scale(16);
+        let max_w = if work_w > margin * 2 + scale(120) {
+            work_w - margin * 2
+        } else {
+            work_w
+        };
+        let max_h = if work_h > margin * 2 + scale(120) {
+            work_h - margin * 2
+        } else {
+            work_h
+        };
+        win_w = win_w.min(max_w).max(1);
+        win_h = win_h.min(max_h).max(1);
+    }
+    let dlg_rect = RECT {
+        left: 0,
+        top: 0,
+        right: win_w,
+        bottom: win_h,
+    };
+    let anchor = if owner_minimized {
+        work
+    } else {
+        owner_rect.or(work)
+    };
+    let (x, y) = match anchor {
+        Some(rect) => centered_origin(rect, dlg_rect, work),
+        None => (CW_USEDEFAULT, CW_USEDEFAULT),
+    };
+    (x, y, win_w, win_h)
+}
+
 unsafe extern "system" fn center_dialog_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HCBT_ACTIVATE as i32 {
         if let Some((hook, owner)) = CENTER_DIALOG_HOOK.with(Cell::take) {
@@ -513,35 +562,28 @@ impl ModalDialog {
             unsafe { RegisterClassExW(&wc) };
         });
 
-        let dpi = if !owner.is_null() {
+        let dpi = if !owner.is_null() && unsafe { IsWindow(owner) != 0 } {
             let d = unsafe { GetDpiForWindow(owner) };
             if d > 0 { d } else { 96 }
         } else {
-            96
+            let d = unsafe { GetDpiForSystem() };
+            if d > 0 { d } else { 96 }
         };
-        let scale = |v: i32| ((v * dpi as i32 + 48) / 96).max(1);
-        let win_w = scale(base_w);
-        let win_h = scale(base_h);
-
-        let (x, y) = if !owner.is_null() && unsafe { IsWindow(owner) != 0 } {
-            let mut owner_rect: RECT = unsafe { zeroed() };
-            if unsafe { GetWindowRect(owner, &mut owner_rect) } != 0 {
-                centered_origin(
-                    owner_rect,
-                    RECT {
-                        left: 0,
-                        top: 0,
-                        right: win_w,
-                        bottom: win_h,
-                    },
-                    monitor_work_area(owner),
-                )
+        let (owner_rect, owner_minimized, work) =
+            if !owner.is_null() && unsafe { IsWindow(owner) != 0 } {
+                let minimized = unsafe { IsIconic(owner) != 0 };
+                let rect = if minimized {
+                    None
+                } else {
+                    let mut rc: RECT = unsafe { zeroed() };
+                    (unsafe { GetWindowRect(owner, &mut rc) } != 0).then_some(rc)
+                };
+                (rect, minimized, monitor_work_area(owner))
             } else {
-                (CW_USEDEFAULT, CW_USEDEFAULT)
-            }
-        } else {
-            (CW_USEDEFAULT, CW_USEDEFAULT)
-        };
+                (None, false, None)
+            };
+        let (x, y, win_w, win_h) =
+            modal_dialog_bounds(base_w, base_h, dpi, owner_rect, owner_minimized, work);
 
         let hwnd = unsafe {
             CreateWindowExW(
@@ -562,6 +604,33 @@ impl ModalDialog {
         if hwnd.is_null() {
             return None;
         }
+        let actual_dpi = unsafe { GetDpiForWindow(hwnd) };
+        let dpi = if actual_dpi > 0 && actual_dpi != dpi {
+            let (x2, y2, w2, h2) = modal_dialog_bounds(
+                base_w,
+                base_h,
+                actual_dpi,
+                owner_rect,
+                owner_minimized,
+                monitor_work_area(hwnd),
+            );
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    x2,
+                    y2,
+                    w2,
+                    h2,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            actual_dpi
+        } else if actual_dpi > 0 {
+            actual_dpi
+        } else {
+            dpi
+        };
 
         theme_title_bar(hwnd, dark);
         let mut client = RECT::default();
@@ -585,7 +654,8 @@ impl ModalDialog {
     }
 
     pub(super) fn scale(&self, v: i32) -> i32 {
-        ((v * self.dpi as i32 + 48) / 96).max(1)
+        let dpi = if self.dpi == 0 { 96 } else { self.dpi };
+        ((v as i64 * dpi as i64 + 48) / 96).max(1) as i32
     }
 
     pub(super) fn font(&mut self, height_px: i32, weight: i32) -> HFONT {
@@ -727,7 +797,9 @@ impl ModalDialog {
         if was_enabled {
             unsafe { EnableWindow(self.owner, 1) };
         }
-        if !self.owner.is_null() && unsafe { IsWindow(self.owner) != 0 } {
+        if !self.owner.is_null()
+            && unsafe { IsWindow(self.owner) != 0 && IsIconic(self.owner) == 0 }
+        {
             unsafe { SetActiveWindow(self.owner) };
         }
         unsafe {
@@ -871,5 +943,65 @@ pub(super) unsafe extern "system" fn toast_proc(
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modal_dialog_bounds_scales_and_clamps_to_work_area() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1024,
+            bottom: 720,
+        };
+        // Normal 96 DPI centered on owner.
+        let owner = RECT {
+            left: 100,
+            top: 80,
+            right: 900,
+            bottom: 680,
+        };
+        let (x, y, w, h) = modal_dialog_bounds(540, 440, 96, Some(owner), false, Some(work));
+        assert_eq!((w, h), (540, 440));
+        assert_eq!(x, 100 + (800 - 540) / 2);
+        assert_eq!(y, 80 + (600 - 440) / 2);
+
+        // 200% DPI on a compact monitor clamps cleanly inside work area with margin.
+        let (x2, y2, w2, h2) = modal_dialog_bounds(560, 440, 192, Some(owner), false, Some(work));
+        assert!(w2 <= 1024 && h2 <= 720);
+        assert!(x2 >= work.left && x2 + w2 <= work.right);
+        assert!(y2 >= work.top && y2 + h2 <= work.bottom);
+
+        // Zero DPI falls back to 96 DPI instead of collapsing to 1x1.
+        let (_, _, w0, h0) = modal_dialog_bounds(500, 220, 0, Some(owner), false, Some(work));
+        assert_eq!((w0, h0), (500, 220));
+    }
+
+    #[test]
+    fn modal_dialog_bounds_centers_on_work_area_when_owner_is_minimized() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let iconic_rect = RECT {
+            left: -32000,
+            top: -32000,
+            right: -31840,
+            bottom: -31972,
+        };
+        let (x, y, w, h) = modal_dialog_bounds(540, 440, 96, Some(iconic_rect), true, Some(work));
+        assert_eq!((w, h), (540, 440));
+        assert_eq!(x, (1920 - 540) / 2);
+        assert_eq!(y, (1040 - 440) / 2);
+
+        // No owner and no work area falls back to CW_USEDEFAULT.
+        let (ux, uy, uw, uh) = modal_dialog_bounds(500, 220, 96, None, false, None);
+        assert_eq!((ux, uy, uw, uh), (CW_USEDEFAULT, CW_USEDEFAULT, 500, 220));
     }
 }

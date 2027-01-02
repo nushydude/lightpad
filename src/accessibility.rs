@@ -71,6 +71,18 @@ impl Role {
             Self::MenuBar | Self::Tabs | Self::Group | Self::StatusBar
         )
     }
+
+    fn localized_type(self) -> &'static str {
+        match self {
+            Self::MenuBar => "menu bar",
+            Self::MenuItem => "menu item",
+            Self::Tabs => "tab control",
+            Self::Tab => "tab item",
+            Self::Button => "button",
+            Self::Group => "group",
+            Self::StatusBar => "status bar",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +96,13 @@ pub struct Element {
     /// Left, top, right and bottom in the window.
     pub area: [i32; 4],
     pub selected: bool,
+    pub focusable: bool,
+}
+
+impl Element {
+    fn is_offscreen(&self) -> bool {
+        self.area[2] <= self.area[0] || self.area[3] <= self.area[1]
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -684,10 +703,16 @@ unsafe extern "system" fn property(this: This, id: UIA_PROPERTY_ID, out: *mut Va
         *out = match id {
             UIA_NamePropertyId => Variant::text(&element.name),
             UIA_ControlTypePropertyId => Variant::number(element.role.control_type()),
+            UIA_LocalizedControlTypePropertyId => Variant::text(element.role.localized_type()),
+            UIA_AutomationIdPropertyId => Variant::text(&format!("lightpad-{}", element.key)),
             UIA_IsEnabledPropertyId | UIA_IsControlElementPropertyId => Variant::bool(true),
             UIA_IsContentElementPropertyId => Variant::bool(!element.role.holds_others()),
+            UIA_IsOffscreenPropertyId => Variant::bool(element.is_offscreen()),
             UIA_HasKeyboardFocusPropertyId => Variant::bool(focused()),
-            UIA_IsKeyboardFocusablePropertyId => Variant::bool(focused()),
+            UIA_IsKeyboardFocusablePropertyId => Variant::bool(element.focusable || focused()),
+            UIA_SelectionItemIsSelectedPropertyId if element.role == Role::Tab => {
+                Variant::bool(element.selected)
+            }
             UIA_FrameworkIdPropertyId => Variant::text("Lightpad"),
             _ => Variant::EMPTY,
         };
@@ -766,8 +791,8 @@ unsafe extern "system" fn area(this: This, out: *mut Area) -> HRESULT {
         *out = Area {
             left: corner.x.into(),
             top: corner.y.into(),
-            width: (right - left).into(),
-            height: (bottom - top).into(),
+            width: (right - left).max(0).into(),
+            height: (bottom - top).max(0).into(),
         };
         S_OK
     }
@@ -861,6 +886,7 @@ mod tests {
             name: name.into(),
             area,
             selected: key == 4,
+            focusable: key == 5,
         };
         Tree {
             elements: vec![
@@ -999,5 +1025,64 @@ mod tests {
         // Clean up fake entry.
         windows().remove(&(hwnd as usize));
         assert!(!wanted_with(hwnd, true));
+    }
+
+    #[test]
+    fn uia_reports_focusable_offscreen_localized_type_and_automation_id() {
+        let hwnd = (&raw const FRAGMENT_VTABLE) as HWND;
+        let mut t = tree();
+        t.elements.push(Element {
+            key: 99,
+            parent: 3,
+            role: Role::Button,
+            name: "Hidden".into(),
+            area: [10, 10, 10, 20],
+            selected: false,
+            focusable: true,
+        });
+        windows().insert(
+            hwnd as usize,
+            Shown {
+                tree: t,
+                events: Vec::new(),
+            },
+        );
+        unsafe {
+            let btn = Provider::create(hwnd, 99) as This;
+            let mut val = Variant::EMPTY;
+            assert_eq!(
+                property(btn, UIA_IsKeyboardFocusablePropertyId, &mut val),
+                S_OK
+            );
+            assert_eq!((val.kind, val.value), (VT_BOOL, VARIANT_TRUE));
+            assert_eq!(property(btn, UIA_IsOffscreenPropertyId, &mut val), S_OK);
+            assert_eq!((val.kind, val.value), (VT_BOOL, VARIANT_TRUE));
+            assert_eq!(
+                property(btn, UIA_LocalizedControlTypePropertyId, &mut val),
+                S_OK
+            );
+            assert_eq!(val.kind, VT_BSTR);
+            SysFreeString(val.value as BSTR);
+            assert_eq!(property(btn, UIA_AutomationIdPropertyId, &mut val), S_OK);
+            assert_eq!(val.kind, VT_BSTR);
+            SysFreeString(val.value as BSTR);
+
+            let tab = Provider::create(hwnd, 4) as This;
+            assert_eq!(
+                property(tab, UIA_SelectionItemIsSelectedPropertyId, &mut val),
+                S_OK
+            );
+            assert_eq!((val.kind, val.value), (VT_BOOL, VARIANT_TRUE));
+            assert_eq!(property(tab, UIA_IsOffscreenPropertyId, &mut val), S_OK);
+            assert_eq!((val.kind, val.value), (VT_BOOL, 0));
+
+            let mut rect = Area::default();
+            assert_eq!(area(btn.add(FRAGMENT), &mut rect), S_OK);
+            assert!(rect.width >= 0.0 && rect.height >= 0.0);
+
+            release_one::<SIMPLE>(tab);
+            release_one::<SIMPLE>(btn);
+        }
+        windows().remove(&(hwnd as usize));
     }
 }

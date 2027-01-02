@@ -5,7 +5,7 @@ use windows_sys::Win32::{
     UI::{Controls::*, WindowsAndMessaging::*},
 };
 
-use crate::diff::{DiffBand, DiffKind};
+use crate::diff::{DiffBand, DiffKind, InlineSpan};
 use crate::multi_cursor::Cursors;
 
 use super::{
@@ -217,6 +217,10 @@ pub(super) struct OverlayState {
     pub(super) occurrence_hits: Vec<(usize, usize)>,
     /// Lines that differ from the other pane while comparing.
     pub(super) diff_bands: Vec<DiffBand>,
+    /// Word/char-level inline diff highlights within paired `Changed` lines.
+    pub(super) diff_inline: Vec<InlineSpan>,
+    /// Color tint kind for inline spans (`Removed` on left pane, `Added` on right pane).
+    pub(super) diff_inline_kind: DiffKind,
 }
 
 pub fn set_visual_aids(control: HWND, aids: VisualAids) {
@@ -236,10 +240,31 @@ pub fn set_visual_aids(control: HWND, aids: VisualAids) {
 }
 
 /// Colors the lines that differ from the other pane, in ascending order.
+/// Clearing bands also clears any inline diff highlights.
 pub fn set_diff_bands(control: HWND, bands: Vec<DiffBand>) {
     let changed = with_state(control, |state| {
-        if state.overlay.diff_bands != bands {
+        let bands_changed = state.overlay.diff_bands != bands;
+        let cleared_inline = bands.is_empty() && !state.overlay.diff_inline.is_empty();
+        if bands_changed {
             state.overlay.diff_bands = bands;
+        }
+        if cleared_inline {
+            state.overlay.diff_inline.clear();
+        }
+        bands_changed || cleared_inline
+    })
+    .unwrap_or(false);
+    if changed {
+        unsafe { InvalidateRect(control, null(), 0) };
+    }
+}
+
+/// Sets word/char-level inline diff highlight spans (sorted, 1-based line-relative UTF-16 ranges).
+pub fn set_diff_inline(control: HWND, kind: DiffKind, spans: Vec<InlineSpan>) {
+    let changed = with_state(control, |state| {
+        if state.overlay.diff_inline_kind != kind || state.overlay.diff_inline != spans {
+            state.overlay.diff_inline_kind = kind;
+            state.overlay.diff_inline = spans;
             true
         } else {
             false
@@ -249,6 +274,92 @@ pub fn set_diff_bands(control: HWND, bands: Vec<DiffBand>) {
     if changed {
         unsafe { InvalidateRect(control, null(), 0) };
     }
+}
+
+/// Pure binary-search slice helper returning all sorted `spans` belonging to 1-based `line`.
+pub(super) fn inline_spans_for_line(spans: &[InlineSpan], line: usize) -> &[InlineSpan] {
+    let start = spans.partition_point(|s| s.line < line);
+    let end = start + spans[start..].partition_point(|s| s.line == line);
+    &spans[start..end]
+}
+
+/// Computes the shared anchor visual row (about one-third down the shorter pane)
+/// so both compare panes display the jumped hunk at the same vertical position.
+pub(super) fn shared_anchor_row(
+    left_vis: i32,
+    right_vis: i32,
+    left_row: i32,
+    right_row: i32,
+) -> i32 {
+    let desired = left_vis.max(1).min(right_vis.max(1)) / 3;
+    desired.min(left_row.max(0)).min(right_row.max(0))
+}
+
+/// Scrolls both compare panes so `left_off` and `right_off` align horizontally at a shared row.
+pub fn align_diff_pair(left: HWND, left_off: i32, right: HWND, right_off: i32) {
+    let mut lc = RECT::default();
+    let mut rc = RECT::default();
+    unsafe {
+        GetClientRect(left, &mut lc);
+        GetClientRect(right, &mut rc);
+    }
+    let lh = overlay_line_height(left).max(1);
+    let rh = overlay_line_height(right).max(1);
+    let left_vis = (lc.bottom / lh).max(1);
+    let right_vis = (rc.bottom / rh).max(1);
+    let left_row = message(left, EX_LINE_FROM_CHAR, 0, left_off.max(0) as isize).max(0) as i32;
+    let right_row = message(right, EX_LINE_FROM_CHAR, 0, right_off.max(0) as isize).max(0) as i32;
+    let anchor = shared_anchor_row(left_vis, right_vis, left_row, right_row);
+    for (edit, target_row) in [(left, left_row), (right, right_row)] {
+        let cur_top = message(edit, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32;
+        let delta = (target_row - anchor) - cur_top;
+        if delta != 0 {
+            message(edit, EM_LINESCROLL, 0, delta as isize);
+        }
+    }
+}
+
+/// Returns `(kind, absolute_utf16_ranges)` for inline diff spans on visible logical lines.
+fn visible_diff_inline_ranges(control: HWND, height: i32) -> (DiffKind, Vec<(usize, usize)>) {
+    let (has_inline, kind) = with_state(control, |state| {
+        (
+            !state.overlay.diff_inline.is_empty(),
+            state.overlay.diff_inline_kind,
+        )
+    })
+    .unwrap_or((false, DiffKind::Changed));
+    if !has_inline {
+        return (kind, Vec::new());
+    }
+    let (_, rows, _) = collect_visible_rows(control, height);
+    if rows.is_empty() {
+        return (kind, Vec::new());
+    }
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    with_line_index(control, |index| {
+        let mut last_line = 0usize;
+        for &(row_start, _) in &rows {
+            let line = index.logical_caret(row_start).0 as usize;
+            if line != last_line {
+                last_line = line;
+                if let Some(&line_start) = index.starts.get(line.saturating_sub(1)) {
+                    lines.push((line, line_start as usize));
+                }
+            }
+        }
+    });
+    let ranges = with_state(control, |state| {
+        let spans = &state.overlay.diff_inline;
+        let mut out = Vec::new();
+        for (line, line_start) in lines {
+            for span in inline_spans_for_line(spans, line) {
+                out.push((line_start + span.start, line_start + span.end));
+            }
+        }
+        out
+    })
+    .unwrap_or_default();
+    (kind, ranges)
 }
 
 #[cfg(test)]
@@ -573,7 +684,7 @@ pub(super) unsafe fn paint_with_cursors(
             state.overlay.dark,
             state.overlay.bracket_pair,
             occurrences,
-            !state.overlay.diff_bands.is_empty(),
+            !state.overlay.diff_bands.is_empty() || !state.overlay.diff_inline.is_empty(),
         )
     }) {
         Some(snapshot) => snapshot,
@@ -714,6 +825,87 @@ unsafe fn draw_tinted_overlays(
         };
         let (width, height) = (client.right.max(1), (bottom - top).max(1));
         mark(0, top, width, height, color, if dark { 70 } else { 50 });
+    }
+
+    // Word/char-level inline diff highlights (BL-157).
+    let (inline_kind, inline_ranges) = visible_diff_inline_ranges(control, client.bottom);
+    if !inline_ranges.is_empty() {
+        let inline_color = match inline_kind {
+            DiffKind::Removed => 0x0030_40E0,
+            DiffKind::Added => 0x0050_A030,
+            DiffKind::Changed => 0x0020_A0E0,
+        };
+        let inline_alpha = if dark { 105 } else { 80 };
+        let first_vis = message(control, EM_GETFIRSTVISIBLELINE, 0, 0).max(0);
+        let vis_rows = (client.bottom / line_h.max(1)) as isize + 2;
+        for (s, e) in inline_ranges {
+            if e > len || s >= e {
+                continue;
+            }
+            let p0 = char_pos(control, s);
+            let p1 = char_pos(control, e);
+            let draw_inline = |rect: RECT| {
+                if let Some(brush) = contrast_brush {
+                    if !brush.is_null() {
+                        let underline = RECT {
+                            left: rect.left,
+                            top: (rect.bottom - 2).max(rect.top),
+                            right: rect.right,
+                            bottom: rect.bottom,
+                        };
+                        unsafe { FillRect(dc, &underline, brush) };
+                    }
+                    return;
+                }
+                if let Some(tinter) = tinter {
+                    unsafe { tinter.blend_rect(dc, rect, inline_color, inline_alpha) };
+                }
+            };
+            if p0.y == p1.y {
+                if p0.y >= -line_h && p0.y < client.bottom {
+                    let w = (p1.x - p0.x).max((char_w / 2).max(3));
+                    draw_inline(RECT {
+                        left: p0.x,
+                        top: p0.y,
+                        right: p0.x + w,
+                        bottom: p0.y + line_h,
+                    });
+                }
+            } else {
+                let first = message(control, EX_LINE_FROM_CHAR, 0, s as isize).max(first_vis);
+                let last =
+                    message(control, EX_LINE_FROM_CHAR, 0, e as isize).min(first_vis + vis_rows);
+                for row in first..=last {
+                    let row_start = message(control, EM_LINEINDEX, row as usize, 0);
+                    if row_start < 0 {
+                        break;
+                    }
+                    let next = message(control, EM_LINEINDEX, (row + 1) as usize, 0);
+                    let next = if next < 0 { len } else { next as usize };
+                    let seg_s = s.max(row_start as usize);
+                    let seg_e = e.min(next);
+                    if seg_s >= seg_e {
+                        continue;
+                    }
+                    let top_left = char_pos(control, seg_s);
+                    if top_left.y < -line_h || top_left.y >= client.bottom {
+                        continue;
+                    }
+                    let right_x = if seg_e == next && seg_e < len {
+                        char_pos(control, seg_e - 1).x + char_w
+                    } else {
+                        char_pos(control, seg_e).x
+                    };
+                    let w = (right_x - top_left.x).max((char_w / 2).max(3));
+                    draw_inline(RECT {
+                        left: top_left.x,
+                        top: top_left.y,
+                        right: top_left.x + w,
+                        bottom: top_left.y + line_h,
+                    });
+                }
+            }
+        }
     }
 
     // 1. Current line highlight (BL-030): subtle full-width band keeping text/selection legible.
@@ -1055,5 +1247,42 @@ mod bl148_tests {
         assert!(
             find_selection_occurrences_in(&window, window_start, &u("a\nb"), 0, 3, 10).is_empty()
         );
+    }
+
+    #[test]
+    fn bl157_inline_span_lookup_and_shared_anchor_row() {
+        let spans = vec![
+            InlineSpan {
+                line: 2,
+                start: 1,
+                end: 4,
+            },
+            InlineSpan {
+                line: 2,
+                start: 7,
+                end: 9,
+            },
+            InlineSpan {
+                line: 5,
+                start: 0,
+                end: 3,
+            },
+            InlineSpan {
+                line: 10,
+                start: 2,
+                end: 5,
+            },
+        ];
+        assert!(inline_spans_for_line(&spans, 1).is_empty());
+        assert_eq!(inline_spans_for_line(&spans, 2).len(), 2);
+        assert_eq!(inline_spans_for_line(&spans, 5), &spans[2..3]);
+        assert!(inline_spans_for_line(&spans, 6).is_empty());
+        assert_eq!(inline_spans_for_line(&spans, 10), &spans[3..4]);
+
+        // Shared anchor keeps both panes aligned at ~1/3 of the shorter viewport, clamped to top.
+        assert_eq!(shared_anchor_row(30, 30, 50, 80), 10);
+        assert_eq!(shared_anchor_row(30, 18, 50, 80), 6);
+        assert_eq!(shared_anchor_row(30, 30, 2, 80), 2);
+        assert_eq!(shared_anchor_row(30, 30, 50, 0), 0);
     }
 }

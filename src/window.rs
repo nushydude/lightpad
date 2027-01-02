@@ -605,6 +605,8 @@ impl Window {
     }
 
     fn cancel_pending(&mut self) -> bool {
+        search_results::cancel_folder_search(self.id);
+        self.clear_compare_prefs();
         let mut cancelled_any = self.cancel_open_and_reload_requests();
         for (_, req) in self.active_requests.drain() {
             req.cancelled.store(true, Ordering::Relaxed);

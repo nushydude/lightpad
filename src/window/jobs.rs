@@ -260,7 +260,9 @@ impl App {
             refresh(window.hwnd);
             // The tab may have been moved to another window.
             save.window_id = window.id;
-            if let AfterSave::CloseTab { window_id, .. } = &mut save.then {
+            if let AfterSave::CloseTab { window_id, .. }
+            | AfterSave::CloseTabBatch { window_id, .. } = &mut save.then
+            {
                 *window_id = window.id;
             }
         }
@@ -375,6 +377,7 @@ impl App {
                         query,
                         options,
                         cross_tab: false,
+                        folder: None,
                         stale: false,
                         hits,
                         header,
@@ -656,6 +659,14 @@ pub(super) enum Job {
         query: String,
         options: SearchOptions,
     },
+    FolderSearched {
+        window: u64,
+        request_id: u64,
+        folder: PathBuf,
+        query: String,
+        options: SearchOptions,
+        batch: search::FolderSearchBatch,
+    },
     Formatted {
         tab: u64,
         language: Language,
@@ -917,6 +928,14 @@ impl App {
                     query,
                     options,
                 } => self.finish_searched_all(id, request_id, file, result, query, options),
+                Job::FolderSearched {
+                    window,
+                    request_id,
+                    folder,
+                    query,
+                    options,
+                    batch,
+                } => self.finish_folder_searched(window, request_id, folder, query, options, batch),
                 Job::Formatted {
                     tab: id,
                     language,

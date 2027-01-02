@@ -64,6 +64,20 @@ pub(super) fn format_filetime_100ns(filetime_100ns: u64) -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
 }
 
+fn palette_action_label(
+    action: Action,
+    default_label: &'static str,
+    is_paged: bool,
+    is_pinned: bool,
+) -> &'static str {
+    match action {
+        Action::GoTo if is_paged => "Search: Jump to Offset / %…",
+        Action::TogglePinTab if is_pinned => "Tabs: Unpin Tab",
+        Action::TogglePinTab => "Tabs: Pin Tab",
+        _ => default_label,
+    }
+}
+
 impl App {
     pub(super) fn word_count_text(&self, win_idx: usize) -> Option<String> {
         let window = self.windows.get(win_idx)?;
@@ -266,6 +280,8 @@ impl App {
             | NavigateBack
             | NavigateForward => editable,
             Reload | CopyPath | RevealInExplorer => tab.path.is_some(),
+            CloseOtherTabs => menus::can_close_other_tabs(&window.tabs, tab.id),
+            CloseTabsRight => menus::can_close_tabs_right(&window.tabs, window.active),
             ReopenClosedTab => !window.closed_tabs.is_empty(),
             Undo => editable && editor::can_undo(tab.edit),
             Redo => editable && editor::can_redo(tab.edit),
@@ -280,13 +296,22 @@ impl App {
             Format => editable && tab.language.can_format(),
             MinifyJson => editable && tab.language == Language::Json,
             ValidateDocument => editable && tab.language.can_validate(),
-            ToggleMarkdownPreview => editable && tab.language == Language::Markdown,
+            ToggleMarkdownPreview => true,
             SplitWithTab | CompareWithTab => window.tabs.len() > 1,
-            NextDiff | PrevDiff => matches!(window.split_mode, SplitMode::Compare { .. }),
+            NextDiff | PrevDiff | ToggleCompareIgnoreWhitespace => {
+                matches!(window.split_mode, SplitMode::Compare { .. })
+            }
             CloseSplit => window.split_pane_active(),
             FollowFile => tab.path.is_some() && tab.unloaded().is_none(),
+            CheckUpdates => !self.checking_update && !self.installing_update,
+            InstallUpdate => {
+                (self.available_update.is_some() || self.pending_relaunch_exe.is_some())
+                    && !self.installing_update
+            }
             _ => true,
         };
+        let is_paged = tab.is_paged();
+        let is_pinned = tab.pinned;
         COMMANDS
             .iter()
             .filter(|command| !command.palette.is_empty() && available(command.action))
@@ -294,7 +319,13 @@ impl App {
             .map(|(id, command)| {
                 let item = PickerItem {
                     id,
-                    title: command.palette.to_owned(),
+                    title: palette_action_label(
+                        command.action,
+                        command.palette,
+                        is_paged,
+                        is_pinned,
+                    )
+                    .to_owned(),
                     detail: String::new(),
                     shortcut: command.shortcut.to_owned(),
                 };
@@ -329,5 +360,30 @@ impl App {
             offsets.push(u16_off);
         }
         (tab.id, items, offsets)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_action_label_matches_dynamic_menu_labels() {
+        assert_eq!(
+            palette_action_label(Action::GoTo, "Search: Go to Line / Column…", false, false),
+            "Search: Go to Line / Column…"
+        );
+        assert_eq!(
+            palette_action_label(Action::GoTo, "Search: Go to Line / Column…", true, false),
+            "Search: Jump to Offset / %…"
+        );
+        assert_eq!(
+            palette_action_label(Action::TogglePinTab, "Tabs: Pin / Unpin Tab", false, false),
+            "Tabs: Pin Tab"
+        );
+        assert_eq!(
+            palette_action_label(Action::TogglePinTab, "Tabs: Pin / Unpin Tab", false, true),
+            "Tabs: Unpin Tab"
+        );
     }
 }

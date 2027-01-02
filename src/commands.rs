@@ -54,6 +54,7 @@ pub enum Action {
     Find,
     FindAll,
     FindAllTabs,
+    FindInFolder,
     Replace,
     NextMatch,
     PrevMatch,
@@ -119,6 +120,7 @@ pub enum Action {
     CompareWithTab,
     NextDiff,
     PrevDiff,
+    ToggleCompareIgnoreWhitespace,
     CloseSplit,
     ValidateDocument,
     ToggleLiveDiagnostics,
@@ -310,15 +312,23 @@ pub static COMMANDS: &[Command] = &{
         command(SaveAs, "Save as…", "File: Save As…").on("Ctrl+Shift+S", Anywhere),
         command(Reload, "Reload from disk", "File: Reload from Disk").on("F5", Anywhere),
         command(CloseTab, "Close tab", "File: Close Tab").on("Ctrl+W", Anywhere),
-        command(CloseOtherTabs, "Close other tabs", ""),
-        command(CloseTabsRight, "Close tabs to the right", ""),
+        command(CloseOtherTabs, "Close other tabs", "Tabs: Close Other Tabs"),
+        command(
+            CloseTabsRight,
+            "Close tabs to the right",
+            "Tabs: Close Tabs to the Right",
+        ),
         command(
             ReopenClosedTab,
             "Reopen closed tab",
             "File: Reopen Closed Tab",
         )
         .on("Ctrl+Shift+T", Anywhere),
-        command(ToggleRestoreSession, "Remember session && drafts", ""),
+        command(
+            ToggleRestoreSession,
+            "Remember session && drafts",
+            "File: Toggle Remember Session & Drafts",
+        ),
         command(CopyPath, "Copy file path", "File: Copy Path"),
         command(
             RevealInExplorer,
@@ -465,6 +475,8 @@ pub static COMMANDS: &[Command] = &{
             "Search: Find in All Open Tabs…",
         )
         .on("Ctrl+Alt+F", Anywhere),
+        command(FindInFolder, "Find in folder…", "Search: Find in Folder…")
+            .on("Ctrl+Shift+H", Anywhere),
         command(Replace, "Replace…", "Search: Replace…").on("Ctrl+H", Anywhere),
         command(NextMatch, "Find next", "").on("F3", Anywhere),
         command(PrevMatch, "Find previous", "").on("Shift+F3", Anywhere),
@@ -492,15 +504,33 @@ pub static COMMANDS: &[Command] = &{
             "Use regular expression (.*)",
             "Search: Toggle Regular Expression",
         ),
-        command(ToggleMultiline, "Multi-line / Block search", ""),
+        command(
+            ToggleMultiline,
+            "Multi-line / Block search",
+            "Search: Toggle Multi-Line Search",
+        ),
         command(GoTo, "Go to line…", "Search: Go to Line / Column…").on("Ctrl+G", Anywhere),
-        command(DocumentOutline, "", "Search: Document Outline…").on("Ctrl+Shift+O", Anywhere),
-        command(NavigateBack, "", "Search: Navigate Back").on("Alt+Left", NotPaged),
-        command(NavigateForward, "", "Search: Navigate Forward").on("Alt+Right", NotPaged),
-        command(GoToLastEdit, "", "Search: Go to Last Edit")
+        command(
+            DocumentOutline,
+            "Document outline…",
+            "Search: Document Outline…",
+        )
+        .on("Ctrl+Shift+O", Anywhere),
+        command(NavigateBack, "Navigate back", "Search: Navigate Back").on("Alt+Left", NotPaged),
+        command(
+            NavigateForward,
+            "Navigate forward",
+            "Search: Navigate Forward",
+        )
+        .on("Alt+Right", NotPaged),
+        command(GoToLastEdit, "Go to last edit", "Search: Go to Last Edit")
             .on("Ctrl+Shift+Backspace", OutsideInputs),
-        command(JumpMatchingBracket, "", "Search: Jump to Matching Bracket")
-            .on("Ctrl+Shift+\\", OutsideInputs),
+        command(
+            JumpMatchingBracket,
+            "Jump to matching bracket",
+            "Search: Jump to Matching Bracket",
+        )
+        .on("Ctrl+Shift+\\", OutsideInputs),
         command(Format, "Format document", "Format: Format Document").on("Alt+Shift+F", Anywhere),
         command(MinifyJson, "Minify JSON", "Format: Minify JSON"),
         command(
@@ -508,11 +538,19 @@ pub static COMMANDS: &[Command] = &{
             "Validate syntax",
             "Format: Validate Syntax",
         ),
-        command(ToggleLiveDiagnostics, "Live syntax diagnostics", ""),
-        command(IndentSpaces2, "Indent: 2 spaces", ""),
-        command(IndentSpaces4, "Indent: 4 spaces", ""),
-        command(IndentTabs, "Indent: Tabs", ""),
-        command(FormatOnSave, "Format on save", ""),
+        command(
+            ToggleLiveDiagnostics,
+            "Live syntax diagnostics",
+            "Format: Toggle Live Syntax Diagnostics",
+        ),
+        command(IndentSpaces2, "Indent: 2 spaces", "Format: Indent 2 Spaces"),
+        command(IndentSpaces4, "Indent: 4 spaces", "Format: Indent 4 Spaces"),
+        command(IndentTabs, "Indent: Tabs", "Format: Indent Tabs"),
+        command(
+            FormatOnSave,
+            "Format on save",
+            "Format: Toggle Format on Save",
+        ),
         command(Wrap, "Word wrap", "View: Toggle Word Wrap"),
         command(
             ToggleLineNumbers,
@@ -567,6 +605,11 @@ pub static COMMANDS: &[Command] = &{
         command(PrevDiff, "Previous difference", "View: Previous Difference")
             .on("Shift+F7", Anywhere),
         command(
+            ToggleCompareIgnoreWhitespace,
+            "Ignore whitespace in compare",
+            "View: Toggle Compare Ignore Whitespace",
+        ),
+        command(
             CloseSplit,
             "Close split / compare view",
             "View: Close Split / Compare View",
@@ -579,9 +622,21 @@ pub static COMMANDS: &[Command] = &{
             "Always on top",
             "View: Toggle Always on Top",
         ),
-        command(ThemeSystem, "Follow Windows theme", ""),
-        command(ThemeLight, "Light (Warm Paper)", ""),
-        command(ThemeDark, "Dark (Charcoal)", ""),
+        command(
+            ThemeSystem,
+            "Follow Windows theme",
+            "View: Theme — Follow Windows",
+        ),
+        command(
+            ThemeLight,
+            "Light (Warm Paper)",
+            "View: Theme — Light (Warm Paper)",
+        ),
+        command(
+            ThemeDark,
+            "Dark (Charcoal)",
+            "View: Theme — Dark (Charcoal)",
+        ),
         command(ZoomIn, "Zoom in", "View: Zoom In")
             .on("Ctrl++", Anywhere)
             .also(&[
@@ -612,7 +667,11 @@ pub static COMMANDS: &[Command] = &{
         command(CommandPalette, "Command palette…", "").on("Ctrl+Shift+P", Anywhere),
         command(TogglePinTab, "Pin tab", "Tabs: Pin / Unpin Tab"),
         command(Detach, "Detach tab", "Tabs: Detach Tab"),
-        command(InstallUpdate, "Install update…", ""),
+        command(
+            InstallUpdate,
+            "Install update…",
+            "Help: Install / Restart Update…",
+        ),
         command(
             CheckUpdates,
             "Check for updates…",
@@ -690,5 +749,43 @@ mod tests {
             key("Ctrl+K Ctrl+D"),
             pressed(true, true, false, false, VK_D)
         );
+    }
+
+    #[test]
+    fn palette_labels_have_category_prefixes_and_no_menu_escapes() {
+        const PREFIXES: &[&str] = &[
+            "File: ", "Edit: ", "Search: ", "Format: ", "View: ", "Tabs: ", "Help: ",
+        ];
+        for command in COMMANDS {
+            if command.palette.is_empty() {
+                continue;
+            }
+            assert!(
+                !command.palette.contains("&&"),
+                "palette label for {:?} contains Win32 menu escape &&: {}",
+                command.action,
+                command.palette
+            );
+            assert!(
+                PREFIXES.iter().any(|p| command.palette.starts_with(p)),
+                "palette label for {:?} missing category prefix: {}",
+                command.action,
+                command.palette
+            );
+        }
+        // Key navigation commands are present in both menus and palette.
+        for action in [
+            Action::DocumentOutline,
+            Action::NavigateBack,
+            Action::NavigateForward,
+            Action::GoToLastEdit,
+            Action::JumpMatchingBracket,
+            Action::CloseOtherTabs,
+            Action::CloseTabsRight,
+        ] {
+            let cmd = action.command();
+            assert!(!cmd.menu.is_empty(), "{action:?} missing menu label");
+            assert!(!cmd.palette.is_empty(), "{action:?} missing palette label");
+        }
     }
 }

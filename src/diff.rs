@@ -9,11 +9,32 @@ use std::{
 const MAX_EDITS: usize = 1_000;
 /// Most work for an exact comparison, whatever the size of the files.
 const MAX_STEPS: usize = 4_000_000;
+/// Most changed line pairs for which word/char inline spans are computed.
+const MAX_INLINE_PAIRS: usize = 512;
+/// Most UTF-16 units per line before inline diffing falls back to prefix/suffix trimming.
+const MAX_INLINE_LINE_UNITS: usize = 4_096;
+/// Most tokens per line for bounded Myers word diffing.
+const MAX_INLINE_TOKENS: usize = 256;
+/// Most token edits allowed in a single inline word diff.
+const MAX_INLINE_EDITS: usize = 128;
+/// Most Myers steps allowed for a single inline word diff.
+const MAX_INLINE_STEPS: usize = 100_000;
+/// Maximum total inline spans retained per side to keep memory strictly bounded.
+const MAX_INLINE_SPANS: usize = 2_048;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Comparison options for line and inline diffing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiffOptions {
+    /// When true, ignores horizontal whitespace differences (`' '`, `'\t'`, NBSP,
+    /// ideographic space, VT, FF) on each line and skips whitespace-only inline spans.
+    pub ignore_whitespace: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DiffKind {
     Removed,
     Added,
+    #[default]
     Changed,
 }
 
@@ -36,17 +57,95 @@ pub struct DiffBand {
     pub end: usize,
 }
 
+/// A half-open UTF-16 span within a single 1-based logical line that differs from its paired line.
+/// Offsets never split a UTF-16 surrogate pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InlineSpan {
+    /// 1-based logical line number.
+    pub line: usize,
+    /// Inclusive UTF-16 start offset relative to the start of `line`.
+    pub start: usize,
+    /// Exclusive UTF-16 end offset relative to the start of `line`.
+    pub end: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiffSummary {
     pub hunks: Vec<DiffHunk>,
     pub added_lines: usize,
     pub removed_lines: usize,
     pub changed_lines: usize,
+    pub left_inline: Vec<InlineSpan>,
+    pub right_inline: Vec<InlineSpan>,
 }
 
 impl DiffSummary {
     pub fn is_identical(&self) -> bool {
         self.hunks.is_empty()
+    }
+
+    /// The inline word/char highlight spans on the left and right sides.
+    pub fn inline_spans(&self) -> [&[InlineSpan]; 2] {
+        [&self.left_inline, &self.right_inline]
+    }
+
+    /// Compact summary text suitable for instant status/notice display.
+    pub fn counts_text(&self) -> String {
+        if self.is_identical() {
+            "0 differences (identical)".into()
+        } else {
+            format!(
+                "{} hunk{} (+{} -{} ~{})",
+                self.hunks.len(),
+                if self.hunks.len() == 1 { "" } else { "s" },
+                self.added_lines,
+                self.removed_lines,
+                self.changed_lines,
+            )
+        }
+    }
+
+    /// Maps a 1-based line on one side to its aligned 1-based line on the opposing side.
+    pub fn align_line(&self, from_left: bool, line_1based: usize) -> usize {
+        let target = line_1based.max(1);
+        let mut shift: isize = 0;
+        for hunk in &self.hunks {
+            let (src_start, src_len, dst_start, dst_len) = if from_left {
+                (
+                    hunk.left_line,
+                    hunk.left_len,
+                    hunk.right_line,
+                    hunk.right_len,
+                )
+            } else {
+                (
+                    hunk.right_line,
+                    hunk.right_len,
+                    hunk.left_line,
+                    hunk.left_len,
+                )
+            };
+            if src_len == 0 {
+                if target < src_start {
+                    break;
+                }
+                shift += dst_len as isize;
+                continue;
+            }
+            if target < src_start {
+                break;
+            }
+            let src_end = src_start + src_len;
+            if target < src_end {
+                if dst_len == 0 {
+                    return dst_start.max(1);
+                }
+                let offset = (target - src_start).min(dst_len - 1);
+                return (dst_start + offset).max(1);
+            }
+            shift += dst_len as isize - src_len as isize;
+        }
+        (target as isize + shift).max(1) as usize
     }
 
     /// The lines to colour on the left and on the right. Within a hunk, lines pair up as changed
@@ -76,17 +175,31 @@ impl DiffSummary {
 
 #[cfg(test)]
 pub fn diff_lines(left: &str, right: &str) -> DiffSummary {
+    diff_lines_with_options(left, right, DiffOptions::default())
+}
+
+#[cfg(test)]
+pub fn diff_lines_with_options(left: &str, right: &str, options: DiffOptions) -> DiffSummary {
     let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
-    diff_units(&units(left), &units(right))
+    diff_units_with_options(&units(left), &units(right), options)
 }
 
 /// Computes line-level diff hunks between two UTF-16 texts, whose line breaks may differ.
 /// Exact while few lines differ. Past `MAX_EDITS` or `MAX_STEPS` it lines the texts up on lines
 /// that occur once in each, and what still differs too much becomes one changed block.
+#[cfg(test)]
 pub fn diff_units(left: &[u16], right: &[u16]) -> DiffSummary {
+    diff_units_with_options(left, right, DiffOptions::default())
+}
+
+/// Same as [`diff_units`], applying `options` and populating bounded word/char inline spans
+/// for paired `Changed` lines.
+pub fn diff_units_with_options(left: &[u16], right: &[u16], options: DiffOptions) -> DiffSummary {
     let hasher = RandomState::new();
-    let a = line_hashes(left, &hasher);
-    let b = line_hashes(right, &hasher);
+    let left_ranges = split_line_ranges(left);
+    let right_ranges = split_line_ranges(right);
+    let a = line_hashes_from_ranges(left, &left_ranges, options, &hasher);
+    let b = line_hashes_from_ranges(right, &right_ranges, options, &hasher);
     let mut ops = Vec::with_capacity(a.len() + b.len());
     let mut steps = MAX_STEPS;
     if !solve(&a, &b, &mut steps, &mut ops) {
@@ -94,26 +207,371 @@ pub fn diff_units(left: &[u16], right: &[u16]) -> DiffSummary {
         steps = MAX_STEPS;
         solve_between_anchors(&a, &b, &mut steps, &mut ops);
     }
-    summarize(&ops, a.len(), b.len())
+    let mut summary = summarize(&ops, a.len(), b.len());
+    compute_inline_spans(
+        left,
+        &left_ranges,
+        right,
+        &right_ranges,
+        options,
+        &hasher,
+        &mut summary,
+    );
+    summary
 }
 
-/// One 64-bit hash per line, so that comparing lines takes the same time whatever their length.
-fn line_hashes(text: &[u16], hasher: &RandomState) -> Vec<u64> {
-    let mut lines = Vec::new();
+fn is_diff_whitespace(unit: u16) -> bool {
+    matches!(unit, 0x0020 | 0x0009 | 0x00A0 | 0x3000 | 0x000B | 0x000C)
+}
+
+fn is_high_surrogate(unit: u16) -> bool {
+    (0xD800..0xDC00).contains(&unit)
+}
+
+fn is_low_surrogate(unit: u16) -> bool {
+    (0xDC00..0xE000).contains(&unit)
+}
+
+fn is_word_unit(unit: u16) -> bool {
+    if unit < 128 {
+        let b = unit as u8;
+        b.is_ascii_alphanumeric() || b == b'_'
+    } else {
+        !is_diff_whitespace(unit)
+            && !is_high_surrogate(unit)
+            && !is_low_surrogate(unit)
+            && char::from_u32(unit as u32).is_some_and(char::is_alphanumeric)
+    }
+}
+
+/// Half-open UTF-16 ranges of every line, excluding `\r` / `\n` line terminators.
+fn split_line_ranges(text: &[u16]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
     if text.is_empty() {
-        return lines;
+        return ranges;
     }
     let mut start = 0;
     for (at, &unit) in text.iter().enumerate() {
         if unit == b'\n' as u16 && at > 0 && text[at - 1] == b'\r' as u16 {
             start = at + 1;
         } else if unit == b'\r' as u16 || unit == b'\n' as u16 {
-            lines.push(hasher.hash_one(&text[start..at]));
+            ranges.push((start, at));
             start = at + 1;
         }
     }
-    lines.push(hasher.hash_one(&text[start..]));
-    lines
+    ranges.push((start, text.len()));
+    ranges
+}
+
+/// One 64-bit hash per line, so that comparing lines takes the same time whatever their length.
+fn line_hashes_from_ranges(
+    text: &[u16],
+    ranges: &[(usize, usize)],
+    options: DiffOptions,
+    hasher: &RandomState,
+) -> Vec<u64> {
+    use std::hash::Hasher;
+    ranges
+        .iter()
+        .map(|&(start, end)| {
+            let slice = &text[start..end];
+            if !options.ignore_whitespace {
+                return hasher.hash_one(slice);
+            }
+            let mut h = hasher.build_hasher();
+            let mut count = 0usize;
+            for &unit in slice {
+                if !is_diff_whitespace(unit) {
+                    h.write_u16(unit);
+                    count += 1;
+                }
+            }
+            h.write_usize(count);
+            h.finish()
+        })
+        .collect()
+}
+
+/// Computes bounded word/char inline spans for paired `Changed` lines in `summary`.
+fn compute_inline_spans(
+    left: &[u16],
+    left_ranges: &[(usize, usize)],
+    right: &[u16],
+    right_ranges: &[(usize, usize)],
+    options: DiffOptions,
+    hasher: &RandomState,
+    summary: &mut DiffSummary,
+) {
+    let mut pairs_done = 0usize;
+    for hunk in &summary.hunks {
+        let paired = hunk.left_len.min(hunk.right_len);
+        for offset in 0..paired {
+            if pairs_done >= MAX_INLINE_PAIRS
+                || (summary.left_inline.len() >= MAX_INLINE_SPANS
+                    && summary.right_inline.len() >= MAX_INLINE_SPANS)
+            {
+                return;
+            }
+            let l_line = hunk.left_line + offset;
+            let r_line = hunk.right_line + offset;
+            let (Some(&(ls, le)), Some(&(rs, re))) =
+                (left_ranges.get(l_line - 1), right_ranges.get(r_line - 1))
+            else {
+                continue;
+            };
+            pairs_done += 1;
+            let l_slice = &left[ls..le];
+            let r_slice = &right[rs..re];
+            if l_slice == r_slice {
+                continue;
+            }
+            diff_line_inline(
+                &mut InlineSide {
+                    units: l_slice,
+                    line: l_line,
+                    spans: &mut summary.left_inline,
+                },
+                &mut InlineSide {
+                    units: r_slice,
+                    line: r_line,
+                    spans: &mut summary.right_inline,
+                },
+                options,
+                hasher,
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Token {
+    start: usize,
+    end: usize,
+    hash: u64,
+}
+
+fn tokenize_line(line: &[u16], ignore_ws: bool, hasher: &RandomState) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < line.len() {
+        let u = line[i];
+        let start = i;
+        if is_diff_whitespace(u) {
+            i += 1;
+            while i < line.len() && is_diff_whitespace(line[i]) {
+                i += 1;
+            }
+            if ignore_ws {
+                continue;
+            }
+        } else if is_word_unit(u) {
+            i += 1;
+            while i < line.len() && is_word_unit(line[i]) {
+                i += 1;
+            }
+        } else if is_high_surrogate(u) && i + 1 < line.len() && is_low_surrogate(line[i + 1]) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+        tokens.push(Token {
+            start,
+            end: i,
+            hash: hasher.hash_one(&line[start..i]),
+        });
+    }
+    tokens
+}
+
+/// Returns `(prefix, suffix)` lengths in UTF-16 units that match on both slices without ever
+/// splitting a valid UTF-16 surrogate pair.
+fn trim_common_utf16(a: &[u16], b: &[u16]) -> (usize, usize) {
+    let max_prefix = a.len().min(b.len());
+    let mut prefix = 0;
+    while prefix < max_prefix && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    // Never leave a high surrogate inside the matched prefix when its low surrogate differed.
+    if prefix > 0
+        && prefix < a.len()
+        && is_high_surrogate(a[prefix - 1])
+        && is_low_surrogate(a[prefix])
+    {
+        prefix -= 1;
+    }
+    if prefix > 0
+        && prefix < b.len()
+        && is_high_surrogate(b[prefix - 1])
+        && is_low_surrogate(b[prefix])
+    {
+        prefix = prefix.saturating_sub(1);
+    }
+    let rem_a = a.len() - prefix;
+    let rem_b = b.len() - prefix;
+    let max_suffix = rem_a.min(rem_b);
+    let mut suffix = 0;
+    while suffix < max_suffix && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    // Never leave a low surrogate inside the matched suffix when its high surrogate differed.
+    if suffix > 0
+        && suffix < rem_a
+        && is_low_surrogate(a[a.len() - suffix])
+        && is_high_surrogate(a[a.len() - suffix - 1])
+    {
+        suffix -= 1;
+    }
+    if suffix > 0
+        && suffix < rem_b
+        && is_low_surrogate(b[b.len() - suffix])
+        && is_high_surrogate(b[b.len() - suffix - 1])
+    {
+        suffix = suffix.saturating_sub(1);
+    }
+    (prefix, suffix)
+}
+
+fn push_inline_span(out: &mut Vec<InlineSpan>, line: usize, start: usize, end: usize) {
+    if start >= end || out.len() >= MAX_INLINE_SPANS {
+        return;
+    }
+    if let Some(last) = out.last_mut() {
+        if last.line == line && start <= last.end {
+            last.end = last.end.max(end);
+            return;
+        }
+    }
+    out.push(InlineSpan { line, start, end });
+}
+
+struct InlineSide<'a> {
+    units: &'a [u16],
+    line: usize,
+    spans: &'a mut Vec<InlineSpan>,
+}
+
+fn push_refined_pair(
+    left: &mut InlineSide<'_>,
+    right: &mut InlineSide<'_>,
+    l_range: (usize, usize),
+    r_range: (usize, usize),
+    ignore_ws: bool,
+) {
+    let (ls, le) = l_range;
+    let (rs, re) = r_range;
+    let l_sub = &left.units[ls..le];
+    let r_sub = &right.units[rs..re];
+    let (prefix, suffix) = trim_common_utf16(l_sub, r_sub);
+    let l_mid_s = ls + prefix;
+    let l_mid_e = le - suffix;
+    let r_mid_s = rs + prefix;
+    let r_mid_e = re - suffix;
+    if !ignore_ws
+        || left.units[l_mid_s..l_mid_e]
+            .iter()
+            .any(|&u| !is_diff_whitespace(u))
+    {
+        push_inline_span(left.spans, left.line, l_mid_s, l_mid_e);
+    }
+    if !ignore_ws
+        || right.units[r_mid_s..r_mid_e]
+            .iter()
+            .any(|&u| !is_diff_whitespace(u))
+    {
+        push_inline_span(right.spans, right.line, r_mid_s, r_mid_e);
+    }
+}
+
+fn diff_line_inline(
+    left: &mut InlineSide<'_>,
+    right: &mut InlineSide<'_>,
+    options: DiffOptions,
+    hasher: &RandomState,
+) {
+    if left.units.len() > MAX_INLINE_LINE_UNITS || right.units.len() > MAX_INLINE_LINE_UNITS {
+        let l_len = left.units.len();
+        let r_len = right.units.len();
+        push_refined_pair(
+            left,
+            right,
+            (0, l_len),
+            (0, r_len),
+            options.ignore_whitespace,
+        );
+        return;
+    }
+
+    let lt = tokenize_line(left.units, options.ignore_whitespace, hasher);
+    let rt = tokenize_line(right.units, options.ignore_whitespace, hasher);
+    if lt.len() > MAX_INLINE_TOKENS || rt.len() > MAX_INLINE_TOKENS {
+        let l_len = left.units.len();
+        let r_len = right.units.len();
+        push_refined_pair(
+            left,
+            right,
+            (0, l_len),
+            (0, r_len),
+            options.ignore_whitespace,
+        );
+        return;
+    }
+
+    let la: Vec<u64> = lt.iter().map(|t| t.hash).collect();
+    let rb: Vec<u64> = rt.iter().map(|t| t.hash).collect();
+    let (prefix, mid_a, mid_b, suffix) = trim_common(&la, &rb);
+    if mid_a.is_empty() && mid_b.is_empty() {
+        return;
+    }
+    let mut ops = Vec::with_capacity(mid_a.len() + mid_b.len());
+    let mut steps = MAX_INLINE_STEPS;
+    let solved = if mid_a.is_empty() || mid_b.is_empty() {
+        push(&mut ops, EditOp::Remove, mid_a.len());
+        push(&mut ops, EditOp::Insert, mid_b.len());
+        true
+    } else {
+        myers_with_limit(mid_a, mid_b, MAX_INLINE_EDITS, &mut steps, &mut ops)
+    };
+    if !solved {
+        let l_start = lt[prefix].start;
+        let l_end = lt[lt.len() - suffix - 1].end;
+        let r_start = rt[prefix].start;
+        let r_end = rt[rt.len() - suffix - 1].end;
+        push_refined_pair(
+            left,
+            right,
+            (l_start, l_end),
+            (r_start, r_end),
+            options.ignore_whitespace,
+        );
+        return;
+    }
+
+    let mut ia = prefix;
+    let mut ib = prefix;
+    for run in ops.chunk_by(|x, y| (*x == EditOp::Equal) == (*y == EditOp::Equal)) {
+        if run[0] == EditOp::Equal {
+            ia += run.len();
+            ib += run.len();
+            continue;
+        }
+        let rem = run.iter().filter(|op| **op == EditOp::Remove).count();
+        let ins = run.len() - rem;
+        if rem > 0 && ins > 0 {
+            let l_range = (lt[ia].start, lt[ia + rem - 1].end);
+            let r_range = (rt[ib].start, rt[ib + ins - 1].end);
+            push_refined_pair(left, right, l_range, r_range, options.ignore_whitespace);
+        } else if rem > 0 {
+            for tok in &lt[ia..ia + rem] {
+                push_inline_span(left.spans, left.line, tok.start, tok.end);
+            }
+        } else {
+            for tok in &rt[ib..ib + ins] {
+                push_inline_span(right.spans, right.line, tok.start, tok.end);
+            }
+        }
+        ia += rem;
+        ib += ins;
+    }
 }
 
 /// Collapses contiguous edit ops into navigable hunks.
@@ -189,7 +647,18 @@ fn solve(a: &[u64], b: &[u64], steps: &mut usize, ops: &mut Vec<EditOp>) -> bool
 
 /// Myers' greedy diff, giving up after `MAX_EDITS` edits or when `steps` runs out.
 fn myers(a: &[u64], b: &[u64], steps: &mut usize, ops: &mut Vec<EditOp>) -> bool {
-    if a.len().abs_diff(b.len()) > MAX_EDITS {
+    myers_with_limit(a, b, MAX_EDITS, steps, ops)
+}
+
+/// Myers' greedy diff bounded by `max_edits` edits and `steps` diagonal explorations.
+fn myers_with_limit(
+    a: &[u64],
+    b: &[u64],
+    max_edits: usize,
+    steps: &mut usize,
+    ops: &mut Vec<EditOp>,
+) -> bool {
+    if a.len().abs_diff(b.len()) > max_edits {
         return false;
     }
     // The furthest `x` on each diagonal `k = x - y` after `d` edits, for k = -d, -d + 2, ..= d.
@@ -205,7 +674,7 @@ fn myers(a: &[u64], b: &[u64], steps: &mut usize, ops: &mut Vec<EditOp>) -> bool
         }
     };
     let mut found = None;
-    'search: for d in 0..=MAX_EDITS.min(a.len() + b.len()) {
+    'search: for d in 0..=max_edits.min(a.len() + b.len()) {
         for i in 0..=d {
             let mut x = if d == 0 { 0 } else { step(&trace, d, i).0 };
             let mut y = x + d - 2 * i;
@@ -504,5 +973,179 @@ mod tests {
         assert_eq!(res.hunks[0].right_line, 21);
         assert_eq!((res.changed_lines, res.added_lines), (12_000, 4_000));
         assert_eq!(rebuilt(&res, &left, &right), right);
+    }
+
+    fn slice_u16(text: &str, span: InlineSpan) -> String {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        String::from_utf16(&units[span.start..span.end]).expect("span must not split surrogate")
+    }
+
+    #[test]
+    fn bl157_inline_word_and_char_spans_highlight_only_changes() {
+        let left = "let count = old_value + 1;";
+        let right = "let count = new_value + 2;";
+        let res = diff_lines(left, right);
+        assert_eq!(res.hunks.len(), 1);
+        let [l_spans, r_spans] = res.inline_spans();
+        assert_eq!(l_spans.len(), 2, "{l_spans:?}");
+        assert_eq!(r_spans.len(), 2, "{r_spans:?}");
+        assert_eq!(slice_u16(left, l_spans[0]), "old");
+        assert_eq!(slice_u16(right, r_spans[0]), "new");
+        assert_eq!(slice_u16(left, l_spans[1]), "1");
+        assert_eq!(slice_u16(right, r_spans[1]), "2");
+
+        // Pure insertion inside a changed line highlights only the inserted text on the right.
+        let l2 = "hello world";
+        let r2 = "hello big world";
+        let res2 = diff_lines(l2, r2);
+        assert!(res2.left_inline.is_empty(), "{:?}", res2.left_inline);
+        let inserted: String = res2
+            .right_inline
+            .iter()
+            .map(|&s| slice_u16(r2, s))
+            .collect();
+        assert_eq!(inserted.trim(), "big");
+    }
+
+    #[test]
+    fn bl157_inline_spans_never_split_utf16_surrogate_pairs() {
+        // Both emoji share high surrogate 0xD83D.
+        let left = "a😀b";
+        let right = "a😎b";
+        let res = diff_lines(left, right);
+        assert_eq!(
+            res.left_inline,
+            [InlineSpan {
+                line: 1,
+                start: 1,
+                end: 3
+            }]
+        );
+        assert_eq!(
+            res.right_inline,
+            [InlineSpan {
+                line: 1,
+                start: 1,
+                end: 3
+            }]
+        );
+        assert_eq!(slice_u16(left, res.left_inline[0]), "😀");
+        assert_eq!(slice_u16(right, res.right_inline[0]), "😎");
+
+        // Same low surrogate, different high surrogate.
+        let a: Vec<u16> = vec![b'x' as u16, 0xD83D, 0xDE00];
+        let b: Vec<u16> = vec![b'x' as u16, 0xD83E, 0xDE00];
+        let (p, s) = trim_common_utf16(&a, &b);
+        assert_eq!((p, s), (1, 0));
+
+        // Unpaired surrogates do not panic and remain valid indices.
+        let u_left = vec![0xD800, b'a' as u16, 0xDC00];
+        let u_right = vec![0xD800, b'b' as u16, 0xDC00];
+        let res_u = diff_units(&u_left, &u_right);
+        assert_eq!(
+            res_u.left_inline,
+            [InlineSpan {
+                line: 1,
+                start: 1,
+                end: 2
+            }]
+        );
+        assert_eq!(
+            res_u.right_inline,
+            [InlineSpan {
+                line: 1,
+                start: 1,
+                end: 2
+            }]
+        );
+    }
+
+    #[test]
+    fn bl157_ignore_whitespace_skips_space_only_diffs_and_inline_ws() {
+        let left = "  fn main() {\n    let x = 1;\n\tlet y = 2;\n}";
+        let right = "fn main(){\nlet x=1;\n  let y = 3;\n}";
+        let strict = diff_lines(left, right);
+        assert_eq!(strict.changed_lines, 3);
+
+        let opts = DiffOptions {
+            ignore_whitespace: true,
+        };
+        let relaxed = diff_lines_with_options(left, right, opts);
+        assert_eq!(relaxed.hunks.len(), 1);
+        assert_eq!(relaxed.hunks[0].left_line, 3);
+        assert_eq!(relaxed.changed_lines, 1);
+        assert_eq!(slice_u16("\tlet y = 2;", relaxed.left_inline[0]), "2");
+        assert_eq!(slice_u16("  let y = 3;", relaxed.right_inline[0]), "3");
+
+        // Identical ignoring whitespace yields 0 hunks.
+        let eq = diff_lines_with_options("a   b\tc\u{00A0}d", "abcd", opts);
+        assert!(eq.is_identical());
+        assert!(eq.left_inline.is_empty() && eq.right_inline.is_empty());
+        assert_eq!(eq.counts_text(), "0 differences (identical)");
+    }
+
+    #[test]
+    fn bl157_inline_fallback_stays_bounded_for_long_lines_and_many_tokens() {
+        // Line longer than MAX_INLINE_LINE_UNITS uses O(N) prefix/suffix fallback.
+        let prefix = "a".repeat(MAX_INLINE_LINE_UNITS + 50);
+        let left = format!("{prefix}OLDtail");
+        let right = format!("{prefix}NEWtail");
+        let res = diff_lines(&left, &right);
+        assert_eq!(res.left_inline.len(), 1);
+        assert_eq!(res.right_inline.len(), 1);
+        assert_eq!(slice_u16(&left, res.left_inline[0]), "OLD");
+        assert_eq!(slice_u16(&right, res.right_inline[0]), "NEW");
+
+        // Line with more tokens than MAX_INLINE_TOKENS also falls back safely.
+        let left_toks = (0..MAX_INLINE_TOKENS + 20)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let right_toks = left_toks.replacen("w10 ", "CHANGED ", 1);
+        let res_tok = diff_lines(&left_toks, &right_toks);
+        assert_eq!(res_tok.left_inline.len(), 1);
+        assert_eq!(res_tok.right_inline.len(), 1);
+        assert_eq!(slice_u16(&left_toks, res_tok.left_inline[0]), "w10");
+        assert_eq!(slice_u16(&right_toks, res_tok.right_inline[0]), "CHANGED");
+
+        // Many changed pairs are capped at MAX_INLINE_PAIRS.
+        let l_many = (0..MAX_INLINE_PAIRS + 100)
+            .map(|i| format!("left_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let r_many = (0..MAX_INLINE_PAIRS + 100)
+            .map(|i| format!("right_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let res_many = diff_lines(&l_many, &r_many);
+        let max_line_l = res_many
+            .left_inline
+            .iter()
+            .map(|s| s.line)
+            .max()
+            .unwrap_or(0);
+        assert!(max_line_l <= MAX_INLINE_PAIRS, "max_line_l={max_line_l}");
+        assert!(res_many.left_inline.len() <= MAX_INLINE_SPANS);
+        assert!(res_many.right_inline.len() <= MAX_INLINE_SPANS);
+    }
+
+    #[test]
+    fn bl157_summary_counts_text_and_align_line_mapping() {
+        let left = "l1\nold2\nold3\nl4\nremoved5\nl6\nl7";
+        let right = "l1\nnew2\nl4\nl6\nadd_a\nadd_b\nl7";
+        let res = diff_lines(left, right);
+        assert_eq!(res.counts_text(), "3 hunks (+2 -2 ~1)");
+        assert_eq!(res.align_line(true, 1), 1);
+        assert_eq!(res.align_line(true, 2), 2);
+        assert_eq!(res.align_line(true, 3), 2); // clamped inside changed hunk
+        assert_eq!(res.align_line(true, 4), 3); // shifted by -1
+        assert_eq!(res.align_line(true, 5), 4); // removed line maps to right anchor
+        assert_eq!(res.align_line(true, 6), 4);
+        assert_eq!(res.align_line(true, 7), 7); // shifted after insertion
+        assert_eq!(res.align_line(false, 5), 7); // inside insertion maps to left anchor
+        assert_eq!(res.align_line(false, 7), 7);
+
+        let single = diff_lines("a\nb", "a\nc");
+        assert_eq!(single.counts_text(), "1 hunk (+0 -0 ~1)");
     }
 }

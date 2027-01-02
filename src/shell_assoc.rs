@@ -1,7 +1,7 @@
 //! Per-user Windows file-type associations, custom document icons, and Explorer integration.
 //!
 //! Writes strictly under `HKEY_CURRENT_USER` (no elevation required) using per-language ProgIDs
-//! (`Lightpad.<type>`), `OpenWithProgids`, `Applications\lightpad.exe`, and
+//! (`Lightpad.<type>`), `OpenWithProgids`, `Applications\<exe>`, and
 //! `Software\Lightpad\Capabilities` + `RegisteredApplications` so Lightpad appears cleanly in
 //! Windows Settings → Default apps without overwriting any existing user defaults.
 
@@ -36,6 +36,7 @@ use crate::{document::Language, editor::wide};
 pub const APP_ICON_ID: u16 = 1;
 
 const APP_NAME: &str = "Lightpad";
+const DEFAULT_APP_EXE_NAME: &str = "lightpad.exe";
 const APP_DESCRIPTION: &str = "Lightpad — Native Windows Text Editor";
 const CONTEXT_MENU_LABEL: &str = "Open with Lightpad";
 
@@ -266,6 +267,11 @@ fn heal_registration_if_moved_in(roots: RegRoots<'_>, current_exe: &Path) {
         registration_state_in(roots, current_exe)
     {
         if !Path::new(&old_exe).exists() && register_file_types_in(silent, current_exe).is_ok() {
+            let old_app_key = applications_key(roots.classes_root, Path::new(&old_exe));
+            let new_app_key = applications_key(roots.classes_root, current_exe);
+            if !old_app_key.eq_ignore_ascii_case(&new_app_key) {
+                let _ = delete_tree_if_exists(&old_app_key);
+            }
             healed = true;
         }
     }
@@ -283,16 +289,18 @@ fn heal_registration_if_moved_in(roots: RegRoots<'_>, current_exe: &Path) {
     }
 }
 
+fn registered_exe_in(roots: RegRoots<'_>) -> Option<String> {
+    let cmd_key = format!(r"{}\Lightpad.txt\shell\open\command", roots.classes_root);
+    let cmd = read_sz(&cmd_key, None)?;
+    extract_exe_from_command(&cmd)
+}
+
 fn registration_state_in(roots: RegRoots<'_>, current_exe: &Path) -> RegistrationState {
     let reg_cap = read_sz(roots.registered_apps_key, Some(APP_NAME));
     if reg_cap.as_deref() != Some(roots.capabilities_key) {
         return RegistrationState::Unregistered;
     }
-    let cmd_key = format!(r"{}\Lightpad.txt\shell\open\command", roots.classes_root);
-    let Some(cmd) = read_sz(&cmd_key, None) else {
-        return RegistrationState::Unregistered;
-    };
-    let Some(registered_exe) = extract_exe_from_command(&cmd) else {
+    let Some(registered_exe) = registered_exe_in(roots) else {
         return RegistrationState::Unregistered;
     };
     let current = strip_verbatim_prefix(current_exe);
@@ -310,6 +318,7 @@ fn context_menu_exe_in(roots: RegRoots<'_>) -> Option<String> {
 }
 
 fn register_file_types_in(roots: RegRoots<'_>, exe_path: &Path) -> Result<(), String> {
+    let previous_exe = registered_exe_in(roots);
     let exe = strip_verbatim_prefix(exe_path);
     let open_command = open_command_for(&exe);
     let app_icon = icon_ref(&exe, APP_ICON_ID);
@@ -338,7 +347,13 @@ fn register_file_types_in(roots: RegRoots<'_>, exe_path: &Path) -> Result<(), St
         }
     }
 
-    let app_exe_key = format!(r"{}\Applications\lightpad.exe", roots.classes_root);
+    let app_exe_key = applications_key(roots.classes_root, exe_path);
+    if let Some(prev) = previous_exe {
+        let prev_key = applications_key(roots.classes_root, Path::new(&prev));
+        if !prev_key.eq_ignore_ascii_case(&app_exe_key) {
+            let _ = delete_tree_if_exists(&prev_key);
+        }
+    }
     write_sz(&app_exe_key, Some("FriendlyAppName"), APP_NAME)?;
     write_sz(&format!(r"{app_exe_key}\DefaultIcon"), None, &app_icon)?;
     write_sz(
@@ -379,12 +394,17 @@ fn register_file_types_in(roots: RegRoots<'_>, exe_path: &Path) -> Result<(), St
 }
 
 fn unregister_file_types_in(roots: RegRoots<'_>) -> Result<(), String> {
+    let registered_exe = registered_exe_in(roots);
     delete_value_if_exists(roots.registered_apps_key, Some(APP_NAME))?;
     delete_tree_if_exists(roots.capabilities_key)?;
-    delete_tree_if_exists(&format!(
-        r"{}\Applications\lightpad.exe",
+    if let Some(exe) = registered_exe.as_deref() {
+        delete_tree_if_exists(&applications_key(roots.classes_root, Path::new(exe)))?;
+    }
+    let default_key = format!(
+        r"{}\Applications\{DEFAULT_APP_EXE_NAME}",
         roots.classes_root
-    ))?;
+    );
+    delete_tree_if_exists(&default_key)?;
 
     for spec in FILE_TYPES {
         for ext in spec.extensions {
@@ -426,6 +446,25 @@ fn notify_assoc_changed() {
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null());
     }
+}
+
+/// Derives the lowercase executable name for `Applications\<exe>`, falling back to
+/// `lightpad.exe` when `exe_path` has no file name.
+fn applications_exe_name(exe_path: &Path) -> String {
+    let cleaned = strip_verbatim_prefix(exe_path);
+    Path::new(&cleaned)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| DEFAULT_APP_EXE_NAME.to_owned(), str::to_ascii_lowercase)
+}
+
+fn applications_key(classes_root: &str, exe_path: &Path) -> String {
+    format!(
+        r"{classes_root}\Applications\{}",
+        applications_exe_name(exe_path)
+    )
 }
 
 fn open_command_for(exe: &str) -> String {
@@ -845,6 +884,72 @@ mod tests {
         assert_eq!(
             strip_verbatim_prefix(Path::new(r"\\?\C:\Apps\lightpad.exe")),
             r"C:\Apps\lightpad.exe"
+        );
+    }
+
+    #[test]
+    fn applications_key_derives_exe_name_and_handles_rename_roundtrip() {
+        assert_eq!(
+            applications_exe_name(Path::new(r"C:\Apps\Lightpad.exe")),
+            "lightpad.exe"
+        );
+        assert_eq!(
+            applications_exe_name(Path::new(r"\\?\C:\Tools\Lightpad-Portable.EXE")),
+            "lightpad-portable.exe"
+        );
+        assert_eq!(
+            applications_exe_name(Path::new(r"\\?\UNC\server\share\MyPad.exe")),
+            "mypad.exe"
+        );
+        assert_eq!(applications_exe_name(Path::new("")), "lightpad.exe");
+        assert_eq!(applications_exe_name(Path::new(r"C:\")), "lightpad.exe");
+
+        let subtree = TestSubtree::new("renamed_exe");
+        let roots = subtree.roots();
+        let custom1 = PathBuf::from(r"C:\NonExistent_Custom1\custom-lightpad.exe");
+        let custom2 = PathBuf::from(r"C:\NonExistent_Custom2\RenamedPad.exe");
+
+        register_file_types_in(roots, &custom1).expect("register custom1");
+        assert_eq!(
+            read_sz(
+                &format!(r"{}\Applications\custom-lightpad.exe", roots.classes_root),
+                Some("FriendlyAppName")
+            )
+            .as_deref(),
+            Some(APP_NAME)
+        );
+        assert!(
+            read_sz(
+                &format!(r"{}\Applications\lightpad.exe", roots.classes_root),
+                Some("FriendlyAppName")
+            )
+            .is_none()
+        );
+
+        heal_registration_if_moved_in(roots, &custom2);
+        assert!(
+            read_sz(
+                &format!(r"{}\Applications\custom-lightpad.exe", roots.classes_root),
+                Some("FriendlyAppName")
+            )
+            .is_none()
+        );
+        assert_eq!(
+            read_sz(
+                &format!(r"{}\Applications\renamedpad.exe", roots.classes_root),
+                Some("FriendlyAppName")
+            )
+            .as_deref(),
+            Some(APP_NAME)
+        );
+
+        unregister_file_types_in(roots).expect("unregister renamed");
+        assert!(
+            read_sz(
+                &format!(r"{}\Applications\renamedpad.exe", roots.classes_root),
+                Some("FriendlyAppName")
+            )
+            .is_none()
         );
     }
 }

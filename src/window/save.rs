@@ -2,6 +2,54 @@
 
 use super::*;
 
+/// Computes the updated `(language, language_locked)` when saving a tab to `new_path`.
+///
+/// Saving to the same target keeps the current language state. When saving to a new target:
+/// - Known non-plain extensions switch to and lock that language.
+/// - Explicit plain-text extensions (`.txt`, `.log`, `.ini`, `.cfg`, `.conf`, `.env`, `.csv`)
+///   reset to `Language::Plain` (unlocked) unless manually locked on a file that already had the
+///   exact same extension.
+/// - Unknown or extensionless targets preserve a manually locked language only for untitled tabs
+///   or when the extension did not change; otherwise reset to `Language::Plain` (unlocked).
+pub(super) fn language_after_save(
+    current_path: Option<&Path>,
+    current_language: Language,
+    current_locked: bool,
+    new_path: &Path,
+    same_target: bool,
+) -> (Language, bool) {
+    if same_target {
+        return (current_language, current_locked);
+    }
+    let by_ext = Language::detect(new_path);
+    if by_ext != Language::Plain {
+        return (by_ext, true);
+    }
+    let ext = new_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    let prev_ext = current_path
+        .and_then(Path::extension)
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    let is_explicit_plain = matches!(
+        ext.as_deref(),
+        Some("txt" | "log" | "ini" | "cfg" | "conf" | "env" | "csv")
+    );
+    if is_explicit_plain {
+        if current_locked && current_path.is_some() && prev_ext == ext {
+            (current_language, true)
+        } else {
+            (Language::Plain, false)
+        }
+    } else if current_locked && (current_path.is_none() || prev_ext == ext) {
+        (current_language, true)
+    } else {
+        (Language::Plain, false)
+    }
+}
+
 /// A save whose target is settled.
 #[derive(Clone)]
 pub(super) struct PendingSave {
@@ -161,7 +209,13 @@ impl App {
             return Staging::Impossible;
         }
         let same_target = tab.is_file(&save.path, tab.resolve_target(&save.path).as_deref());
-        let language = tab.save_language(&save.path, same_target);
+        let (language, _) = language_after_save(
+            tab.path.as_deref(),
+            tab.language,
+            tab.language_locked,
+            &save.path,
+            same_target,
+        );
         let body = editor::text(tab.edit);
         if !self.format_on_save || !language.can_format() {
             return Staging::Ready(StagedSave::plain(body));
@@ -364,10 +418,19 @@ impl App {
         let window = &mut self.windows[win_idx];
         let tab = &mut window.tabs[tab_idx];
         if !same_target {
-            let by_ext = Language::detect(&path);
-            if by_ext != Language::Plain {
-                tab.language = by_ext;
-                tab.language_locked = true;
+            let (next_lang, next_locked) = language_after_save(
+                tab.path.as_deref(),
+                tab.language,
+                tab.language_locked,
+                &path,
+                same_target,
+            );
+            if next_lang != tab.language || next_locked != tab.language_locked {
+                tab.language = next_lang;
+                tab.language_locked = next_locked;
+                tab.validation = ValidationState::Idle;
+                tab.validation_seq += 1;
+                tab.needs_validation = true;
             }
         }
         tab.format = effective_format.saved();
@@ -521,5 +584,76 @@ impl App {
         window.update_title();
         self.schedule_autosave(win_idx);
         refresh(self.windows[win_idx].hwnd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_after_save_resets_on_txt_and_extension_change() {
+        let json = Path::new("data.json");
+        let txt = Path::new("data.txt");
+        let rs = Path::new("main.rs");
+        let bak = Path::new("data.bak");
+        let no_ext = Path::new("README");
+
+        // Same target preserves manual language override.
+        assert_eq!(
+            language_after_save(Some(json), Language::Yaml, true, json, true),
+            (Language::Yaml, true)
+        );
+        // Save As .txt from .json resets language and unlocks.
+        assert_eq!(
+            language_after_save(Some(json), Language::Json, true, txt, false),
+            (Language::Plain, false)
+        );
+        // Save As .TXT (uppercase) also resets.
+        assert_eq!(
+            language_after_save(
+                Some(json),
+                Language::Json,
+                true,
+                Path::new("DATA.TXT"),
+                false
+            ),
+            (Language::Plain, false)
+        );
+        // Save As .rs switches and locks.
+        assert_eq!(
+            language_after_save(Some(json), Language::Json, true, rs, false),
+            (Language::Rust, true)
+        );
+        // Save As unknown or extensionless path from .json resets.
+        assert_eq!(
+            language_after_save(Some(json), Language::Json, true, bak, false),
+            (Language::Plain, false)
+        );
+        assert_eq!(
+            language_after_save(Some(json), Language::Json, true, no_ext, false),
+            (Language::Plain, false)
+        );
+        // Untitled tab manually set to JSON saved as .txt resets to Plain.
+        assert_eq!(
+            language_after_save(None, Language::Json, true, txt, false),
+            (Language::Plain, false)
+        );
+        // Untitled tab manually set to JSON saved to unknown ext keeps manual lock.
+        assert_eq!(
+            language_after_save(None, Language::Json, true, bak, false),
+            (Language::Json, true)
+        );
+        // Manually locked .txt saved to another .txt preserves manual lock.
+        assert_eq!(
+            language_after_save(
+                Some(txt),
+                Language::Json,
+                true,
+                Path::new("copy.txt"),
+                false
+            ),
+            (Language::Json, true)
+        );
     }
 }

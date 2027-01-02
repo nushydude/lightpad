@@ -5,8 +5,8 @@ use std::{
 };
 use windows_sys::Win32::{
     Graphics::Gdi::{
-        COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT,
-        GetSysColor,
+        COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW,
+        COLOR_WINDOWTEXT, GetSysColor,
     },
     UI::{
         Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
@@ -84,6 +84,8 @@ pub struct Palette {
     pub progress_track: u32,
     pub progress_fill: u32,
     pub input_bg: u32,
+    /// Foreground color used over hover/open-menu fills in High Contrast mode.
+    pub highlight_ink: Option<u32>,
 }
 
 impl Palette {
@@ -118,6 +120,7 @@ impl Palette {
         progress_track: rgb(228, 228, 220),
         progress_fill: rgb(86, 134, 103),
         input_bg: rgb(255, 255, 253),
+        highlight_ink: None,
     };
 
     pub const DARK: Self = Self {
@@ -151,6 +154,7 @@ impl Palette {
         progress_track: rgb(48, 54, 50),
         progress_fill: rgb(108, 178, 132),
         input_bg: rgb(36, 40, 37),
+        highlight_ink: None,
     };
 
     pub fn for_theme(dark: bool) -> Self {
@@ -164,6 +168,8 @@ impl Palette {
         let ink = system(COLOR_WINDOWTEXT);
         let accent = system(COLOR_HOTLIGHT);
         let gray = system(COLOR_GRAYTEXT);
+        let highlight = system(COLOR_HIGHLIGHT);
+        let highlight_ink = system(COLOR_HIGHLIGHTTEXT);
         Self {
             paper,
             bar: paper,
@@ -175,26 +181,43 @@ impl Palette {
             green: accent,
             green_border: accent,
             format_bg: paper,
-            format_hover: paper,
+            format_hover: highlight,
             pill_bg: paper,
-            pill_hover: paper,
-            menu_hover: paper,
-            tab_hover: paper,
-            close_hover: paper,
+            pill_hover: highlight,
+            menu_hover: highlight,
+            tab_hover: highlight,
+            close_hover: highlight,
             ok_bg: paper,
             ok_border: ink,
             ok_ink: ink,
             err_bg: paper,
-            err_hover: paper,
+            err_hover: highlight,
             err_border: ink,
             err_ink: ink,
             update_bg: paper,
-            update_hover: paper,
+            update_hover: highlight,
             update_border: ink,
             banner_bg: paper,
             progress_track: gray,
-            progress_fill: system(COLOR_HIGHLIGHT),
+            progress_fill: highlight,
             input_bg: paper,
+            highlight_ink: Some(highlight_ink),
+        }
+    }
+
+    /// Foreground color to paint on top of a hovered or active fill.
+    pub const fn hover_text(&self, normal: u32) -> u32 {
+        match self.highlight_ink {
+            Some(ink) => ink,
+            None => normal,
+        }
+    }
+
+    /// Optional outline color for hover/active pills when High Contrast is enabled.
+    pub const fn hover_border(&self, normal: Option<u32>) -> Option<u32> {
+        match self.highlight_ink {
+            Some(_) => Some(self.line),
+            None => normal,
         }
     }
 

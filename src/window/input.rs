@@ -530,6 +530,15 @@ impl App {
                 return true;
             }
         }
+        if control
+            && !shift
+            && !alt
+            && (key == b'C' as u16 || key == VK_INSERT)
+            && target == window.controls.results_list
+        {
+            self.copy_selected_result(win_idx);
+            return true;
+        }
         if key == VK_RETURN {
             if target == window.controls.results_list {
                 self.jump_to_result(win_idx);

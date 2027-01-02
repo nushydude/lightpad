@@ -555,3 +555,39 @@ fn phase2b_in_selection_search_command_palette_and_tab_switcher() {
     app.drain_deferred_for_test();
     assert_eq!(app.windows[win].active, 0);
 }
+
+#[test]
+fn bl159_single_hit_done_batch_populates_results_listbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("only.txt");
+    std::fs::write(&file_path, "single_folder_hit_xyz\n").unwrap();
+
+    let mut app = TestApp::new();
+    let win = app.new_window(true, None).unwrap();
+    app.windows[win].show_panel(Panel::Find);
+    unsafe {
+        SetWindowTextW(app.windows[win].controls.query, w!("single_folder_hit_xyz"));
+    }
+    app.find_in_folder(win, dir.path().to_path_buf());
+    // Pump worker jobs until the folder search completes (including single-hit `done == true`).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        app.finish_jobs();
+        if let Some(res) = app.windows[win].active_results() {
+            if !res.hits.is_empty()
+                && !res.header.contains("searching")
+                && !res.header.contains("Searching")
+            {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let res = app.windows[win]
+        .active_results()
+        .expect("folder search results should be shown");
+    assert_eq!(res.hits.len(), 1);
+    assert_eq!(res.rows.len(), 1);
+    let list_count = message(app.windows[win].controls.results_list, LB_GETCOUNT, 0, 0);
+    assert_eq!(list_count, 1);
+}

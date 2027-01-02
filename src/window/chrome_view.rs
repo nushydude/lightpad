@@ -2,6 +2,11 @@
 
 use super::*;
 
+pub(super) fn observed_zoom_change(current: usize, observed: Option<usize>) -> Option<usize> {
+    let actual = observed?;
+    ((25..=500).contains(&actual) && actual != current).then_some(actual)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PreviewCacheKey {
     pub(super) tab_id: u64,
@@ -61,13 +66,17 @@ pub(super) enum BannerKind {
 }
 
 impl BannerKind {
-    fn banner(self, label: Option<&str>) -> Banner<'_> {
+    fn banner(self, label: Option<&str>, cancellable: bool) -> Banner<'_> {
         let Some(label) = label else {
             return Banner::None;
         };
         match self {
             Self::None => Banner::None,
-            Self::Progress(fraction) => Banner::Progress { label, fraction },
+            Self::Progress(fraction) => Banner::Progress {
+                label,
+                fraction,
+                cancellable,
+            },
             Self::Conflict => Banner::Conflict { label },
             Self::ExternalChanged {
                 can_keep,
@@ -136,6 +145,7 @@ pub(super) struct WindowChromeSnapshot {
     pub(super) zoom_str: String,
     pub(super) banner_label: Option<String>,
     pub(super) banner_kind: BannerKind,
+    pub(super) progress_cancellable: bool,
 }
 
 fn place_child(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, visible: bool) {
@@ -171,6 +181,12 @@ pub(super) fn theme_title_bar(hwnd: HWND, dark: bool) {
 }
 
 impl Window {
+    pub(super) fn progress_is_cancellable(&self) -> bool {
+        self.pending > 0
+            || self.open_batch.is_some()
+            || self.selected().is_some_and(Tab::is_paged_searching)
+    }
+
     pub(super) fn banner_data(&self) -> (Option<String>, BannerKind) {
         if self.pending > 0 {
             let (label, frac) = if let Some(batch) = &self.open_batch {
@@ -404,38 +420,10 @@ impl Window {
         let replace = panel_kind == Panel::Replace;
         let show_find_opts = matches!(panel_kind, Panel::Find | Panel::Replace);
         let multiline = self.is_multiline_panel();
-        let input_h = if multiline { s(74) } else { s(28) };
         let bar = self.chrome.top() + self.banner_height();
-        let label_w = s(64);
-        let text_x = s(14) + label_w + s(8);
-        let close_x = client.right - s(42);
-        let find_all_w = if show_find_opts { s(68) } else { 0 };
-        let find_all_x = close_x - find_all_w - if show_find_opts { s(6) } else { 0 };
-        let find_btn_w = if show_find_opts { s(80) } else { s(92) };
-        let button_x = if show_find_opts {
-            find_all_x - find_btn_w - s(6)
-        } else {
-            close_x - s(100)
-        };
-        let multi_w = if show_find_opts { s(52) } else { 0 };
-        let multi_x = button_x - multi_w - if show_find_opts { s(6) } else { 0 };
-        let regex_w = if show_find_opts { s(36) } else { 0 };
-        let regex_x = multi_x - regex_w - if show_find_opts { s(6) } else { 0 };
-        let word_w = if show_find_opts { s(36) } else { 0 };
-        let word_x = regex_x - word_w - if show_find_opts { s(6) } else { 0 };
-        let case_w = if show_find_opts { s(38) } else { 0 };
-        let case_x = word_x - case_w - if show_find_opts { s(6) } else { 0 };
-        let clear_w = if show_find_opts { s(46) } else { 0 };
-        let clear_x = case_x - clear_w - if show_find_opts { s(6) } else { 0 };
-        let query_right = if show_find_opts {
-            clear_x - s(6)
-        } else {
-            button_x - s(8)
-        };
-        let query_width = (query_right - text_x).max(1);
-        let replace_all_x = close_x - s(92) - s(6);
-        let replace_btn_x = replace_all_x - s(86) - s(6);
-        let replace_width = (replace_btn_x - text_x - s(8)).max(1);
+        let layout =
+            self.chrome
+                .find_panel_layout(client.right, bar, show_find_opts, replace, multiline);
         let set_edit_chrome = |hwnd: HWND, visible: bool| unsafe {
             if !visible {
                 return;
@@ -449,54 +437,34 @@ impl Window {
             rc.bottom = (rc.bottom - s(2)).max(rc.top);
             message(hwnd, EM_SETRECT, 0, &rc as *const RECT as isize);
         };
-        let row = bar + s(7);
-        let second_row = row + input_h + s(7);
+        let place = |hwnd: HWND, r: RECT, visible: bool| {
+            place_child(
+                hwnd,
+                r.left,
+                r.top,
+                (r.right - r.left).max(1),
+                (r.bottom - r.top).max(1),
+                visible,
+            );
+        };
         let c = &self.controls;
-        place_child(c.query_label, s(14), row, label_w, s(28), panel);
-        place_child(
-            c.replacement_label,
-            s(14),
-            second_row,
-            label_w,
-            s(28),
-            replace,
-        );
-        place_child(c.query, text_x, row, query_width, input_h, panel);
+        place(c.query_label, layout.query_label, panel);
+        place(c.replacement_label, layout.replacement_label, replace);
+        place(c.query, layout.query, panel);
         set_edit_chrome(c.query, panel);
-        place_child(c.clear_query, clear_x, row, clear_w, s(28), show_find_opts);
-        place_child(c.match_case, case_x, row, case_w, s(28), show_find_opts);
-        place_child(c.whole_word, word_x, row, word_w, s(28), show_find_opts);
-        place_child(c.regex, regex_x, row, regex_w, s(28), show_find_opts);
-        place_child(c.multiline, multi_x, row, multi_w, s(28), show_find_opts);
-        place_child(c.find, button_x, row, find_btn_w, s(28), panel);
-        place_child(
-            c.find_all,
-            find_all_x,
-            row,
-            find_all_w,
-            s(28),
-            show_find_opts,
-        );
-        place_child(c.hide, close_x, row, s(28), s(28), panel);
-        place_child(
-            c.panel_hint,
-            clear_x,
-            row + s(34),
-            (client.right - s(14) - clear_x).max(1),
-            s(24),
-            multiline,
-        );
-        place_child(
-            c.replacement,
-            text_x,
-            second_row,
-            replace_width,
-            input_h,
-            replace,
-        );
+        place(c.clear_query, layout.clear_query, show_find_opts);
+        place(c.match_case, layout.match_case, show_find_opts);
+        place(c.whole_word, layout.whole_word, show_find_opts);
+        place(c.regex, layout.regex, show_find_opts);
+        place(c.multiline, layout.multiline, show_find_opts);
+        place(c.find, layout.find, panel);
+        place(c.find_all, layout.find_all, show_find_opts);
+        place(c.hide, layout.hide, panel);
+        place(c.panel_hint, layout.panel_hint, multiline);
+        place(c.replacement, layout.replacement, replace);
         set_edit_chrome(c.replacement, replace);
-        place_child(c.replace, replace_btn_x, second_row, s(86), s(28), replace);
-        place_child(c.all, replace_all_x, second_row, s(92), s(28), replace);
+        place(c.replace, layout.replace, replace);
+        place(c.all, layout.all, replace);
     }
 
     fn layout_editor_panes(&mut self, client: RECT, editor_top: i32, editor_h: i32) -> bool {
@@ -626,8 +594,12 @@ impl Window {
     /// The banner buttons the keyboard can reach.
     pub(super) fn banner_hits(&self) -> Vec<Hit> {
         let (label, kind) = self.banner_data();
+        let cancellable = self.progress_is_cancellable();
         self.chrome
-            .banner_buttons(client(self.hwnd).right, &kind.banner(label.as_deref()))
+            .banner_buttons(
+                client(self.hwnd).right,
+                &kind.banner(label.as_deref(), cancellable),
+            )
             .into_iter()
             .map(|(hit, _)| hit)
             .collect()
@@ -901,6 +873,7 @@ impl Window {
             zoom_str: format!("{}%", self.zoom),
             banner_label,
             banner_kind,
+            progress_cancellable: self.progress_is_cancellable(),
         }
     }
 
@@ -910,11 +883,23 @@ impl Window {
         updating: bool,
     ) -> WindowChromeSnapshot {
         self.toast_notice();
-        if let Some(actual_zoom) = editor::zoom(self.active_edit()) {
-            if (25..=500).contains(&actual_zoom) {
+        let active_edit = self.active_edit();
+        let zoom_changed =
+            if let Some(actual_zoom) = observed_zoom_change(self.zoom, editor::zoom(active_edit)) {
                 self.zoom = actual_zoom;
-            }
-        }
+                for edit in self.editors() {
+                    if edit != active_edit {
+                        editor::set_view(edit, self.wrap, actual_zoom);
+                    }
+                }
+                if !self.preview.is_null() {
+                    editor::set_view(self.preview, true, actual_zoom);
+                    self.schedule_preview_update();
+                }
+                true
+            } else {
+                false
+            };
         let tabs: Vec<_> = self
             .tabs
             .iter()
@@ -926,7 +911,9 @@ impl Window {
             })
             .collect();
         let snap = self.chrome_snapshot(updating);
-        let banner = snap.banner_kind.banner(snap.banner_label.as_deref());
+        let banner = snap
+            .banner_kind
+            .banner(snap.banner_label.as_deref(), snap.progress_cancellable);
         let parse_state = snap.parse_badge.as_chrome();
         let (editor_top, editor_h, results_h) = self.editor_vertical_bounds();
         let gutter_lines: Vec<editor::GutterLine>;
@@ -980,6 +967,14 @@ impl Window {
                     .then_some((self.split_divider_rect, self.split_divider_x)),
             },
         );
+        if zoom_changed {
+            let c = client(self.hwnd);
+            self.chrome.invalidate_status(self.hwnd, c.right, c.bottom);
+            if self.gutter_width > 0 {
+                self.chrome
+                    .invalidate_gutter(self.hwnd, self.gutter_width, editor_top, editor_h);
+            }
+        }
         snap
     }
 
@@ -1091,7 +1086,9 @@ impl App {
     ) -> T {
         let window = &self.windows[win_idx];
         let client_rect = client(window.hwnd);
-        let banner = snap.banner_kind.banner(snap.banner_label.as_deref());
+        let banner = snap
+            .banner_kind
+            .banner(snap.banner_label.as_deref(), snap.progress_cancellable);
         let status_segments = window.selected().map(|tab| StatusSegments {
             encoding: tab.format.label(),
             eol: tab.format.eol_label(),
@@ -1150,5 +1147,21 @@ impl App {
         }
         window.layout();
         window.update_preview(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observed_zoom_change_syncs_only_in_range_changes() {
+        assert_eq!(observed_zoom_change(100, None), None);
+        assert_eq!(observed_zoom_change(100, Some(100)), None);
+        assert_eq!(observed_zoom_change(100, Some(24)), None);
+        assert_eq!(observed_zoom_change(100, Some(501)), None);
+        assert_eq!(observed_zoom_change(100, Some(25)), Some(25));
+        assert_eq!(observed_zoom_change(100, Some(125)), Some(125));
+        assert_eq!(observed_zoom_change(100, Some(500)), Some(500));
     }
 }

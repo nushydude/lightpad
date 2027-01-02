@@ -87,6 +87,7 @@ pub enum Banner<'a> {
     Progress {
         label: &'a str,
         fraction: Option<f64>,
+        cancellable: bool,
     },
     LargeFile {
         label: &'a str,

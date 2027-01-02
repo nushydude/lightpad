@@ -135,18 +135,123 @@ pub(super) fn save_flow(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CloseBatchAction {
+    CloseNow { tab_id: u64, remaining: Vec<u64> },
+    Prompt { tab_id: u64, remaining: Vec<u64> },
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClosePromptOutcome {
+    SaveThenContinue,
+    DiscardAndContinue,
+    AbortBatch,
+}
+
+pub(super) fn next_close_batch_action(
+    mut tab_ids: VecDeque<u64>,
+    mut tab_dirty: impl FnMut(u64) -> Option<bool>,
+) -> CloseBatchAction {
+    while let Some(tab_id) = tab_ids.pop_front() {
+        match tab_dirty(tab_id) {
+            None => continue,
+            Some(false) => {
+                return CloseBatchAction::CloseNow {
+                    tab_id,
+                    remaining: tab_ids.into_iter().collect(),
+                };
+            }
+            Some(true) => {
+                return CloseBatchAction::Prompt {
+                    tab_id,
+                    remaining: tab_ids.into_iter().collect(),
+                };
+            }
+        }
+    }
+    CloseBatchAction::Done
+}
+
+pub(super) fn classify_close_prompt(answer: i32) -> ClosePromptOutcome {
+    match answer {
+        IDYES => ClosePromptOutcome::SaveThenContinue,
+        IDNO => ClosePromptOutcome::DiscardAndContinue,
+        _ => ClosePromptOutcome::AbortBatch,
+    }
+}
+
+pub(super) fn after_save_continue_close(saved: bool, remaining: Vec<u64>) -> Option<Vec<u64>> {
+    saved.then_some(remaining).filter(|r| !r.is_empty())
+}
+
+impl App {
+    /// Synchronously closes leading clean tabs in `tab_ids`, then queues at most one
+    /// `ModalTask::CloseTabFlow` for the first dirty tab so Cancel aborts the rest cleanly.
+    pub(super) fn queue_close_tabs(&mut self, win_idx: usize, tab_ids: Vec<u64>) {
+        if let Some(window_id) = self.windows.get(win_idx).map(|w| w.id) {
+            self.queue_close_tabs_by_id(window_id, tab_ids, false);
+        }
+    }
+
+    fn queue_close_tabs_by_id(&mut self, window_id: u64, mut tab_ids: Vec<u64>, front: bool) {
+        loop {
+            let action = {
+                let Some(win_idx) = self.index_by_id(window_id) else {
+                    return;
+                };
+                let window = &self.windows[win_idx];
+                next_close_batch_action(tab_ids.into(), |id| window.tab(id).map(Tab::dirty))
+            };
+            match action {
+                CloseBatchAction::CloseNow { tab_id, remaining } => {
+                    self.remove_tab_by_id(window_id, tab_id);
+                    tab_ids = remaining;
+                }
+                CloseBatchAction::Prompt { tab_id, remaining } => {
+                    let task = if remaining.is_empty() {
+                        ModalTask::CloseTabFlow { window_id, tab_id }
+                    } else {
+                        ModalTask::CloseTabBatch {
+                            window_id,
+                            tab_id,
+                            remaining,
+                        }
+                    };
+                    if front {
+                        self.deferred.push_front(task);
+                    } else {
+                        self.deferred.push_back(task);
+                    }
+                    return;
+                }
+                CloseBatchAction::Done => return,
+            }
+        }
+    }
+}
+
 pub(super) fn close_tab_flow(
     window_id: u64,
     tab_id: u64,
+    remaining: Vec<u64>,
     app_access: &mut impl AppAccess,
     ui: &mut impl ModalUi,
 ) {
     let prompt = app_access
         .access(|app| {
             let win_idx = app.index_by_id(window_id)?;
-            let tab_idx = app.windows[win_idx].tab_pos(tab_id)?;
+            let Some(tab_idx) = app.windows[win_idx].tab_pos(tab_id) else {
+                if !remaining.is_empty() {
+                    app.queue_close_tabs_by_id(window_id, remaining.clone(), true);
+                }
+                return None;
+            };
             if !app.windows[win_idx].tabs[tab_idx].dirty() {
                 app.remove_tab_by_id(window_id, tab_id);
+                if !remaining.is_empty() {
+                    app.queue_close_tabs_by_id(window_id, remaining.clone(), true);
+                }
                 return None;
             }
             app.windows[win_idx].activate(tab_idx);
@@ -157,21 +262,35 @@ pub(super) fn close_tab_flow(
         })
         .flatten();
     let Some((hwnd, label)) = prompt else { return };
-    match ui.confirm_save(hwnd, &label) {
-        IDYES => {
+    match classify_close_prompt(ui.confirm_save(hwnd, &label)) {
+        ClosePromptOutcome::SaveThenContinue => {
             app_access.access(|app| {
+                let then = if remaining.is_empty() {
+                    AfterSave::CloseTab { window_id, tab_id }
+                } else {
+                    AfterSave::CloseTabBatch {
+                        window_id,
+                        tab_id,
+                        remaining,
+                    }
+                };
                 app.deferred.push_front(ModalTask::SaveFlow {
                     window_id,
                     tab_id,
                     save_as: false,
-                    then: AfterSave::CloseTab { window_id, tab_id },
+                    then,
                 });
             });
         }
-        IDNO => {
-            app_access.access(|app| app.remove_tab_by_id(window_id, tab_id));
+        ClosePromptOutcome::DiscardAndContinue => {
+            app_access.access(|app| {
+                app.remove_tab_by_id(window_id, tab_id);
+                if !remaining.is_empty() {
+                    app.queue_close_tabs_by_id(window_id, remaining, true);
+                }
+            });
         }
-        _ => {}
+        ClosePromptOutcome::AbortBatch => {}
     }
 }
 
@@ -659,6 +778,16 @@ pub(super) fn after_save(app_access: &mut impl AppAccess, then: AfterSave, saved
         AfterSave::CloseTab { window_id, tab_id } if saved => {
             app.remove_tab_by_id(window_id, tab_id);
         }
+        AfterSave::CloseTabBatch {
+            window_id,
+            tab_id,
+            remaining,
+        } if saved => {
+            app.remove_tab_by_id(window_id, tab_id);
+            if let Some(rest) = after_save_continue_close(saved, remaining) {
+                app.queue_close_tabs_by_id(window_id, rest, true);
+            }
+        }
         AfterSave::CloseWindow { window_id } if saved => {
             app.deferred
                 .push_front(ModalTask::CloseWindowFlow { window_id });
@@ -684,6 +813,7 @@ pub(super) fn after_save(app_access: &mut impl AppAccess, then: AfterSave, saved
             app.begin_update_restart(window_id, exe);
         }
         AfterSave::CloseTab { .. }
+        | AfterSave::CloseTabBatch { .. }
         | AfterSave::CloseRecoveryRetry { .. }
         | AfterSave::RestartUpdateRecoveryRetry { .. } => {}
     });
@@ -717,6 +847,11 @@ pub(super) enum ModalTask {
     CloseTabFlow {
         window_id: u64,
         tab_id: u64,
+    },
+    CloseTabBatch {
+        window_id: u64,
+        tab_id: u64,
+        remaining: Vec<u64>,
     },
     CloseWindowFlow {
         window_id: u64,
@@ -771,16 +906,40 @@ pub(super) enum ModalTask {
         exe: PathBuf,
         reason: String,
     },
+    FindInFolder {
+        window_id: u64,
+        hwnd: HWND,
+        initial: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone)]
 pub(super) enum AfterSave {
     None,
-    CloseTab { window_id: u64, tab_id: u64 },
-    CloseWindow { window_id: u64 },
-    CloseRecoveryRetry { window_id: u64, for_exit: bool },
-    RestartUpdate { window_id: u64, exe: PathBuf },
-    RestartUpdateRecoveryRetry { window_id: u64, exe: PathBuf },
+    CloseTab {
+        window_id: u64,
+        tab_id: u64,
+    },
+    CloseTabBatch {
+        window_id: u64,
+        tab_id: u64,
+        remaining: Vec<u64>,
+    },
+    CloseWindow {
+        window_id: u64,
+    },
+    CloseRecoveryRetry {
+        window_id: u64,
+        for_exit: bool,
+    },
+    RestartUpdate {
+        window_id: u64,
+        exe: PathBuf,
+    },
+    RestartUpdateRecoveryRetry {
+        window_id: u64,
+        exe: PathBuf,
+    },
 }
 
 pub(super) fn drain_deferred() {
@@ -843,6 +1002,26 @@ pub(super) fn execute_modal_task(
                 }
             });
         }
+        ModalTask::FindInFolder {
+            window_id,
+            hwnd,
+            initial,
+        } => {
+            if !app_access
+                .access(|app| app.index_by_id(window_id).is_some())
+                .unwrap_or(false)
+            {
+                return;
+            }
+            let Some(folder) = search_results::pick_folder_dialog(hwnd, initial.as_deref()) else {
+                return;
+            };
+            app_access.access(|app| {
+                if let Some(index) = app.index_by_id(window_id) {
+                    app.find_in_folder(index, folder);
+                }
+            });
+        }
         ModalTask::ShowMenu {
             window_id,
             hwnd,
@@ -858,8 +1037,13 @@ pub(super) fn execute_modal_task(
         } => save_flow(window_id, tab_id, save_as, then, app_access, ui),
         ModalTask::FinishSave { save, staged } => finish_save(save, staged, app_access, ui),
         ModalTask::CloseTabFlow { window_id, tab_id } => {
-            close_tab_flow(window_id, tab_id, app_access, ui)
+            close_tab_flow(window_id, tab_id, Vec::new(), app_access, ui)
         }
+        ModalTask::CloseTabBatch {
+            window_id,
+            tab_id,
+            remaining,
+        } => close_tab_flow(window_id, tab_id, remaining, app_access, ui),
         ModalTask::CloseWindowFlow { window_id } => close_window_flow(window_id, app_access, ui),
         ModalTask::CloseRecoveryFailed {
             window_id,
@@ -918,5 +1102,63 @@ impl App {
         let trailing = std::mem::take(&mut self.test_hooks);
         hooks.alerts.extend(trailing.alerts);
         self.test_hooks = hooks;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_batch_helpers_abort_remaining_on_cancel_or_failed_save() {
+        assert_eq!(
+            classify_close_prompt(IDYES),
+            ClosePromptOutcome::SaveThenContinue
+        );
+        assert_eq!(
+            classify_close_prompt(IDNO),
+            ClosePromptOutcome::DiscardAndContinue
+        );
+        assert_eq!(
+            classify_close_prompt(IDCANCEL),
+            ClosePromptOutcome::AbortBatch
+        );
+        assert_eq!(classify_close_prompt(0), ClosePromptOutcome::AbortBatch);
+
+        assert_eq!(after_save_continue_close(false, vec![2, 3]), None);
+        assert_eq!(after_save_continue_close(true, vec![]), None);
+        assert_eq!(
+            after_save_continue_close(true, vec![2, 3]),
+            Some(vec![2, 3])
+        );
+
+        let action = next_close_batch_action(VecDeque::from([99, 10, 20]), |id| match id {
+            10 => Some(false),
+            20 => Some(true),
+            _ => None,
+        });
+        assert_eq!(
+            action,
+            CloseBatchAction::CloseNow {
+                tab_id: 10,
+                remaining: vec![20],
+            }
+        );
+
+        let prompt = next_close_batch_action(VecDeque::from([20, 30]), |id| match id {
+            20 => Some(true),
+            30 => Some(false),
+            _ => None,
+        });
+        assert_eq!(
+            prompt,
+            CloseBatchAction::Prompt {
+                tab_id: 20,
+                remaining: vec![30],
+            }
+        );
+
+        let done = next_close_batch_action(VecDeque::from([99]), |_| None);
+        assert_eq!(done, CloseBatchAction::Done);
     }
 }

@@ -30,6 +30,25 @@ impl BannerBtn {
     };
 }
 
+pub struct FindPanelLayout {
+    pub height: i32,
+    pub query_label: RECT,
+    pub query: RECT,
+    pub clear_query: RECT,
+    pub match_case: RECT,
+    pub whole_word: RECT,
+    pub regex: RECT,
+    pub multiline: RECT,
+    pub find: RECT,
+    pub find_all: RECT,
+    pub hide: RECT,
+    pub panel_hint: RECT,
+    pub replacement_label: RECT,
+    pub replacement: RECT,
+    pub replace: RECT,
+    pub all: RECT,
+}
+
 pub(super) struct StatusLayout {
     pub(super) info: Option<RECT>,
     pub(super) encoding: Option<RECT>,
@@ -205,25 +224,100 @@ impl Chrome {
     ) -> (Option<RECT>, Option<RECT>, Option<RECT>, Option<RECT>) {
         let s = |v| self.scale(v);
         let min_left = self.menu_right_edge();
+        let right_edge = width - s(10);
+        let available = right_edge - min_left;
+        if available <= 0 {
+            return (None, None, None, None);
+        }
+        let gap = s(6);
         let (top, bottom) = (s(4), s(28));
-        let mut right = width - s(10);
-        let mut place = |show: bool, w: i32| -> Option<RECT> {
-            (show && right - w >= min_left).then(|| {
+
+        // Right-to-left slots: (show, ideal_w, min_w, shrink_order_rank).
+        // Index order: 0 = lang, 1 = fmt, 2 = parse, 3 = upd.
+        let specs = [
+            (show_language, s(96), s(68)),
+            (can_format, s(64), s(52)),
+            (has_parse, s(134), s(68)),
+            (has_update, s(98), s(64)),
+        ];
+        let mut active = [specs[0].0, specs[1].0, specs[2].0, specs[3].0];
+        let mut widths = [specs[0].1, specs[1].1, specs[2].1, specs[3].1];
+
+        let total_needed = |active: &[bool; 4], widths: &[i32; 4]| -> i32 {
+            let mut sum = 0;
+            let mut count = 0;
+            for i in 0..4 {
+                if active[i] {
+                    sum += widths[i];
+                    count += 1;
+                }
+            }
+            if count > 1 {
+                sum + gap * (count - 1)
+            } else {
+                sum
+            }
+        };
+
+        // Step 1: shrink flexible pills down to their minimum widths (parse first, then upd,
+        // then lang, then fmt) so pills stay visible instead of disappearing into dead space.
+        let shrink_order = [2usize, 3, 0, 1];
+        let mut excess = total_needed(&active, &widths) - available;
+        if excess > 0 {
+            for i in shrink_order {
+                if excess <= 0 {
+                    break;
+                }
+                if active[i] {
+                    let room = widths[i] - specs[i].2;
+                    let cut = excess.min(room);
+                    widths[i] -= cut;
+                    excess -= cut;
+                }
+            }
+        }
+
+        // Step 2: if even minimum widths do not fit, drop lower-priority pills (parse, then
+        // fmt, then upd, then lang) and give leftover room back to the survivors up to ideal.
+        let drop_order = [2usize, 1, 3, 0];
+        if total_needed(&active, &widths) > available {
+            for i in drop_order {
+                if total_needed(&active, &widths) <= available {
+                    break;
+                }
+                active[i] = false;
+            }
+            let mut spare = available - total_needed(&active, &widths);
+            if spare > 0 {
+                for i in [0usize, 3, 1, 2] {
+                    if spare <= 0 {
+                        break;
+                    }
+                    if active[i] {
+                        let room = specs[i].1 - widths[i];
+                        let add = spare.min(room);
+                        widths[i] += add;
+                        spare -= add;
+                    }
+                }
+            }
+        }
+
+        let mut rects = [None; 4];
+        let mut right = right_edge;
+        for i in 0..4 {
+            if active[i] && widths[i] > 0 && right - widths[i] >= min_left {
                 let r = RECT {
-                    left: right - w,
+                    left: right - widths[i],
                     top,
                     right,
                     bottom,
                 };
-                right = r.left - s(6);
-                r
-            })
-        };
-        let lang = place(show_language, s(96));
-        let fmt = place(can_format, s(64));
-        let parse = place(has_parse, s(134));
-        let upd = place(has_update, s(98));
-        (upd, parse, fmt, lang)
+                right = r.left - gap;
+                rects[i] = Some(r);
+            }
+        }
+        (rects[3], rects[2], rects[1], rects[0])
     }
 
     pub fn language_anchor(&self, width: i32) -> POINT {
@@ -341,20 +435,22 @@ impl Chrome {
 
         match *banner {
             Banner::None => {}
-            Banner::Progress { .. } => {
-                out[0] = BannerBtn {
-                    hit: Hit::CancelOp,
-                    label: "Cancel",
-                    rect: RECT {
-                        left: (width - s(82)).max(s(12)),
-                        top,
-                        right: (width - s(12)).max(s(12)),
-                        bottom,
-                    },
-                    enabled: true,
-                    style: BannerBtnStyle::Danger,
-                };
-                len = 1;
+            Banner::Progress { cancellable, .. } => {
+                if cancellable {
+                    out[0] = BannerBtn {
+                        hit: Hit::CancelOp,
+                        label: "Cancel",
+                        rect: RECT {
+                            left: (width - s(82)).max(s(12)),
+                            top,
+                            right: (width - s(12)).max(s(12)),
+                            bottom,
+                        },
+                        enabled: true,
+                        style: BannerBtnStyle::Danger,
+                    };
+                    len = 1;
+                }
             }
             Banner::LargeFile {
                 can_prev,
@@ -727,6 +823,258 @@ impl Chrome {
 
     pub fn measure_toast_text(&self, label: &str) -> i32 {
         self.measure_small_width(None, label)
+    }
+
+    /// Computes DPI-scaled positions for the Find / Replace / Go To panel controls.
+    /// Switches to a compact wrapped multi-row layout whenever the window is too narrow
+    /// to give the query input comfortable width alongside the option toggles and buttons.
+    pub fn find_panel_layout(
+        &self,
+        client_width: i32,
+        bar_top: i32,
+        show_find_opts: bool,
+        replace: bool,
+        multiline: bool,
+    ) -> FindPanelLayout {
+        let s = |v| self.scale(v);
+        let mk = |left: i32, top: i32, width: i32, height: i32| {
+            let w = width.max(1);
+            let h = height.max(1);
+            RECT {
+                left,
+                top,
+                right: left + w,
+                bottom: top + h,
+            }
+        };
+        let empty = RECT::default();
+        let pad_x = s(14);
+        let gap = s(6);
+        let btn_h = s(28);
+        let input_h = if multiline { s(74) } else { btn_h };
+        let row_gap = s(7);
+        let close_w = s(28);
+        let close_x = (client_width - pad_x - close_w).max(pad_x);
+
+        let clear_w = s(46);
+        let case_w = s(38);
+        let word_w = s(36);
+        let regex_w = s(36);
+        let multi_w = s(52);
+        let find_btn_w = if show_find_opts { s(80) } else { s(92) };
+        let find_all_w = s(68);
+        let rep_btn_w = s(86);
+        let rep_all_w = s(92);
+
+        let label_w = s(64);
+        let text_x = pad_x + label_w + s(8);
+        let wide_opts_w = if show_find_opts {
+            clear_w + case_w + word_w + regex_w + multi_w + find_btn_w + find_all_w + gap * 7
+        } else {
+            find_btn_w + gap
+        };
+        let wide_query_w = (close_x - wide_opts_w) - text_x;
+        let min_query_w = s(120);
+        let compact = show_find_opts && wide_query_w < min_query_w;
+
+        let row = bar_top + row_gap;
+        if !compact {
+            let find_all_x = close_x - find_all_w - if show_find_opts { gap } else { 0 };
+            let button_x = if show_find_opts {
+                find_all_x - find_btn_w - gap
+            } else {
+                close_x - s(100)
+            };
+            let multi_x = button_x - multi_w - if show_find_opts { gap } else { 0 };
+            let regex_x = multi_x - regex_w - if show_find_opts { gap } else { 0 };
+            let word_x = regex_x - word_w - if show_find_opts { gap } else { 0 };
+            let case_x = word_x - case_w - if show_find_opts { gap } else { 0 };
+            let clear_x = case_x - clear_w - if show_find_opts { gap } else { 0 };
+            let query_right = if show_find_opts {
+                clear_x - gap
+            } else {
+                button_x - s(8)
+            };
+            let query_width = (query_right - text_x).max(1);
+            let second_row = row + input_h + row_gap;
+            let replace_all_x = close_x - rep_all_w - gap;
+            let replace_btn_x = replace_all_x - rep_btn_w - gap;
+            let replace_width = (replace_btn_x - text_x - s(8)).max(1);
+            let height = match (show_find_opts, replace, multiline) {
+                (false, _, _) => s(42),
+                (true, false, false) => s(42),
+                (true, false, true) => s(88),
+                (true, true, false) => s(78),
+                (true, true, true) => s(168),
+            };
+            return FindPanelLayout {
+                height,
+                query_label: mk(pad_x, row, label_w, btn_h),
+                query: mk(text_x, row, query_width, input_h),
+                clear_query: if show_find_opts {
+                    mk(clear_x, row, clear_w, btn_h)
+                } else {
+                    empty
+                },
+                match_case: if show_find_opts {
+                    mk(case_x, row, case_w, btn_h)
+                } else {
+                    empty
+                },
+                whole_word: if show_find_opts {
+                    mk(word_x, row, word_w, btn_h)
+                } else {
+                    empty
+                },
+                regex: if show_find_opts {
+                    mk(regex_x, row, regex_w, btn_h)
+                } else {
+                    empty
+                },
+                multiline: if show_find_opts {
+                    mk(multi_x, row, multi_w, btn_h)
+                } else {
+                    empty
+                },
+                find: mk(button_x, row, find_btn_w, btn_h),
+                find_all: if show_find_opts {
+                    mk(find_all_x, row, find_all_w, btn_h)
+                } else {
+                    empty
+                },
+                hide: mk(close_x, row, close_w, btn_h),
+                panel_hint: if multiline {
+                    mk(clear_x, row + s(34), client_width - pad_x - clear_x, s(24))
+                } else {
+                    empty
+                },
+                replacement_label: if replace {
+                    mk(pad_x, second_row, label_w, btn_h)
+                } else {
+                    empty
+                },
+                replacement: if replace {
+                    mk(text_x, second_row, replace_width, input_h)
+                } else {
+                    empty
+                },
+                replace: if replace {
+                    mk(replace_btn_x, second_row, rep_btn_w, btn_h)
+                } else {
+                    empty
+                },
+                all: if replace {
+                    mk(replace_all_x, second_row, rep_all_w, btn_h)
+                } else {
+                    empty
+                },
+            };
+        }
+
+        // Compact wrapped layout for narrow windows.
+        let use_label_w = if client_width < s(320) {
+            s(48)
+        } else {
+            label_w
+        };
+        let c_text_x = pad_x + use_label_w + s(6);
+        let right_limit = (client_width - pad_x).max(pad_x + 1);
+        let query_w = (close_x - gap - c_text_x).max(1);
+
+        let opts_total = clear_w + case_w + word_w + regex_w + multi_w + gap * 4;
+        let find_btns_total = find_btn_w + gap + find_all_w;
+        let inner_w = (right_limit - pad_x).max(1);
+
+        let mut cursor_y = row + input_h + row_gap;
+        let opts_y = cursor_y;
+        let mut x = pad_x;
+        let place_opt = |x: &mut i32, w: i32| {
+            let r = mk(*x, opts_y, w, btn_h);
+            *x += w + gap;
+            r
+        };
+        let clear_rect = place_opt(&mut x, clear_w);
+        let case_rect = place_opt(&mut x, case_w);
+        let word_rect = place_opt(&mut x, word_w);
+        let regex_rect = place_opt(&mut x, regex_w);
+        let multi_rect = place_opt(&mut x, multi_w);
+
+        let (find_y, find_all_x) = if opts_total + gap + find_btns_total <= inner_w {
+            (opts_y, right_limit - find_all_w)
+        } else {
+            cursor_y += btn_h + row_gap;
+            (cursor_y, right_limit - find_all_w)
+        };
+        let find_x = (find_all_x - gap - find_btn_w).max(pad_x);
+        let find_rect = mk(find_x, find_y, find_btn_w, btn_h);
+        let find_all_rect = mk(
+            find_all_x.max(find_rect.right + gap),
+            find_y,
+            find_all_w,
+            btn_h,
+        );
+        cursor_y += btn_h;
+
+        let hint_rect = if multiline {
+            cursor_y += s(4);
+            let r = mk(pad_x, cursor_y, inner_w, s(22));
+            cursor_y += s(22);
+            r
+        } else {
+            empty
+        };
+
+        let (rep_label, rep_edit, rep_btn, rep_all) = if replace {
+            cursor_y += row_gap;
+            let rep_y = cursor_y;
+            let rep_btns_total = rep_btn_w + gap + rep_all_w;
+            if c_text_x + min_query_w + s(8) + rep_btns_total <= right_limit {
+                let all_x = right_limit - rep_all_w;
+                let btn_x = all_x - gap - rep_btn_w;
+                let rep_w = (btn_x - s(8) - c_text_x).max(1);
+                cursor_y += input_h;
+                (
+                    mk(pad_x, rep_y, use_label_w, btn_h),
+                    mk(c_text_x, rep_y, rep_w, input_h),
+                    mk(btn_x, rep_y, rep_btn_w, btn_h),
+                    mk(all_x, rep_y, rep_all_w, btn_h),
+                )
+            } else {
+                let rep_w = (right_limit - c_text_x).max(1);
+                let btns_y = rep_y + input_h + row_gap;
+                let all_x = (right_limit - rep_all_w).max(pad_x);
+                let btn_x = (all_x - gap - rep_btn_w).max(pad_x);
+                let all_r = mk(all_x.max(btn_x + rep_btn_w + gap), btns_y, rep_all_w, btn_h);
+                cursor_y = btns_y + btn_h;
+                (
+                    mk(pad_x, rep_y, use_label_w, btn_h),
+                    mk(c_text_x, rep_y, rep_w, input_h),
+                    mk(btn_x, btns_y, rep_btn_w, btn_h),
+                    all_r,
+                )
+            }
+        } else {
+            (empty, empty, empty, empty)
+        };
+
+        FindPanelLayout {
+            height: (cursor_y + row_gap - bar_top).max(s(42)),
+            query_label: mk(pad_x, row, use_label_w, btn_h),
+            query: mk(c_text_x, row, query_w, input_h),
+            clear_query: clear_rect,
+            match_case: case_rect,
+            whole_word: word_rect,
+            regex: regex_rect,
+            multiline: multi_rect,
+            find: find_rect,
+            find_all: find_all_rect,
+            hide: mk(close_x, row, close_w, btn_h),
+            panel_hint: hint_rect,
+            replacement_label: rep_label,
+            replacement: rep_edit,
+            replace: rep_btn,
+            all: rep_all,
+        }
     }
 
     #[cfg(test)]

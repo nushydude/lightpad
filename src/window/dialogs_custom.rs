@@ -119,7 +119,9 @@ fn build_update_dialog_controls(dlg: &mut ModalDialog, info: &UpdateInfo) -> (HW
         UPDATE_DLG_SUBTITLE_ID as usize,
     );
     let notes_top = dlg.scale(68);
-    let notes_h = (dlg.client_h - notes_top - dlg.scale(56)).max(dlg.scale(80));
+    let btn_h = dlg.scale(28);
+    let btn_y = (dlg.client_h - dlg.scale(42)).max(notes_top + dlg.scale(10));
+    let notes_h = (btn_y - notes_top - dlg.scale(14)).max(dlg.scale(24));
     let body_crlf = crate::search::to_crlf(&info.changelog);
     let notes_edit = dlg.child(
         0,
@@ -137,14 +139,23 @@ fn build_update_dialog_controls(dlg: &mut ModalDialog, info: &UpdateInfo) -> (HW
         notes_h,
         904,
     );
-    let btn_y = dlg.client_h - dlg.scale(42);
-    let btn_h = dlg.scale(28);
-    let github_w = dlg.scale(126);
-    let later_w = dlg.scale(86);
-    let update_w = dlg.scale(152);
     let gap = dlg.scale(8);
-    let update_x = dlg.client_w - margin - update_w;
-    let later_x = update_x - gap - later_w;
+    let mut github_w = dlg.scale(126);
+    let mut later_w = dlg.scale(86);
+    let mut update_w = dlg.scale(152);
+    let min_buttons_w = github_w + later_w + update_w + gap * 2;
+    if inner_w < min_buttons_w {
+        let excess = min_buttons_w - inner_w;
+        let cut_gh = excess.min((github_w - dlg.scale(88)).max(0));
+        github_w -= cut_gh;
+        let rem = excess - cut_gh;
+        let cut_upd = rem.min((update_w - dlg.scale(108)).max(0));
+        update_w -= cut_upd;
+        let rem = rem - cut_upd;
+        later_w -= rem.min((later_w - dlg.scale(60)).max(0));
+    }
+    let update_x = (dlg.client_w - margin - update_w).max(margin);
+    let later_x = (update_x - gap - later_w).max(margin);
 
     let github_btn = dlg.button(
         w!("View on GitHub"),
@@ -263,6 +274,11 @@ unsafe extern "system" fn recovery_dialog_proc(
                     state.done.set(true);
                     return 0;
                 }
+                id if id == IDOK as u16 => {
+                    state.choice.set(Some(RecoveryCloseChoice::Retry));
+                    state.done.set(true);
+                    return 0;
+                }
                 RECOVERY_DLG_SAVE_AS_ID => {
                     state.choice.set(Some(RecoveryCloseChoice::SaveAs));
                     state.done.set(true);
@@ -329,26 +345,41 @@ pub(super) fn show_recovery_close_dialog(
     let msg_text = format!(
         "{reason}\n\nRetry saving recovery data, Save As to a file, or Discard unsaved changes."
     );
+    let btn_h = dlg.scale(28);
+    let btn_y = (dlg.client_h - dlg.scale(44)).max(dlg.scale(84));
+    let body_top = dlg.scale(46);
     let body_lbl = dlg.label(
         wide(&msg_text).as_ptr(),
         margin,
-        dlg.scale(46),
+        body_top,
         inner_w,
-        (dlg.client_h - dlg.scale(106)).max(dlg.scale(48)),
+        (btn_y - body_top - dlg.scale(12)).max(dlg.scale(24)),
         955,
     );
 
-    let btn_y = dlg.client_h - dlg.scale(44);
-    let btn_h = dlg.scale(28);
     let gap = dlg.scale(8);
-    let cancel_w = dlg.scale(80);
-    let discard_w = dlg.scale(84);
-    let save_w = dlg.scale(92);
-    let retry_w = dlg.scale(84);
-    let cancel_x = dlg.client_w - margin - cancel_w;
-    let discard_x = cancel_x - gap - discard_w;
-    let save_x = discard_x - gap - save_w;
-    let retry_x = save_x - gap - retry_w;
+    let mut cancel_w = dlg.scale(80);
+    let mut discard_w = dlg.scale(84);
+    let mut save_w = dlg.scale(92);
+    let mut retry_w = dlg.scale(84);
+    let needed = cancel_w + discard_w + save_w + retry_w + gap * 3;
+    if inner_w < needed {
+        let excess = needed - inner_w;
+        let shrink = |w: &mut i32, rem: &mut i32, min_w: i32| {
+            let cut = (*rem).min((*w - min_w).max(0));
+            *w -= cut;
+            *rem -= cut;
+        };
+        let mut rem = excess;
+        shrink(&mut save_w, &mut rem, dlg.scale(68));
+        shrink(&mut discard_w, &mut rem, dlg.scale(64));
+        shrink(&mut retry_w, &mut rem, dlg.scale(60));
+        shrink(&mut cancel_w, &mut rem, dlg.scale(60));
+    }
+    let cancel_x = (dlg.client_w - margin - cancel_w).max(margin);
+    let discard_x = (cancel_x - gap - discard_w).max(margin);
+    let save_x = (discard_x - gap - save_w).max(margin);
+    let retry_x = (save_x - gap - retry_w).max(margin);
 
     let retry_btn = dlg.button(
         w!("Retry"),
@@ -437,6 +468,64 @@ impl PickerDialogState<'_> {
 const PICKER_EDIT_ID: u32 = 9101;
 const PICKER_LIST_ID: u32 = 9102;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickerNav {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+fn picker_nav_target(
+    current: isize,
+    count: usize,
+    nav: PickerNav,
+    page_size: usize,
+) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let last = count - 1;
+    let cur = current.clamp(0, last as isize) as usize;
+    let step = page_size.max(1);
+    let next = match nav {
+        PickerNav::Up => {
+            if cur == 0 {
+                last
+            } else {
+                cur - 1
+            }
+        }
+        PickerNav::Down => {
+            if cur == last {
+                0
+            } else {
+                cur + 1
+            }
+        }
+        PickerNav::PageUp => cur.saturating_sub(step),
+        PickerNav::PageDown => (cur + step).min(last),
+        PickerNav::Home => 0,
+        PickerNav::End => last,
+    };
+    Some(next)
+}
+
+fn picker_page_size(list: HWND) -> usize {
+    let mut rc = RECT::default();
+    if unsafe { GetClientRect(list, &mut rc) } == 0 {
+        return 8;
+    }
+    let item_h = message(list, LB_GETITEMHEIGHT, 0, 0) as i32;
+    if item_h > 0 {
+        ((rc.bottom - rc.top) / item_h).max(1) as usize
+    } else {
+        8
+    }
+}
+
 fn populate_picker_list(list: HWND, items: &[PickerItem], filtered: &[usize]) {
     message(list, WM_SETREDRAW, 0, 0);
     message(list, LB_RESETCONTENT, 0, 0);
@@ -486,6 +575,17 @@ unsafe extern "system" fn picker_dialog_proc(
                     state.done.set(true);
                     unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
                 }
+                return 0;
+            }
+            if id == IDOK as u32 {
+                state.select_current();
+                state.done.set(true);
+                unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
+                return 0;
+            }
+            if id == IDCANCEL as u32 {
+                state.done.set(true);
+                unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
                 return 0;
             }
         }
@@ -585,16 +685,40 @@ pub(super) fn show_picker_dialog(
                 state.done.set(true);
                 return true;
             }
-            if key == VK_UP || key == VK_DOWN {
-                let count = state.filtered.borrow().len() as isize;
-                if count > 0 {
-                    let cur = message(list, LB_GETCURSEL, 0, 0).max(0);
-                    let next = if key == VK_DOWN {
-                        (cur + 1).min(count - 1)
-                    } else {
-                        (cur - 1).max(0)
-                    };
-                    message(list, LB_SETCURSEL, next as usize, 0);
+            if key == VK_TAB {
+                let target = if unsafe { GetFocus() } == edit {
+                    list
+                } else {
+                    edit
+                };
+                unsafe { SetFocus(target) };
+                return true;
+            }
+            let nav = match key {
+                VK_UP => Some(PickerNav::Up),
+                VK_DOWN => Some(PickerNav::Down),
+                VK_PRIOR => Some(PickerNav::PageUp),
+                VK_NEXT => Some(PickerNav::PageDown),
+                VK_HOME => {
+                    let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+                    (ctrl || unsafe { GetFocus() } == list).then_some(PickerNav::Home)
+                }
+                VK_END => {
+                    let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+                    (ctrl || unsafe { GetFocus() } == list).then_some(PickerNav::End)
+                }
+                _ => None,
+            };
+            if let Some(nav) = nav {
+                let count = state.filtered.borrow().len();
+                let cur = message(list, LB_GETCURSEL, 0, 0);
+                let page_size = if matches!(nav, PickerNav::PageUp | PickerNav::PageDown) {
+                    picker_page_size(list)
+                } else {
+                    1
+                };
+                if let Some(next) = picker_nav_target(cur, count, nav, page_size) {
+                    message(list, LB_SETCURSEL, next, 0);
                 }
                 return true;
             }
@@ -602,4 +726,26 @@ pub(super) fn show_picker_dialog(
         },
     );
     state.chosen.get()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_nav_target_wraps_pages_and_handles_empty() {
+        assert_eq!(picker_nav_target(0, 0, PickerNav::Down, 5), None);
+        assert_eq!(picker_nav_target(0, 5, PickerNav::Up, 5), Some(4));
+        assert_eq!(picker_nav_target(4, 5, PickerNav::Down, 5), Some(0));
+        assert_eq!(picker_nav_target(2, 5, PickerNav::Down, 5), Some(3));
+        assert_eq!(picker_nav_target(-1, 5, PickerNav::Down, 5), Some(1));
+        assert_eq!(picker_nav_target(2, 10, PickerNav::PageDown, 4), Some(6));
+        assert_eq!(picker_nav_target(8, 10, PickerNav::PageDown, 4), Some(9));
+        assert_eq!(picker_nav_target(2, 10, PickerNav::PageUp, 4), Some(0));
+        assert_eq!(picker_nav_target(7, 10, PickerNav::PageUp, 4), Some(3));
+        assert_eq!(picker_nav_target(5, 10, PickerNav::Home, 4), Some(0));
+        assert_eq!(picker_nav_target(5, 10, PickerNav::End, 4), Some(9));
+        assert_eq!(picker_nav_target(0, 1, PickerNav::Up, 4), Some(0));
+        assert_eq!(picker_nav_target(0, 1, PickerNav::Down, 4), Some(0));
+    }
 }

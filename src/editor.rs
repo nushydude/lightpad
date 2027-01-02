@@ -68,7 +68,8 @@ pub use line_index::line_index_is_right;
 #[cfg(test)]
 pub use overlays::diff_bands;
 pub use overlays::{
-    VisualAids, jump_matching_bracket, refresh_selection_overlays, set_diff_bands, set_visual_aids,
+    VisualAids, align_diff_pair, jump_matching_bracket, refresh_selection_overlays, set_diff_bands,
+    set_diff_inline, set_visual_aids,
 };
 pub use preview::{
     EN_LINK, EnLink, create_preview, render_preview, scroll_preview_to, sync_preview_scroll,
