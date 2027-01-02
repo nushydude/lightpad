@@ -1016,6 +1016,7 @@ impl App {
             FollowFile => self.toggle_follow(win_idx),
             NextDiff => self.step_diff(win_idx, DiffStep::Next),
             PrevDiff => self.step_diff(win_idx, DiffStep::Previous),
+            ToggleCompareIgnoreWhitespace => self.toggle_compare_ignore_whitespace(win_idx),
             CloseSplit => {
                 let win = &mut self.windows[win_idx];
                 win.set_split(SplitMode::None);
@@ -1039,6 +1040,7 @@ impl App {
             }
             FindAll => self.run_find_all(win_idx, false),
             FindAllTabs => self.run_find_all(win_idx, true),
+            FindInFolder => self.run_find_in_folder(win_idx),
             AddCursorAbove | AddCursorBelow => self.run_add_cursor_vertical(win_idx, action),
             DuplicateLine
             | DeleteLine

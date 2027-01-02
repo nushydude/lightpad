@@ -497,9 +497,15 @@ impl Chrome {
             for (menu, rect) in self.menu_rects() {
                 let active = view.open_menu == Some(menu) || view.hover == Hit::Menu(menu);
                 if active {
-                    round_rect(dc, rect, s(5), p.menu_hover, None);
+                    round_rect(dc, rect, s(5), p.menu_hover, p.hover_border(None));
                 }
-                text(dc, menu.label(), rect, p.ink, DT_CENTER);
+                text(
+                    dc,
+                    menu.label(),
+                    rect,
+                    if active { p.hover_text(p.ink) } else { p.ink },
+                    DT_CENTER,
+                );
             }
         }
     }
@@ -519,13 +525,20 @@ impl Chrome {
                 SelectObject(dc, self.small as _);
             }
             if let (Some(rect), Some(label)) = (upd, view.update_label) {
-                let bg = if view.hover == Hit::Update {
-                    p.update_hover
-                } else {
-                    p.update_bg
-                };
+                let hovered = view.hover == Hit::Update;
+                let bg = if hovered { p.update_hover } else { p.update_bg };
                 round_rect(dc, rect, s(5), bg, Some(p.update_border));
-                text(dc, label, rect, p.green, DT_CENTER);
+                text(
+                    dc,
+                    label,
+                    inset_h(rect, s(4)),
+                    if hovered {
+                        p.hover_text(p.green)
+                    } else {
+                        p.green
+                    },
+                    DT_CENTER,
+                );
             }
             if let Some(rect) = parse {
                 match view.parse_state {
@@ -534,16 +547,23 @@ impl Chrome {
                         text(dc, msg, inset_h(rect, s(6)), p.ok_ink, DT_CENTER);
                     }
                     ParseState::Error(msg) => {
-                        let bg = if view.hover == Hit::ParseBadge {
-                            p.err_hover
-                        } else {
-                            p.err_bg
-                        };
+                        let hovered = view.hover == Hit::ParseBadge;
+                        let bg = if hovered { p.err_hover } else { p.err_bg };
                         round_rect(dc, rect, s(5), bg, Some(p.err_border));
                         if !self.semibold.is_null() {
                             SelectObject(dc, self.semibold as _);
                         }
-                        text(dc, msg, inset_h(rect, s(6)), p.err_ink, DT_CENTER);
+                        text(
+                            dc,
+                            msg,
+                            inset_h(rect, s(6)),
+                            if hovered {
+                                p.hover_text(p.err_ink)
+                            } else {
+                                p.err_ink
+                            },
+                            DT_CENTER,
+                        );
                         if !self.small.is_null() {
                             SelectObject(dc, self.small as _);
                         }
@@ -552,29 +572,39 @@ impl Chrome {
                 }
             }
             if let Some(rect) = fmt {
-                let bg = if view.hover == Hit::FormatBtn {
-                    p.format_hover
-                } else {
-                    p.format_bg
-                };
+                let hovered = view.hover == Hit::FormatBtn;
+                let bg = if hovered { p.format_hover } else { p.format_bg };
                 round_rect(dc, rect, s(5), bg, Some(p.green_border));
                 if !self.semibold.is_null() {
                     SelectObject(dc, self.semibold as _);
                 }
-                text(dc, "Format", rect, p.green, DT_CENTER);
+                text(
+                    dc,
+                    "Format",
+                    inset_h(rect, s(4)),
+                    if hovered {
+                        p.hover_text(p.green)
+                    } else {
+                        p.green
+                    },
+                    DT_CENTER,
+                );
                 if !self.small.is_null() {
                     SelectObject(dc, self.small as _);
                 }
             }
             if let Some(rect) = lang {
-                let bg = if view.hover == Hit::LanguageBtn {
-                    p.pill_hover
-                } else {
-                    p.pill_bg
-                };
+                let hovered = view.hover == Hit::LanguageBtn;
+                let bg = if hovered { p.pill_hover } else { p.pill_bg };
                 round_rect(dc, rect, s(5), bg, Some(p.line));
                 let label = format!("{} ▾", view.language_label);
-                text(dc, &label, inset_h(rect, s(6)), p.ink, DT_CENTER);
+                text(
+                    dc,
+                    &label,
+                    inset_h(rect, s(4)),
+                    if hovered { p.hover_text(p.ink) } else { p.ink },
+                    DT_CENTER,
+                );
             }
         }
     }
@@ -604,15 +634,16 @@ impl Chrome {
             }
 
             let plus = self.new_tab_rect(shown, tab_width);
-            if view.hover == Hit::New {
-                round_rect(dc, plus, s(5), p.menu_hover, None);
+            let plus_hovered = view.hover == Hit::New;
+            if plus_hovered {
+                round_rect(dc, plus, s(5), p.menu_hover, p.hover_border(None));
             }
             text(
                 dc,
                 "+",
                 plus,
-                if view.hover == Hit::New {
-                    p.ink
+                if plus_hovered {
+                    p.hover_text(p.ink)
                 } else {
                     p.muted
                 },
@@ -621,18 +652,25 @@ impl Chrome {
 
             if overflow {
                 let ov = self.overflow_rect(width);
-                let bg = if view.hover == Hit::TabsOverflow {
-                    p.pill_hover
-                } else {
-                    p.pill_bg
-                };
+                let ov_hovered = view.hover == Hit::TabsOverflow;
+                let bg = if ov_hovered { p.pill_hover } else { p.pill_bg };
                 round_rect(dc, ov, s(5), bg, Some(p.line));
                 if !self.small.is_null() {
                     SelectObject(dc, self.small as _);
                 }
                 let hidden = view.tabs.len().saturating_sub(shown);
                 let badge = format!("+{hidden}");
-                text(dc, &badge, ov, p.muted, DT_CENTER);
+                text(
+                    dc,
+                    &badge,
+                    ov,
+                    if ov_hovered {
+                        p.hover_text(p.muted)
+                    } else {
+                        p.muted
+                    },
+                    DT_CENTER,
+                );
             }
         }
     }
@@ -683,16 +721,16 @@ impl Chrome {
                     p.line,
                 );
             } else if is_tab_hover {
-                fill(
-                    dc,
-                    RECT {
-                        left: r.left + s(2),
-                        top: r.top + s(3),
-                        right: r.right - s(2),
-                        bottom: r.bottom - s(2),
-                    },
-                    p.tab_hover,
-                );
+                let hover_rect = RECT {
+                    left: r.left + s(2),
+                    top: r.top + s(3),
+                    right: r.right - s(2),
+                    bottom: r.bottom - s(2),
+                };
+                fill(dc, hover_rect, p.tab_hover);
+                if p.highlight_ink.is_some() {
+                    frame(dc, hover_rect, s(1), p.line);
+                }
             }
             let badge_h = s(15);
             let badge_w = s(20);
@@ -721,7 +759,13 @@ impl Chrome {
                 right: (r.right - s(30)).max(r.left + s(33)),
                 bottom: r.bottom,
             };
-            let label_ink = if is_active { p.ink } else { p.muted };
+            let label_ink = if is_active {
+                p.ink
+            } else if is_tab_hover {
+                p.hover_text(p.muted)
+            } else {
+                p.muted
+            };
             if tab.pinned {
                 draw_pinned_tab_label(dc, tab.label, label, label_ink);
             } else {
@@ -735,12 +779,28 @@ impl Chrome {
             };
             let close_hovered = view.hover == Hit::Close(i);
             if close_hovered {
-                round_rect(dc, close, s(4), p.close_hover, None);
+                round_rect(dc, close, s(4), p.close_hover, p.hover_border(None));
             }
             let (glyph, color) = if tab.dirty && !close_hovered {
-                ("●", p.green)
+                (
+                    "●",
+                    if !is_active && is_tab_hover {
+                        p.hover_text(p.green)
+                    } else {
+                        p.green
+                    },
+                )
             } else {
-                ("×", if close_hovered { p.ink } else { p.muted })
+                (
+                    "×",
+                    if close_hovered {
+                        p.hover_text(p.ink)
+                    } else if !is_active && is_tab_hover {
+                        p.hover_text(p.muted)
+                    } else {
+                        p.muted
+                    },
+                )
             };
             text(dc, glyph, close, color, DT_CENTER);
 
@@ -781,7 +841,9 @@ impl Chrome {
                 .filter(|_| len > 0)
                 .map_or(width - s(12), |b| b.rect.left);
             let (label, label_ink, progress_fraction) = match view.banner {
-                Banner::Progress { label, fraction } => (label, p.ink, Some(fraction)),
+                Banner::Progress {
+                    label, fraction, ..
+                } => (label, p.ink, Some(fraction)),
                 Banner::LargeFile { label, .. } => (label, p.muted, None),
                 Banner::Conflict { label } => (label, p.err_ink, None),
                 Banner::ExternalChanged { message, .. } => (message, p.ink, None),
@@ -884,7 +946,7 @@ impl Chrome {
                 );
                 let info_hovered = !view.status_is_error && view.hover == Hit::StatusInfo;
                 if let Some(r) = layout.info.filter(|_| info_hovered) {
-                    round_rect(dc, r, s(4), p.menu_hover, None);
+                    round_rect(dc, r, s(4), p.menu_hover, p.hover_border(None));
                 }
                 text(
                     dc,
@@ -898,7 +960,7 @@ impl Chrome {
                     if view.status_is_error {
                         p.err_ink
                     } else if info_hovered {
-                        p.ink
+                        p.hover_text(p.ink)
                     } else {
                         p.muted
                     },
@@ -912,13 +974,17 @@ impl Chrome {
                     if let Some(r) = opt_rect {
                         let hovered = view.hover == hit_kind;
                         if hovered {
-                            round_rect(dc, r, s(4), p.menu_hover, None);
+                            round_rect(dc, r, s(4), p.menu_hover, p.hover_border(None));
                         }
                         text(
                             dc,
                             label,
                             r,
-                            if hovered { p.ink } else { p.muted },
+                            if hovered {
+                                p.hover_text(p.ink)
+                            } else {
+                                p.muted
+                            },
                             DT_CENTER,
                         );
                     }
@@ -960,26 +1026,38 @@ impl Chrome {
             BannerBtnStyle::Neutral => (
                 if hovered { p.pill_hover } else { p.pill_bg },
                 p.line,
-                p.ink,
+                if hovered { p.hover_text(p.ink) } else { p.ink },
                 false,
             ),
             BannerBtnStyle::Active => (
                 if hovered { p.format_hover } else { p.format_bg },
                 p.green_border,
-                p.green,
+                if hovered {
+                    p.hover_text(p.green)
+                } else {
+                    p.green
+                },
                 false,
             ),
             BannerBtnStyle::Disabled => (p.banner_bg, p.line, p.disabled_ink, false),
             BannerBtnStyle::Primary => (
                 if hovered { p.format_hover } else { p.format_bg },
                 p.green_border,
-                p.green,
+                if hovered {
+                    p.hover_text(p.green)
+                } else {
+                    p.green
+                },
                 true,
             ),
             BannerBtnStyle::Danger => (
                 if hovered { p.err_hover } else { p.err_bg },
                 p.err_border,
-                p.err_ink,
+                if hovered {
+                    p.hover_text(p.err_ink)
+                } else {
+                    p.err_ink
+                },
                 true,
             ),
         };

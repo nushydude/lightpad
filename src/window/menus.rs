@@ -226,6 +226,26 @@ fn pin_tab_label(pinned: bool) -> &'static str {
     }
 }
 
+fn slice_has_other_closable(tabs: impl IntoIterator<Item = (u64, bool)>, active_id: u64) -> bool {
+    tabs.into_iter()
+        .any(|(id, pinned)| id != active_id && !pinned)
+}
+
+fn slice_has_right_closable(pinned_flags: impl IntoIterator<Item = bool>, active: usize) -> bool {
+    pinned_flags
+        .into_iter()
+        .skip(active + 1)
+        .any(|pinned| !pinned)
+}
+
+pub(super) fn can_close_other_tabs(tabs: &[Tab], active_id: u64) -> bool {
+    slice_has_other_closable(tabs.iter().map(|t| (t.id, t.pinned)), active_id)
+}
+
+pub(super) fn can_close_tabs_right(tabs: &[Tab], active: usize) -> bool {
+    slice_has_right_closable(tabs.iter().map(|t| t.pinned), active)
+}
+
 fn menu_slice_item<T: Copy>(result: u32, base: u32, items: &[T]) -> Option<T> {
     result
         .checked_sub(base)
@@ -425,10 +445,13 @@ impl App {
         self.append_move_to_window_submenu(win_idx, menu);
         menu.separator();
         menu.action(CloseTab, 0);
-        menu.action(CloseOtherTabs, grayed(window.tabs.len() <= 1));
+        menu.action(
+            CloseOtherTabs,
+            grayed(!can_close_other_tabs(&window.tabs, tab.id)),
+        );
         menu.action(
             CloseTabsRight,
-            grayed(window.active + 1 >= window.tabs.len()),
+            grayed(!can_close_tabs_right(&window.tabs, window.active)),
         );
         menu.action(ReopenClosedTab, grayed(window.closed_tabs.is_empty()));
     }
@@ -535,13 +558,25 @@ impl App {
 
     fn build_edit_menu(window: &Window, tab: &Tab, editable: u32, menu: &Popup) {
         use Action::*;
-        menu.action(Undo, editable);
-        menu.action(Redo, editable);
+        let has_sel = editor::has_selection(window.active_edit());
+        let has_text = editor::length(tab.edit) > 0;
+        let cut_del_flags = grayed(tab.is_read_only() || !has_sel);
+        menu.action(
+            Undo,
+            grayed(tab.is_read_only() || !editor::can_undo(tab.edit)),
+        );
+        menu.action(
+            Redo,
+            grayed(tab.is_read_only() || !editor::can_redo(tab.edit)),
+        );
         menu.separator();
-        menu.action(Cut, editable);
-        menu.action(Copy, 0);
-        menu.action(Paste, editable);
-        menu.action(Delete, editable);
+        menu.action(Cut, cut_del_flags);
+        menu.action(Copy, grayed(!has_sel));
+        menu.action(
+            Paste,
+            grayed(tab.is_read_only() || !editor::clipboard_has_text()),
+        );
+        menu.action(Delete, cut_del_flags);
         menu.separator();
         let lines = Popup::new();
         for act in [
@@ -574,7 +609,7 @@ impl App {
         lines.separator();
         lines.action(ToUppercase, editable);
         lines.action(ToLowercase, editable);
-        menu.submenu("Lines & Text", lines);
+        menu.submenu("Lines && Text", lines);
         let cursors = Popup::new();
         for act in [
             AddNextOccurrence,
@@ -594,7 +629,7 @@ impl App {
         menu.action(InsertDateTime, editable);
         menu.action(WordCount, 0);
         menu.separator();
-        menu.action(SelectAll, 0);
+        menu.action(SelectAll, grayed(!has_text));
     }
 
     fn build_search_menu(window: &Window, tab: &Tab, editable: u32, menu: &Popup) {
@@ -602,6 +637,7 @@ impl App {
         menu.action(Find, 0);
         menu.action(FindAll, 0);
         menu.action(FindAllTabs, 0);
+        menu.action(FindInFolder, 0);
         menu.action(Replace, editable);
         menu.separator();
         menu.action(NextMatch, 0);
@@ -626,6 +662,17 @@ impl App {
             },
             0,
         );
+        let has_outline = !tab.is_read_only()
+            && matches!(
+                tab.language,
+                Language::Markdown | Language::Json | Language::Jsonc
+            );
+        menu.action(DocumentOutline, grayed(!has_outline));
+        menu.action(JumpMatchingBracket, 0);
+        menu.separator();
+        menu.action(NavigateBack, editable);
+        menu.action(NavigateForward, editable);
+        menu.action(GoToLastEdit, 0);
     }
 
     fn build_format_menu(&self, tab: &Tab, menu: &Popup) {
@@ -693,6 +740,10 @@ impl App {
         if matches!(window.split_mode, SplitMode::Compare { .. }) {
             menu.action(NextDiff, 0);
             menu.action(PrevDiff, 0);
+            menu.action(
+                ToggleCompareIgnoreWhitespace,
+                checked(window.compare_options().ignore_whitespace),
+            );
         }
         if window.split_pane_active() {
             menu.action(CloseSplit, 0);
@@ -733,6 +784,14 @@ impl App {
         self.append_open_tabs_items(window, menu);
         menu.separator();
         menu.action(CloseTab, 0);
+        menu.action(
+            CloseOtherTabs,
+            grayed(!can_close_other_tabs(&window.tabs, tab.id)),
+        );
+        menu.action(
+            CloseTabsRight,
+            grayed(!can_close_tabs_right(&window.tabs, window.active)),
+        );
     }
 
     fn build_help_menu(&self, menu: &Popup) {
@@ -822,5 +881,27 @@ impl App {
         {
             self.open_paths(win_idx, vec![PathBuf::from(path_str)]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_menu_enablement_respects_pinned_tabs() {
+        // Only other tab is pinned -> Close Other disabled.
+        assert!(!slice_has_other_closable([(1, true), (2, false)], 2));
+        // Another unpinned tab exists -> Close Other enabled.
+        assert!(slice_has_other_closable(
+            [(1, true), (2, false), (3, false)],
+            2
+        ));
+        // Right tabs all pinned -> Close Right disabled.
+        assert!(!slice_has_right_closable([false, true, true], 0));
+        // Right has at least one unpinned tab -> Close Right enabled.
+        assert!(slice_has_right_closable([false, true, false], 0));
+        // Active is last tab -> Close Right disabled.
+        assert!(!slice_has_right_closable([false, false], 1));
     }
 }

@@ -75,6 +75,17 @@ pub(super) fn show_page(
     Ok(had_invalid_utf8)
 }
 
+/// Clears pending follow-to-end jump state when the user manually turns or jumps pages.
+pub(super) fn cancel_follow_for_manual_turn(follow: Option<&mut Follow>) -> bool {
+    let Some(follow) = follow else {
+        return false;
+    };
+    let cleared = follow.jump || follow.jump_from.is_some();
+    follow.jump = false;
+    follow.jump_from = None;
+    cleared
+}
+
 /// Shows another page and keeps the way back.
 fn turn_page(
     tab: &mut Tab,
@@ -84,6 +95,7 @@ fn turn_page(
     syntax_highlight: bool,
     dark: bool,
 ) {
+    cancel_follow_for_manual_turn(tab.follow.as_mut());
     let Mode::View {
         start,
         back,
@@ -156,33 +168,24 @@ pub(super) fn put_page(
     editor::apply_highlights(edit, &spans, highlight::default_color(dark));
 }
 
-impl App {
-    pub(super) fn check_active_tab_external_change(&mut self, win_idx: usize) {
-        let Some(window) = self.windows.get_mut(win_idx) else {
-            return;
-        };
-        if window.pending > 0 {
-            return;
+impl Window {
+    pub(super) fn check_active_tab_external_change(&mut self) -> Option<DiskCheck> {
+        if self.pending > 0 {
+            return None;
         }
-        let Some(tab_id) = window.selected().map(|t| t.id) else {
-            return;
-        };
-        if window.active_requests.values().any(|r| {
+        let tab_id = self.selected()?.id;
+        if self.active_requests.values().any(|r| {
             matches!(r.kind, RequestKind::Reload { tab_id: id } if id == tab_id)
                 && !r.cancelled.load(Ordering::Relaxed)
         }) {
-            return;
+            return None;
         }
-        let worker = window.worker.clone();
-        let Some(tab) = window.selected_mut().filter(|tab| !tab.checking) else {
-            return;
-        };
-        let Some((path, saved)) = tab.disk_to_check() else {
-            return;
-        };
+        let worker = self.worker.clone();
+        let tab = self.selected_mut().filter(|tab| !tab.checking)?;
+        let (path, saved) = tab.disk_to_check()?;
         let (path, saved) = (path.to_path_buf(), saved.clone());
         tab.checking = true;
-        let check = worker.run(
+        worker.run(
             move || DiskCheck {
                 tab: tab_id,
                 disk: Stamp::read(&path).ok(),
@@ -191,18 +194,20 @@ impl App {
                 saved,
             },
             Job::DiskChecked,
-        );
-        if let Some(check) = check {
-            self.finish_disk_check(check);
+        )
+    }
+
+    pub(super) fn check_active_tab_external_change_and_apply(&mut self) {
+        if let Some(check) = self.check_active_tab_external_change() {
+            self.apply_disk_check(check);
         }
     }
 
-    pub(super) fn finish_disk_check(&mut self, check: DiskCheck) {
-        let Some((index, pos)) = self.find_tab(check.tab) else {
+    pub(super) fn apply_disk_check(&mut self, check: DiskCheck) {
+        let Some(pos) = self.tab_pos(check.tab) else {
             return;
         };
-        let window = &mut self.windows[index];
-        let tab = &mut window.tabs[pos];
+        let tab = &mut self.tabs[pos];
         tab.checking = false;
         // The tab may have been saved or reloaded since.
         if tab.disk_to_check() != Some((&check.path, &check.saved)) {
@@ -212,8 +217,24 @@ impl App {
             tab.canonical = check.canonical;
         }
         if check.disk.is_some_and(|disk| tab.note_disk(disk)) {
-            window.layout();
+            self.layout();
         }
+    }
+}
+
+impl App {
+    pub(super) fn check_active_tab_external_change(&mut self, win_idx: usize) {
+        let Some(window) = self.windows.get_mut(win_idx) else {
+            return;
+        };
+        window.check_active_tab_external_change_and_apply();
+    }
+
+    pub(super) fn finish_disk_check(&mut self, check: DiskCheck) {
+        let Some((index, _)) = self.find_tab(check.tab) else {
+            return;
+        };
+        self.windows[index].apply_disk_check(check);
     }
 
     pub(super) fn open_page(
@@ -239,6 +260,7 @@ impl App {
             self.push_alert(hwnd, "Wait for the large-file search to finish.");
             return;
         };
+        cancel_follow_for_manual_turn(tab.follow.as_mut());
         let id = tab.id;
         tab.paging = true;
         let read = worker.run(
@@ -368,5 +390,31 @@ impl App {
                 "Raw view enabled for current page"
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_follow_for_manual_turn_clears_pending_jump() {
+        assert!(!cancel_follow_for_manual_turn(None));
+
+        let mut follow = Follow::from_end();
+        follow.jump_from = Some((
+            1024,
+            null_mut(),
+            editor::ViewPlace {
+                top: 10,
+                width: 400,
+                height: 300,
+            },
+        ));
+        assert!(cancel_follow_for_manual_turn(Some(&mut follow)));
+        assert!(!follow.jump);
+        assert!(follow.jump_from.is_none());
+
+        assert!(!cancel_follow_for_manual_turn(Some(&mut follow)));
     }
 }

@@ -1,6 +1,30 @@
 //! Split panes: the second editor, side-by-side comparison and following a growing file.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use super::*;
+use crate::diff::{DiffKind, DiffOptions};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ComparePrefs {
+    options: DiffOptions,
+    in_flight: Option<DiffOptions>,
+}
+
+thread_local! {
+    /// Per-window compare options (kept out of `Window` to avoid modifying `src/window.rs`).
+    static COMPARE_PREFS: RefCell<HashMap<u64, ComparePrefs>> = RefCell::new(HashMap::new());
+}
+
+fn format_compare_notice(summary: &DiffSummary, options: DiffOptions) -> String {
+    let ws_tag = if options.ignore_whitespace {
+        " · ignore ws"
+    } else {
+        ""
+    };
+    format!("Compared: {}{ws_tag}", summary.counts_text())
+}
 
 /// A paged file whose end is being followed.
 #[derive(Default)]
@@ -58,6 +82,7 @@ pub(super) enum SplitMode {
 pub(super) struct Comparison {
     text: ComparedText,
     edits: [HWND; 2],
+    pub(super) options: DiffOptions,
     pub(super) summary: DiffSummary,
 }
 
@@ -375,6 +400,58 @@ impl Window {
         ))
     }
 
+    pub(super) fn compare_options(&self) -> DiffOptions {
+        COMPARE_PREFS.with(|prefs| {
+            prefs
+                .borrow()
+                .get(&self.id)
+                .map_or_else(DiffOptions::default, |p| p.options)
+        })
+    }
+
+    fn set_compare_options(&self, options: DiffOptions) {
+        COMPARE_PREFS.with(|prefs| {
+            let mut map = prefs.borrow_mut();
+            let entry = map.entry(self.id).or_default();
+            entry.options = options;
+            if entry.options == DiffOptions::default() && entry.in_flight.is_none() {
+                map.remove(&self.id);
+            }
+        });
+    }
+
+    fn set_compare_in_flight(&self, options: Option<DiffOptions>) {
+        COMPARE_PREFS.with(|prefs| {
+            let mut map = prefs.borrow_mut();
+            if let Some(opt) = options {
+                map.entry(self.id).or_default().in_flight = Some(opt);
+            } else if let Some(entry) = map.get_mut(&self.id) {
+                entry.in_flight = None;
+                if entry.options == DiffOptions::default() {
+                    map.remove(&self.id);
+                }
+            }
+        });
+    }
+
+    fn take_compare_in_flight(&self) -> Option<DiffOptions> {
+        COMPARE_PREFS.with(|prefs| {
+            let mut map = prefs.borrow_mut();
+            let entry = map.get_mut(&self.id)?;
+            let used = entry.in_flight.take();
+            if entry.options == DiffOptions::default() && entry.in_flight.is_none() {
+                map.remove(&self.id);
+            }
+            used
+        })
+    }
+
+    pub(super) fn clear_compare_prefs(&self) {
+        COMPARE_PREFS.with(|prefs| {
+            prefs.borrow_mut().remove(&self.id);
+        });
+    }
+
     /// Drops the colours of a comparison that has ended, and has a changed one done again: at once
     /// if it is small, else after a pause.
     pub(super) fn sync_comparison(&mut self) {
@@ -393,13 +470,19 @@ impl Window {
         }
         let Some((text, edits)) = shown else {
             self.pending_step = None;
+            self.clear_compare_prefs();
             return;
         };
         // The user has gone on to edit, so the caret must stay.
         if self.pending_step.take_if(|(_, of)| *of != text).is_some() {
             self.notice.clear();
         }
-        if self.comparison.as_ref().is_some_and(|c| c.text == text) {
+        let options = self.compare_options();
+        if self
+            .comparison
+            .as_ref()
+            .is_some_and(|c| c.text == text && c.options == options)
+        {
             return;
         }
         if compared_units(edits) <= COMPARE_LIVE_UNITS {
@@ -411,7 +494,13 @@ impl Window {
 
     fn compare_now(&mut self, text: ComparedText, edits: [HWND; 2]) {
         let [left, right] = edits.map(editor::raw_utf16);
-        self.show_comparison(text, edits, diff::diff_units(&left, &right));
+        let options = self.compare_options();
+        self.set_compare_in_flight(None);
+        self.show_comparison(
+            text,
+            edits,
+            diff::diff_units_with_options(&left, &right, options),
+        );
     }
 
     pub(super) fn show_comparison(
@@ -420,12 +509,29 @@ impl Window {
         edits: [HWND; 2],
         summary: DiffSummary,
     ) {
-        for (edit, bands) in edits.into_iter().zip(summary.bands()) {
-            editor::set_diff_bands(edit, bands);
+        let options = self.compare_options();
+        if let Some(used) = self.take_compare_in_flight() {
+            if used != options {
+                self.sync_comparison();
+                return;
+            }
+        }
+        let [left_spans, right_spans] = summary.inline_spans();
+        let bands = summary.bands();
+        for ((edit, side_bands), (kind, spans)) in edits.into_iter().zip(bands).zip([
+            (DiffKind::Removed, left_spans),
+            (DiffKind::Added, right_spans),
+        ]) {
+            editor::set_diff_bands(edit, side_bands);
+            editor::set_diff_inline(edit, kind, spans.to_vec());
+        }
+        if self.pending_step.is_none() {
+            self.notice = format_compare_notice(&summary, options);
         }
         self.comparison = Some(Comparison {
             text,
             edits,
+            options,
             summary,
         });
     }
@@ -700,7 +806,12 @@ impl App {
         let Some((text, edits)) = window.compared_text() else {
             return false;
         };
-        if window.comparison.as_ref().is_some_and(|c| c.text == text) {
+        let options = window.compare_options();
+        if window
+            .comparison
+            .as_ref()
+            .is_some_and(|c| c.text == text && c.options == options)
+        {
             return true;
         }
         if compared_units(edits) <= COMPARE_UI_UNITS {
@@ -709,11 +820,12 @@ impl App {
         }
         if !window.comparing {
             window.comparing = true;
+            window.set_compare_in_flight(Some(options));
             let id = window.id;
             let [left, right] = edits.map(editor::raw_utf16);
             let worker = self.worker();
             thread::spawn(move || {
-                let summary = diff::diff_units(&left, &right);
+                let summary = diff::diff_units_with_options(&left, &right, options);
                 worker.send(Job::Compared {
                     window: id,
                     text,
@@ -722,6 +834,53 @@ impl App {
             });
         }
         false
+    }
+
+    /// Toggles ignore-whitespace comparison and immediately refreshes the active comparison.
+    pub(super) fn toggle_compare_ignore_whitespace(&mut self, win_idx: usize) {
+        let Some(win) = self.windows.get_mut(win_idx) else {
+            return;
+        };
+        if !matches!(win.split_mode, SplitMode::Compare { .. }) {
+            win.notice = "Start a side-by-side comparison first".into();
+            refresh(win.hwnd);
+            return;
+        }
+        let mut options = win.compare_options();
+        options.ignore_whitespace = !options.ignore_whitespace;
+        win.set_compare_options(options);
+        if let Some(old) = win.comparison.take() {
+            for edit in old.edits {
+                editor::set_diff_bands(edit, Vec::new());
+            }
+        }
+        let ready = self.update_comparison(win_idx);
+        let win = &mut self.windows[win_idx];
+        if ready {
+            if let Some(comparison) = &win.comparison {
+                let active_edit = win.active_edit();
+                let from_left = active_edit == comparison.edits[0];
+                let (cur_line, _) = editor::caret(active_edit, win.wrap);
+                let aligned = comparison
+                    .summary
+                    .align_line(from_left, cur_line.max(1) as usize);
+                let (left_line, right_line) = if from_left {
+                    (cur_line.max(1) as usize, aligned)
+                } else {
+                    (aligned, cur_line.max(1) as usize)
+                };
+                if let (Some(lo), Some(ro)) = (
+                    editor::line_offset(comparison.edits[0], win.wrap, left_line as i32),
+                    editor::line_offset(comparison.edits[1], win.wrap, right_line as i32),
+                ) {
+                    editor::align_diff_pair(comparison.edits[0], lo, comparison.edits[1], ro);
+                }
+                win.notice = format_compare_notice(&comparison.summary, options);
+            }
+        } else {
+            win.notice = "Comparing…".into();
+        }
+        refresh(win.hwnd);
     }
 
     pub(super) fn step_diff(&mut self, win_idx: usize, step: DiffStep) {
@@ -754,9 +913,15 @@ impl App {
             refresh(win.hwnd);
             return;
         };
+        let options = comparison.options;
+        let ws_tag = if options.ignore_whitespace {
+            " · ignore ws"
+        } else {
+            ""
+        };
         let summary = &comparison.summary;
         if summary.is_identical() {
-            win.notice = "Buffers are identical (0 differences)".into();
+            win.notice = format!("Buffers are identical (0 differences){ws_tag}");
             refresh(win.hwnd);
             return;
         }
@@ -773,17 +938,18 @@ impl App {
         };
         let hunk = &summary.hunks[next_idx];
         let wrap = win.wrap;
-        for (edit, line) in comparison
-            .edits
-            .into_iter()
-            .zip([hunk.left_line, hunk.right_line])
-        {
-            if let Some(off) = editor::line_offset(edit, wrap, line as i32) {
-                editor::select(edit, off, off, true);
+        let left_off = editor::line_offset(comparison.edits[0], wrap, hunk.left_line as i32);
+        let right_off = editor::line_offset(comparison.edits[1], wrap, hunk.right_line as i32);
+        for (edit, off) in comparison.edits.into_iter().zip([left_off, right_off]) {
+            if let Some(off) = off {
+                editor::select(edit, off, off, left_off.is_none() || right_off.is_none());
             }
         }
+        if let (Some(lo), Some(ro)) = (left_off, right_off) {
+            editor::align_diff_pair(comparison.edits[0], lo, comparison.edits[1], ro);
+        }
         win.notice = format!(
-            "Diff {} of {} · Ln {} ↔ Ln {} (+{} -{} ~{})",
+            "Diff {} of {} · Ln {} ↔ Ln {} (+{} -{} ~{}){ws_tag}",
             next_idx + 1,
             total,
             hunk.left_line,

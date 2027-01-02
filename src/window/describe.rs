@@ -72,6 +72,9 @@ impl App {
             if tab.pinned {
                 name += ", pinned";
             }
+            if tab.is_read_only() {
+                name += ", read-only";
+            }
             name
         };
         let format = window.selected().map(|tab| tab.format);
@@ -99,8 +102,16 @@ impl App {
             Hit::ViewPrev => "Previous page".into(),
             Hit::ViewNext => "Next page".into(),
             Hit::ViewJump => "Jump to position".into(),
-            Hit::ViewPretty => "Pretty view".into(),
-            Hit::ViewWrap => "Word wrap".into(),
+            Hit::ViewPretty => match snap.banner_kind {
+                BannerKind::LargeFile { pretty: true, .. } => "Pretty view, on".into(),
+                BannerKind::LargeFile { pretty: false, .. } => "Pretty view, off".into(),
+                _ => "Pretty view".into(),
+            },
+            Hit::ViewWrap => match snap.banner_kind {
+                BannerKind::LargeFile { wrap: true, .. } => "Word wrap, on".into(),
+                BannerKind::LargeFile { wrap: false, .. } => "Word wrap, off".into(),
+                _ => "Word wrap".into(),
+            },
             Hit::ConflictReload => "Reload from disk".into(),
             Hit::ConflictSaveCopy => "Save a copy".into(),
             Hit::ConflictKeep => "Keep editing".into(),
@@ -171,6 +182,22 @@ impl App {
                 let bottom = top + window.chrome.banner_height();
                 around = Some([0, top, client(window.hwnd).right, bottom]);
             }
+            let mut group_name = std::borrow::Cow::Borrowed(name);
+            if key == STATUS
+                && !snap.status.is_empty()
+                && (around.is_none() || snap.status_is_error)
+            {
+                if around.is_none() {
+                    let cl = client(window.hwnd);
+                    let bottom_h = window.chrome.bottom();
+                    if bottom_h > 0 && cl.bottom >= bottom_h {
+                        around = Some([0, cl.bottom - bottom_h, cl.right, cl.bottom]);
+                    }
+                }
+                if snap.status_is_error || inside.is_empty() {
+                    group_name = std::borrow::Cow::Owned(format!("Status: {}", snap.status));
+                }
+            }
             let Some(area) = around else {
                 continue;
             };
@@ -178,9 +205,10 @@ impl App {
                 key,
                 parent: 0,
                 role,
-                name: name.into(),
+                name: group_name.into_owned(),
                 area,
                 selected: false,
+                focusable: false,
             });
             for &&(hit, r) in &inside {
                 let Some(part) = self.element_key(win_idx, hit) else {
@@ -197,6 +225,7 @@ impl App {
                     name: self.element_name(win_idx, hit, snap),
                     area: [r.left, r.top, r.right, r.bottom],
                     selected: hit == Hit::Tab(window.active),
+                    focusable: key == BANNER,
                 });
             }
         }

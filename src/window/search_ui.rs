@@ -461,15 +461,22 @@ impl Window {
     }
 
     pub(super) fn panel_height(&self) -> i32 {
-        let multiline = self.multiline_search();
-        self.chrome.scale(match self.panel() {
-            Panel::Hidden => 0,
-            Panel::GoTo => 42,
-            Panel::Find if multiline => 88,
-            Panel::Find => 42,
-            Panel::Replace if multiline => 168,
-            Panel::Replace => 78,
-        })
+        let panel_kind = self.panel();
+        if panel_kind == Panel::Hidden {
+            return 0;
+        }
+        let show_find_opts = matches!(panel_kind, Panel::Find | Panel::Replace);
+        let replace = panel_kind == Panel::Replace;
+        let multiline = self.is_multiline_panel();
+        self.chrome
+            .find_panel_layout(
+                client(self.hwnd).right,
+                0,
+                show_find_opts,
+                replace,
+                multiline,
+            )
+            .height
     }
 
     pub(super) fn schedule_live_search(&self) {

@@ -87,10 +87,21 @@ fn banner_cancel_and_large_file_controls_are_hit_tested() {
     let prog = Banner::Progress {
         label: "Opening...",
         fraction: Some(0.5),
+        cancellable: true,
     };
     assert_eq!(
         chrome.hit(900, 860, 82, 1, 0, false, false, false, &prog),
         Hit::CancelOp
+    );
+    let non_cancel = Banner::Progress {
+        label: "Reading page…",
+        fraction: None,
+        cancellable: false,
+    };
+    assert!(chrome.banner_buttons(900, &non_cancel).is_empty());
+    assert_eq!(
+        chrome.hit(900, 860, 82, 1, 0, false, false, false, &non_cancel),
+        Hit::None
     );
     let lf = Banner::LargeFile {
         label: "Large file",
@@ -662,4 +673,159 @@ fn targeted_rect_helpers_and_intersection_check() {
         ),
         (0, 0, 0, 0)
     );
+}
+
+#[test]
+fn high_contrast_hover_and_open_menu_use_distinct_highlight_colors() {
+    use windows_sys::Win32::Graphics::Gdi::{
+        COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW,
+        COLOR_WINDOWTEXT,
+    };
+    let bg = super::rgb(0, 0, 0);
+    let fg = super::rgb(255, 255, 255);
+    let hl = super::rgb(26, 235, 255);
+    let hl_fg = super::rgb(0, 0, 0);
+    let accent = super::rgb(255, 255, 0);
+    let gray = super::rgb(63, 242, 63);
+    let p = Palette::high_contrast(|index| match index {
+        COLOR_WINDOW => bg,
+        COLOR_WINDOWTEXT => fg,
+        COLOR_HIGHLIGHT => hl,
+        COLOR_HIGHLIGHTTEXT => hl_fg,
+        COLOR_HOTLIGHT => accent,
+        COLOR_GRAYTEXT => gray,
+        _ => bg,
+    });
+    assert_eq!(p.menu_hover, hl);
+    assert_eq!(p.tab_hover, hl);
+    assert_eq!(p.close_hover, hl);
+    assert_eq!(p.pill_hover, hl);
+    assert_eq!(p.format_hover, hl);
+    assert_eq!(p.err_hover, hl);
+    assert_eq!(p.update_hover, hl);
+    assert_ne!(p.menu_hover, p.bar);
+    assert_ne!(p.pill_hover, p.pill_bg);
+    assert_ne!(p.format_hover, p.format_bg);
+    assert_eq!(p.hover_text(p.ink), hl_fg);
+    assert_eq!(p.hover_border(None), Some(p.line));
+
+    // Non-HC themes keep their original hover text colors and optional borders.
+    assert_eq!(
+        Palette::LIGHT.hover_text(Palette::LIGHT.green),
+        Palette::LIGHT.green
+    );
+    assert_eq!(Palette::LIGHT.hover_border(None), None);
+    assert_eq!(
+        Palette::DARK.hover_text(Palette::DARK.err_ink),
+        Palette::DARK.err_ink
+    );
+    assert_eq!(Palette::DARK.hover_border(None), None);
+
+    // Paint with an open menu in HC mode and verify the active menu slot is highlighted.
+    let prev = super::set_contrast(Some(p));
+    let _ = prev;
+    let chrome = Chrome::new(96);
+    let (width, upper) = (600, chrome.top());
+    unsafe {
+        let screen = GetDC(null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, width, upper);
+        let old = SelectObject(dc, bitmap as _);
+        let view = View {
+            tabs: &[],
+            active: 0,
+            first_tab: 0,
+            hover: Hit::None,
+            focus: None,
+            open_menu: Some(TopMenu::File),
+            status: "",
+            status_is_error: false,
+            show_language: false,
+            status_segments: None,
+            language_label: "",
+            can_format: false,
+            parse_state: ParseState::None,
+            update_label: None,
+            banner: Banner::None,
+            panel_height: 0,
+            results_height: 0,
+            dark: true,
+            gutter: None,
+            divider: None,
+        };
+        chrome.draw_top(dc, width, upper, &view, &p);
+        let file_r = chrome.menu_rects()[0].1;
+        let sample = GetPixel(dc, file_r.left + 4, file_r.top + 4);
+        SelectObject(dc, old);
+        DeleteObject(bitmap as _);
+        DeleteDC(dc);
+        ReleaseDC(null_mut(), screen);
+        super::set_contrast(None);
+        assert_eq!(sample, hl);
+    }
+}
+
+#[test]
+fn responsive_right_controls_shrink_before_dropping_and_never_overlap_menus() {
+    let chrome = Chrome::new(96);
+    let menu_edge = chrome.menu_rects()[6].1.right;
+
+    // Wide window preserves full ideal widths.
+    let (upd, parse, fmt, lang) = chrome.right_controls(900, true, true, true, true);
+    let (upd, parse, fmt, lang) = (upd.unwrap(), parse.unwrap(), fmt.unwrap(), lang.unwrap());
+    assert_eq!(lang.right - lang.left, 96);
+    assert_eq!(fmt.right - fmt.left, 64);
+    assert_eq!(parse.right - parse.left, 134);
+    assert_eq!(upd.right - upd.left, 98);
+    assert!(
+        upd.left > menu_edge
+            && upd.right < parse.left
+            && parse.right < fmt.left
+            && fmt.right < lang.left
+    );
+
+    // Medium-narrow width (620px) keeps all three pills visible by shrinking parse instead of dropping it.
+    let (_, parse_m, fmt_m, lang_m) = chrome.right_controls(620, true, true, false, true);
+    let (parse_m, fmt_m, lang_m) = (parse_m.unwrap(), fmt_m.unwrap(), lang_m.unwrap());
+    assert!(parse_m.right - parse_m.left < 134 && parse_m.right - parse_m.left >= 68);
+    assert!(parse_m.left > menu_edge && parse_m.right < fmt_m.left && fmt_m.right < lang_m.left);
+
+    // Very narrow width never overlaps the menu bar.
+    for width in [200, 350, 420, 480] {
+        let (u, p, f, l) = chrome.right_controls(width, true, true, true, true);
+        for rect in [u, p, f, l].into_iter().flatten() {
+            assert!(
+                rect.left >= menu_edge,
+                "overlap at width {width}: left={} menu_edge={menu_edge}",
+                rect.left
+            );
+            assert!(rect.right <= width);
+        }
+    }
+}
+
+#[test]
+fn find_panel_layout_wraps_cleanly_at_narrow_widths_and_high_dpi() {
+    for dpi in [96, 144] {
+        let chrome = Chrome::new(dpi);
+        let wide_w = chrome.scale(900);
+        let wide = chrome.find_panel_layout(wide_w, 66, true, true, false);
+        assert_eq!(wide.query.top, wide.match_case.top);
+        assert!(wide.query.right <= wide.clear_query.left);
+        assert!(wide.find_all.right <= wide.hide.left);
+        assert_eq!(wide.height, chrome.scale(78));
+
+        for raw_w in [260, 380, 480] {
+            let w = chrome.scale(raw_w);
+            let compact = chrome.find_panel_layout(w, 66, true, true, false);
+            assert!(compact.query.right - compact.query.left >= chrome.scale(100));
+            assert!(compact.query.right <= compact.hide.left);
+            assert!(compact.match_case.top > compact.query.top);
+            assert!(compact.find.right <= compact.find_all.left);
+            assert!(compact.find_all.right <= w);
+            assert!(compact.replace.right <= compact.all.left);
+            assert!(compact.all.right <= w);
+            assert!(compact.height >= compact.all.bottom - 66);
+        }
+    }
 }

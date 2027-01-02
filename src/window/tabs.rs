@@ -398,14 +398,6 @@ impl Tab {
         matches!(self.mode, Mode::View { file: None, .. }) && !self.paging
     }
 
-    /// The language the text has once it is saved to `path`.
-    pub(super) fn save_language(&self, path: &Path, same_target: bool) -> Language {
-        match Language::detect(path) {
-            detected if !same_target && detected != Language::Plain => detected,
-            _ => self.language,
-        }
-    }
-
     pub(super) fn unloaded(&self) -> Option<&Unloaded> {
         match &self.mode {
             Mode::Unloaded(unloaded) => Some(unloaded),
@@ -956,6 +948,7 @@ impl Window {
     }
 
     pub(super) fn show_tab(&mut self, tab_idx: usize, left: Option<u64>) {
+        let prev_id = self.selected().map(|tab| tab.id);
         // Keep the previously active tab hot for instant Ctrl+Tab ping-ponging.
         let now = Instant::now();
         if let Some(prev) = self.tabs.get_mut(self.active) {
@@ -984,6 +977,9 @@ impl Window {
         self.update_title();
         self.schedule_stale_pane();
         self.sync_hibernate_timer();
+        if self.selected().map(|tab| tab.id) != prev_id {
+            self.check_active_tab_external_change_and_apply();
+        }
     }
 }
 
@@ -1582,40 +1578,33 @@ impl App {
             Some(tab) => tab.id,
             None => return,
         };
-        let to_close: Vec<usize> = self.windows[win_idx]
+        let to_close: Vec<u64> = self.windows[win_idx]
             .tabs
             .iter()
-            .enumerate()
-            .filter(|(_, t)| t.id != active_id && !t.pinned)
-            .map(|(i, _)| i)
+            .filter(|t| t.id != active_id && !t.pinned)
+            .map(|t| t.id)
             .rev()
             .collect();
-        for tab_idx in to_close {
-            self.queue_close_tab(win_idx, tab_idx);
-        }
+        self.queue_close_tabs(win_idx, to_close);
     }
 
     pub(super) fn close_tabs_right(&mut self, win_idx: usize) {
         let active = self.windows[win_idx].active;
-        let len = self.windows[win_idx].tabs.len();
-        for tab_idx in (active + 1..len).rev() {
-            if !self.windows[win_idx].tabs[tab_idx].pinned {
-                self.queue_close_tab(win_idx, tab_idx);
-            }
-        }
+        let to_close: Vec<u64> = self.windows[win_idx]
+            .tabs
+            .get(active + 1..)
+            .into_iter()
+            .flatten()
+            .filter(|t| !t.pinned)
+            .map(|t| t.id)
+            .rev()
+            .collect();
+        self.queue_close_tabs(win_idx, to_close);
     }
 
     pub(super) fn queue_close_tab(&mut self, win_idx: usize, tab_idx: usize) {
-        if tab_idx >= self.windows[win_idx].tabs.len() {
-            return;
-        }
-        let window_id = self.windows[win_idx].id;
-        let tab_id = self.windows[win_idx].tabs[tab_idx].id;
-        if !self.windows[win_idx].tabs[tab_idx].dirty() {
-            self.remove_tab_by_id(window_id, tab_id);
-        } else {
-            self.deferred
-                .push_back(ModalTask::CloseTabFlow { window_id, tab_id });
+        if let Some(tab_id) = self.windows[win_idx].tabs.get(tab_idx).map(|t| t.id) {
+            self.queue_close_tabs(win_idx, vec![tab_id]);
         }
     }
 

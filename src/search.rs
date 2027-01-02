@@ -1805,6 +1805,554 @@ pub fn compact_preview(text: &str, max_chars: usize) -> String {
     out.trim().to_owned()
 }
 
+// ---------------------------------------------------------------------------
+// Results drawer formatting helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResultsScope<'a> {
+    Document,
+    Selection,
+    AllTabs,
+    Folder(&'a str),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn format_results_header(
+    scope: ResultsScope<'_>,
+    query: &str,
+    options: SearchOptions,
+    total: usize,
+    shown: usize,
+    container_count: usize,
+    truncated: bool,
+    in_progress: bool,
+) -> String {
+    let preview_limit = match scope {
+        ResultsScope::Document | ResultsScope::Selection => 60,
+        ResultsScope::AllTabs | ResultsScope::Folder(_) => 50,
+    };
+    let query_preview = compact_preview(query, preview_limit);
+    let mode_tag = if options.regex { " (regex)" } else { "" };
+    let plural = if total == 1 { "" } else { "es" };
+    let shown_plural = if shown == 1 { "" } else { "es" };
+    match scope {
+        ResultsScope::Document => {
+            if truncated {
+                format!(
+                    "Find all{mode_tag}: \"{query_preview}\" — {total} matches (showing first {shown}) · click a result to jump"
+                )
+            } else {
+                format!(
+                    "Find all{mode_tag}: \"{query_preview}\" — {total} match{plural} · click a result to jump"
+                )
+            }
+        }
+        ResultsScope::Selection => {
+            if truncated {
+                format!(
+                    "Find all (in selection){mode_tag}: \"{query_preview}\" — {total} matches (showing first {shown}) · click a result to jump"
+                )
+            } else {
+                format!(
+                    "Find all (in selection){mode_tag}: \"{query_preview}\" — {total} match{plural} · click a result to jump"
+                )
+            }
+        }
+        ResultsScope::AllTabs => {
+            let tab_s = if container_count == 1 { "" } else { "s" };
+            if truncated {
+                format!(
+                    "Find in all tabs{mode_tag}: \"{query_preview}\" — {total} matches (showing first {shown}) in {container_count} tab{tab_s} · click to jump"
+                )
+            } else {
+                format!(
+                    "Find in all tabs{mode_tag}: \"{query_preview}\" — {total} match{plural} in {container_count} tab{tab_s} · click to jump"
+                )
+            }
+        }
+        ResultsScope::Folder(name) => {
+            if in_progress {
+                format!(
+                    "Find in folder \"{name}\"{mode_tag}: \"{query_preview}\" — searching… {shown} match{shown_plural} so far"
+                )
+            } else {
+                let file_s = if container_count == 1 { "" } else { "s" };
+                if truncated {
+                    format!(
+                        "Find in folder \"{name}\"{mode_tag}: \"{query_preview}\" — {total}+ matches (showing first {shown}) in {container_count} file{file_s} · click to jump"
+                    )
+                } else {
+                    format!(
+                        "Find in folder \"{name}\"{mode_tag}: \"{query_preview}\" — {total} match{plural} in {container_count} file{file_s} · click to jump"
+                    )
+                }
+            }
+        }
+    }
+}
+
+pub fn format_folder_row(rel_path: &str, line: usize, snippet: &str) -> String {
+    format!("{rel_path}:{line} |  {snippet}")
+}
+
+/// Formats selected Results drawer rows for clipboard copy (`\r\n` joined).
+/// Returns `None` if no valid rows are selected.
+pub fn format_copied_results(rows: &[String], selected_indices: &[usize]) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::with_capacity(selected_indices.len());
+    for &idx in selected_indices {
+        if let Some(row) = rows.get(idx) {
+            parts.push(row.as_str());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\r\n"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded-parallel Find in Folder
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_FOLDER_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub const DEFAULT_FOLDER_MAX_FILES: usize = 50_000;
+pub const MAX_FOLDER_WORKERS: usize = 4;
+const BINARY_SNIFF_BYTES: usize = 8 * 1024;
+const FOLDER_QUEUE_BOUND: usize = 128;
+const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".hg", ".svn"];
+
+pub fn default_folder_workers() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, MAX_FOLDER_WORKERS))
+}
+
+#[derive(Clone, Debug)]
+pub struct FolderSearchConfig {
+    pub max_hits: usize,
+    pub max_file_bytes: u64,
+    pub max_files: usize,
+    pub max_workers: usize,
+    pub max_snippet_chars: usize,
+}
+
+impl Default for FolderSearchConfig {
+    fn default() -> Self {
+        Self {
+            max_hits: 2_000,
+            max_file_bytes: DEFAULT_FOLDER_MAX_FILE_BYTES,
+            max_files: DEFAULT_FOLDER_MAX_FILES,
+            max_workers: default_folder_workers(),
+            max_snippet_chars: 120,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderMatch {
+    pub path: std::path::PathBuf,
+    pub rel_path: String,
+    pub line: usize,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub utf16_start: i32,
+    pub utf16_end: i32,
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderSearchStats {
+    pub total_hits: usize,
+    pub files_scanned: usize,
+    pub files_with_hits: usize,
+    pub skipped_binary: usize,
+    pub skipped_large: usize,
+    pub skipped_errors: usize,
+    pub cancelled: bool,
+    pub truncated: bool,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderSearchResult {
+    pub hits: Vec<FolderMatch>,
+    pub stats: FolderSearchStats,
+}
+
+#[derive(Clone, Debug)]
+pub struct FolderSearchBatch {
+    pub new_hits: Vec<FolderMatch>,
+    pub stats: FolderSearchStats,
+    pub done: bool,
+}
+
+fn should_skip_dir(name: &std::ffi::OsStr) -> bool {
+    let Some(s) = name.to_str() else {
+        return false;
+    };
+    SKIP_DIRS.iter().any(|skip| s.eq_ignore_ascii_case(skip))
+}
+
+enum ReadTextOutcome {
+    Text(String),
+    Binary,
+    TooLarge,
+}
+
+fn read_searchable_text(
+    path: &std::path::Path,
+    max_file_bytes: u64,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<ReadTextOutcome> {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Ok(ReadTextOutcome::Binary);
+    }
+    if meta.len() > max_file_bytes {
+        return Ok(ReadTextOutcome::TooLarge);
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "cancelled",
+        ));
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut sniff = vec![0u8; BINARY_SNIFF_BYTES.min(meta.len() as usize)];
+    let mut sniff_len = 0usize;
+    while sniff_len < sniff.len() {
+        let n = file.read(&mut sniff[sniff_len..])?;
+        if n == 0 {
+            break;
+        }
+        sniff_len += n;
+    }
+    sniff.truncate(sniff_len);
+    let is_utf16_le = sniff.starts_with(&[0xFF, 0xFE]);
+    let is_utf16_be = !is_utf16_le && sniff.starts_with(&[0xFE, 0xFF]);
+    if !is_utf16_le && !is_utf16_be && sniff.contains(&0) {
+        return Ok(ReadTextOutcome::Binary);
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "cancelled",
+        ));
+    }
+
+    let mut bytes = sniff;
+    let remaining_cap = max_file_bytes.saturating_sub(bytes.len() as u64) + 1;
+    let mut rest = file.take(remaining_cap);
+    rest.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_file_bytes {
+        return Ok(ReadTextOutcome::TooLarge);
+    }
+
+    if is_utf16_le || is_utf16_be {
+        let payload = &bytes[2..];
+        if payload.len() % 2 != 0 {
+            return Ok(ReadTextOutcome::Binary);
+        }
+        let units: Vec<u16> = payload
+            .chunks_exact(2)
+            .map(|c| {
+                if is_utf16_le {
+                    u16::from_le_bytes([c[0], c[1]])
+                } else {
+                    u16::from_be_bytes([c[0], c[1]])
+                }
+            })
+            .collect();
+        let Ok(text) = String::from_utf16(&units) else {
+            return Ok(ReadTextOutcome::Binary);
+        };
+        if text.contains('\0') {
+            return Ok(ReadTextOutcome::Binary);
+        }
+        return Ok(ReadTextOutcome::Text(normalize_newlines_owned(text)));
+    }
+
+    if bytes.contains(&0) {
+        return Ok(ReadTextOutcome::Binary);
+    }
+    let payload = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let Ok(text) = std::str::from_utf8(payload) else {
+        return Ok(ReadTextOutcome::Binary);
+    };
+    Ok(ReadTextOutcome::Text(normalize_newlines(text)))
+}
+
+fn format_rel_path(root: &std::path::Path, path: &std::path::Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(test)]
+pub fn search_folder(
+    root: &std::path::Path,
+    query: &str,
+    options: SearchOptions,
+    config: &FolderSearchConfig,
+    cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<FolderSearchResult, String> {
+    let mut out = FolderSearchResult::default();
+    search_folder_with_progress(root, query, options, config, cancelled, |batch| {
+        out.hits.extend(batch.new_hits);
+        out.stats = batch.stats;
+    })?;
+    out.hits.sort_by(|a, b| {
+        a.rel_path
+            .cmp(&b.rel_path)
+            .then(a.line.cmp(&b.line))
+            .then(a.byte_start.cmp(&b.byte_start))
+    });
+    Ok(out)
+}
+
+/// Walks `root` recursively across at most `MAX_FOLDER_WORKERS` worker threads,
+/// skipping binary files, huge files, `.git`/`target`/`node_modules`/`.hg`/`.svn`,
+/// and symlink loops. Streams batches of matches via `on_batch` and always finishes
+/// with a final batch where `done == true`.
+pub fn search_folder_with_progress(
+    root: &std::path::Path,
+    query: &str,
+    options: SearchOptions,
+    config: &FolderSearchConfig,
+    cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mut on_batch: impl FnMut(FolderSearchBatch),
+) -> Result<(), String> {
+    use std::collections::HashSet;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    if !root.is_dir() {
+        return Err(format!("Folder does not exist: {}", root.display()));
+    }
+    let compiled = Arc::new(CompiledQuery::compile(query, options)?);
+    let worker_count = config.max_workers.clamp(1, MAX_FOLDER_WORKERS);
+    let max_hits = config.max_hits;
+    let max_file_bytes = config.max_file_bytes;
+    let max_snippet_chars = config.max_snippet_chars;
+    let hit_cap_reached = Arc::new(AtomicBool::new(false));
+    let shared_stats = Arc::new(Mutex::new(FolderSearchStats::default()));
+    let (batch_tx, batch_rx) = mpsc::channel::<FolderSearchBatch>();
+    let (path_tx, path_rx) = mpsc::sync_channel::<std::path::PathBuf>(FOLDER_QUEUE_BOUND);
+    let path_rx = Arc::new(Mutex::new(path_rx));
+    let root_owned = root.to_path_buf();
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let compiled = Arc::clone(&compiled);
+            let path_rx = Arc::clone(&path_rx);
+            let batch_tx = batch_tx.clone();
+            let shared_stats = Arc::clone(&shared_stats);
+            let hit_cap_reached = Arc::clone(&hit_cap_reached);
+            let cancelled = Arc::clone(cancelled);
+            let root_ref = root_owned.as_path();
+            handles.push(scope.spawn(move || {
+                loop {
+                    if cancelled.load(Ordering::Relaxed) || hit_cap_reached.load(Ordering::Relaxed)
+                    {
+                        break;
+                    }
+                    let next = {
+                        let Ok(rx) = path_rx.lock() else {
+                            break;
+                        };
+                        rx.recv().ok()
+                    };
+                    let Some(path) = next else {
+                        break;
+                    };
+                    if cancelled.load(Ordering::Relaxed) || hit_cap_reached.load(Ordering::Relaxed)
+                    {
+                        break;
+                    }
+                    let text = match read_searchable_text(&path, max_file_bytes, &cancelled) {
+                        Ok(ReadTextOutcome::Text(text)) => text,
+                        Ok(ReadTextOutcome::Binary) => {
+                            if let Ok(mut s) = shared_stats.lock() {
+                                s.skipped_binary += 1;
+                            }
+                            continue;
+                        }
+                        Ok(ReadTextOutcome::TooLarge) => {
+                            if let Ok(mut s) = shared_stats.lock() {
+                                s.skipped_large += 1;
+                            }
+                            continue;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => break,
+                        Err(_) => {
+                            if let Ok(mut s) = shared_stats.lock() {
+                                s.skipped_errors += 1;
+                            }
+                            continue;
+                        }
+                    };
+
+                    let bounded = compiled.find_all_bounded(&text, max_hits);
+                    let mut new_hits = Vec::new();
+                    let snapshot = {
+                        let Ok(mut s) = shared_stats.lock() else {
+                            break;
+                        };
+                        s.files_scanned += 1;
+                        if bounded.total > 0 {
+                            let retained_so_far = s.total_hits.min(max_hits);
+                            let remaining = max_hits.saturating_sub(retained_so_far);
+                            if remaining > 0 {
+                                s.files_with_hits += 1;
+                                let take = bounded.matches.len().min(remaining);
+                                let slice = &bounded.matches[..take];
+                                let infos =
+                                    extract_match_line_infos(&text, slice, max_snippet_chars);
+                                let u16_ranges = matches_to_utf16(&text, slice);
+                                let rel_path = format_rel_path(root_ref, &path);
+                                new_hits.reserve(take);
+                                for ((m, info), &(utf16_start, utf16_end)) in
+                                    slice.iter().zip(infos).zip(u16_ranges.iter())
+                                {
+                                    new_hits.push(FolderMatch {
+                                        path: path.clone(),
+                                        rel_path: rel_path.clone(),
+                                        line: info.line,
+                                        byte_start: m.byte_start,
+                                        byte_end: m.byte_end,
+                                        utf16_start,
+                                        utf16_end,
+                                        snippet: info.snippet,
+                                    });
+                                }
+                            }
+                            s.total_hits += bounded.total;
+                            if bounded.total > remaining
+                                || retained_so_far + bounded.matches.len().min(remaining)
+                                    >= max_hits
+                            {
+                                s.truncated = true;
+                                hit_cap_reached.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        s.clone()
+                    };
+
+                    if !new_hits.is_empty() {
+                        let _ = batch_tx.send(FolderSearchBatch {
+                            new_hits,
+                            stats: snapshot,
+                            done: false,
+                        });
+                    }
+                }
+            }));
+        }
+        drop(batch_tx);
+        drop(path_rx);
+
+        // Drain any completed batches while walking on the coordinator thread so
+        // progress streams without unbounded buffering.
+        let drain_ready = |on_batch: &mut dyn FnMut(FolderSearchBatch)| {
+            while let Ok(batch) = batch_rx.try_recv() {
+                on_batch(batch);
+            }
+        };
+
+        let mut stack = vec![root_owned.clone()];
+        let mut visited_dirs = HashSet::new();
+        let mut files_queued = 0usize;
+        while let Some(dir) = stack.pop() {
+            drain_ready(&mut on_batch);
+            if cancelled.load(Ordering::Relaxed)
+                || hit_cap_reached.load(Ordering::Relaxed)
+                || files_queued >= config.max_files
+            {
+                break;
+            }
+            let Ok(canon) = std::fs::canonicalize(&dir) else {
+                if let Ok(mut s) = shared_stats.lock() {
+                    s.skipped_errors += 1;
+                }
+                continue;
+            };
+            if !visited_dirs.insert(canon) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                if let Ok(mut s) = shared_stats.lock() {
+                    s.skipped_errors += 1;
+                }
+                continue;
+            };
+            let mut dirs = Vec::new();
+            let mut files = Vec::new();
+            for entry in entries.flatten() {
+                if cancelled.load(Ordering::Relaxed) || hit_cap_reached.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let entry_path = entry.path();
+                if ft.is_dir() {
+                    if !should_skip_dir(&entry.file_name()) {
+                        dirs.push(entry_path);
+                    }
+                } else if ft.is_file() {
+                    files.push(entry_path);
+                }
+            }
+            dirs.sort();
+            files.sort();
+            for subdir in dirs.into_iter().rev() {
+                stack.push(subdir);
+            }
+            for file_path in files {
+                if cancelled.load(Ordering::Relaxed)
+                    || hit_cap_reached.load(Ordering::Relaxed)
+                    || files_queued >= config.max_files
+                {
+                    break;
+                }
+                files_queued += 1;
+                if path_tx.send(file_path).is_err() {
+                    break;
+                }
+                drain_ready(&mut on_batch);
+            }
+        }
+        drop(path_tx);
+
+        for batch in batch_rx {
+            on_batch(batch);
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+
+    let mut final_stats = shared_stats.lock().map(|s| s.clone()).unwrap_or_default();
+    if cancelled.load(Ordering::Relaxed) {
+        final_stats.cancelled = true;
+    }
+    on_batch(FolderSearchBatch {
+        new_hits: Vec::new(),
+        stats: final_stats,
+        done: true,
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "search_tests.rs"]
 mod tests;
@@ -1895,5 +2443,313 @@ mod bl150_tests {
         let (count, out) = hit.replace_all_bounded_opt("abc def", "XYZ", 100).unwrap();
         assert_eq!(count, 1);
         assert_eq!(out.as_deref(), Some("XYZ def"));
+    }
+}
+
+#[cfg(test)]
+mod bl159_tests {
+    use super::*;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    #[test]
+    fn results_header_distinguishes_all_scopes() {
+        let opts = SearchOptions::default();
+        let regex_opts = SearchOptions {
+            regex: true,
+            ..opts
+        };
+
+        let doc_hdr =
+            format_results_header(ResultsScope::Document, "foo", opts, 3, 3, 1, false, false);
+        assert!(doc_hdr.starts_with("Find all: \"foo\""));
+        assert!(!doc_hdr.contains("in selection"));
+
+        let sel_hdr =
+            format_results_header(ResultsScope::Selection, "foo", opts, 1, 1, 1, false, false);
+        assert!(sel_hdr.starts_with("Find all (in selection): \"foo\""));
+        assert!(sel_hdr.contains("1 match "));
+
+        let sel_trunc = format_results_header(
+            ResultsScope::Selection,
+            "foo",
+            regex_opts,
+            2500,
+            2000,
+            1,
+            true,
+            false,
+        );
+        assert!(sel_trunc.starts_with("Find all (in selection) (regex):"));
+        assert!(sel_trunc.contains("showing first 2000"));
+
+        let tabs_hdr = format_results_header(
+            ResultsScope::AllTabs,
+            "hit",
+            opts,
+            2700,
+            2000,
+            2,
+            true,
+            false,
+        );
+        assert!(tabs_hdr.contains("Find in all tabs:"));
+        assert!(tabs_hdr.contains("2700 matches"));
+        assert!(tabs_hdr.contains("showing first 2000"));
+        assert!(tabs_hdr.contains("in 2 tabs"));
+
+        let folder_prog = format_results_header(
+            ResultsScope::Folder("repo"),
+            "todo",
+            opts,
+            5,
+            5,
+            2,
+            false,
+            true,
+        );
+        assert!(folder_prog.contains("Find in folder \"repo\""));
+        assert!(folder_prog.contains("searching…"));
+
+        let folder_done = format_results_header(
+            ResultsScope::Folder("repo"),
+            "todo",
+            opts,
+            5,
+            5,
+            2,
+            false,
+            false,
+        );
+        assert!(folder_done.contains("Find in folder \"repo\""));
+        assert!(folder_done.contains("5 matches in 2 files"));
+    }
+
+    #[test]
+    fn format_copied_results_handles_empty_and_out_of_bounds() {
+        let rows = vec![
+            "a.rs:1 |  alpha".to_owned(),
+            "b.rs:2 |  beta".to_owned(),
+            "c.rs:3 |  gamma".to_owned(),
+        ];
+        assert_eq!(format_copied_results(&rows, &[]), None);
+        assert_eq!(format_copied_results(&rows, &[99]), None);
+        assert_eq!(
+            format_copied_results(&rows, &[1]),
+            Some("b.rs:2 |  beta".to_owned())
+        );
+        assert_eq!(
+            format_copied_results(&rows, &[0, 99, 2]),
+            Some("a.rs:1 |  alpha\r\nc.rs:3 |  gamma".to_owned())
+        );
+    }
+
+    #[test]
+    fn parallel_folder_search_skips_binary_ignored_dirs_and_large_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+
+        std::fs::write(root.join("src/a.txt"), "one\nNEEDLE here\nthree\n").unwrap();
+        std::fs::write(root.join("src/nested/b.rs"), "fn f() { // needle }\n").unwrap();
+        std::fs::write(root.join(".git/config"), "needle in git\n").unwrap();
+        std::fs::write(root.join("target/debug/out.txt"), "needle in target\n").unwrap();
+        std::fs::write(
+            root.join("node_modules/pkg/index.js"),
+            "needle in node_modules\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("bin.dat"), b"needle\0binary\n").unwrap();
+        std::fs::write(root.join("late_nul.dat"), {
+            let mut v = vec![b'a'; BINARY_SNIFF_BYTES + 128];
+            v[BINARY_SNIFF_BYTES + 10] = 0;
+            v.extend_from_slice(b"needle");
+            v
+        })
+        .unwrap();
+        std::fs::write(
+            root.join("huge.txt"),
+            "needle ".repeat((BINARY_SNIFF_BYTES / 7) + 512),
+        )
+        .unwrap();
+
+        let cfg = FolderSearchConfig {
+            max_hits: 100,
+            max_file_bytes: (BINARY_SNIFF_BYTES + 1024) as u64,
+            max_files: 100,
+            max_workers: 4,
+            max_snippet_chars: 120,
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let res =
+            search_folder(root, "needle", SearchOptions::default(), &cfg, &cancelled).unwrap();
+        assert_eq!(res.hits.len(), 2);
+        assert_eq!(res.hits[0].rel_path, "src/a.txt");
+        assert_eq!(res.hits[0].line, 2);
+        assert_eq!(res.hits[1].rel_path, "src/nested/b.rs");
+        assert_eq!(res.hits[1].line, 1);
+        assert_eq!(res.stats.files_scanned, 2);
+        assert_eq!(res.stats.files_with_hits, 2);
+        assert_eq!(res.stats.skipped_binary, 2);
+        assert_eq!(res.stats.skipped_large, 1);
+        assert!(!res.stats.cancelled);
+        assert!(!res.stats.truncated);
+    }
+
+    #[test]
+    fn folder_search_respects_cancellation_and_hit_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for i in 0..20 {
+            std::fs::write(root.join(format!("file_{i:02}.txt")), "hit\nhit\nhit\n").unwrap();
+        }
+
+        // Pre-cancelled search returns cancelled with 0 hits.
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let res = search_folder(
+            root,
+            "hit",
+            SearchOptions::default(),
+            &FolderSearchConfig::default(),
+            &cancelled,
+        )
+        .unwrap();
+        assert!(res.stats.cancelled);
+        assert!(res.hits.is_empty());
+
+        // Hit cap bounds retained hits and sets truncated.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cfg = FolderSearchConfig {
+            max_hits: 5,
+            max_workers: 4,
+            ..Default::default()
+        };
+        let res = search_folder(root, "hit", SearchOptions::default(), &cfg, &cancelled).unwrap();
+        assert_eq!(res.hits.len(), 5);
+        assert!(res.stats.truncated);
+        assert!(res.stats.total_hits >= 5);
+    }
+
+    #[test]
+    fn folder_search_maps_utf16_offsets_with_bom_crlf_and_emoji() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // UTF-8 BOM + "café 😀\r\nTARGET end"
+        // Normalized BOM-stripped text: "café 😀\nTARGET end"
+        // UTF-16 units: c(1) a(1) f(1) é(1) ' '(1) 😀(2) '\n'(1) => 8; "TARGET" => 8..14
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice("café 😀\r\nTARGET end".as_bytes());
+        std::fs::write(root.join("utf8.txt"), bytes).unwrap();
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let res = search_folder(
+            root,
+            "TARGET",
+            SearchOptions::default(),
+            &FolderSearchConfig::default(),
+            &cancelled,
+        )
+        .unwrap();
+        assert_eq!(res.hits.len(), 1);
+        let hit = &res.hits[0];
+        assert_eq!(hit.line, 2);
+        assert_eq!(hit.utf16_start, 8);
+        assert_eq!(hit.utf16_end, 14);
+        assert_eq!(hit.snippet, "TARGET end");
+
+        // UTF-16LE BOM file is also searchable with accurate UTF-16 offsets.
+        let mut u16_bytes = vec![0xFF, 0xFE];
+        for unit in "hi 😀\r\nTARGET!".encode_utf16() {
+            u16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(root.join("utf16.txt"), u16_bytes).unwrap();
+        let res2 = search_folder(
+            root,
+            "TARGET",
+            SearchOptions::default(),
+            &FolderSearchConfig {
+                max_workers: 1,
+                ..Default::default()
+            },
+            &cancelled,
+        )
+        .unwrap();
+        let u16_hit = res2
+            .hits
+            .iter()
+            .find(|h| h.rel_path == "utf16.txt")
+            .unwrap();
+        assert_eq!(u16_hit.line, 2);
+        // h(1) i(1) ' '(1) 😀(2) '\n'(1) => 6; "TARGET" => 6..12
+        assert_eq!(u16_hit.utf16_start, 6);
+        assert_eq!(u16_hit.utf16_end, 12);
+    }
+
+    #[test]
+    fn folder_search_rejects_missing_dir_and_invalid_regex() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let missing = std::env::temp_dir().join("lightpad_definitely_missing_folder_bl159");
+        assert!(
+            search_folder(
+                &missing,
+                "x",
+                SearchOptions::default(),
+                &FolderSearchConfig::default(),
+                &cancelled,
+            )
+            .is_err()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            search_folder(
+                dir.path(),
+                "(unclosed",
+                SearchOptions {
+                    regex: true,
+                    ..Default::default()
+                },
+                &FolderSearchConfig::default(),
+                &cancelled,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn folder_search_completes_without_deadlock_when_hit_cap_fills_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        // More than FOLDER_QUEUE_BOUND (128) files so workers exiting early on hit cap
+        // would deadlock `path_tx.send` if the coordinator retained its `path_rx` clone.
+        for i in 0..180usize {
+            std::fs::write(
+                dir.path().join(format!("f_{i:03}.txt")),
+                "alpha needle beta\nalpha needle gamma\n",
+            )
+            .unwrap();
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let root = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = search_folder(
+                &root,
+                "needle",
+                SearchOptions::default(),
+                &FolderSearchConfig {
+                    max_hits: 5,
+                    ..Default::default()
+                },
+                &cancelled,
+            );
+            let _ = tx.send(res);
+        });
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("folder search must not deadlock when hit cap triggers early worker exit")
+            .unwrap();
+        assert!(res.stats.truncated);
+        assert_eq!(res.hits.len(), 5);
     }
 }

@@ -211,6 +211,10 @@ impl App {
                     win.chrome
                         .invalidate_gutter(hwnd, win.gutter_width, editor_top, editor_h);
                 }
+                if editor::zoom(win.active_edit()).is_some_and(|z| z != win.zoom) {
+                    let c = client(hwnd);
+                    win.chrome.invalidate_status(hwnd, c.right, c.bottom);
+                }
                 win.sync_preview_scroll();
             }
             _ if code == EN_CHANGE => {

@@ -1,12 +1,23 @@
-//! Find-all / cross-tab search results, results drawer UI, stale tracking and jumping to matches.
+//! Find-all / cross-tab / folder search results, results drawer UI, copy, stale tracking and jumping to matches.
 
 use super::*;
 use crate::window::search_ui::{PagedSearchHandle, clamped_selection_bytes};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum MatchTarget {
-    Edit { start: i32, end: i32 },
-    Large { offset: u64, byte_len: usize },
+    Edit {
+        start: i32,
+        end: i32,
+    },
+    Large {
+        offset: u64,
+        byte_len: usize,
+    },
+    File {
+        path: PathBuf,
+        utf16_start: i32,
+        utf16_end: i32,
+    },
 }
 
 #[derive(Clone)]
@@ -21,10 +32,36 @@ pub(super) struct SearchResults {
     pub(super) query: String,
     pub(super) options: SearchOptions,
     pub(super) cross_tab: bool,
+    pub(super) folder: Option<PathBuf>,
     pub(super) stale: bool,
     pub(super) hits: Vec<SearchHit>,
     pub(super) header: String,
     pub(super) rows: Vec<String>,
+}
+
+struct ActiveFolderSearch {
+    request_id: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+thread_local! {
+    static FOLDER_SEARCHES: RefCell<HashMap<u64, ActiveFolderSearch>> = RefCell::new(HashMap::new());
+}
+
+pub(super) fn cancel_folder_search(window_id: u64) {
+    FOLDER_SEARCHES.with(|map| {
+        if let Some(active) = map.borrow_mut().remove(&window_id) {
+            active.cancelled.store(true, Ordering::Relaxed);
+        }
+    });
+}
+
+fn folder_label(folder: &Path) -> String {
+    folder
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| folder.to_string_lossy().into_owned())
 }
 
 impl SearchResults {
@@ -49,6 +86,7 @@ impl Window {
 
     pub(super) fn refresh_results_controls(&self) {
         let list = self.controls.results_list;
+        let prev_sel = message(list, LB_GETCURSEL, 0, 0);
         message(list, WM_SETREDRAW, 0, 0);
         message(list, LB_RESETCONTENT, 0, 0);
         if let Some(res) = self.active_results() {
@@ -67,6 +105,9 @@ impl Window {
                     (max_chars * self.chrome.scale(8) as usize).min(4096),
                     0,
                 );
+                if prev_sel >= 0 && (prev_sel as usize) < res.rows.len() {
+                    message(list, LB_SETCURSEL, prev_sel as usize, 0);
+                }
             } else {
                 message(list, LB_SETHORIZONTALEXTENT, 0, 0);
             }
@@ -78,6 +119,7 @@ impl Window {
     }
 
     pub(super) fn set_tab_results(&mut self, results: Option<SearchResults>) {
+        cancel_folder_search(self.id);
         self.cross_tab_results = None;
         if let Some(tab) = self.selected_mut() {
             tab.search.results = results;
@@ -87,12 +129,14 @@ impl Window {
     }
 
     pub(super) fn set_cross_tab_results(&mut self, results: Option<SearchResults>) {
+        cancel_folder_search(self.id);
         self.cross_tab_results = results;
         self.refresh_results_controls();
         self.layout();
     }
 
     pub(super) fn clear_active_results(&mut self) {
+        cancel_folder_search(self.id);
         if self.cross_tab_results.is_some() {
             self.cross_tab_results = None;
         } else if let Some(tab) = self.selected_mut() {
@@ -103,7 +147,402 @@ impl Window {
     }
 }
 
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init() -> Self {
+        let hr = unsafe {
+            windows_sys::Win32::System::Com::CoInitializeEx(
+                null(),
+                windows_sys::Win32::System::Com::COINIT_APARTMENTTHREADED as u32,
+            )
+        };
+        Self(hr == S_OK || hr == S_FALSE)
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows_sys::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+unsafe extern "system" fn browse_folder_callback(
+    hwnd: HWND,
+    msg: u32,
+    _lparam: LPARAM,
+    data: LPARAM,
+) -> i32 {
+    if msg == BFFM_INITIALIZED && data != 0 {
+        unsafe { SendMessageW(hwnd, BFFM_SETSELECTIONW, 1, data) };
+    }
+    0
+}
+
+pub(super) fn pick_folder_dialog(owner: HWND, initial: Option<&Path>) -> Option<PathBuf> {
+    let _com = ComGuard::init();
+    let initial_wide = initial.filter(|p| p.is_dir()).map(wide);
+    let title = wide("Choose a folder to search");
+    let bi = BROWSEINFOW {
+        hwndOwner: owner,
+        pidlRoot: null_mut(),
+        pszDisplayName: null_mut(),
+        lpszTitle: title.as_ptr(),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_NONEWFOLDERBUTTON | BIF_EDITBOX,
+        lpfn: Some(browse_folder_callback),
+        lParam: initial_wide.as_ref().map_or(0, |w| w.as_ptr() as isize),
+        iImage: 0,
+    };
+    let pidl = unsafe { SHBrowseForFolderW(&bi) };
+    if pidl.is_null() {
+        return None;
+    }
+    let mut path_buf = vec![0u16; 32_768];
+    let ok = unsafe { SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) };
+    unsafe { windows_sys::Win32::System::Com::CoTaskMemFree(pidl.cast()) };
+    if ok == 0 {
+        return None;
+    }
+    let len = path_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(path_buf.len());
+    (len > 0).then(|| PathBuf::from(OsString::from_wide(&path_buf[..len])))
+}
+
 impl App {
+    pub(super) fn run_find_in_folder(&mut self, win_idx: usize) {
+        let win = &mut self.windows[win_idx];
+        if matches!(win.panel(), Panel::Hidden | Panel::GoTo) || win.query_text().is_empty() {
+            win.show_panel(Panel::Find);
+            if self.windows[win_idx].query_text().is_empty() {
+                self.windows[win_idx].set_notice("Enter a search query, then run Find in Folder");
+                return;
+            }
+        }
+        let window_id = self.windows[win_idx].id;
+        let hwnd = self.windows[win_idx].hwnd;
+        let initial = self.windows[win_idx]
+            .selected()
+            .and_then(|t| t.path.as_deref())
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        self.deferred.push_back(ModalTask::FindInFolder {
+            window_id,
+            hwnd,
+            initial,
+        });
+    }
+
+    pub(super) fn find_in_folder(&mut self, win_idx: usize, folder: PathBuf) {
+        if !folder.is_dir() {
+            self.windows[win_idx]
+                .set_notice(format!("Folder does not exist: {}", folder.display()));
+            return;
+        }
+        let query = self.windows[win_idx].query_text();
+        if query.is_empty() {
+            self.windows[win_idx].show_panel(Panel::Find);
+            return;
+        }
+        self.find_history.push(&query);
+        let options = self.windows[win_idx].search_options();
+        if self.windows[win_idx]
+            .compile_panel_query(&query, options)
+            .is_none()
+        {
+            self.windows[win_idx].set_cross_tab_results(None);
+            return;
+        }
+        let request_id = self.id();
+        let window_id = self.windows[win_idx].id;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let label = folder_label(&folder);
+        let header = search::format_results_header(
+            search::ResultsScope::Folder(&label),
+            &query,
+            options,
+            0,
+            0,
+            0,
+            false,
+            true,
+        );
+        {
+            let win = &mut self.windows[win_idx];
+            win.notice = format!("Searching in \"{label}\"…");
+            win.set_cross_tab_results(Some(SearchResults {
+                query: query.clone(),
+                options,
+                cross_tab: false,
+                folder: Some(folder.clone()),
+                stale: false,
+                hits: Vec::new(),
+                header,
+                rows: Vec::new(),
+            }));
+        }
+        FOLDER_SEARCHES.with(|map| {
+            map.borrow_mut().insert(
+                window_id,
+                ActiveFolderSearch {
+                    request_id,
+                    cancelled: Arc::clone(&cancelled),
+                },
+            );
+        });
+        let worker = self.worker();
+        let config = search::FolderSearchConfig {
+            max_hits: MAX_SEARCH_ALL_HITS,
+            ..Default::default()
+        };
+        let folder_for_thread = folder.clone();
+        let query_for_thread = query.clone();
+        let spawned = thread::Builder::new()
+            .name("lightpad-folder-search".into())
+            .spawn(move || {
+                let mut last_send = Instant::now();
+                let mut pending_hits: Vec<search::FolderMatch> = Vec::new();
+                let mut last_stats = search::FolderSearchStats::default();
+                let result = search::search_folder_with_progress(
+                    &folder_for_thread,
+                    &query_for_thread,
+                    options,
+                    &config,
+                    &cancelled,
+                    |batch| {
+                        last_stats = batch.stats;
+                        if !batch.new_hits.is_empty() {
+                            pending_hits.extend(batch.new_hits);
+                        }
+                        if batch.done
+                            || (!pending_hits.is_empty()
+                                && last_send.elapsed() >= Duration::from_millis(120))
+                        {
+                            let send_hits = std::mem::take(&mut pending_hits);
+                            worker.send(Job::FolderSearched {
+                                window: window_id,
+                                request_id,
+                                folder: folder_for_thread.clone(),
+                                query: query_for_thread.clone(),
+                                options,
+                                batch: search::FolderSearchBatch {
+                                    new_hits: send_hits,
+                                    stats: last_stats.clone(),
+                                    done: batch.done,
+                                },
+                            });
+                            last_send = Instant::now();
+                        }
+                    },
+                );
+                if let Err(err) = result {
+                    worker.send(Job::FolderSearched {
+                        window: window_id,
+                        request_id,
+                        folder: folder_for_thread,
+                        query: query_for_thread,
+                        options,
+                        batch: search::FolderSearchBatch {
+                            new_hits: Vec::new(),
+                            stats: search::FolderSearchStats {
+                                cancelled: true,
+                                ..last_stats
+                            },
+                            done: true,
+                        },
+                    });
+                    let _ = err;
+                }
+            });
+        if spawned.is_err() {
+            cancel_folder_search(window_id);
+            self.windows[win_idx].set_cross_tab_results(None);
+            self.windows[win_idx].set_notice("Couldn't start folder search worker");
+        }
+    }
+
+    pub(super) fn finish_folder_searched(
+        &mut self,
+        window_id: u64,
+        request_id: u64,
+        folder: PathBuf,
+        query: String,
+        options: SearchOptions,
+        batch: search::FolderSearchBatch,
+    ) {
+        let is_current = FOLDER_SEARCHES.with(|map| {
+            let mut map = map.borrow_mut();
+            match map.get(&window_id) {
+                Some(active) if active.request_id == request_id => {
+                    if batch.done {
+                        map.remove(&window_id);
+                    }
+                    true
+                }
+                _ => false,
+            }
+        });
+        if !is_current {
+            return;
+        }
+        let Some(win_idx) = self.index_by_id(window_id) else {
+            cancel_folder_search(window_id);
+            return;
+        };
+        let label = folder_label(&folder);
+        let query_preview = search::compact_preview(&query, 50);
+        let stats = batch.stats;
+        let win = &mut self.windows[win_idx];
+
+        if batch.done && stats.total_hits == 0 && !stats.cancelled {
+            win.cross_tab_results = None;
+            win.refresh_results_controls();
+            win.notice = format!(
+                "No matches for \"{query_preview}\" in \"{label}\" ({} file{} scanned)",
+                stats.files_scanned,
+                if stats.files_scanned == 1 { "" } else { "s" }
+            );
+            win.layout();
+            return;
+        }
+
+        let Some(res) = win.cross_tab_results.as_mut() else {
+            return;
+        };
+        let list = win.controls.results_list;
+        let prev_max_chars = res
+            .rows
+            .iter()
+            .map(|r| r.chars().count())
+            .max()
+            .unwrap_or(0);
+        let mut max_chars = prev_max_chars;
+        for m in batch.new_hits {
+            let row = search::format_folder_row(&m.rel_path, m.line, &m.snippet);
+            max_chars = max_chars.max(row.chars().count());
+            if !batch.done {
+                message(list, LB_ADDSTRING, 0, wide(&row).as_ptr() as isize);
+            }
+            res.rows.push(row);
+            res.hits.push(SearchHit {
+                tab_id: 0,
+                doc_revision: 0,
+                target: MatchTarget::File {
+                    path: m.path,
+                    utf16_start: m.utf16_start,
+                    utf16_end: m.utf16_end,
+                },
+            });
+        }
+        let shown = res.hits.len();
+        let header = if stats.cancelled {
+            format!(
+                "Find in folder \"{label}\"{}: \"{query_preview}\" — cancelled ({shown} match{} found)",
+                if options.regex { " (regex)" } else { "" },
+                if shown == 1 { "" } else { "es" }
+            )
+        } else {
+            search::format_results_header(
+                search::ResultsScope::Folder(&label),
+                &query,
+                options,
+                stats.total_hits,
+                shown,
+                stats.files_with_hits,
+                stats.truncated,
+                !batch.done,
+            )
+        };
+        res.header = header;
+        if batch.done {
+            if shown > 1 {
+                // Sort deterministically by (path, line, utf16_start) so line 2 precedes line 10.
+                let mut order: Vec<usize> = (0..res.rows.len()).collect();
+                let sort_key = |idx: usize| {
+                    let row_line = res.rows[idx]
+                        .split(" |  ")
+                        .next()
+                        .and_then(|prefix| prefix.rsplit_once(':'))
+                        .and_then(|(p, l)| Some((p, l.parse::<usize>().ok()?)));
+                    let u16_start = match &res.hits[idx].target {
+                        MatchTarget::File { utf16_start, .. } => *utf16_start,
+                        MatchTarget::Edit { start, .. } => *start,
+                        MatchTarget::Large { offset, .. } => (*offset).min(i32::MAX as u64) as i32,
+                    };
+                    match row_line {
+                        Some((p, l)) => (p, l, u16_start),
+                        None => (res.rows[idx].as_str(), 0, u16_start),
+                    }
+                };
+                order.sort_by(|&a, &b| sort_key(a).cmp(&sort_key(b)));
+                let sorted_rows: Vec<String> = order.iter().map(|&i| res.rows[i].clone()).collect();
+                let sorted_hits: Vec<SearchHit> =
+                    order.iter().map(|&i| res.hits[i].clone()).collect();
+                res.rows = sorted_rows;
+                res.hits = sorted_hits;
+            }
+            win.refresh_results_controls();
+        } else {
+            unsafe { SetWindowTextW(win.controls.results_header, wide(&res.header).as_ptr()) };
+            if max_chars > prev_max_chars {
+                message(
+                    list,
+                    LB_SETHORIZONTALEXTENT,
+                    (max_chars * win.chrome.scale(8) as usize).min(4096),
+                    0,
+                );
+            }
+        }
+        if batch.done {
+            let mut extra = String::new();
+            if stats.skipped_binary > 0 {
+                extra.push_str(&format!(" · {} binary skipped", stats.skipped_binary));
+            }
+            if stats.skipped_large > 0 {
+                extra.push_str(&format!(" · {} large skipped", stats.skipped_large));
+            }
+            win.notice = if stats.cancelled {
+                format!(
+                    "Folder search cancelled ({shown} match{} found)",
+                    if shown == 1 { "" } else { "es" }
+                )
+            } else {
+                format!(
+                    "Found {} match{} in {} file{} ({} scanned){extra}",
+                    stats.total_hits,
+                    if stats.total_hits == 1 { "" } else { "es" },
+                    stats.files_with_hits,
+                    if stats.files_with_hits == 1 { "" } else { "s" },
+                    stats.files_scanned
+                )
+            };
+        }
+        refresh(win.hwnd);
+    }
+
+    pub(super) fn copy_selected_result(&mut self, win_idx: usize) {
+        let win = &self.windows[win_idx];
+        let sel = message(win.controls.results_list, LB_GETCURSEL, 0, 0);
+        if sel < 0 {
+            return;
+        }
+        let text = win
+            .active_results()
+            .and_then(|res| search::format_copied_results(&res.rows, &[sel as usize]));
+        let Some(text) = text else {
+            return;
+        };
+        let hwnd = win.hwnd;
+        if copy_to_clipboard(hwnd, &text) {
+            self.windows[win_idx].notice = "Copied search result to clipboard".into();
+            self.windows[win_idx].show_toast("✓ Copied result");
+            refresh(hwnd);
+        }
+    }
+
     pub(super) fn find_all(&mut self, win_idx: usize) {
         let request_id = self.id();
         let query = self.windows[win_idx].query_text();
@@ -171,7 +610,11 @@ impl App {
         let query_preview = search::compact_preview(&query, 60);
         if total == 0 {
             window.set_tab_results(None);
-            window.notice = format!("No matches for \"{query_preview}\"");
+            window.notice = if in_selection.is_some() {
+                format!("No matches for \"{query_preview}\" (in selection)")
+            } else {
+                format!("No matches for \"{query_preview}\"")
+            };
             refresh(window.hwnd);
             return;
         }
@@ -189,24 +632,34 @@ impl App {
             &mut rows,
         );
 
-        let truncated = total > hits.len();
-        let mode_tag = if options.regex { " (regex)" } else { "" };
-        let header = if truncated {
-            format!(
-                "Find all{mode_tag}: \"{query_preview}\" — {total} matches (showing first {}) · click a result to jump",
-                hits.len()
-            )
+        let scope = if in_selection.is_some() {
+            search::ResultsScope::Selection
         } else {
+            search::ResultsScope::Document
+        };
+        let header = search::format_results_header(
+            scope,
+            &query,
+            options,
+            total,
+            hits.len(),
+            1,
+            total > hits.len(),
+            false,
+        );
+        window.notice = if in_selection.is_some() {
             format!(
-                "Find all{mode_tag}: \"{query_preview}\" — {total} match{} · click a result to jump",
+                "Found {total} match{} (in selection)",
                 if total == 1 { "" } else { "es" }
             )
+        } else {
+            format!("Found {total} match{}", if total == 1 { "" } else { "es" })
         };
-        window.notice = format!("Found {total} match{}", if total == 1 { "" } else { "es" });
         window.set_tab_results(Some(SearchResults {
             query,
             options,
             cross_tab: false,
+            folder: None,
             stale: false,
             hits,
             header,
@@ -247,9 +700,9 @@ impl App {
     }
 
     pub(super) fn refresh_active_results(&mut self, win_idx: usize) {
-        let Some((query, options, cross_tab)) = self.windows[win_idx]
+        let Some((query, options, cross_tab, folder)) = self.windows[win_idx]
             .active_results()
-            .map(|r| (r.query.clone(), r.options, r.cross_tab))
+            .map(|r| (r.query.clone(), r.options, r.cross_tab, r.folder.clone()))
         else {
             return;
         };
@@ -282,7 +735,9 @@ impl App {
             }
             win.syncing_search_ui = false;
         }
-        if cross_tab {
+        if let Some(folder) = folder {
+            self.find_in_folder(win_idx, folder);
+        } else if cross_tab {
             self.find_all_tabs(win_idx);
         } else {
             self.find_all(win_idx);
@@ -305,7 +760,7 @@ impl App {
                     (
                         hit.tab_id,
                         hit.doc_revision,
-                        hit.target,
+                        hit.target.clone(),
                         res.query.clone(),
                         res.options,
                     )
@@ -314,6 +769,120 @@ impl App {
         else {
             return;
         };
+        if let MatchTarget::File {
+            path,
+            utf16_start,
+            utf16_end,
+        } = target
+        {
+            let canon = std::fs::canonicalize(&path).ok();
+            if let Some((target_win_idx, target_tab_pos)) =
+                self.find_open_path(&path, canon.as_deref())
+            {
+                if self.windows[target_win_idx].active != target_tab_pos {
+                    self.windows[target_win_idx].activate(target_tab_pos);
+                }
+                if target_win_idx != win_idx {
+                    unsafe { SetForegroundWindow(self.windows[target_win_idx].hwnd) };
+                }
+                if !self.windows[target_win_idx].tabs[target_tab_pos].is_read_only() {
+                    let edit = self.windows[target_win_idx].active_edit();
+                    let max = editor::length(edit);
+                    editor::select(
+                        edit,
+                        utf16_start.clamp(0, max),
+                        utf16_end.clamp(0, max),
+                        true,
+                    );
+                    unsafe { SetFocus(edit) };
+                }
+                refresh(self.windows[target_win_idx].hwnd);
+                return;
+            }
+            let window_id = self.windows[win_idx].id;
+            let request_id = self.id();
+            let req_cancelled = Arc::new(AtomicBool::new(false));
+            self.windows[win_idx].active_requests.insert(
+                request_id,
+                ActiveRequest {
+                    kind: RequestKind::Open {
+                        batch_id: request_id,
+                    },
+                    cancelled: Arc::clone(&req_cancelled),
+                },
+            );
+            let open_path = path.clone();
+            let late_path = path.clone();
+            let worker = self.worker();
+            let loaded = worker.run(
+                move || {
+                    let cancelled = || req_cancelled.load(Ordering::Relaxed);
+                    document::open_with_encoding(&open_path, None, cancelled, |_, _| {}).and_then(
+                        |opened| {
+                            let canonical = std::fs::canonicalize(&open_path).ok();
+                            match opened {
+                                Opened::Text {
+                                    text,
+                                    format,
+                                    stamp,
+                                } => Ok(Loaded::Text {
+                                    text,
+                                    format,
+                                    stamp,
+                                    canonical,
+                                }),
+                                Opened::Large(mut file) => {
+                                    let page = file.page(0)?;
+                                    Ok(Loaded::View {
+                                        file,
+                                        page,
+                                        canonical,
+                                    })
+                                }
+                            }
+                        },
+                    )
+                },
+                move |data| Job::Opened {
+                    window: window_id,
+                    request_id,
+                    path: late_path,
+                    data,
+                    replace: None,
+                },
+            );
+            let Some(data) = loaded else {
+                self.windows[win_idx].sync_pending_ui();
+                self.windows[win_idx].set_notice("Opening file…");
+                return;
+            };
+            self.windows[win_idx].active_requests.remove(&request_id);
+            self.windows[win_idx].sync_pending_ui();
+            match data {
+                Ok(loaded) => {
+                    if self.new_tab(win_idx, Some((path, loaded))) {
+                        let tab_pos = self.windows[win_idx].active;
+                        if !self.windows[win_idx].tabs[tab_pos].is_read_only() {
+                            let edit = self.windows[win_idx].active_edit();
+                            let max = editor::length(edit);
+                            editor::select(
+                                edit,
+                                utf16_start.clamp(0, max),
+                                utf16_end.clamp(0, max),
+                                true,
+                            );
+                            unsafe { SetFocus(edit) };
+                        }
+                        refresh(self.windows[win_idx].hwnd);
+                    }
+                }
+                Err(err) => {
+                    let hwnd = self.windows[win_idx].hwnd;
+                    self.push_alert(hwnd, format!("Couldn't open {}.\n\n{err}", path.display()));
+                }
+            }
+            return;
+        }
         let Some((target_win_idx, target_tab_pos)) = self.find_tab(tab_id) else {
             let win = &mut self.windows[win_idx];
             if let Some(res) = win.cross_tab_results.as_mut() {
@@ -356,6 +925,7 @@ impl App {
                 };
                 self.open_match(target_win_idx, target_tab_pos, found);
             }
+            MatchTarget::File { .. } => {}
         }
         refresh(hwnd);
     }
@@ -600,20 +1170,16 @@ impl App {
             refresh(window.hwnd);
             return;
         }
-        let mode_tag = if options.regex { " (regex)" } else { "" };
-        let header = if total > hits.len() {
-            format!(
-                "Find in all tabs{mode_tag}: \"{query_preview}\" — {total} matches (showing first {}) in {tabs_with_hits} tab{} · click to jump",
-                hits.len(),
-                if tabs_with_hits == 1 { "" } else { "s" },
-            )
-        } else {
-            format!(
-                "Find in all tabs{mode_tag}: \"{query_preview}\" — {total} match{} in {tabs_with_hits} tab{} · click to jump",
-                if total == 1 { "" } else { "es" },
-                if tabs_with_hits == 1 { "" } else { "s" },
-            )
-        };
+        let header = search::format_results_header(
+            search::ResultsScope::AllTabs,
+            &query,
+            options,
+            total,
+            hits.len(),
+            tabs_with_hits,
+            total > hits.len(),
+            false,
+        );
         window.notice = format!(
             "Found {total} match{} across {tabs_with_hits} tab{}{unavailable}",
             if total == 1 { "" } else { "es" },
@@ -623,6 +1189,7 @@ impl App {
             query,
             options,
             cross_tab: true,
+            folder: None,
             stale: false,
             hits,
             header,
