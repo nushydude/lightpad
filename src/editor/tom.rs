@@ -189,6 +189,22 @@ impl Drop for EditCollection {
     }
 }
 
+pub(super) struct TomFreezeGuard(TextDocument);
+
+impl TomFreezeGuard {
+    pub(super) fn acquire(control: HWND) -> Option<Self> {
+        let doc = TextDocument::acquire(control)?;
+        doc.freeze();
+        Some(Self(doc))
+    }
+}
+
+impl Drop for TomFreezeGuard {
+    fn drop(&mut self) {
+        self.0.unfreeze();
+    }
+}
+
 pub(super) struct TomFreezeUndoGuard(TextDocument);
 
 impl TomFreezeUndoGuard {
