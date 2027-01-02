@@ -14,6 +14,10 @@ pub(super) fn clamped_selection_bytes(
     (bs, be, clamped_s)
 }
 
+fn would_exceed_edit_limit(doc_u16: usize, old_u16: usize, new_u16: usize, limit: usize) -> bool {
+    doc_u16.saturating_sub(old_u16).saturating_add(new_u16) > limit
+}
+
 #[derive(Clone, Default)]
 pub(super) struct TabSearchState {
     panel: Panel,
@@ -946,11 +950,11 @@ impl App {
         if count > 0 && output != source {
             editor::replace_text(edit, &output);
             editor::collapse_selection(edit);
+            self.text_changed(win_idx, edit);
             if let (Some(new_sel), Some(tab)) = (updated_sel, self.windows[win_idx].selected_mut())
             {
                 tab.search.in_selection = Some(new_sel);
             }
-            self.text_changed(win_idx, edit);
         }
         self.windows[win_idx].notice = if in_selection.is_some() {
             format!(
@@ -991,17 +995,40 @@ impl App {
         if matches_current {
             let expanded =
                 compiled.expand_replacement_in_bounds(source, range_end, sel_range, replacement);
-            let old_u16 = selected.end - selected.start;
-            let new_u16 = expanded.encode_utf16().count() as i32;
-            let delta_u16 = new_u16 - old_u16;
+            let before_len = editor::length(edit).max(0) as usize;
+            let old_u16 = (selected.end - selected.start).max(0) as usize;
+            let new_u16 = expanded.encode_utf16().count();
+            if would_exceed_edit_limit(before_len, old_u16, new_u16, editor::EDIT_LIMIT) {
+                let hwnd = self.windows[win_idx].hwnd;
+                self.push_alert(
+                    hwnd,
+                    "The replacement would exceed Lightpad's editable buffer limit.",
+                );
+                return;
+            }
             editor::replace(edit, &expanded);
-            if let Some(tab) = self.windows[win_idx].selected_mut() {
-                if let Some((sel_s, sel_e)) = tab.search.in_selection {
+            let after_len = editor::length(edit).max(0) as usize;
+            let delta_u16 = after_len as i32 - before_len as i32;
+            self.text_changed(win_idx, edit);
+            if let Some((sel_s, sel_e)) = in_selection {
+                if let Some(tab) = self.windows[win_idx].selected_mut() {
                     tab.search.in_selection = Some((sel_s, (sel_e + delta_u16).max(sel_s)));
                 }
             }
-            self.text_changed(win_idx, edit);
         }
         self.find(win_idx, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::would_exceed_edit_limit;
+
+    #[test]
+    fn replace_next_edit_limit_guard() {
+        assert!(!would_exceed_edit_limit(100, 10, 10, 100));
+        assert!(!would_exceed_edit_limit(95, 5, 10, 100));
+        assert!(would_exceed_edit_limit(95, 5, 11, 100));
+        assert!(would_exceed_edit_limit(usize::MAX - 2, 0, 10, 100));
     }
 }

@@ -22,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      node: ${{ steps.filter.outputs.node }}
       deps: ${{ steps.filter.outputs.deps }}
     steps:
       - uses: actions/checkout@v4
@@ -40,14 +41,42 @@ jobs:
           # report success, so required status checks keep working.
           if [ "$EVENT_NAME" = "schedule" ] || [ -z "$BASE_SHA" ] || [[ "$BASE_SHA" =~ ^0+$ ]] \
              || ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-            echo "code=true" >> "$GITHUB_OUTPUT"; echo "deps=true" >> "$GITHUB_OUTPUT"; exit 0
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "node=true" >> "$GITHUB_OUTPUT"
+            echo "deps=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           FILES="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
           echo "Changed files:"; echo "$FILES"
-          CODE="$(echo "$FILES" | grep -Ev '^(README\.md|LICENSE|\.github/(CODEOWNERS|PULL_REQUEST_TEMPLATE\.md))$|^docs/' || true)"
+          CODE="$(echo "$FILES" | grep -Ev '^(README\.md|LICENSE|BACKLOG\.md|AGENTS\.md|\.github/(CODEOWNERS|PULL_REQUEST_TEMPLATE\.md))$|^docs/' || true)"
+          NODE="$(echo "$FILES" | grep -E '^(scripts/|test/|BACKLOG\.md$|docs/BACKLOG_ARCHIVE\.md$|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)' || true)"
           DEPS="$(echo "$FILES" | grep -E '^(Cargo\.(toml|lock)|\.github/workflows/ci\.yml)$' || true)"
           echo "code=$([ -n "$CODE" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "node=$([ -n "$NODE" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           echo "deps=$([ -n "$DEPS" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+  node-quality:
+    name: Node Scripts & Backlog Gate
+    needs: changes
+    if: needs.changes.outputs.node == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify version sync
+        run: node scripts/bump-version.mjs --check
+
+      - name: Validate project backlog
+        run: node scripts/backlog.js check
+
+      - name: Run script tests
+        run: node --test test/backlog.test.js test/release-scripts.test.js
   rust-advisory:
     name: Rust Dependency Advisory Gate
     needs: changes
@@ -75,20 +104,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-
-      - name: Verify version sync
-        run: node scripts/bump-version.mjs --check
-
-      - name: Validate project backlog
-        run: node scripts/backlog.js check
-
-      - name: Run backlog script tests
-        run: node --test test/backlog.test.js
-
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -107,4 +122,5 @@ jobs:
         run: cargo test --locked
 
       - name: Build release executable
+        if: github.event_name == 'push'
         run: cargo build --release --locked

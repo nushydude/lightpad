@@ -1349,11 +1349,14 @@ fn bl059_stray_nul_is_not_utf16_and_paged_files_show_it() {
         assert_eq!(probe_open_failure(&path), None, "{at}");
     }
 
-    // Genuine BOM-less UTF-16 is still recognised.
+    // Genuine BOM-less UTF-16 is still recognised, including longer CJK/Hangul lines with <=5% NULs.
     for text in [
         "Hello, world\r\n",
         "这是一个测试文件，里面有中文。\r\n第二行\r\n",
+        "这是两个中文测试段落用于验证编码检测准确性\r\n",
+        "한국어문서테스트입니다한국어문서테스트입니다\r\n",
         "これはテストです。もののけのことをかんがえていた\r\n",
+        "日本語の漢字と平仮名が混在する長い文章のテストです\r\n",
         "Привет, мир: журнал\r\nвторая строка\r\n",
     ] {
         for enc in [Encoding::Utf16Le, Encoding::Utf16Be] {
@@ -1933,4 +1936,125 @@ fn bl074_the_missing_line_ending_is_looked_for_once() {
     assert_eq!(all.total, 300_000);
     // It took minutes.
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
+}
+
+#[test]
+fn bl143_bom_cap_bare_path_with_encoding_and_single_byte_text() {
+    // 1. BOM-only and truncated-BOM files opened paged must never underflow.
+    let (_dir, mut bom_only) = paged(&[0xFF, 0xFE]);
+    assert_eq!(bom_only.len(), 2);
+    assert_eq!(bom_only.bom(), 2);
+    assert_eq!(bom_only.page(0).unwrap().text, "");
+    let (_dir, mut bom_odd) = paged(&[0xFF, 0xFE, b'a']);
+    assert_eq!(bom_odd.len(), 2);
+    assert_eq!(bom_odd.page(0).unwrap().text, "");
+
+    // 2. with_encoding clears no_bom when transitioning through a non-UTF-16 encoding even
+    // without calling saved().
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("no_bom.txt");
+    let raw = [b'a', 0, b'b', 0];
+    fs::write(&path, raw).unwrap();
+    let Opened::Text { format, .. } =
+        open_with_preferred_encoding(&path, Some(Encoding::Utf16Le), || false, |_, _| {}).unwrap()
+    else {
+        panic!()
+    };
+    assert!(format.no_bom);
+    let through_utf8 = format
+        .with_encoding(Encoding::Utf8)
+        .with_encoding(Encoding::Utf16Le);
+    assert!(!through_utf8.no_bom);
+    save(&path, "ab", through_utf8, None).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), [0xFF, 0xFE, b'a', 0, b'b', 0]);
+
+    // 3. parent_dir resolves bare relative paths to "." for write_in_place backup creation.
+    assert_eq!(super::io::parent_dir(Path::new("bare.txt")), Path::new("."));
+    assert_eq!(super::io::parent_dir(Path::new("")), Path::new("."));
+    assert_eq!(
+        super::io::parent_dir(Path::new("dir/file.txt")),
+        Path::new("dir")
+    );
+
+    // 4. is_single_byte_text accepts Win1252 printable bytes with a stray NUL, rejects
+    // dense NULs, undefined Win1252 control slots, and BOM-less UTF-16 CJK/Hangul/Kana text.
+    let mut win1252_log = b"caf\xe9 \x80 \x93hello\x94\n".repeat(30);
+    win1252_log[12] = 0;
+    assert!(super::codec::is_single_byte_text(&win1252_log, false));
+    assert!(!super::codec::is_single_byte_text(b"aaaa\0\0", false));
+    assert!(!super::codec::is_single_byte_text(
+        b"\x81\x8d\x8f\x90\x9d\x00",
+        false
+    ));
+    for utf16_text in [
+        "これはテストです。もののけのことをかんがえていた\r\n",
+        "한국어문서테스트입니다한국어문서테스트입니다\r\n",
+        "这是两个中文测试段落用于验证编码检测准确性\r\n",
+        "日本語の漢字と平仮名が混在する長い文章のテストです\r\n",
+    ] {
+        for enc in [Encoding::Utf16Le, Encoding::Utf16Be] {
+            assert!(
+                !super::codec::is_single_byte_text(&encode_utf16(utf16_text, enc), false),
+                "expected UTF-16 {enc:?} to be rejected as single-byte text: {utf16_text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bl145_large_match_lengths_and_page_spanning_clamp() {
+    let mut bytes = vec![b'x'; PAGE_BYTES as usize - 2];
+    bytes.extend_from_slice("ab\r\n😀cd".as_bytes());
+    bytes.extend_from_slice(&[b'y'; 64]);
+    let (_dir, mut file) = paged(&bytes);
+
+    let lit = file
+        .find_all_with_progress("ab\ncd", search_opts(false, false), 10, || false, |_, _| {})
+        .unwrap();
+    assert_eq!(lit.total, 0);
+
+    let lit_hit = file
+        .find_all_with_progress(
+            "ab\n😀cd",
+            search_opts(false, false),
+            10,
+            || false,
+            |_, _| {},
+        )
+        .unwrap();
+    assert_eq!(lit_hit.total, 1);
+    let m = &lit_hit.matches[0];
+    assert_eq!(m.offset, PAGE_BYTES - 2);
+    assert_eq!(m.byte_len, "ab\r\n😀cd".len());
+    // "ab\n😀cd" in UTF-16: 2 + 1 + 2 + 2 = 7 code units.
+    assert_eq!(m.utf16_len, 7);
+
+    let re_hit = file
+        .find_all_with_progress(
+            r"ab\n😀c+",
+            search_opts(true, false),
+            10,
+            || false,
+            |_, _| {},
+        )
+        .unwrap();
+    assert_eq!(re_hit.total, 1);
+    assert_eq!(re_hit.matches[0].byte_len, "ab\r\n😀c".len());
+    assert_eq!(re_hit.matches[0].utf16_len, 6);
+
+    // Page-spanning match starting inside page 0 clamps its end to page.end instead of None.
+    let page0 = file.page(0).unwrap();
+    let clamped = file
+        .map_raw_range_to_utf16(&page0, m.offset, m.byte_len)
+        .unwrap()
+        .expect("page-spanning match must clamp to page end");
+    let page_u16_len = page0.text.encode_utf16().count() as i32;
+    assert_eq!(clamped.1, page_u16_len);
+    assert!(clamped.0 < clamped.1);
+    // Match starting strictly past page.end still returns None.
+    assert_eq!(
+        file.map_raw_range_to_utf16(&page0, page0.end + 1, 2)
+            .unwrap(),
+        None
+    );
 }

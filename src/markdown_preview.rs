@@ -20,6 +20,11 @@ use table::Table;
 
 /// Larger documents show a notice instead of re-rendering on every keystroke.
 pub const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_PREVIEW_NOTICE: &str = "Markdown preview is paused for documents over 2 MiB.";
+
+pub fn oversized_notice(opts: RenderOptions) -> Rendered {
+    Rendered::notice(MAX_PREVIEW_NOTICE, opts)
+}
 
 const CR_CP: u32 = 1;
 const ROW_START_CP: u32 = 2;
@@ -82,17 +87,18 @@ impl Rendered {
     }
 
     pub fn heading_offset(&self, fragment: &str) -> Option<u32> {
-        let target = fragment
-            .trim()
-            .strip_prefix('#')
-            .unwrap_or(fragment.trim())
-            .to_ascii_lowercase();
-        if target.is_empty() {
+        let raw = fragment.trim();
+        let raw = raw.strip_prefix('#').unwrap_or(raw);
+        let decoded = percent_decode(raw).to_lowercase();
+        if decoded.is_empty() {
             return None;
         }
+        let hyphenated = decoded.contains(' ').then(|| decoded.replace(' ', "-"));
         self.headings
             .iter()
-            .find(|heading| heading.slug == target)
+            .find(|heading| {
+                heading.slug == decoded || hyphenated.as_deref() == Some(heading.slug.as_str())
+            })
             .map(|heading| heading.preview)
     }
 
@@ -259,6 +265,7 @@ enum ListMarker {
 
 struct HeadingBuffer {
     level: u8,
+    boxed: bool,
     start_cp: u32,
     raw_text: String,
 }
@@ -706,7 +713,8 @@ impl Writer {
     fn start_heading(&mut self, level: u8, source: u32) {
         self.item_fresh = false;
         self.flush_pending_marker();
-        let start_cp = if level == 1 {
+        let boxed = level == 1 && self.quote_depth == 0;
+        let start_cp = if boxed {
             self.close_quote_card();
             if self.has_content {
                 self.pending_gap = self.pending_gap.max(160);
@@ -740,6 +748,7 @@ impl Writer {
         };
         self.heading = Some(HeadingBuffer {
             level,
+            boxed,
             start_cp,
             raw_text: String::new(),
         });
@@ -794,9 +803,9 @@ impl Writer {
             TagEnd::Paragraph | TagEnd::HtmlBlock => {}
             TagEnd::Heading(_) => {
                 if let Some(buf) = self.heading.take() {
-                    let is_h1 = buf.level == 1;
+                    let boxed = buf.boxed;
                     self.record_heading(buf);
-                    if is_h1 {
+                    if boxed {
                         self.rtf.push_str("\\cell\\row");
                         self.cp += CELL_END_CP + ROW_END_CP;
                         self.open_para = false;
@@ -837,12 +846,15 @@ impl Writer {
     fn ensure_inline_para(&mut self, source: u32) {
         self.item_fresh = false;
         self.flush_pending_marker();
+        if self.heading.is_some() {
+            return;
+        }
         if self.quote_depth > 0 {
             if !self.in_quote_card || !self.quote_card_has_para {
                 let indent = self.list_indent();
                 self.open_paragraph(indent, 0, 90, Some(source));
             }
-        } else if !self.open_para && self.heading.is_none() {
+        } else if !self.open_para {
             let indent = self.list_indent();
             let sa = if self.lists.is_empty() { 140 } else { 80 };
             self.open_paragraph(indent, 0, sa, Some(source));
@@ -866,8 +878,9 @@ impl Writer {
     }
 
     fn inline_code(&mut self, code: &str, source: u32) {
+        let clean = sanitize_inline_code(code);
         if let Some(table) = self.table.as_mut() {
-            table.push_inline_code(code);
+            table.push_inline_code(&clean);
             return;
         }
         self.ensure_inline_para(source);
@@ -875,7 +888,7 @@ impl Writer {
             code: true,
             ..self.inline_style()
         };
-        self.push_styled(&format!("\u{00A0}{code}\u{00A0}"), style);
+        self.push_styled(&format!("\u{00A0}{clean}\u{00A0}"), style);
     }
 
     fn line_break(&mut self) {
@@ -1031,6 +1044,47 @@ impl Writer {
     }
 }
 
+fn sanitize_inline_code(code: &str) -> std::borrow::Cow<'_, str> {
+    if !code.chars().any(char::is_control) {
+        return std::borrow::Cow::Borrowed(code);
+    }
+    let mut out = String::with_capacity(code.len());
+    let mut chars = code.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\t' => out.push(' '),
+            c if c.is_control() => out.push('\u{FFFD}'),
+            c => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((high << 4) | low);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn github_slug(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.trim().chars() {
@@ -1056,6 +1110,9 @@ pub fn render(source: &str, opts: RenderOptions) -> Rendered {
             "Nothing to preview yet — start typing Markdown on the left.",
             opts,
         );
+    }
+    if source.len() > MAX_PREVIEW_BYTES {
+        return oversized_notice(opts);
     }
     catch_panic(source, |source| render_events(source, opts))
         .unwrap_or_else(|| Rendered::notice("This document can't be previewed.", opts))

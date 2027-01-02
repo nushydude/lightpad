@@ -5,8 +5,8 @@ use crate::document::Language;
 /// Returns `(line_start_byte, line_end_byte)` covering all lines touched by `start..end`.
 /// `line_end_byte` excludes the trailing `\n` (if any).
 fn line_bounds(text: &str, start: usize, end: usize) -> (usize, usize) {
-    let s = start.min(text.len());
-    let e = end.max(s).min(text.len());
+    let s = crate::search::floor_char_boundary(text, start);
+    let e = crate::search::floor_char_boundary(text, end).max(s);
     let line_start = text[..s].rfind('\n').map_or(0, |idx| idx + 1);
     let probe_end = if e > s && e > 0 && text.as_bytes()[e - 1] == b'\n' {
         e - 1
@@ -253,8 +253,8 @@ pub fn move_lines(
     end: usize,
     up: bool,
 ) -> Option<(String, usize, usize)> {
-    let s = start.min(text.len());
-    let e = end.max(s).min(text.len());
+    let s = crate::search::floor_char_boundary(text, start);
+    let e = crate::search::floor_char_boundary(text, end).max(s);
     let (ls, le) = line_bounds(text, s, e);
     if up {
         if ls == 0 {
@@ -271,7 +271,9 @@ pub fn move_lines(
         out.push_str(prev_line);
         out.push_str(&text[le..]);
         let delta = ls - prev_start;
-        Some((out, s.saturating_sub(delta), e.saturating_sub(delta)))
+        let new_s = s.saturating_sub(delta).min(out.len());
+        let new_e = e.saturating_sub(delta).max(new_s).min(out.len());
+        Some((out, new_s, new_e))
     } else {
         if le >= text.len() {
             return None;
@@ -289,7 +291,9 @@ pub fn move_lines(
         out.push_str(block);
         out.push_str(&text[next_end..]);
         let delta = next_line.len() + 1;
-        Some((out, s + delta, e + delta))
+        let new_s = s.saturating_add(delta).min(out.len());
+        let new_e = e.saturating_add(delta).max(new_s).min(out.len());
+        Some((out, new_s, new_e))
     }
 }
 
@@ -879,6 +883,32 @@ mod tests {
         assert_eq!(down, "alpha\ngamma\nbeta");
         assert_eq!(&down[ds..de], "beta");
         assert!(move_lines(doc, 0, 2, true).is_none());
+    }
+
+    #[test]
+    fn bl141_move_lines_clamps_trailing_newline_utf8_and_overflow_bounds() {
+        // Selecting "beta\n" (including the delimiter) and moving down to the last line
+        // must clamp the end offset to out.len() instead of returning out.len() + 1.
+        let doc = "alpha\nbeta\ngamma";
+        let (down, ds, de) = move_lines(doc, 6, 11, false).unwrap();
+        assert_eq!(down, "alpha\ngamma\nbeta");
+        assert_eq!((ds, de), (12, down.len()));
+        assert_eq!(&down[ds..de], "beta");
+
+        // Mid-UTF-8 byte offsets clamp safely to char boundaries.
+        let utf8 = "é\n😀\nz";
+        let (moved_up, us, ue) = move_lines(utf8, 4, 6, true).unwrap();
+        assert_eq!(moved_up, "😀\né\nz");
+        assert!(moved_up.is_char_boundary(us));
+        assert!(moved_up.is_char_boundary(ue));
+
+        // Huge bounds and empty documents stay safe.
+        assert!(move_lines("", 0, usize::MAX, true).is_none());
+        assert!(move_lines("", 0, usize::MAX, false).is_none());
+        assert!(move_lines(doc, 6, usize::MAX, false).is_none());
+        let (up, us, ue) = move_lines(doc, 6, usize::MAX, true).unwrap();
+        assert_eq!(up, "beta\ngamma\nalpha");
+        assert_eq!((us, ue), (0, 10));
     }
 
     #[test]

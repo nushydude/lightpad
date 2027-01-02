@@ -14,6 +14,8 @@ mod markdown_preview;
 mod multi_cursor;
 mod ole_drop;
 mod picker;
+#[cfg(test)]
+mod proptests;
 mod search;
 mod session;
 mod settings;
@@ -24,6 +26,5 @@ mod update;
 mod window;
 
 fn main() {
-    update::cleanup_old_binary();
     window::run();
 }

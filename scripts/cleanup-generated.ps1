@@ -3,6 +3,7 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [switch]$AllWorktrees,
+    [switch]$Full,
     [switch]$Apply
 )
 
@@ -10,7 +11,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # Keep this allowlist narrow: no source, dependencies, logs, app data, or global temp folders.
-$generatedPaths = @('target', 'dist', '.agent/scratch')
+# By default keep target/debug warm for fast incremental builds; pass -Full to reclaim all of target/.
+$generatedPaths = if ($Full) { @('target', 'dist', '.agent/scratch') } else { @('target/release', 'dist', '.agent/scratch') }
 $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 
 function Invoke-RepositoryGit {

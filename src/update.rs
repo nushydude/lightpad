@@ -7,12 +7,13 @@
 mod changelog;
 mod http;
 
-use std::{cmp::Ordering, fs, io::Write, path::PathBuf, process::Command, thread};
+use std::{cmp::Ordering, fs, io::Write, path::PathBuf, process::Command, thread, time::Duration};
 
 use changelog::{NO_RELEASE_NOTES, compare_web_url, enrich_update_changelog};
-use http::{UrlPolicy, http_get, http_get_with_accept};
+use http::{Sha256Hasher, UrlPolicy, http_get, http_stream_with_accept};
 
 pub use changelog::format_markdown_notes;
+#[cfg(test)]
 pub use http::sha256_hex;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -24,6 +25,8 @@ pub const INITIAL_CHECK_DELAY_MS: u64 = 8_000;
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_BINARY_BYTES: usize = 64 * 1024 * 1024;
+const OLD_CLEANUP_ATTEMPTS: usize = 20;
+const OLD_CLEANUP_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -89,10 +92,36 @@ pub struct SemVer {
     pre: Vec<PreIdent>,
 }
 
+fn is_valid_semver_ident(ident: &str) -> bool {
+    !ident.is_empty()
+        && ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn parse_semver_core_part(part: &str, raw: &str) -> Result<u64, String> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("Invalid version '{raw}'"));
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        return Err(format!("Invalid leading zero in version '{raw}'"));
+    }
+    part.parse::<u64>()
+        .map_err(|_| format!("Invalid version '{raw}'"))
+}
+
 impl SemVer {
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = trim_version_prefix(raw);
-        let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+        let (without_build, build_part) = match trimmed.split_once('+') {
+            Some((rest, build)) => (rest, Some(build)),
+            None => (trimmed, None),
+        };
+        if let Some(build_str) = build_part {
+            if build_str.is_empty() || !build_str.split('.').all(is_valid_semver_ident) {
+                return Err(format!("Invalid build metadata in '{raw}'"));
+            }
+        }
         let (core, pre_part) = match without_build.split_once('-') {
             Some((core, pre)) => (core, Some(pre)),
             None => (without_build, None),
@@ -100,16 +129,16 @@ impl SemVer {
         let mut parts = core.split('.');
         let major = parts
             .next()
-            .and_then(|p| p.parse::<u64>().ok())
-            .ok_or_else(|| format!("Invalid version '{raw}'"))?;
+            .ok_or_else(|| format!("Invalid version '{raw}'"))
+            .and_then(|p| parse_semver_core_part(p, raw))?;
         let minor = parts
             .next()
-            .and_then(|p| p.parse::<u64>().ok())
-            .ok_or_else(|| format!("Invalid version '{raw}'"))?;
+            .ok_or_else(|| format!("Invalid version '{raw}'"))
+            .and_then(|p| parse_semver_core_part(p, raw))?;
         let patch = parts
             .next()
-            .and_then(|p| p.parse::<u64>().ok())
-            .ok_or_else(|| format!("Invalid version '{raw}'"))?;
+            .ok_or_else(|| format!("Invalid version '{raw}'"))
+            .and_then(|p| parse_semver_core_part(p, raw))?;
         if parts.next().is_some() {
             return Err(format!("Invalid version '{raw}'"));
         }
@@ -119,10 +148,13 @@ impl SemVer {
                 return Err(format!("Invalid prerelease in '{raw}'"));
             }
             for ident in pre_str.split('.') {
-                if ident.is_empty() {
+                if !is_valid_semver_ident(ident) {
                     return Err(format!("Invalid prerelease in '{raw}'"));
                 }
                 if ident.bytes().all(|b| b.is_ascii_digit()) {
+                    if ident.len() > 1 && ident.starts_with('0') {
+                        return Err(format!("Invalid prerelease leading zero in '{raw}'"));
+                    }
                     let num = ident
                         .parse::<u64>()
                         .map_err(|_| format!("Invalid prerelease number in '{raw}'"))?;
@@ -196,23 +228,79 @@ fn combine_preview_candidates<T>(
     select_newest_update(current_version, [stable, preview].into_iter().flatten())
 }
 
-pub(super) fn validate_download_url(url: &str) -> Result<(), String> {
+fn parse_https_authority_and_path(url: &str) -> Result<(&str, &str), String> {
     if url.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\') {
         return Err("Update URL contains invalid characters".to_owned());
     }
-    let rest = url
-        .strip_prefix("https://")
+    let (scheme, rest) = url
+        .split_once("://")
         .ok_or_else(|| "Update URL must use HTTPS".to_owned())?;
-    let (host, path_and_more) = rest
-        .split_once('/')
-        .ok_or_else(|| "Update URL is missing path".to_owned())?;
-    if host.is_empty() || host.contains('@') {
-        return Err(format!("Untrusted update download host: {host}"));
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err("Update URL must use HTTPS".to_owned());
+    }
+    let (authority, path_and_more) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!("Untrusted update download host: {authority}"));
     }
     let path = path_and_more
         .split(['?', '#'])
         .next()
         .unwrap_or(path_and_more);
+    Ok((authority, path))
+}
+
+fn normalize_https_host(authority: &str) -> Result<String, String> {
+    let host = authority.strip_suffix(":443").unwrap_or(authority);
+    if host.is_empty() || host.contains('@') || host.contains(':') {
+        return Err(format!("Untrusted update download host: {authority}"));
+    }
+    Ok(host.to_ascii_lowercase())
+}
+
+pub(super) fn validate_https_url(url: &str) -> Result<(), String> {
+    let (authority, _) = parse_https_authority_and_path(url)?;
+    let port_str = if authority.starts_with('[') {
+        let (_, after_bracket) = authority
+            .split_once(']')
+            .ok_or_else(|| format!("Invalid update host: {authority}"))?;
+        if after_bracket.is_empty() {
+            None
+        } else if let Some(port) = after_bracket.strip_prefix(':') {
+            Some(port)
+        } else {
+            return Err(format!("Invalid update host: {authority}"));
+        }
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() {
+            return Err(format!("Invalid update host: {authority}"));
+        }
+        Some(port)
+    } else {
+        None
+    };
+    if let Some(port) = port_str {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("Invalid update host: {authority}"));
+        }
+        let parsed_port = port
+            .parse::<u16>()
+            .map_err(|_| format!("Invalid update port in host: {authority}"))?;
+        if parsed_port == 0 {
+            return Err(format!("Invalid update port in host: {authority}"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_download_url(url: &str) -> Result<(), String> {
+    let (authority, raw_path) = parse_https_authority_and_path(url)?;
+    let path = raw_path
+        .strip_prefix('/')
+        .ok_or_else(|| "Update URL is missing path".to_owned())?;
+    let host_lower = normalize_https_host(authority)?;
     let has_traversal = path.split('/').any(|seg| {
         let lower = seg.to_ascii_lowercase();
         seg == "."
@@ -224,7 +312,6 @@ pub(super) fn validate_download_url(url: &str) -> Result<(), String> {
     if has_traversal {
         return Err("Update URL contains invalid path segments".to_owned());
     }
-    let host_lower = host.to_ascii_lowercase();
     let allowed = if host_lower == "github.com" {
         let mut segs = path.split('/');
         matches!(
@@ -236,7 +323,7 @@ pub(super) fn validate_download_url(url: &str) -> Result<(), String> {
             || host_lower == "release-assets.githubusercontent.com"
     };
     if !allowed {
-        return Err(format!("Untrusted update download host: {host}"));
+        return Err(format!("Untrusted update download host: {authority}"));
     }
     Ok(())
 }
@@ -325,21 +412,45 @@ pub fn check_for_update(channel: UpdateChannel) -> Result<Option<UpdateInfo>, St
     Ok(found)
 }
 
+fn stream_verified_to_file(
+    staged: &std::path::Path,
+    expected_sha256: &str,
+    stream: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String>,
+) -> Result<(), String> {
+    let stage_result = (|| -> Result<(), String> {
+        let parent_display = staged
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| ".".to_owned());
+        let mut file = fs::File::create(staged)
+            .map_err(|e| format!("Couldn't stage update file in {parent_display}: {e}"))?;
+        let mut hasher = Sha256Hasher::new()?;
+        let mut write_and_hash = |chunk: &[u8]| -> Result<(), String> {
+            file.write_all(chunk)
+                .map_err(|e| format!("Couldn't write staged update: {e}"))?;
+            hasher.update(chunk)
+        };
+        stream(&mut write_and_hash)?;
+        file.sync_all()
+            .map_err(|e| format!("Couldn't flush staged update: {e}"))?;
+        drop(file);
+        let actual_hash = hasher.finish()?;
+        if actual_hash != expected_sha256 {
+            return Err(format!(
+                "Downloaded update failed SHA-256 verification (expected {expected_sha256}, got {actual_hash})"
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(err) = stage_result {
+        let _ = fs::remove_file(staged);
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub fn install_update(info: &UpdateInfo) -> Result<PathBuf, String> {
     validate_download_url(&info.url)?;
-    let bytes = http_get_with_accept(
-        &info.url,
-        MAX_BINARY_BYTES,
-        None,
-        UrlPolicy::TrustedDownloadHost,
-    )?;
-    let actual_hash = sha256_hex(&bytes)?;
-    if actual_hash != info.sha256 {
-        return Err(format!(
-            "Downloaded update failed SHA-256 verification (expected {}, got {actual_hash})",
-            info.sha256
-        ));
-    }
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Couldn't locate current executable: {e}"))?;
     let parent = current_exe
@@ -348,21 +459,17 @@ pub fn install_update(info: &UpdateInfo) -> Result<PathBuf, String> {
     let staged = parent.join(format!("lightpad-update-{}.tmp", std::process::id()));
     let backup = backup_path(&current_exe);
 
-    let stage_result = (|| -> Result<(), String> {
-        let mut file = fs::File::create(&staged)
-            .map_err(|e| format!("Couldn't stage update file in {}: {e}", parent.display()))?;
-        file.write_all(&bytes)
-            .map_err(|e| format!("Couldn't write staged update: {e}"))?;
-        file.sync_all()
-            .map_err(|e| format!("Couldn't flush staged update: {e}"))?;
-        Ok(())
-    })();
-    if let Err(err) = stage_result {
-        let _ = fs::remove_file(&staged);
-        return Err(err);
-    }
+    stream_verified_to_file(&staged, &info.sha256, |on_chunk| {
+        http_stream_with_accept(
+            &info.url,
+            MAX_BINARY_BYTES,
+            None,
+            UrlPolicy::TrustedDownloadHost,
+            on_chunk,
+        )
+    })?;
 
-    let _ = fs::remove_file(&backup);
+    remove_file_with_retry(&backup, 5, Duration::from_millis(20));
     if let Err(error) = fs::rename(&current_exe, &backup) {
         let _ = fs::remove_file(&staged);
         return Err(format!("Couldn't prepare executable swap: {error}"));
@@ -383,10 +490,32 @@ pub fn relaunch(exe: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+fn is_retryable_remove_error(err: &std::io::Error) -> bool {
+    matches!(err.kind(), std::io::ErrorKind::PermissionDenied)
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn remove_file_with_retry(path: &std::path::Path, attempts: usize, delay: Duration) {
+    for attempt in 0..attempts {
+        match fs::remove_file(path) {
+            Ok(()) => return,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) if is_retryable_remove_error(&err) && attempt + 1 < attempts => {
+                thread::sleep(delay);
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn cleanup_old_binary_at(exe: &std::path::Path, attempts: usize, delay: Duration) {
+    let backup = backup_path(exe);
+    remove_file_with_retry(&backup, attempts, delay);
+}
+
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
-        let backup = backup_path(&exe);
-        let _ = fs::remove_file(backup);
+        cleanup_old_binary_at(&exe, OLD_CLEANUP_ATTEMPTS, OLD_CLEANUP_RETRY_DELAY);
     }
 }
 
@@ -579,5 +708,144 @@ mod tests {
         let (_, needs_compare) =
             build_combined_changelog("0.8.0", &target, Some(old_releases), None);
         assert!(needs_compare);
+    }
+
+    #[test]
+    fn semver_enforces_strict_semver2_characters_and_leading_zeros() {
+        assert!(SemVer::parse("0.1.0").is_ok());
+        assert!(SemVer::parse("v1.2.3-alpha.1+build.001").is_ok());
+        assert!(SemVer::parse("1.2.3-0alpha.0").is_ok());
+
+        for bad in [
+            "01.2.3",
+            "1.02.3",
+            "1.2.03",
+            "1.2.3-01",
+            "1.2.3-alpha.01",
+            "1.2.3-alpha..1",
+            "1.2.3-alpha_1",
+            "1.2.3+build/../../evil",
+            "1.2.3+build?x=1",
+            "1.2.3+build#frag",
+            "1.2.3++double",
+            "1.2.3+",
+            "1.2.3-",
+            "+1.2.3",
+            "1.+2.3",
+            "1.2.3%20",
+            "1.2.3/path",
+            "vv1.2.3",
+            "1.2",
+            "1.2.3.4",
+            "1.2.3-β",
+        ] {
+            assert!(
+                SemVer::parse(bad).is_err(),
+                "expected SemVer::parse({bad:?}) to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn download_url_normalizes_scheme_case_and_default_port() {
+        assert!(
+            validate_download_url(
+                "HTTPS://github.com:443/nushydude/lightpad/releases/download/v0.2.0/app.exe"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_download_url(
+                "Https://OBJECTS.GITHUBUSERCONTENT.COM:443/asset/file.exe?sig=abc"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_download_url(
+                "https://release-assets.githubusercontent.com:443/asset/file.exe"
+            )
+            .is_ok()
+        );
+        // Non-443 ports and malformed host suffixes are rejected.
+        assert!(
+            validate_download_url(
+                "https://github.com:8443/nushydude/lightpad/releases/download/v0.2.0/app.exe"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_download_url("https://objects.githubusercontent.com:444/asset/file.exe")
+                .is_err()
+        );
+        assert!(
+            validate_download_url(
+                "https://github.com:443.evil.example/nushydude/lightpad/releases/download/v0.2.0/app.exe"
+            )
+            .is_err()
+        );
+        assert!(validate_download_url("https://github.com?x=1").is_err());
+    }
+
+    #[test]
+    fn stream_verified_to_file_hashes_incrementally_and_cleans_up_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("lightpad-update.tmp");
+        let expected = sha256_hex(b"hello world").unwrap();
+
+        stream_verified_to_file(&staged, &expected, |on_chunk| {
+            on_chunk(b"hello ")?;
+            on_chunk(b"")?;
+            on_chunk(b"world")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), b"hello world");
+
+        let bad_staged = dir.path().join("lightpad-bad.tmp");
+        let err = stream_verified_to_file(&bad_staged, &expected, |on_chunk| {
+            on_chunk(b"corrupted payload")
+        })
+        .unwrap_err();
+        assert!(err.contains("SHA-256 verification"));
+        assert!(!bad_staged.exists());
+
+        let err_staged = dir.path().join("lightpad-err.tmp");
+        let err = stream_verified_to_file(&err_staged, &expected, |on_chunk| {
+            on_chunk(b"partial")?;
+            Err("network reset".into())
+        })
+        .unwrap_err();
+        assert_eq!(err, "network reset");
+        assert!(!err_staged.exists());
+    }
+
+    #[test]
+    fn cleanup_old_binary_retries_locked_file_and_skips_missing_fast() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("lightpad.exe");
+        let old = backup_path(&exe);
+
+        // Missing .old returns immediately without sleeping.
+        let start = std::time::Instant::now();
+        cleanup_old_binary_at(&exe, 20, Duration::from_millis(50));
+        assert!(start.elapsed() < Duration::from_millis(200));
+
+        // Locked .old (share_mode = 0) succeeds once the handle closes during retry window.
+        fs::write(&old, b"old binary").unwrap();
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&old)
+            .unwrap();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            drop(locked);
+        });
+        cleanup_old_binary_at(&exe, 20, Duration::from_millis(40));
+        releaser.join().unwrap();
+        assert!(!old.exists());
     }
 }

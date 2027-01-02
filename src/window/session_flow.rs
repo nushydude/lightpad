@@ -115,9 +115,18 @@ impl App {
 
     fn record_recovery_failure(&mut self, dir: &Path, status: &SessionLoad) {
         let quarantine_note = match session::quarantine_manifest(dir) {
-            Ok(Some(_)) => " (manifest backed up)",
-            Ok(None) => "",
-            Err(_) => " (manifest backup failed)",
+            Ok(Some(_)) => {
+                self.manifest_backup_failed = false;
+                " (manifest backed up)"
+            }
+            Ok(None) => {
+                self.manifest_backup_failed = false;
+                ""
+            }
+            Err(_) => {
+                self.manifest_backup_failed = true;
+                " (manifest backup failed)"
+            }
         };
         let reason = match status {
             SessionLoad::UnsupportedVersion(v) => {
@@ -159,16 +168,33 @@ impl App {
     }
 
     pub(super) fn discard_preserved_recovery(&mut self, win_idx: usize) {
-        let discarded = std::mem::take(&mut self.preserved_draft_ids);
-        self.recovery_alert = None;
-        self.sync_recovery_banner();
+        let previous = std::mem::take(&mut self.preserved_draft_ids);
+        let prev_alert = self.recovery_alert.take();
+        let prev_backup_failed = std::mem::take(&mut self.manifest_backup_failed);
         if let Some(dir) = self.session_dir.clone() {
+            if self.settings.restore_session {
+                let outcome = self.snapshot_session();
+                if outcome != SnapshotOutcome::Ok {
+                    self.preserved_draft_ids = previous;
+                    self.recovery_alert = prev_alert;
+                    self.manifest_backup_failed = prev_backup_failed;
+                    self.sync_recovery_banner();
+                    if let Some(win) = self.windows.get_mut(win_idx) {
+                        win.notice = format!(
+                            "Couldn't discard recovery artifacts — {}",
+                            format_snapshot_error(&outcome)
+                        );
+                        refresh(win.hwnd);
+                    }
+                    return;
+                }
+            }
             session::delete_backups(&dir);
-            let _ = self.snapshot_session();
-            for id in &discarded {
+            for id in &previous {
                 session::delete_draft(&dir, id);
             }
         }
+        self.sync_recovery_banner();
         if let Some(win) = self.windows.get_mut(win_idx) {
             win.notice = "Discarded old recovery artifacts".into();
             refresh(win.hwnd);
@@ -259,6 +285,19 @@ impl App {
         }
     }
 
+    fn ensure_manifest_backed_up(&mut self, base_dir: &Path) -> Result<(), String> {
+        if !self.manifest_backup_failed {
+            return Ok(());
+        }
+        match session::backup_manifest(base_dir) {
+            Ok(_) => {
+                self.manifest_backup_failed = false;
+                Ok(())
+            }
+            Err(err) => Err(format!("existing manifest backup failed: {err}")),
+        }
+    }
+
     /// Saves the session in the background, unless a recent failure is still being waited out.
     pub(super) fn autosave(&mut self, win_idx: usize) {
         if !self.keeps_session() {
@@ -278,6 +317,10 @@ impl App {
         let Some(base_dir) = self.session_dir.clone() else {
             return;
         };
+        if let Err(err) = self.ensure_manifest_backed_up(&base_dir) {
+            self.note_snapshot(&SnapshotOutcome::ManifestWriteFailed(err));
+            return;
+        }
         let (checkpoint, marks) = self.take_checkpoint(base_dir);
         self.dirty_since = None;
         let (send, done) = mpsc::channel();
@@ -340,6 +383,11 @@ impl App {
         let Some(base_dir) = self.session_dir.clone() else {
             return SnapshotOutcome::StorageUnavailable;
         };
+        if let Err(err) = self.ensure_manifest_backed_up(&base_dir) {
+            let outcome = SnapshotOutcome::ManifestWriteFailed(err);
+            self.note_snapshot(&outcome);
+            return outcome;
+        }
         let (checkpoint, marks) = self.take_checkpoint(base_dir);
         self.dirty_since = None;
         let outcome = checkpoint.write();
@@ -481,11 +529,13 @@ impl App {
                 if let Some(tab) = tabs.get_mut(&tab_id) {
                     tab.draft_id = Some(id);
                     tab.saved_draft_seq = seq;
+                    sync_dirty_tab(tab);
                 }
             }
             for tab_id in marks.cleared {
                 if let Some(tab) = tabs.get_mut(&tab_id) {
                     tab.draft_id = None;
+                    sync_dirty_tab(tab);
                 }
             }
         }
@@ -556,6 +606,8 @@ impl App {
         unsafe { KillTimer(self.notify_hwnd, TAKEOVER_TIMER) };
         self.session_dir = self.unowned_session.take();
         self.autosave_alert = None;
+        set_crash_owns_session(true);
+        self.claim_handoff_title();
         let before = self.windows.len();
         self.restore_session(Vec::new());
         if self.windows.len() > before {
@@ -676,14 +728,23 @@ impl App {
                 }
                 saved_tab.dirty = false;
             }
-            let open_already = taking_over
-                && saved_tab.draft_id.is_none()
-                && saved_tab.path.as_deref().is_some_and(|path| {
-                    let canonical = saved_tab.canonical.as_deref().map(Path::new);
-                    self.find_open_path(Path::new(path), canonical).is_some()
-                });
-            if open_already {
-                continue;
+            if taking_over {
+                if let Some(path) = saved_tab.path.clone() {
+                    let stored_canonical = saved_tab.canonical.as_deref().map(PathBuf::from);
+                    let real = stored_canonical.or_else(|| std::fs::canonicalize(&path).ok());
+                    if self
+                        .find_open_path(Path::new(&path), real.as_deref())
+                        .is_some()
+                    {
+                        if saved_tab.draft_id.is_none() {
+                            continue;
+                        }
+                        // Detach the draft so it preserves unsaved text without duplicating the open file path.
+                        saved_tab.path = None;
+                        saved_tab.canonical = None;
+                        saved_tab.stamp = None;
+                    }
+                }
             }
             let unread = saved_tab.path.is_some() || saved_tab.draft_id.is_some();
             let tab = if let (true, Some(dir)) = (unread, base_dir) {
@@ -735,12 +796,13 @@ impl App {
         if let Some(dir) = base_dir {
             // The next snapshot drops these tabs, so keep their details with the drafts. With
             // restore off the manifest was not read, but may still describe them.
-            if (!self.settings.restore_session && !self.preserved_draft_ids.is_empty())
+            if ((!self.settings.restore_session && !self.preserved_draft_ids.is_empty())
                 || saved_draft_ids
                     .iter()
-                    .any(|id| self.preserved_draft_ids.contains(id))
+                    .any(|id| self.preserved_draft_ids.contains(id)))
+                && session::backup_manifest(dir).is_err()
             {
-                let _ = session::backup_manifest(dir);
+                self.manifest_backup_failed = true;
             }
         }
         if counts.missing_drafts > 0 && self.recovery_alert.is_none() {
@@ -1071,9 +1133,12 @@ impl App {
         for win in &mut self.windows {
             win.cancel_pending();
         }
-        let hwnds: Vec<HWND> = self.windows.drain(..).map(|w| w.hwnd).collect();
-        for hwnd in hwnds {
-            unsafe { DestroyWindow(hwnd) };
+        let windows = std::mem::take(&mut self.windows);
+        for mut window in windows {
+            if !window.hwnd.is_null() && unsafe { IsWindow(window.hwnd) != 0 } {
+                unsafe { DestroyWindow(window.hwnd) };
+            }
+            window.hwnd = null_mut();
         }
         unsafe { PostQuitMessage(0) };
     }
@@ -1133,8 +1198,12 @@ impl App {
                 session::delete_draft(dir, id);
             }
         }
+        for tab in &window.tabs {
+            unregister_dirty_tab(tab.id);
+        }
         unsafe {
             DestroyWindow(window.hwnd);
+            window.hwnd = null_mut();
             if self.windows.is_empty() {
                 PostQuitMessage(0);
             }

@@ -125,7 +125,17 @@ export function categorizeSubject(subject, tag) {
 
 export function generateReleaseNotes({ rootDir, tag, repo }) {
   const prevTag = findPreviousTag(rootDir, tag);
-  const range = prevTag ? `${prevTag}..HEAD` : 'HEAD';
+  let headRef = 'HEAD';
+  try {
+    execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${tag}`], {
+      cwd: rootDir,
+      stdio: 'ignore',
+    });
+    headRef = tag;
+  } catch {
+    headRef = 'HEAD';
+  }
+  const range = prevTag ? `${prevTag}..${headRef}` : headRef;
   const rawLog = git(rootDir, ['log', '--no-merges', '--format=%s', range]);
   const subjects = rawLog ? rawLog.split(/\r?\n/) : [];
 
@@ -188,7 +198,7 @@ function parseCliArgs(argv, rootDir) {
 }
 
 function main() {
-  const rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+  const rootDir = path.resolve(import.meta.dirname, '..');
   const { tag, repo, out } = parseCliArgs(process.argv.slice(2), rootDir);
   const notes = generateReleaseNotes({ rootDir, tag, repo });
   if (out) {

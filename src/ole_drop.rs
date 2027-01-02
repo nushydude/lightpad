@@ -3,9 +3,13 @@
 //! Rich Edit registers its own OLE drop target, which would bring formatting, pictures and objects
 //! along. It asks this callback first. Dropped files are handed to the window, which opens them.
 
-use std::{ffi::c_void, ptr::null_mut};
+use std::{
+    ffi::c_void,
+    ptr::null_mut,
+    sync::atomic::{AtomicPtr, AtomicU32, Ordering, fence},
+};
 use windows_sys::Win32::{
-    Foundation::{E_FAIL, E_NOINTERFACE, E_NOTIMPL, GlobalFree, HWND, S_FALSE, S_OK},
+    Foundation::{E_FAIL, E_NOINTERFACE, E_NOTIMPL, E_POINTER, GlobalFree, HWND, S_FALSE, S_OK},
     System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
     UI::WindowsAndMessaging::{GetParent, PostMessageW, WM_DROPFILES, WM_USER},
 };
@@ -52,11 +56,28 @@ struct Vtable {
     ) -> i32,
 }
 
-/// The `IRichEditOleCallback` of one control, which must outlive it.
+/// The `IRichEditOleCallback` of one control, refcounted for COM safety.
 #[repr(C)]
 pub struct Callback {
     vtable: &'static Vtable,
-    control: HWND,
+    control: AtomicPtr<c_void>,
+    ref_count: AtomicU32,
+}
+
+/// Owned handle to an attached `Callback`. On drop it clears the target HWND so any late COM
+/// call from RichEdit/OLE becomes a no-op, then releases its own COM reference.
+pub struct CallbackHandle(*mut Callback);
+
+impl Drop for CallbackHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                (*self.0).control.store(null_mut(), Ordering::Release);
+                release(self.0);
+            }
+            self.0 = null_mut();
+        }
+    }
 }
 
 #[repr(C)]
@@ -97,8 +118,8 @@ unsafe extern "system" {
 
 static VTABLE: Vtable = Vtable {
     query_interface,
-    add_ref: noop_refcount,
-    release: noop_refcount,
+    add_ref,
+    release,
     get_new_storage,
     get_in_place_context,
     show_container_ui: noop_ok_i32,
@@ -111,16 +132,16 @@ static VTABLE: Vtable = Vtable {
     get_context_menu,
 };
 
-/// Makes `control` accept nothing but plain text. The result must be kept while it exists.
-pub fn attach(control: HWND) -> Box<Callback> {
-    let callback = Box::new(Callback {
+/// Makes `control` accept nothing but plain text. The handle must be kept while the control exists.
+pub fn attach(control: HWND) -> CallbackHandle {
+    let ptr = Box::into_raw(Box::new(Callback {
         vtable: &VTABLE,
-        control,
-    });
-    let at = &*callback as *const Callback as isize;
-    let attached = crate::editor::message(control, SET_OLE_CALLBACK, 0, at);
+        control: AtomicPtr::new(control),
+        ref_count: AtomicU32::new(1),
+    }));
+    let attached = crate::editor::message(control, SET_OLE_CALLBACK, 0, ptr as isize);
     debug_assert_ne!(attached, 0, "the control did not take the callback");
-    callback
+    CallbackHandle(ptr)
 }
 
 fn hglobal_format(format: u16) -> Format {
@@ -134,7 +155,14 @@ fn hglobal_format(format: u16) -> Format {
 }
 
 unsafe fn offers(data: *mut DataObject, format: u16) -> bool {
-    unsafe { ((*(*data).vtable).query_get_data)(data, &hglobal_format(format)) == S_OK }
+    if data.is_null() {
+        return false;
+    }
+    let vtable = unsafe { (*data).vtable };
+    if vtable.is_null() {
+        return false;
+    }
+    unsafe { ((*vtable).query_get_data)(data, &hglobal_format(format)) == S_OK }
 }
 
 struct StgMediumGuard(Medium);
@@ -146,20 +174,34 @@ impl Drop for StgMediumGuard {
 }
 
 unsafe fn fetch_hglobal(data: *mut DataObject, format: u16) -> Option<StgMediumGuard> {
+    if data.is_null() {
+        return None;
+    }
+    let vtable = unsafe { (*data).vtable };
+    if vtable.is_null() {
+        return None;
+    }
     let mut medium = Medium {
         kind: 0,
         global: null_mut(),
         owner: null_mut(),
     };
-    if unsafe { ((*(*data).vtable).get_data)(data, &hglobal_format(format), &mut medium) } != S_OK {
+    if unsafe { ((*vtable).get_data)(data, &hglobal_format(format), &mut medium) } != S_OK {
         return None;
     }
     let guard = StgMediumGuard(medium);
-    (guard.0.kind == TYMED_HGLOBAL).then_some(guard)
+    (guard.0.kind == TYMED_HGLOBAL && !guard.0.global.is_null()).then_some(guard)
 }
 
 /// Sends the dropped files on as if they had been dropped on the window around the control.
 unsafe fn forward_files(control: HWND, data: *mut DataObject) {
+    if control.is_null() {
+        return;
+    }
+    let parent = unsafe { GetParent(control) };
+    if parent.is_null() {
+        return;
+    }
     unsafe {
         let Some(guard) = fetch_hglobal(data, CF_HDROP) else {
             return;
@@ -184,8 +226,7 @@ unsafe fn forward_files(control: HWND, data: *mut DataObject) {
                 if !to.is_null() {
                     GlobalUnlock(copy);
                 }
-                if !copied || PostMessageW(GetParent(control), WM_DROPFILES, copy as usize, 0) == 0
-                {
+                if !copied || PostMessageW(parent, WM_DROPFILES, copy as usize, 0) == 0 {
                     GlobalFree(copy);
                 }
             }
@@ -220,21 +261,27 @@ unsafe extern "system" fn query_accept_data(
     _picture: *mut c_void,
 ) -> i32 {
     unsafe {
-        if data.is_null() || format.is_null() {
+        if this.is_null() || data.is_null() || format.is_null() {
             return S_FALSE;
         }
+        let control = (*this).control.load(Ordering::Acquire);
         if operation == RECO_DROP && offers(data, CF_HDROP) {
             *format = CF_HDROP;
             if is_commit == 0 {
                 return S_OK;
             }
-            forward_files((*this).control, data);
+            if !control.is_null() {
+                forward_files(control, data);
+            }
             return S_FALSE;
         }
         if offers(data, CF_UNICODETEXT) {
             *format = CF_UNICODETEXT;
-            let control = (*this).control;
-            if is_commit != 0 && operation == RECO_DROP && crate::editor::records_drops(control) {
+            if is_commit != 0
+                && operation == RECO_DROP
+                && !control.is_null()
+                && crate::editor::records_drops(control)
+            {
                 // The selection is where the text would go by now.
                 if crate::editor::take_drop(control, dropped_text(data)) {
                     return S_FALSE;
@@ -252,22 +299,57 @@ unsafe extern "system" fn query_interface(
     id: *const c_void,
     out: *mut *mut c_void,
 ) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    if this.is_null() || id.is_null() {
+        unsafe { *out = null_mut() };
+        return E_POINTER;
+    }
     // IUnknown and IRichEditOleCallback: anything else has functions that are not there.
     let known = [0u32, 0x0002_0D03].map(|first| [first, 0, 0x0000_00C0, 0x4600_0000]);
-    let known = known.contains(unsafe { &*(id as *const [u32; 4]) });
-    unsafe {
-        *out = if known {
-            this as *mut c_void
-        } else {
-            null_mut()
+    let requested = unsafe { std::ptr::read_unaligned(id as *const [u32; 4]) };
+    if known.contains(&requested) {
+        unsafe {
+            add_ref(this);
+            *out = this as *mut c_void;
         }
-    };
-    if known { S_OK } else { E_NOINTERFACE }
+        S_OK
+    } else {
+        unsafe { *out = null_mut() };
+        E_NOINTERFACE
+    }
 }
 
-/// The control's state owns the callback, so references are not counted.
-unsafe extern "system" fn noop_refcount(_this: *mut Callback) -> u32 {
-    1
+unsafe extern "system" fn add_ref(this: *mut Callback) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let count = unsafe { &(*this).ref_count };
+    let mut prev = count.load(Ordering::Relaxed);
+    loop {
+        if prev == u32::MAX {
+            return u32::MAX;
+        }
+        match count.compare_exchange_weak(prev, prev + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return prev + 1,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+unsafe extern "system" fn release(this: *mut Callback) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let prev = unsafe { (*this).ref_count.fetch_sub(1, Ordering::Release) };
+    debug_assert_ne!(prev, 0, "COM Callback double release");
+    if prev == 1 {
+        fence(Ordering::Acquire);
+        unsafe { drop(Box::from_raw(this)) };
+        return 0;
+    }
+    prev.saturating_sub(1)
 }
 
 unsafe extern "system" fn get_new_storage(_: *mut Callback, _: *mut *mut c_void) -> i32 {
@@ -446,7 +528,8 @@ mod tests {
         };
         let mut callback = Callback {
             vtable: &VTABLE,
-            control: null_mut(),
+            control: AtomicPtr::new(null_mut()),
+            ref_count: AtomicU32::new(1),
         };
         let mut ask = |formats, wanted, operation| {
             let mut fake = Fake {
@@ -471,5 +554,73 @@ mod tests {
         assert!(!ask(&[CF_HDROP], 0, 0).0);
         assert!(!ask(&[BITMAP], BITMAP, 0).0);
         assert!(!ask(&[RTF], RTF, 0).0);
+    }
+
+    #[test]
+    fn bl141_com_refcounting_and_null_guards() {
+        // Heap-allocate a Callback matching attach() so Release freeing on 0 is exercised safely.
+        let ptr = Box::into_raw(Box::new(Callback {
+            vtable: &VTABLE,
+            control: AtomicPtr::new(null_mut()),
+            ref_count: AtomicU32::new(1),
+        }));
+        let handle = CallbackHandle(ptr);
+
+        // Null pointer guards.
+        unsafe {
+            assert_eq!(add_ref(null_mut()), 0);
+            assert_eq!(release(null_mut()), 0);
+            assert_eq!(query_interface(ptr, null_mut(), null_mut()), E_POINTER);
+            let mut out: *mut c_void = ptr as *mut c_void;
+            assert_eq!(query_interface(ptr, null_mut(), &mut out), E_POINTER);
+            assert!(out.is_null());
+            let iid_unknown: [u32; 4] = [0, 0, 0x0000_00C0, 0x4600_0000];
+            assert_eq!(
+                query_interface(null_mut(), iid_unknown.as_ptr() as *const c_void, &mut out),
+                E_POINTER
+            );
+            assert!(out.is_null());
+
+            // Valid QueryInterface increments refcount and returns self.
+            assert_eq!(
+                query_interface(ptr, iid_unknown.as_ptr() as *const c_void, &mut out),
+                S_OK
+            );
+            assert_eq!(out, ptr as *mut c_void);
+            assert_eq!((*ptr).ref_count.load(Ordering::Relaxed), 2);
+
+            // Unknown IID does not increment refcount.
+            let unknown_iid: [u32; 4] = [0x1234, 0, 0, 0];
+            assert_eq!(
+                query_interface(ptr, unknown_iid.as_ptr() as *const c_void, &mut out),
+                E_NOINTERFACE
+            );
+            assert!(out.is_null());
+            assert_eq!((*ptr).ref_count.load(Ordering::Relaxed), 2);
+
+            // Extra AddRef/Release pair.
+            assert_eq!(add_ref(ptr), 3);
+            assert_eq!(release(ptr), 2);
+            assert_eq!(release(ptr), 1);
+
+            // Null checks on query_accept_data / offers / fetch_hglobal / forward_files.
+            let mut fmt = 0u16;
+            assert_eq!(
+                query_accept_data(null_mut(), null_mut(), &mut fmt, 0, 0, null_mut()),
+                S_FALSE
+            );
+            assert_eq!(
+                query_accept_data(ptr, null_mut(), &mut fmt, 0, 0, null_mut()),
+                S_FALSE
+            );
+            assert!(!offers(null_mut(), CF_UNICODETEXT));
+            let mut null_vtable = DataObject { vtable: null_mut() };
+            assert!(!offers(&mut null_vtable, CF_UNICODETEXT));
+            assert!(fetch_hglobal(&mut null_vtable, CF_UNICODETEXT).is_none());
+            forward_files(null_mut(), &mut null_vtable);
+        }
+
+        // Dropping handle releases the final reference (1 -> 0) and frees the allocation.
+        drop(handle);
     }
 }

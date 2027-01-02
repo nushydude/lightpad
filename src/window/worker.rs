@@ -24,12 +24,55 @@ pub(super) struct Worker {
 enum Slot<T> {
     Working,
     Ready(T),
+    /// The worker panicked or failed to spawn before delivering a result.
+    Panicked,
     /// Nobody waits any more.
     Late,
 }
 
+/// Marks a `Slot::Working` as `Slot::Panicked` and wakes the waiter if the worker unwinds.
+struct CompletionGuard<'a, T> {
+    slot: &'a (Mutex<Slot<T>>, Condvar),
+    finished: bool,
+}
+
+impl<T> CompletionGuard<'_, T> {
+    fn disarm(mut self) {
+        self.finished = true;
+    }
+}
+
+impl<T> Drop for CompletionGuard<'_, T> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let (mutex, ready) = self.slot;
+        let mut slot = mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*slot, Slot::Working) {
+            *slot = Slot::Panicked;
+            drop(slot);
+            ready.notify_one();
+        }
+    }
+}
+
 /// Work that has been started.
 pub(super) struct Pending<T>(Arc<(Mutex<Slot<T>>, Condvar)>);
+
+impl<T> Drop for Pending<T> {
+    fn drop(&mut self) {
+        let (mutex, _) = &*self.0;
+        let mut slot = mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*slot, Slot::Working) {
+            *slot = Slot::Late;
+        }
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -90,18 +133,35 @@ impl Worker {
         let shared = Arc::new((Mutex::new(slot), Condvar::new()));
         let theirs = Arc::clone(&shared);
         let worker = self.clone();
-        thread::spawn(move || {
+        let spawned = thread::Builder::new().spawn(move || {
+            let guard = CompletionGuard {
+                slot: &theirs,
+                finished: false,
+            };
             let result = work();
             let (slot, ready) = &*theirs;
-            let mut slot = slot.lock().unwrap();
+            let mut slot = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.disarm();
             if matches!(*slot, Slot::Late) {
                 drop(slot);
                 worker.send(late(result));
             } else {
                 *slot = Slot::Ready(result);
+                drop(slot);
                 ready.notify_one();
             }
         });
+        if spawned.is_err() {
+            let (slot, ready) = &*shared;
+            let mut slot = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Slot::Panicked;
+            drop(slot);
+            ready.notify_one();
+        }
         Pending(shared)
     }
 
@@ -120,14 +180,15 @@ impl<T> Pending<T> {
     pub(super) fn wait(self, until: Instant) -> Option<T> {
         let (slot, ready) = &*self.0;
         let left = until.saturating_duration_since(Instant::now());
+        let guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (mut slot, _) = ready
-            .wait_timeout_while(slot.lock().unwrap(), left, |slot| {
-                matches!(slot, Slot::Working)
-            })
-            .unwrap();
+            .wait_timeout_while(guard, left, |slot| matches!(slot, Slot::Working))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match std::mem::replace(&mut *slot, Slot::Late) {
             Slot::Ready(result) => Some(result),
-            Slot::Working | Slot::Late => None,
+            Slot::Working | Slot::Panicked | Slot::Late => None,
         }
     }
 }
@@ -135,4 +196,74 @@ impl<T> Pending<T> {
 /// A deadline for several results that are waited for together.
 pub(super) fn soon() -> Instant {
     Instant::now() + QUICK * 5
+}
+
+#[cfg(test)]
+impl Worker {
+    pub(super) fn for_test(send: Sender<Job>) -> Self {
+        Self {
+            send,
+            notify: 0,
+            ui: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panicking_worker_wakes_waiter_immediately() {
+        let (send, _recv) = mpsc::channel();
+        let worker = Worker::for_test(send);
+        let start = Instant::now();
+        let pending = worker.start(
+            || -> usize {
+                thread::sleep(Duration::from_millis(20));
+                panic!("boom");
+            },
+            |_| unreachable!("panicked work must not send late job"),
+        );
+        let result = pending.wait(start + Duration::from_secs(10));
+        assert_eq!(result, None);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn dropping_pending_marks_slot_late_and_delivers_job() {
+        let (send, recv) = mpsc::channel();
+        let worker = Worker::for_test(send);
+        let (tx_go, rx_go) = mpsc::channel();
+        let pending = worker.start(
+            move || {
+                let _ = rx_go.recv();
+                42usize
+            },
+            |_| Job::RevealFailed {
+                window: 7,
+                path: PathBuf::from("late"),
+            },
+        );
+        drop(pending);
+        let _ = tx_go.send(());
+        let job = recv.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(job, Job::RevealFailed { window: 7, .. }));
+    }
+
+    #[test]
+    fn wait_handles_poisoned_mutex() {
+        let shared = Arc::new((Mutex::new(Slot::<usize>::Ready(99)), Condvar::new()));
+        let clone = Arc::clone(&shared);
+        let _ = thread::spawn(move || {
+            let _guard = clone.0.lock().unwrap();
+            panic!("poison slot");
+        })
+        .join();
+        let pending = Pending(shared);
+        assert_eq!(
+            pending.wait(Instant::now() + Duration::from_secs(1)),
+            Some(99)
+        );
+    }
 }

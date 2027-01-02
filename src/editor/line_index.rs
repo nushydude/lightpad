@@ -1,8 +1,9 @@
 use windows_sys::Win32::Foundation::HWND;
 
 use super::{
-    CR, LF, raw_utf16, subclass_state,
+    CR, LF, raw_utf16,
     sync::{Change, is_simple_utf16_unit},
+    with_state,
 };
 
 #[derive(Debug, Clone)]
@@ -103,48 +104,62 @@ impl Default for LineIndexState {
 }
 
 pub(super) fn invalidate_line_index(control: HWND) {
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         state.lines.dirty = true;
-    }
+    });
 }
 
 fn ensure_line_index(control: HWND) {
-    let needs_rebuild = subclass_state(control)
-        .is_some_and(|state| state.lines.dirty || state.lines.index.is_none());
+    let needs_rebuild = with_state(control, |state| {
+        state.lines.dirty || state.lines.index.is_none()
+    })
+    .unwrap_or(false);
     if !needs_rebuild {
         return;
     }
     let units = raw_utf16(control);
     let index = LineIndex::from_utf16(&units);
-    if let Some(state) = subclass_state(control) {
+    with_state(control, |state| {
         state.history.has_joining_chars |= !units.iter().copied().all(is_simple_utf16_unit);
         state.lines.index = Some(index);
         state.lines.dirty = false;
         state.lines.builds += 1;
-    }
+    });
 }
 
 pub(super) fn with_line_index<R>(control: HWND, f: impl FnOnce(&LineIndex) -> R) -> R {
     ensure_line_index(control);
-    if let Some(index) = subclass_state(control).and_then(|state| state.lines.index.as_ref()) {
-        return f(index);
+    let mut f = Some(f);
+    if let Some(res) = with_state(control, |state| {
+        state
+            .lines
+            .index
+            .as_ref()
+            .and_then(|index| f.take().map(|call| call(index)))
+    })
+    .flatten()
+    {
+        return res;
     }
     let units = raw_utf16(control);
     let index = LineIndex::from_utf16(&units);
-    f(&index)
+    f.take().unwrap()(&index)
 }
 
 #[cfg(test)]
 pub(super) fn line_index_builds(control: HWND) -> u64 {
-    subclass_state(control).map_or(0, |state| state.lines.builds)
+    with_state(control, |state| state.lines.builds).unwrap_or(0)
 }
 
 /// Whether the kept index, if it is in use, is what a new one would be.
 #[cfg(test)]
 pub fn line_index_is_right(control: HWND) -> bool {
-    let kept = subclass_state(control)
-        .filter(|state| !state.lines.dirty)
-        .and_then(|state| state.lines.index.clone());
+    let kept = with_state(control, |state| {
+        (!state.lines.dirty)
+            .then(|| state.lines.index.clone())
+            .flatten()
+    })
+    .flatten();
     let Some(kept) = kept else { return true };
     let new = LineIndex::from_utf16(&raw_utf16(control));
     (kept.starts, kept.len) == (new.starts, new.len)

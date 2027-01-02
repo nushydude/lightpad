@@ -84,9 +84,13 @@ impl App {
             Hit::Update => self
                 .available_update
                 .as_ref()
-                .map_or_else(String::new, |info| {
-                    format!("Install update {}", info.version)
-                }),
+                .map(|info| format!("Install update {}", info.version))
+                .or_else(|| {
+                    self.pending_relaunch_exe
+                        .as_ref()
+                        .map(|_| "Restart to finish update".to_string())
+                })
+                .unwrap_or_default(),
             Hit::New => "New tab".into(),
             Hit::Tab(pos) => tab(pos),
             Hit::Close(pos) => format!("Close {}", window.tabs[pos].label),

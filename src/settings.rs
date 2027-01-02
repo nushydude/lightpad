@@ -1,4 +1,9 @@
-use std::{fs, path::Path, ptr::null_mut};
+use std::{
+    fs,
+    path::Path,
+    ptr::null_mut,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -81,10 +86,16 @@ impl Settings {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Ok(bytes) = fs::read(path) else {
             return Self::default();
         };
-        let mut parsed: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let mut parsed: Self = match serde_json::from_slice(&bytes) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                backup_corrupt_settings(path, &bytes);
+                return Self::default();
+            }
+        };
         parsed.sanitize();
         parsed
     }
@@ -122,6 +133,41 @@ impl Settings {
         self.window_height = self.window_height.clamp(360, 2160);
         self.recent_files.truncate(MAX_RECENT_FILES);
     }
+}
+
+static CORRUPT_BACKUP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn backup_corrupt_settings(path: &Path, bytes: &[u8]) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("settings");
+    let prefix = format!("{stem}.corrupt-backup");
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let matches = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".json"));
+            if matches && fs::read(entry.path()).ok().as_deref() == Some(bytes) {
+                return;
+            }
+        }
+    }
+    let primary = parent.join(format!("{prefix}.json"));
+    let dest = if primary.exists() {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let seq = CORRUPT_BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+        parent.join(format!("{prefix}-{ms}-{seq}.json"))
+    } else {
+        primary
+    };
+    let _ = crate::session::atomic_write(&dest, bytes);
 }
 
 #[cfg(not(test))]
@@ -219,5 +265,87 @@ mod tests {
         fs::create_dir(&blocked).unwrap();
         assert!(cfg.save_to(&blocked).is_err());
         assert!(!blocked.with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn corrupt_settings_are_backed_up_before_falling_back_to_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        let corrupt_one = b"{not valid json";
+        fs::write(&path, corrupt_one).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded, Settings::default());
+        let primary = dir.path().join("settings.corrupt-backup.json");
+        assert_eq!(fs::read(&primary).unwrap(), corrupt_one);
+
+        // Reloading identical corrupt bytes does not spam extra backups.
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        let count_after_repeat = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.corrupt-backup")
+            })
+            .count();
+        assert_eq!(count_after_repeat, 1);
+
+        // Different corrupt bytes (including invalid UTF-8) create a second backup.
+        let corrupt_two = b"\xff\xfe\x00broken";
+        fs::write(&path, corrupt_two).unwrap();
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        let backups: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.corrupt-backup")
+            })
+            .collect();
+        assert_eq!(backups.len(), 2);
+        assert_eq!(fs::read(&primary).unwrap(), corrupt_one);
+
+        // Repeating the second corrupt payload deduplicates against existing timestamped backups.
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        let count_after_second_repeat = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.corrupt-backup")
+            })
+            .count();
+        assert_eq!(count_after_second_repeat, 2);
+
+        // Back-to-back distinct corrupt payloads within the same millisecond get unique sequence suffixes.
+        let corrupt_three = b"{corrupt payload 3";
+        let corrupt_four = b"{corrupt payload 4";
+        fs::write(&path, corrupt_three).unwrap();
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        fs::write(&path, corrupt_four).unwrap();
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        let final_backups: Vec<Vec<u8>> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.corrupt-backup")
+            })
+            .map(|e| fs::read(e.path()).unwrap())
+            .collect();
+        assert_eq!(final_backups.len(), 4);
+        for expected in [
+            &corrupt_one[..],
+            &corrupt_two[..],
+            &corrupt_three[..],
+            &corrupt_four[..],
+        ] {
+            assert!(final_backups.iter().any(|b| b.as_slice() == expected));
+        }
     }
 }

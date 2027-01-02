@@ -62,15 +62,21 @@ impl ValidationWorker {
             self.handle = Some(thread::spawn(move || {
                 loop {
                     let req = {
-                        let mut guard = state.latest.lock().unwrap();
+                        let mut guard = state
+                            .latest
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         loop {
-                            if state.shutdown.load(Ordering::Relaxed) {
+                            if state.shutdown.load(Ordering::Acquire) {
                                 return;
                             }
                             if let Some(req) = guard.take() {
                                 break req;
                             }
-                            guard = state.wake.wait(guard).unwrap();
+                            guard = state
+                                .wake
+                                .wait(guard)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
                     };
                     if req.cancel.load(Ordering::Relaxed) {
@@ -108,8 +114,13 @@ impl ValidationWorker {
                 }
             }));
         }
-        let mut guard = self.state.latest.lock().unwrap();
+        let mut guard = self
+            .state
+            .latest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = Some(req);
+        drop(guard);
         self.state.wake.notify_one();
     }
 }
@@ -117,7 +128,15 @@ impl ValidationWorker {
 impl Drop for ValidationWorker {
     fn drop(&mut self) {
         self.cancel_current();
-        self.state.shutdown.store(true, Ordering::Relaxed);
+        {
+            let mut guard = self
+                .state
+                .latest
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = None;
+            self.state.shutdown.store(true, Ordering::Release);
+        }
         self.state.wake.notify_all();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -407,5 +426,45 @@ impl App {
         } else {
             refresh(hwnd);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_joins_worker_cleanly_under_repeated_submit_and_drop() {
+        for _ in 0..32 {
+            let (send, _recv) = mpsc::channel();
+            let worker = Worker::for_test(send);
+            let mut validation = ValidationWorker::new();
+            let req = ValidationRequest {
+                tab_id: 1,
+                seq: 1,
+                language: Language::Json,
+                extension: Some("json".into()),
+                text: r#"{"ok":true}"#.into(),
+                should_validate: true,
+                should_highlight: false,
+                dark: false,
+                explicit: false,
+                cancel: Arc::new(AtomicBool::new(false)),
+            };
+            validation.submit(req, worker);
+            drop(validation);
+        }
+    }
+
+    #[test]
+    fn drop_handles_poisoned_mutex_without_panicking() {
+        let validation = ValidationWorker::new();
+        let state = Arc::clone(&validation.state);
+        let _ = thread::spawn(move || {
+            let _guard = state.latest.lock().unwrap();
+            panic!("poison mutex");
+        })
+        .join();
+        drop(validation);
     }
 }

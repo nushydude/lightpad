@@ -49,8 +49,15 @@ impl LargeFile {
     /// The start of the first line after `from`, or `from` if there is none close by.
     pub(super) fn line_start_after(&mut self, from: u64) -> io::Result<u64> {
         let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
-        let from = from - if utf16 { (from - self.bom) % 2 } else { 0 };
-        let count = (self.len - from).min(PAGE_BYTES / 4) as usize;
+        let bom = self.bom.min(self.len);
+        let from = from.min(self.len);
+        let from = from
+            - if utf16 {
+                from.saturating_sub(bom) % 2
+            } else {
+                0
+            };
+        let count = self.len.saturating_sub(from).min(PAGE_BYTES / 4) as usize;
         let data = self.read_at(from, count)?;
         let line_end = if utf16 {
             data.chunks_exact(2)
@@ -69,15 +76,19 @@ impl LargeFile {
         Ok(bytes)
     }
     pub fn page(&mut self, requested: u64) -> io::Result<Page> {
-        let mut start = requested.max(self.bom).min(self.len);
+        let bom = self.bom.min(self.len);
+        let mut start = requested.max(bom).min(self.len);
         let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
         let utf8 = matches!(self.encoding, Encoding::Utf8 | Encoding::Utf8Bom);
         if utf16 {
-            start -= (start - self.bom) % 2;
+            start -= start.saturating_sub(bom) % 2;
         }
         // Include a few surrounding bytes to align both ends with character and CRLF boundaries.
-        let before = start.saturating_sub(4).max(self.bom);
-        let data = self.read_at(before, ((self.len - before).min(PAGE_BYTES + 8)) as usize)?;
+        let before = start.saturating_sub(4).max(bom);
+        let data = self.read_at(
+            before,
+            (self.len.saturating_sub(before).min(PAGE_BYTES + 8)) as usize,
+        )?;
         let mut offset = (start - before) as usize;
         if offset > data.len() || (start < self.len && offset == data.len()) {
             return Err(io::Error::other("File was truncated. Reload it from disk."));
@@ -165,9 +176,11 @@ impl LargeFile {
             return Err(invalid("Page range exceeds PAGE_BYTES"));
         }
         let raw_end = raw_start.saturating_add(raw_len as u64);
-        if raw_start < page.start || raw_end > page.end {
+        if raw_start < page.start || raw_start > page.end || (raw_start == page.end && raw_len > 0)
+        {
             return Ok(None);
         }
+        let clamped_raw_end = raw_end.min(page.end);
         let page_len = (page.end - page.start) as usize;
         if page_len == 0 {
             return Ok(Some((0, 0)));
@@ -177,7 +190,7 @@ impl LargeFile {
             return Err(io::Error::other("File was truncated. Reload it from disk."));
         }
         let target_start = (raw_start - page.start) as usize;
-        let target_end = (raw_end - page.start) as usize;
+        let target_end = (clamped_raw_end - page.start) as usize;
 
         let mut ri = 0usize;
         let mut utf16_pos = 0usize;
@@ -394,8 +407,12 @@ impl LargeFile {
             |buffer, rel, candidate, pat_len| {
                 if matches.len() < max_results {
                     let snippet = snippet_from_buffer_with_encoding(buffer, encoding, rel, pat_len);
+                    let end = rel.saturating_add(pat_len).min(buffer.len());
+                    let utf16_len = raw_utf16_len(&buffer[rel.min(end)..end], encoding);
                     matches.push(LargeMatch {
                         offset: candidate,
+                        byte_len: pat_len,
+                        utf16_len,
                         snippet,
                     });
                 }
@@ -428,9 +445,10 @@ impl LargeFile {
             .map(|p| (memchr::memmem::Finder::new(p), p.len()))
             .collect();
         let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
-        let mut pos = start.max(self.bom).min(self.len);
-        if utf16 && (pos - self.bom) % 2 != 0 {
-            pos += 1;
+        let bom = self.bom.min(self.len);
+        let mut pos = start.max(bom).min(self.len);
+        if utf16 && pos.saturating_sub(bom) % 2 != 0 {
+            pos = (pos + 1).min(self.len);
         }
         let chunk_bytes: u64 = 1024 * 1024;
         // An odd carry would misalign the code units of every later chunk.
@@ -466,7 +484,7 @@ impl LargeFile {
             let mut earliest = EarliestMatch::new(&finders, haystack);
             while let Some((rel, pat_len)) = earliest.find(cursor) {
                 let candidate = base + rel as u64;
-                if (!utf16 || (candidate - self.bom) % 2 == 0)
+                if (!utf16 || candidate.saturating_sub(bom) % 2 == 0)
                     && candidate >= last_match_end
                     && !self.may_split_crlf(&buffer, rel + pat_len, pos + read as u64)
                 {
@@ -563,13 +581,15 @@ impl LargeFile {
                 re,
                 word_re,
                 whole_word,
+                ..
             } => (re, word_re.as_ref(), *whole_word),
             _ => unreachable!("regex compilation always yields Regex"),
         };
         let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
-        let mut pos = start.max(self.bom).min(self.len);
-        if utf16 && (pos - self.bom) % 2 != 0 {
-            pos += 1;
+        let bom = self.bom.min(self.len);
+        let mut pos = start.max(bom).min(self.len);
+        if utf16 && pos.saturating_sub(bom) % 2 != 0 {
+            pos = (pos + 1).min(self.len);
         }
         // Where the search goes on. A chunk starts with text that was searched before, and starting
         // over inside an earlier match would pair up later ones wrongly.
@@ -580,15 +600,15 @@ impl LargeFile {
         let mut buffer = Vec::with_capacity(chunk_bytes as usize + carry_bytes);
 
         // Seed real-file lookbehind context when starting past BOM so \A, ^, and \b see true context.
-        if pos > self.bom {
-            let mut read_from = pos.saturating_sub(16).max(self.bom);
+        if pos > bom {
+            let mut read_from = pos.saturating_sub(16).max(bom);
             if utf16 {
-                read_from -= (read_from - self.bom) % 2;
+                read_from -= read_from.saturating_sub(bom) % 2;
             }
             let pre_len = (pos - read_from) as usize;
             buffer = self.read_at(read_from, pre_len)?;
             let actual_pos = read_from + buffer.len() as u64;
-            if read_from > self.bom && !buffer.is_empty() {
+            if read_from > bom && !buffer.is_empty() {
                 let mut skip = self.align_carry_start(&buffer, 0);
                 if utf16 {
                     if skip + 1 < buffer.len()
@@ -775,8 +795,12 @@ impl LargeFile {
                             raw_start,
                             raw_len.min(120),
                         );
+                        let end = raw_start.saturating_add(raw_len).min(slice.len());
+                        let utf16_len = raw_utf16_len(&slice[raw_start.min(end)..end], encoding);
                         matches.push(LargeMatch {
                             offset: candidate,
+                            byte_len: raw_len,
+                            utf16_len,
                             snippet,
                         });
                     }
@@ -859,6 +883,16 @@ fn snippet_from_buffer_with_encoding(
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+fn raw_utf16_len(raw: &[u8], enc: Encoding) -> usize {
+    let mut ri = 0usize;
+    let mut u16_len = 0usize;
+    while let Some((step_raw, _, step_u16)) = next_norm_step(raw, ri, enc) {
+        ri += step_raw;
+        u16_len += step_u16;
+    }
+    u16_len
 }
 
 /// Returns `(step_raw_bytes, step_norm_utf8_bytes, step_norm_utf16_units)` at `raw[ri..]`.

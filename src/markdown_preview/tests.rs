@@ -250,3 +250,55 @@ fn audit_regression_wide_table_tabs_linked_image_and_list_heading() {
     let out = render(list_h, RenderOptions::default());
     assert!(out.heading_offset("#section").is_some());
 }
+
+#[test]
+fn bl144_blockquote_h1_table_images_non_ascii_headings_code_ctrl_and_oversized() {
+    // 1. Blockquote H1 must keep \trowd and \cell\row balanced with no nested table corruption.
+    let quote_h1 = "> # Quoted Title\n>\n> body text\n";
+    let out = render(quote_h1, RenderOptions::default());
+    assert_eq!(
+        out.rtf.matches("\\trowd").count(),
+        out.rtf.matches("\\cell\\row").count(),
+        "unbalanced RTF table rows:\n{}",
+        out.rtf
+    );
+    assert_eq!(out.rtf.matches("\\trowd").count(), 1);
+    assert!(out.heading_offset("#quoted-title").is_some());
+
+    // 2. Linked image inside a table must resolve to the outer hyperlink URL.
+    let tbl_img = "| Col |\n|---|\n| [![badge](img.png)](https://example.com) |\n";
+    let out = render(tbl_img, RenderOptions::default());
+    assert_eq!(out.links.len(), 1);
+    assert_eq!(out.links[0].url, "https://example.com");
+
+    // 3. Non-ASCII and percent-encoded #heading links resolve accurately.
+    let non_ascii = "# Über Section\n\n## Část 1\n";
+    let out = render(non_ascii, RenderOptions::default());
+    assert_eq!(
+        out.heading_offset("#Über-Section"),
+        Some(out.headings[0].preview)
+    );
+    assert_eq!(
+        out.heading_offset("#%C3%9Cber%20Section"),
+        Some(out.headings[0].preview)
+    );
+    assert_eq!(
+        out.heading_offset("#%C4%8C%C3%A1st-1"),
+        Some(out.headings[1].preview)
+    );
+
+    // 4. Inline code sanitizes control characters (body and table).
+    let ctrl_md = "Text `a\x00b\tc\r\nd` and\n\n| H |\n|---|\n| `x\x07y\tz` |\n";
+    let out = render(ctrl_md, RenderOptions::default());
+    assert!(!out.rtf.contains("\\u0?"));
+    assert!(!out.rtf.contains("\\u7?"));
+    assert!(!out.rtf.contains("\\u9?"));
+    assert!(!out.rtf.contains("\\u10?"));
+    assert!(!out.rtf.contains("\\u13?"));
+
+    // 5. Documents over MAX_PREVIEW_BYTES emit a muted notice instead of rendering body.
+    let huge = "a".repeat(MAX_PREVIEW_BYTES + 1);
+    let out = render(&huge, RenderOptions::default());
+    assert!(out.rtf.contains(MAX_PREVIEW_NOTICE));
+    assert!(out.rtf.contains("\\i"));
+}

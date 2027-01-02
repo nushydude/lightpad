@@ -366,15 +366,47 @@ fn is_utf8_sample(sample: &[u8], truncated: bool) -> bool {
 /// Japanese UTF-16 comes closest (hiragana is 0x30 plus a printable byte), but it is not
 /// valid UTF-8, so only valid UTF-8 gets the looser limit.
 pub(super) fn is_single_byte_text(sample: &[u8], truncated: bool) -> bool {
+    let pairs = sample.len() / 2;
+    if pairs == 0 {
+        return false;
+    }
     let utf8 = is_utf8_sample(sample, truncated);
+    let nuls = memchr::memchr_iter(0, sample).count();
+    // Binary data and dense NUL padding must never pass as single-byte text.
+    if nuls * 20 > sample.len() {
+        return false;
+    }
     let is_text = |b: u8| {
-        b.is_ascii_graphic() || matches!(b, b' ' | b'\t' | b'\r' | b'\n') || (utf8 && b >= 0x80)
+        b.is_ascii_graphic()
+            || matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+            || (utf8 && b >= 0x80)
+            || (!utf8
+                && (b >= 0xa0
+                    || ((0x80..=0x9f).contains(&b) && decode_windows1252_byte(b) != '\u{FFFD}')))
     };
-    let text_pairs = sample
-        .chunks_exact(2)
-        .filter(|pair| is_text(pair[0]) && is_text(pair[1]))
-        .count();
-    text_pairs * 4 > sample.len() / 2 * if utf8 { 2 } else { 3 }
+    let mut text_pairs = 0usize;
+    let mut even_bins = [0usize; 16];
+    let mut odd_bins = [0usize; 16];
+    for pair in sample.chunks_exact(2) {
+        if is_text(pair[0]) && is_text(pair[1]) {
+            text_pairs += 1;
+        }
+        even_bins[(pair[0] >> 4) as usize] += 1;
+        odd_bins[(pair[1] >> 4) as usize] += 1;
+    }
+    // UTF-16 splits high and low bytes across even and odd lanes, producing strong lane skew
+    // across non-ASCII scripts (Hangul, Hanzi, Kana, Cyrillic, etc.) unlike 8-bit text.
+    if !utf8 && pairs >= 8 {
+        let l1_diff: usize = even_bins
+            .iter()
+            .zip(odd_bins.iter())
+            .map(|(e, o)| e.abs_diff(*o))
+            .sum();
+        if l1_diff > pairs {
+            return false;
+        }
+    }
+    text_pairs * 4 > pairs * if utf8 { 2 } else { 3 }
 }
 
 fn score_utf16_candidate(sample: &[u8], enc: Encoding, truncated: bool) -> Option<usize> {

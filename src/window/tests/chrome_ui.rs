@@ -232,7 +232,7 @@ fn aud009_plain_note_skips_validation_bounded_worker_and_preview_cleanup() {
     assert!(app.windows[win].preview_rendered.links.is_empty());
     assert!(app.windows[win].preview_rendered.anchors.is_empty());
 
-    // Switching back and loading > 2 MiB Markdown clears preview text & cache without copying full text.
+    // Switching back and loading > 2 MiB Markdown displays the paused notice & clears caches.
     app.windows[win].activate(2);
     let md_edit = app.windows[win].selected().unwrap().edit;
     let huge_md = "# Title\n".repeat(300_000); // > 2 MiB
@@ -240,7 +240,10 @@ fn aud009_plain_note_skips_validation_bounded_worker_and_preview_cleanup() {
     editor::load(md_edit, &huge_md, false);
     app.on_editor_changed(win, md_edit);
     app.windows[win].update_preview(false);
-    assert_eq!(editor::text(app.windows[win].preview), "");
+    assert_eq!(
+        editor::text(app.windows[win].preview),
+        markdown_preview::MAX_PREVIEW_NOTICE
+    );
     assert!(app.windows[win].preview_rendered.links.is_empty());
     assert!(app.windows[win].notice.contains("2 MiB"));
 }
@@ -1360,4 +1363,59 @@ fn bl092_the_painted_parts_are_described_and_can_be_pressed() {
     assert_eq!(tree.focus, Some(key(&tree, "Reload")));
     app.press_element(win, key(&tree, "Keep current"));
     assert!(!app.windows[win].tabs[2].external_changed);
+}
+
+#[test]
+fn bl140_update_ui_survives_channel_switch_and_check_while_installing_or_pending_relaunch() {
+    let mut app = TestApp::new();
+    let win = app.new_window(true, None).unwrap();
+    let info = UpdateInfo {
+        version: "9.9.9".into(),
+        notes: String::new(),
+        changelog: String::new(),
+        compare_url: String::new(),
+        url: "https://github.com/example/lightpad/releases/download/v9.9.9/lightpad.exe".into(),
+        sha256: "0".repeat(64),
+        channel: UpdateChannel::Stable,
+    };
+
+    // 1. Mid-install: in-flight check Ok(None) and channel switch must not clear available_update.
+    app.available_update = Some(info.clone());
+    app.installing_update = true;
+    app.checking_update = true;
+    let check_id = app.update_check_id;
+    let win_id = app.windows[win].id;
+    let channel = app.update_channel;
+    app.finish_update_checked(check_id, Some(win_id), false, channel, Ok(None));
+    assert_eq!(
+        app.available_update.as_ref().map(|u| u.version.as_str()),
+        Some("9.9.9")
+    );
+    assert!(!app.checking_update);
+
+    app.set_update_channel(win, Action::ChannelPreview);
+    assert_eq!(app.update_channel, UpdateChannel::Preview);
+    assert_eq!(
+        app.available_update.as_ref().map(|u| u.version.as_str()),
+        Some("9.9.9")
+    );
+
+    // 2. Pending relaunch: channel switch and check Ok(None) keep update control visible,
+    // even if available_update were absent.
+    app.installing_update = false;
+    app.pending_relaunch_exe = Some(PathBuf::from(r"C:\Temp\lightpad.exe"));
+    app.set_update_channel(win, Action::ChannelStable);
+    assert_eq!(
+        app.available_update.as_ref().map(|u| u.version.as_str()),
+        Some("9.9.9")
+    );
+    app.available_update = None;
+    assert_eq!(app.update_label().as_deref(), Some("↑ Restart"));
+    let tree = app.describe(win);
+    assert!(
+        tree.elements
+            .iter()
+            .any(|el| el.name == "Restart to finish update"),
+        "expected pending-relaunch update element in accessibility tree"
+    );
 }

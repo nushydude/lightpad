@@ -371,6 +371,136 @@ fn aud013_large_file_crlf_jump_selects_exact_first_hit() {
 }
 
 #[test]
+fn bl145_large_find_all_forwards_byte_len_to_jump() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large_find_all.txt");
+    let offset = 4096usize;
+    let span_len = document::PAGE_BYTES as usize;
+    let mut target = Vec::with_capacity(5 + span_len + 3);
+    target.extend_from_slice(b"START");
+    target.resize(5 + span_len, b'b');
+    target.extend_from_slice(b"END");
+    let mut content = vec![b'a'; document::LARGE_FILE_BYTES as usize + 1024];
+    content[offset..offset + target.len()].copy_from_slice(&target);
+    fs::write(&path, &content).unwrap();
+
+    let mut app = TestApp::new();
+    let win = app.new_window(false, None).unwrap();
+    assert!(app.new_tab(win, Some((path.clone(), load(&path).unwrap()))));
+    app.windows[win].show_panel(Panel::Find);
+    set_query(&app, win, r"STARTb+END");
+    app.windows[win].tabs[0].search.use_regex = true;
+    message(app.windows[win].controls.regex, BM_SETCHECK, 1, 0);
+
+    // Drive real background Find All and wait for Job::SearchedAll.
+    app.find_all(win);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.windows[win].tabs[0].search.results.is_none() && Instant::now() < deadline {
+        app.finish_jobs();
+        thread::sleep(Duration::from_millis(10));
+    }
+    app.finish_jobs();
+
+    let hit = &app.windows[win].tabs[0]
+        .search
+        .results
+        .as_ref()
+        .expect("Find All should complete")
+        .hits[0];
+    match hit.target {
+        MatchTarget::Large {
+            offset: hit_offset,
+            byte_len,
+        } => {
+            assert_eq!(hit_offset, offset as u64);
+            assert_eq!(byte_len, target.len());
+        }
+        _ => panic!("expected MatchTarget::Large"),
+    }
+
+    // Drive real async jump_to_result and wait for Job::PageRead.
+    // Because the match spans past the loaded page (`START` at 1024, `END` past PAGE_BYTES),
+    // the old `matched_bytes.is_none()` regex fallback cannot match on the loaded page and
+    // would leave selection collapsed at 1024..1024; honoring `matched_bytes` clamps to 1024..PAGE_BYTES.
+    message(app.windows[win].controls.results_list, LB_SETCURSEL, 0, 0);
+    app.jump_to_result(win);
+    let expected_start = (offset - 1024) as u64;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        app.finish_jobs();
+        if let Mode::View { start, .. } = app.windows[win].tabs[0].mode {
+            if !app.windows[win].tabs[0].paging && start == expected_start {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    app.finish_jobs();
+
+    let tab = app.windows[win].selected().unwrap();
+    assert_eq!(
+        editor::selection(tab.edit),
+        editor::Selection {
+            start: 1024,
+            end: document::PAGE_BYTES as i32,
+        }
+    );
+    match &tab.mode {
+        Mode::View { match_end, .. } => {
+            assert_eq!(
+                match_end.as_ref().map(|(_, _, end)| *end),
+                Some((offset + target.len()) as u64)
+            );
+        }
+        _ => panic!("expected Mode::View"),
+    }
+}
+
+#[test]
+fn bl145_in_selection_cleared_on_edit_and_adjusted_on_replace_next() {
+    let mut app = TestApp::new();
+    let win = app.new_window(true, None).unwrap();
+    let edit = app.windows[win].tabs[0].edit;
+    editor::load(edit, "prefix foo mid foo suffix", false);
+
+    // Restrict search to "foo mid foo" (UTF-16 range 7..18).
+    editor::select(edit, 7, 18, false);
+    app.action(win, Action::ToggleInSelection);
+    assert_eq!(app.windows[win].tabs[0].search.in_selection, Some((7, 18)));
+
+    // Replace Next with a non-BMP emoji ("😀" = 2 UTF-16 units vs "foo" = 3 -> delta -1)
+    // must preserve and adjust in_selection to 7..17, then advance to the second "foo".
+    app.windows[win].show_panel(Panel::Replace);
+    set_query(&app, win, "foo");
+    set_replacement(&app, win, "😀");
+    app.find(win, true);
+    assert_eq!(
+        editor::selection(edit),
+        editor::Selection { start: 7, end: 10 }
+    );
+    app.replace_query(win, false);
+    assert_eq!(app.windows[win].tabs[0].search.in_selection, Some((7, 17)));
+    assert_eq!(editor::text(edit), "prefix 😀 mid foo suffix");
+    assert_eq!(
+        editor::selection(edit),
+        editor::Selection { start: 14, end: 17 }
+    );
+
+    // A second Replace Next with a longer replacement ("longer" = 6 UTF-16 units -> delta +3)
+    // grows in_selection to 7..20.
+    set_replacement(&app, win, "longer");
+    app.replace_query(win, false);
+    assert_eq!(app.windows[win].tabs[0].search.in_selection, Some((7, 20)));
+    assert_eq!(editor::text(edit), "prefix 😀 mid longer suffix");
+
+    // Direct user edit clears stale in_selection via on_editor_changed -> text_changed.
+    editor::select(edit, 0, 0, false);
+    editor::replace(edit, "X");
+    app.on_editor_changed(win, edit);
+    assert_eq!(app.windows[win].tabs[0].search.in_selection, None);
+}
+
+#[test]
 fn phase2b_in_selection_search_command_palette_and_tab_switcher() {
     let mut app = TestApp::new();
     let win = app.new_window(true, None).unwrap();

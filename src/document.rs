@@ -270,7 +270,11 @@ impl FileFormat {
     }
 
     pub const fn with_encoding(self, encoding: Encoding) -> Self {
-        Self { encoding, ..self }
+        Self {
+            encoding,
+            no_bom: self.no_bom && self.encoding.is_utf16() && encoding.is_utf16(),
+            ..self
+        }
     }
 
     pub const fn with_eol(self, eol: Eol) -> Self {
@@ -472,6 +476,8 @@ pub struct Page {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LargeMatch {
     pub offset: u64,
+    pub byte_len: usize,
+    pub utf16_len: usize,
     pub snippet: String,
 }
 

@@ -462,16 +462,38 @@ pub(super) fn confirm_update(
     app_access: &mut impl AppAccess,
     ui: &mut impl ModalUi,
 ) {
-    let Some(dark) = app_access
-        .access(|app| app.index_by_id(window_id).map(|i| app.windows[i].dark))
+    enum Prep {
+        Proceed(bool),
+        Relaunch(PathBuf),
+    }
+    let Some(prep) = app_access
+        .access(|app| {
+            if app.installing_update {
+                return None;
+            }
+            if let Some(exe) = app.pending_relaunch_exe.clone() {
+                return Some(Prep::Relaunch(exe));
+            }
+            app.index_by_id(window_id)
+                .map(|i| Prep::Proceed(app.windows[i].dark))
+        })
         .flatten()
     else {
         return;
     };
-    if ui.confirm_update(hwnd, &info, dark) {
-        app_access.access(|app| {
-            app.start_update_install(window_id, info);
-        });
+    match prep {
+        Prep::Relaunch(exe) => {
+            app_access.access(|app| {
+                app.begin_update_restart(window_id, exe);
+            });
+        }
+        Prep::Proceed(dark) => {
+            if ui.confirm_update(hwnd, &info, dark) {
+                app_access.access(|app| {
+                    app.start_update_install(window_id, info);
+                });
+            }
+        }
     }
 }
 
@@ -508,6 +530,11 @@ pub(super) fn restart_after_saves(
         _ => {
             app_access.access(|app| {
                 app.update_discarded_tabs.clear();
+                if app.pending_relaunch_exe.is_some() {
+                    if let Some(idx) = app.index_by_id(window_id) {
+                        app.windows[idx].set_notice("Update installed — click Update to restart");
+                    }
+                }
             });
         }
     }
@@ -597,7 +624,14 @@ pub(super) fn after_save(app_access: &mut impl AppAccess, then: AfterSave, saved
             app.deferred
                 .push_front(ModalTask::RestartAfterSaves { window_id, exe });
         }
-        AfterSave::RestartUpdate { .. } => app.update_discarded_tabs.clear(),
+        AfterSave::RestartUpdate { window_id, .. } => {
+            app.update_discarded_tabs.clear();
+            if app.pending_relaunch_exe.is_some() {
+                if let Some(idx) = app.index_by_id(window_id) {
+                    app.windows[idx].set_notice("Update installed — click Update to restart");
+                }
+            }
+        }
         AfterSave::RestartUpdateRecoveryRetry { window_id, exe } if saved => {
             app.begin_update_restart(window_id, exe);
         }

@@ -331,4 +331,20 @@ mod tests {
             "ab😁🏽😀"
         );
     }
+
+    #[test]
+    fn bl141_seal_splits_adjacent_typing_and_composition_steps() {
+        let mut history = History::new(units(""));
+        history.record(units("a"), 0, 1, EditKind::Typing);
+        history.seal();
+        history.record(units("ab"), 1, 2, EditKind::Typing);
+        history.seal();
+        history.record(units("abあ"), 2, 3, EditKind::Composing);
+        history.seal();
+        history.record(units("abあい"), 3, 4, EditKind::Composing);
+        assert_eq!(
+            walk(&mut history, History::undo),
+            owned(&[("abあ", 3), ("ab", 2), ("a", 1), ("", 0)])
+        );
+    }
 }

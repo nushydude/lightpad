@@ -1491,9 +1491,18 @@ fn aud003_update_restart_preserves_all_windows_post_download_edits_and_handoff()
         app.drain_deferred_for_test();
 
         assert!(app.test_hooks.relaunch_calls.is_empty());
+        assert_eq!(app.pending_relaunch_exe.as_ref(), Some(&fake_exe));
         assert_eq!(app.windows.len(), 2);
         assert!(app.windows[0].tabs[0].dirty());
         assert!(app.windows[1].tabs[0].dirty());
+
+        // Clicking Update again after cancelling restart re-enters begin_update_restart without re-downloading.
+        app.test_hooks.save_prompts.push_back(IDCANCEL);
+        app.run_install_update(w0);
+        app.drain_deferred_for_test();
+        assert_eq!(app.pending_relaunch_exe.as_ref(), Some(&fake_exe));
+        assert!(app.test_hooks.relaunch_calls.is_empty());
+        assert_eq!(app.windows.len(), 2);
 
         // Now confirm Don't Save on both, but inject relaunch failure.
         app.test_hooks.save_prompts.push_back(IDNO);
@@ -1740,4 +1749,223 @@ fn bl082_the_session_is_taken_over_once_its_owner_is_gone() {
     assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
     let saved = session::load_session(&session_dir).unwrap();
     assert_eq!(saved.windows.len(), 2);
+}
+
+#[test]
+fn bl138_dirty_tab_registry_flushes_while_app_is_mutably_borrowed_and_stays_in_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let session_dir = dir.path().join("appdata");
+    let file = dir.path().join("note.txt");
+    fs::write(&file, "initial").unwrap();
+
+    let mut app = TestApp::new();
+    app.session_dir = Some(session_dir.clone());
+    let win = app.new_window(false, None).unwrap();
+    assert!(app.new_tab(win, Some((file.clone(), load(&file).unwrap()))));
+    let edit = app.windows[win].tabs[0].edit;
+
+    // Clean tab is not in the dirty registry.
+    assert_eq!(emergency_flush_from_registry(&session_dir), 0);
+
+    // Editing registers the tab; emergency flush still works while `APP` is mutably borrowed.
+    editor::replace(edit, "unsaved panic text");
+    app.on_editor_changed(win, edit);
+    app.with_tls(|| {
+        with_app(|_borrowed_app| {
+            // Confirm APP cannot be re-borrowed (the exact state during a UI-thread panic).
+            assert!(APP.with(|slot| slot.try_borrow().is_err()));
+            assert_eq!(emergency_flush_from_registry(&session_dir), 1);
+        });
+    });
+    let crash_ids = session::list_draft_ids(&session_dir);
+    assert_eq!(crash_ids.len(), 1);
+    let crash_id = crash_ids.iter().next().unwrap();
+    assert_eq!(
+        session::read_draft(&session_dir, crash_id).unwrap(),
+        editor::text(edit)
+    );
+    session::delete_draft(&session_dir, crash_id);
+
+    // Checkpointing clears the tab from the unpersisted registry until edited again.
+    assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+    assert_eq!(emergency_flush_from_registry(&session_dir), 0);
+
+    // Another edit re-registers it; saving removes it.
+    editor::replace(edit, " more");
+    app.on_editor_changed(win, edit);
+    assert_eq!(emergency_flush_from_registry(&session_dir), 1);
+    assert!(app.save(win, 0));
+    assert_eq!(emergency_flush_from_registry(&session_dir), 0);
+
+    // Closing a dirty tab unregisters it so destroyed HWNDs are never retained.
+    editor::replace(edit, " dirty again");
+    app.on_editor_changed(win, edit);
+    let win_id = app.windows[win].id;
+    let tab_id = app.windows[win].tabs[0].id;
+    app.remove_tab_by_id(win_id, tab_id);
+    assert_eq!(emergency_flush_from_registry(&session_dir), 0);
+}
+
+#[test]
+fn bl142_manifest_backup_failed_guards_valid_manifest_and_discard_recovery_rolls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let session_dir = dir.path().join("appdata");
+    fs::create_dir_all(&session_dir).unwrap();
+
+    // Seed a valid session.json describing a preserved draft.
+    let draft_id = session::new_draft_id(1);
+    session::write_draft(&session_dir, &draft_id, "preserved work").unwrap();
+    let orig_session = Session {
+        version: session::SESSION_VERSION,
+        windows: vec![SavedWindow {
+            active: 0,
+            tabs: vec![SavedTab {
+                draft_id: Some(draft_id.clone()),
+                path: None,
+                canonical: None,
+                label: "Untitled".into(),
+                language: Language::Plain,
+                language_locked: false,
+                format: FileFormat::default(),
+                disk_encoding: None,
+                dirty: true,
+                caret_start: 0,
+                caret_end: 0,
+                stamp: None,
+                large_offset: None,
+                large_pretty: false,
+                pinned: false,
+            }],
+        }],
+    };
+    session::save_session(&session_dir, &orig_session).unwrap();
+    let session_json = session_dir.join("session.json");
+    let orig_manifest = fs::read(&session_json).unwrap();
+    let backup_path = session_dir.join("session.recovered-backup.json");
+
+    let mut app = TestApp::new();
+    app.session_dir = Some(session_dir.clone());
+    app.settings.restore_session = true;
+    let win = app.new_window(true, None).unwrap();
+    app.preserved_draft_ids.insert(draft_id.clone());
+    app.manifest_backup_failed = true;
+
+    // 1. Hold an exclusive lock on the valid session.json so backup_manifest fails;
+    // snapshot_session must refuse to overwrite session.json and keep manifest_backup_failed.
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&session_json)
+            .unwrap();
+        assert!(matches!(
+            app.snapshot_session(),
+            SnapshotOutcome::ManifestWriteFailed(_)
+        ));
+        assert!(app.manifest_backup_failed);
+        assert!(!backup_path.exists());
+    }
+    assert_eq!(fs::read(&session_json).unwrap(), orig_manifest);
+
+    // 2. Once unlocked, ensure_manifest_backed_up backs up the valid manifest via backup_manifest.
+    assert_eq!(app.snapshot_session(), SnapshotOutcome::Ok);
+    assert!(!app.manifest_backup_failed);
+    assert_eq!(fs::read(&backup_path).unwrap(), orig_manifest);
+
+    // 3. discard_preserved_recovery rolls back manifest_backup_failed when snapshot_session fails,
+    // and succeeds without retrying backup_manifest once session.json is writable again.
+    fs::remove_file(&backup_path).unwrap();
+    app.manifest_backup_failed = true;
+    app.recovery_alert = Some("1 unsaved draft kept".into());
+    app.preserved_draft_ids.insert(draft_id.clone());
+    // Force snapshot failure by blocking session.json with a directory.
+    fs::remove_file(&session_json).unwrap();
+    fs::create_dir(&session_json).unwrap();
+    app.discard_preserved_recovery(win);
+    assert!(app.manifest_backup_failed);
+    assert!(app.preserved_draft_ids.contains(&draft_id));
+    assert!(app.recovery_alert.is_some());
+
+    // Replace directory blocker with a valid session.json while manifest_backup_failed is still true:
+    // discard clears manifest_backup_failed before snapshotting, so it succeeds without creating a
+    // new backup of the manifest the user chose to discard.
+    fs::remove_dir(&session_json).unwrap();
+    fs::write(&session_json, &orig_manifest).unwrap();
+    app.discard_preserved_recovery(win);
+    assert!(!app.manifest_backup_failed);
+    assert!(app.preserved_draft_ids.is_empty());
+    assert!(app.recovery_alert.is_none());
+    assert!(!backup_path.exists());
+    assert!(!session::draft_exists(&session_dir, &draft_id));
+}
+
+#[test]
+fn bl142_takeover_detaches_dirty_draft_for_already_open_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let session_dir = dir.path().join("appdata");
+    let file_a = dir.path().join("shared.txt");
+    fs::write(&file_a, "on disk").unwrap();
+
+    // Primary session saved a dirty draft for shared.txt.
+    let draft_id = session::new_draft_id(1);
+    session::write_draft(&session_dir, &draft_id, "primary unsaved edits").unwrap();
+    let primary_session = Session {
+        version: session::SESSION_VERSION,
+        windows: vec![SavedWindow {
+            active: 0,
+            tabs: vec![SavedTab {
+                draft_id: Some(draft_id.clone()),
+                path: Some(file_a.to_string_lossy().into_owned()),
+                canonical: fs::canonicalize(&file_a)
+                    .ok()
+                    .and_then(|p| p.to_str().map(str::to_owned)),
+                label: "shared.txt".into(),
+                language: Language::Plain,
+                language_locked: false,
+                format: FileFormat::default(),
+                disk_encoding: Some(Encoding::Utf8),
+                dirty: true,
+                caret_start: 0,
+                caret_end: 0,
+                stamp: None,
+                large_offset: None,
+                large_pretty: false,
+                pinned: false,
+            }],
+        }],
+    };
+    session::save_session(&session_dir, &primary_session).unwrap();
+
+    let mutex = unsafe { CreateMutexW(null(), 0, null()) } as usize;
+    let (end, ended) = mpsc::channel::<()>();
+    let (held, holds) = mpsc::channel();
+    let owner = thread::spawn(move || {
+        unsafe { WaitForSingleObject(mutex as HANDLE, 0) };
+        held.send(()).unwrap();
+        let _ = ended.recv();
+    });
+    holds.recv().unwrap();
+
+    let mut app = TestApp::new();
+    app.session_dir = Some(session_dir.clone());
+    app.instance_guard = Some(SingleInstanceGuard::unowned(mutex as HANDLE));
+    let win = app.restore_session(Vec::new()).unwrap();
+    assert!(app.new_tab(win, Some((file_a.clone(), load(&file_a).unwrap()))));
+
+    end.send(()).unwrap();
+    owner.join().unwrap();
+    app.try_take_over_session();
+
+    // The taken-over window must preserve the dirty draft detached from file_a.
+    assert_eq!(app.windows.len(), 2);
+    let taken_tab = &app.windows[1].tabs[0];
+    assert!(taken_tab.path.is_none());
+    assert!(taken_tab.canonical.is_none());
+    assert_eq!(taken_tab.draft_id.as_deref(), Some(draft_id.as_str()));
+    assert!(app.windows[1].ensure_loaded(0));
+    assert_eq!(
+        editor::text(app.windows[1].tabs[0].edit),
+        "primary unsaved edits"
+    );
 }

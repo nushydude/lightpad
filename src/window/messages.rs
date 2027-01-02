@@ -93,7 +93,10 @@ impl App {
                 };
                 self.queue_menu(win_idx, POINT { x, y: y_anchor }, kind);
             }
-            (WM_LBUTTONDOWN, Hit::Update) => self.action(win_idx, Action::InstallUpdate),
+            (WM_LBUTTONDOWN, Hit::Update) if !self.installing_update => {
+                self.action(win_idx, Action::InstallUpdate)
+            }
+            (WM_LBUTTONDOWN, Hit::Update) => {}
             (WM_LBUTTONDOWN, Hit::New) => self.action(win_idx, Action::New),
             (WM_LBUTTONDOWN, Hit::TabsOverflow) => {
                 let window = &self.windows[win_idx];
@@ -421,9 +424,13 @@ impl App {
             }
             WM_CLOSE => self.queue_close_window(win_idx),
             WM_DESTROY => {
-                let mut window = self.windows.remove(win_idx);
+                let window = &mut self.windows[win_idx];
                 window.hide_toast();
                 window.cancel_pending();
+            }
+            WM_NCDESTROY => {
+                let mut window = self.windows.remove(win_idx);
+                window.hwnd = null_mut();
                 if self.windows.is_empty() {
                     unsafe { PostQuitMessage(0) };
                 }

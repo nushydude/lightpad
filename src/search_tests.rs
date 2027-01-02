@@ -791,11 +791,199 @@ fn audit_regression_whole_word_in_range_and_overlaps() {
         byte_start: 0,
         byte_end: 3,
     };
-    assert!(q_end.matches_range_in_bounds("foobar", 3, foo_hit));
+    // BL-145: `$` must not falsely match mid-line at the end of a selection.
+    assert!(!q_end.matches_range_in_bounds("foobar", 3, foo_hit));
+    assert_eq!(q_end.find_all_bounded_in_range("foobar", 0, 3, 10).total, 0);
     assert_eq!(
-        q_end.expand_replacement_in_bounds("foobar", 3, foo_hit, "[$1]"),
+        q_end
+            .replace_all_bounded_in_range("foobar", 0, 3, "[$1]", 100)
+            .unwrap(),
+        (0, "foobar".to_owned(), 3)
+    );
+    // `$` still matches when the selection ends at a genuine line boundary.
+    assert!(q_end.matches_range_in_bounds("foo\nbar", 3, foo_hit));
+    assert_eq!(
+        q_end
+            .find_all_bounded_in_range("foo\nbar", 0, 3, 10)
+            .matches,
+        vec![foo_hit]
+    );
+    assert_eq!(
+        q_end.expand_replacement_in_bounds("foo\nbar", 3, foo_hit, "[$1]"),
         "[foo]"
     );
+    // `\z` must not match at selection end unless selection ends at true EOF.
+    let q_eof = CompiledQuery::compile(
+        r"(foo)\z",
+        SearchOptions {
+            match_case: true,
+            regex: true,
+            whole_word: false,
+        },
+    )
+    .unwrap();
+    assert!(!q_eof.matches_range_in_bounds("foo\nbar", 3, foo_hit));
+    assert_eq!(
+        q_eof.find_all_bounded_in_range("foo\nbar", 0, 3, 10).total,
+        0
+    );
+    assert!(q_eof.matches_range_in_bounds("foo", 3, foo_hit));
+    assert_eq!(q_eof.find_all_bounded_in_range("foo", 0, 3, 10).total, 1);
+    // Escaped `\$` and `[$]` are literals, not end anchors.
+    assert!(!pattern_uses_end_anchor(r"foo\$"));
+    assert!(!pattern_uses_end_anchor(r"foo[$]"));
+    assert!(!pattern_uses_end_anchor(r"foo[]$a]"));
+    assert!(!pattern_uses_end_anchor(r"foo[^]$a]"));
+    assert!(pattern_uses_end_anchor(r"foo$"));
+    assert!(pattern_uses_end_anchor(r"foo\z"));
+    // `\Q...\E`, nested classes, and `(?x)` `#` comments must not hide `$`/`\z`.
+    assert!(pattern_uses_end_anchor(r"\Q[\E$"));
+    assert!(pattern_uses_end_anchor("(?x)foo # [\n$"));
+    assert!(pattern_uses_end_anchor(r"[[a-z]&&[^c]]$"));
+
+    // Whole-word fallback `word_re` must still enforce end anchors at `range_end`.
+    let q_ww_end = CompiledQuery::compile(
+        r"f|foo$",
+        SearchOptions {
+            match_case: true,
+            regex: true,
+            whole_word: true,
+        },
+    )
+    .unwrap();
+    assert!(!q_ww_end.matches_range_in_bounds("foo-bar", 3, foo_hit));
+    assert_eq!(
+        q_ww_end
+            .find_all_bounded_in_range("foo-bar", 0, 3, 10)
+            .total,
+        0
+    );
+    assert_eq!(
+        q_ww_end
+            .replace_all_bounded_in_range("foo-bar", 0, 3, "X", 100)
+            .unwrap(),
+        (0, "foo-bar".to_owned(), 3)
+    );
+    // At a genuine line break, whole-word `f|foo$` does match `"foo"`.
+    assert!(q_ww_end.matches_range_in_bounds("foo\nbar", 3, foo_hit));
+    assert_eq!(
+        q_ww_end
+            .find_all_bounded_in_range("foo\nbar", 0, 3, 10)
+            .matches,
+        vec![foo_hit]
+    );
+    assert_eq!(
+        q_ww_end
+            .replace_all_bounded_in_range("foo\nbar", 0, 3, "X", 100)
+            .unwrap(),
+        (1, "X\nbar".to_owned(), 1)
+    );
+
+    // Alternation combining a greedy non-anchored branch with an end-anchored branch must
+    // still match inside the selection, while rejecting anchored-only branches at selection end.
+    let q_greedy_or_end = CompiledQuery::compile(
+        r"\w+|bar$",
+        SearchOptions {
+            match_case: true,
+            regex: true,
+            whole_word: false,
+        },
+    )
+    .unwrap();
+    assert!(q_greedy_or_end.matches_range_in_bounds("foobar", 3, foo_hit));
+    assert_eq!(
+        q_greedy_or_end
+            .find_all_bounded_in_range("foobar", 0, 3, 10)
+            .matches,
+        vec![foo_hit]
+    );
+    assert_eq!(
+        q_greedy_or_end
+            .replace_all_bounded_in_range("foobar", 0, 3, "X", 100)
+            .unwrap(),
+        (1, "Xbar".to_owned(), 1)
+    );
+
+    let q_a_or_end = CompiledQuery::compile(
+        r"a+|b$",
+        SearchOptions {
+            match_case: true,
+            regex: true,
+            whole_word: false,
+        },
+    )
+    .unwrap();
+    let aa_hit = TextMatch {
+        byte_start: 0,
+        byte_end: 2,
+    };
+    assert!(q_a_or_end.matches_range_in_bounds("aaa", 2, aa_hit));
+    assert_eq!(
+        q_a_or_end
+            .find_all_bounded_in_range("aaa", 0, 2, 10)
+            .matches,
+        vec![aa_hit]
+    );
+
+    // Anchored branch paired with a longer branch must NOT falsely accept the anchored prefix.
+    let q_trap = CompiledQuery::compile(
+        r"foo$|foobar",
+        SearchOptions {
+            match_case: true,
+            regex: true,
+            whole_word: false,
+        },
+    )
+    .unwrap();
+    assert!(!q_trap.matches_range_in_bounds("foobar", 3, foo_hit));
+    assert_eq!(
+        q_trap.find_all_bounded_in_range("foobar", 0, 3, 10).total,
+        0
+    );
+
+    // Nested classes and `(?x)` `#` comment end anchors must not falsely match mid-line at selection end.
+    let q_nested_end = CompiledQuery::compile(
+        r"[[a-z]&&[^c]]$",
+        SearchOptions {
+            match_case: true,
+            regex: true,
+            whole_word: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        q_nested_end.find_all_bounded_in_range("ab", 0, 1, 10).total,
+        0
+    );
+    assert_eq!(
+        q_nested_end
+            .find_all_bounded_in_range("a\nb", 0, 1, 10)
+            .total,
+        1
+    );
+
+    let q_x_comment = CompiledQuery::compile(
+        "(?x)foo # [\n$",
+        SearchOptions {
+            match_case: true,
+            regex: true,
+            whole_word: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        q_x_comment
+            .find_all_bounded_in_range("foo bar", 0, 3, 10)
+            .total,
+        0
+    );
+    assert_eq!(
+        q_x_comment
+            .find_all_bounded_in_range("foo\nbar", 0, 3, 10)
+            .total,
+        1
+    );
+
     // Whole-word in bounds still checks characters beyond range_end in full text.
     assert!(!q_alt.matches_range_in_bounds("foobar", 3, foo_hit));
 

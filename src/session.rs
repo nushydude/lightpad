@@ -78,14 +78,44 @@ pub struct Session {
     pub windows: Vec<SavedWindow>,
 }
 
-/// Replaces `path` in one step. For settings; recovery data goes through `durable_write`.
+/// Replaces `path` in one step with `sync_all` and AV sharing-violation retries.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    replace_file(path, bytes, false)
+    replace_file(path, bytes, true)
 }
 
 /// Like `atomic_write`, and the bytes are on the disk before the new name is.
 fn durable_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     replace_file(path, bytes, true)
+}
+
+const MAX_REPLACE_RETRIES: usize = 5;
+
+fn is_retryable_replace_error(err: &io::Error, dst: &Path) -> bool {
+    match err.raw_os_error() {
+        // ERROR_SHARING_VIOLATION (32) and ERROR_LOCK_VIOLATION (33) are transient AV/indexer locks.
+        Some(32 | 33) => true,
+        // ERROR_ACCESS_DENIED (5) can be transient from AV unless the destination is a directory.
+        Some(5) => !dst.is_dir(),
+        _ => false,
+    }
+}
+
+fn replace_with_retry<F>(dst: &Path, mut move_once: F) -> io::Result<()>
+where
+    F: FnMut() -> io::Result<()>,
+{
+    let mut delay = std::time::Duration::from_millis(10);
+    for attempt in 0..=MAX_REPLACE_RETRIES {
+        match move_once() {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < MAX_REPLACE_RETRIES && is_retryable_replace_error(&err, dst) => {
+                std::thread::sleep(delay);
+                delay = delay.saturating_mul(2);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
 }
 
 fn replace_file(path: &Path, bytes: &[u8], flush: bool) -> io::Result<()> {
@@ -116,15 +146,21 @@ fn replace_file(path: &Path, bytes: &[u8], flush: bool) -> io::Result<()> {
     }
     let src = wide(&tmp);
     let dst = wide(path);
-    let ok = unsafe {
-        MoveFileExW(
-            src.as_ptr(),
-            dst.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        let err = io::Error::last_os_error();
+    let move_res = replace_with_retry(path, || {
+        let ok = unsafe {
+            MoveFileExW(
+                src.as_ptr(),
+                dst.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    });
+    if let Err(err) = move_res {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
@@ -152,6 +188,49 @@ pub fn new_draft_id(tab_id: u64) -> String {
     let (ms, seq) = now_millis_and_seq();
     let pid = std::process::id();
     format!("d-{ms}-{pid}-{tab_id}-{seq}")
+}
+
+pub fn new_crash_draft_id(tab_id: u64) -> String {
+    let (ms, seq) = now_millis_and_seq();
+    let pid = std::process::id();
+    format!("d-crash-{ms:x}-{pid:x}-{tab_id:x}-{seq:x}")
+}
+
+pub const MAX_CRASH_LOG_BYTES: u64 = 1024 * 1024;
+
+pub fn append_crash_log(base_dir: &Path, entry: &str) -> io::Result<PathBuf> {
+    fs::create_dir_all(base_dir)?;
+    let path = base_dir.join("crash.log");
+    if fs::metadata(&path).is_ok_and(|meta| meta.len() >= MAX_CRASH_LOG_BYTES) {
+        let rotated = base_dir.join("crash.log.1");
+        let _ = fs::remove_file(&rotated);
+        let _ = fs::rename(&path, &rotated);
+    }
+    write_raw_crash_log(&path, entry.as_bytes())?;
+    Ok(path)
+}
+
+pub fn write_raw_crash_log(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Writes emergency crash drafts into `drafts/` without touching or pruning `session.json`.
+/// On next launch `list_draft_ids` automatically surfaces them in the recovery banner.
+pub fn emergency_flush_drafts(base_dir: &Path, drafts: &[(u64, String)]) -> Vec<String> {
+    let mut written = Vec::new();
+    for (tab_id, text) in drafts {
+        let id = new_crash_draft_id(*tab_id);
+        if write_draft(base_dir, &id, text).is_ok() {
+            written.push(id);
+        }
+    }
+    written
 }
 
 fn drafts_dir(base_dir: &Path) -> PathBuf {
@@ -719,5 +798,93 @@ mod tests {
         fs::remove_file(base.join("session.json")).unwrap();
         fs::create_dir(base.join("session.json")).unwrap();
         assert!(quarantine_manifest(base).is_err());
+    }
+
+    #[test]
+    fn replace_with_retry_retries_sharing_violation_and_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("target.json");
+        let mut attempts = 0usize;
+        replace_with_retry(&dst, || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(io::Error::from_raw_os_error(32))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn replace_with_retry_does_not_retry_non_transient_or_directory_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_dst = dir.path().join("missing.json");
+        let mut attempts = 0usize;
+        let err = replace_with_retry(&file_dst, || {
+            attempts += 1;
+            Err(io::Error::from_raw_os_error(2))
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(2));
+        assert_eq!(attempts, 1);
+
+        let dir_dst = dir.path().join("blocked");
+        fs::create_dir(&dir_dst).unwrap();
+        let mut dir_attempts = 0usize;
+        let err = replace_with_retry(&dir_dst, || {
+            dir_attempts += 1;
+            Err(io::Error::from_raw_os_error(5))
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert_eq!(dir_attempts, 1);
+    }
+
+    #[test]
+    fn new_crash_draft_id_is_safe_and_compact() {
+        let id = new_crash_draft_id(u64::MAX);
+        assert!(is_safe_draft_id(&id), "unsafe crash draft id: {id}");
+        assert!(id.starts_with("d-crash-"));
+    }
+
+    #[test]
+    fn append_crash_log_writes_and_rotates() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let log_path = append_crash_log(base, "first\n").unwrap();
+        append_crash_log(base, "second\n").unwrap();
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), "first\nsecond\n");
+
+        // Force rotation by exceeding MAX_CRASH_LOG_BYTES.
+        fs::write(&log_path, vec![b'x'; MAX_CRASH_LOG_BYTES as usize]).unwrap();
+        append_crash_log(base, "after-rotate\n").unwrap();
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), "after-rotate\n");
+        assert_eq!(
+            fs::metadata(base.join("crash.log.1")).unwrap().len(),
+            MAX_CRASH_LOG_BYTES
+        );
+    }
+
+    #[test]
+    fn emergency_flush_drafts_writes_without_touching_session_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let session = Session {
+            version: SESSION_VERSION,
+            windows: vec![],
+        };
+        save_session(base, &session).unwrap();
+        let manifest_before = fs::read(base.join("session.json")).unwrap();
+
+        let written = emergency_flush_drafts(base, &[(7, "dirty buffer".into())]);
+        assert_eq!(written.len(), 1);
+        assert_eq!(read_draft(base, &written[0]).unwrap(), "dirty buffer");
+        assert!(list_draft_ids(base).contains(&written[0]));
+        assert_eq!(
+            fs::read(base.join("session.json")).unwrap(),
+            manifest_before
+        );
     }
 }
