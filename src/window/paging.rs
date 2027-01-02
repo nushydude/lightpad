@@ -119,6 +119,8 @@ pub(super) fn put_page(
     dark: bool,
 ) {
     let language = tab.language;
+    let edit = tab.edit;
+    let follow_none = tab.follow.is_none();
     let Mode::View {
         start,
         end,
@@ -131,16 +133,27 @@ pub(super) fn put_page(
     };
     *start = page.start;
     *end = page.end;
-    *raw_text = page.text;
-    let display = format_view_slice(language, raw_text, *pretty, indent);
-    editor::load(tab.edit, &display, true);
-    let default_ink = highlight::default_color(dark);
-    if syntax_highlight && language != Language::Plain && tab.follow.is_none() {
-        let spans = highlight::tokenize(language, &display, dark);
-        editor::apply_highlights(tab.edit, &spans, default_ink);
+    let spans = if *pretty && format::can_pretty_slice(language) {
+        let display = format::pretty_slice(language, &page.text, indent);
+        editor::load(edit, &display, true);
+        let spans = if syntax_highlight && language != Language::Plain && follow_none {
+            highlight::tokenize(language, &display, dark)
+        } else {
+            Vec::new()
+        };
+        *raw_text = Some(page.text);
+        spans
     } else {
-        editor::apply_highlights(tab.edit, &[], default_ink);
-    }
+        editor::load(edit, &page.text, true);
+        let spans = if syntax_highlight && language != Language::Plain && follow_none {
+            highlight::tokenize(language, &page.text, dark)
+        } else {
+            Vec::new()
+        };
+        *raw_text = (!follow_none).then_some(page.text);
+        spans
+    };
+    editor::apply_highlights(edit, &spans, highlight::default_color(dark));
 }
 
 impl App {
@@ -230,17 +243,16 @@ impl App {
         tab.paging = true;
         let read = worker.run(
             move || {
-                let result = source.page(offset).and_then(|page| {
-                    let mapped = match &then {
-                        PageThen::Match(found) => source.map_raw_range_to_utf16(
-                            &page,
-                            found.offset,
-                            found.matched_bytes.unwrap_or(0),
-                        )?,
-                        PageThen::Turn(_) | PageThen::GoTo => None,
-                    };
-                    Ok((page, mapped))
-                });
+                let result = match &then {
+                    PageThen::Match(found) => source.page_with_match(
+                        offset,
+                        found.offset,
+                        found.matched_bytes.unwrap_or(0),
+                    ),
+                    PageThen::Turn(_) | PageThen::GoTo => {
+                        source.page(offset).map(|page| (page, None))
+                    }
+                };
                 PageRead {
                     tab: id,
                     token,
@@ -333,10 +345,21 @@ impl App {
         if !format::can_pretty_slice(language) {
             return;
         }
-        if let Mode::View { pretty, .. } = &mut tab.mode {
-            *pretty = !*pretty;
-            let is_pretty = *pretty;
-            tab.reload_view_display(indent);
+        let edit = tab.edit;
+        if let Mode::View {
+            pretty, raw_text, ..
+        } = &mut tab.mode
+        {
+            let is_pretty = !*pretty;
+            *pretty = is_pretty;
+            if is_pretty {
+                let raw = raw_text.get_or_insert_with(|| editor::text(edit));
+                let display = format_view_slice(language, raw, true, indent);
+                editor::load(edit, &display, true);
+            } else {
+                let raw = raw_text.take().unwrap_or_else(|| editor::text(edit));
+                editor::load(edit, &raw, true);
+            }
             highlight_tab_now(tab, syntax_highlight, dark);
             window.sync_clone();
             window.set_notice(if is_pretty {

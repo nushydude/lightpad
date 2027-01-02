@@ -683,6 +683,10 @@ pub(super) enum Job {
         window: u64,
         result: Result<PathBuf, String>,
     },
+    UpdateChangelogReady {
+        window: u64,
+        info: UpdateInfo,
+    },
     Followed {
         tab: u64,
         rev: TextRev,
@@ -710,26 +714,96 @@ pub(super) enum Job {
     },
 }
 
+pub(super) const STARTUP_UPDATE_TIMER: usize = 2;
+
+static LOADING_CHANGELOG: AtomicBool = AtomicBool::new(false);
+
+struct ChangelogGuard;
+
+impl Drop for ChangelogGuard {
+    fn drop(&mut self) {
+        LOADING_CHANGELOG.store(false, Ordering::Release);
+    }
+}
+
 impl App {
     pub(super) fn spawn_startup_update_check(&mut self) {
-        if cfg!(test) {
+        if cfg!(test) || self.notify_hwnd.is_null() {
             return;
         }
-        self.update_check_id += 1;
-        let check_id = self.update_check_id;
+        unsafe {
+            SetTimer(
+                self.notify_hwnd,
+                STARTUP_UPDATE_TIMER,
+                update::INITIAL_CHECK_DELAY_MS as u32,
+                None,
+            );
+        }
+    }
+
+    pub(super) fn start_changelog_enrichment(&mut self, window_id: u64, mut info: UpdateInfo) {
+        if LOADING_CHANGELOG
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        if let Some(idx) = self.index_by_id(window_id) {
+            let win = &mut self.windows[idx];
+            win.notice = "Loading release notes…".into();
+            let c = client(win.hwnd);
+            win.chrome.invalidate_status(win.hwnd, c.right, c.bottom);
+        }
         let worker = self.worker();
-        let channel = self.update_channel;
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(update::INITIAL_CHECK_DELAY_MS));
-            let result = update::check_for_update(channel);
-            worker.send(Job::UpdateChecked {
-                check_id,
-                window: None,
-                manual: false,
-                channel,
-                result,
+        let spawned = thread::Builder::new()
+            .name("lightpad-changelog".into())
+            .spawn(move || {
+                let _guard = ChangelogGuard;
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    update::enrich_update_changelog(&mut info);
+                }));
+                worker.send(Job::UpdateChangelogReady {
+                    window: window_id,
+                    info,
+                });
             });
-        });
+        if spawned.is_err() {
+            LOADING_CHANGELOG.store(false, Ordering::Release);
+            if let Some(idx) = self.index_by_id(window_id) {
+                let w = &mut self.windows[idx];
+                if w.notice == "Loading release notes…" {
+                    w.notice.clear();
+                    let c = client(w.hwnd);
+                    w.chrome.invalidate_status(w.hwnd, c.right, c.bottom);
+                }
+            }
+        }
+    }
+
+    pub(super) fn finish_update_changelog(&mut self, window_id: u64, info: UpdateInfo) {
+        if self.installing_update || self.pending_relaunch_exe.is_some() {
+            return;
+        }
+        if self
+            .available_update
+            .as_ref()
+            .is_some_and(|cur| cur.version == info.version && cur.channel == info.channel)
+        {
+            self.available_update = Some(info.clone());
+        }
+        if let Some(idx) = self.index_by_id(window_id) {
+            let w = &mut self.windows[idx];
+            if w.notice == "Loading release notes…" {
+                w.notice.clear();
+                let c = client(w.hwnd);
+                w.chrome.invalidate_status(w.hwnd, c.right, c.bottom);
+            }
+            self.deferred.push_back(ModalTask::ShowUpdateDialog {
+                window_id: w.id,
+                hwnd: w.hwnd,
+                info,
+            });
+        }
     }
 
     pub(super) fn check_updates(&mut self, window_id: u64) {
@@ -868,6 +942,9 @@ impl App {
                 } => self.finish_update_checked(check_id, window, manual, channel, result),
                 Job::UpdateInstalled { window, result } => {
                     self.finish_update_installed(window, result)
+                }
+                Job::UpdateChangelogReady { window, info } => {
+                    self.finish_update_changelog(window, info)
                 }
             }
         }

@@ -488,6 +488,54 @@ pub(super) fn confirm_update(
             });
         }
         Prep::Proceed(dark) => {
+            if cfg!(test) {
+                if ui.confirm_update(hwnd, &info, dark) {
+                    app_access.access(|app| {
+                        app.start_update_install(window_id, info);
+                    });
+                }
+            } else {
+                app_access.access(|app| {
+                    app.start_changelog_enrichment(window_id, info);
+                });
+            }
+        }
+    }
+}
+
+pub(super) fn show_update_dialog(
+    window_id: u64,
+    hwnd: HWND,
+    info: UpdateInfo,
+    app_access: &mut impl AppAccess,
+    ui: &mut impl ModalUi,
+) {
+    enum Prep {
+        Proceed(bool),
+        Relaunch(PathBuf),
+    }
+    let Some(prep) = app_access
+        .access(|app| {
+            if app.installing_update {
+                return None;
+            }
+            if let Some(exe) = app.pending_relaunch_exe.clone() {
+                return Some(Prep::Relaunch(exe));
+            }
+            app.index_by_id(window_id)
+                .map(|i| Prep::Proceed(app.windows[i].dark))
+        })
+        .flatten()
+    else {
+        return;
+    };
+    match prep {
+        Prep::Relaunch(exe) => {
+            app_access.access(|app| {
+                app.begin_update_restart(window_id, exe);
+            });
+        }
+        Prep::Proceed(dark) => {
             if ui.confirm_update(hwnd, &info, dark) {
                 app_access.access(|app| {
                     app.start_update_install(window_id, info);
@@ -709,6 +757,11 @@ pub(super) enum ModalTask {
         hwnd: HWND,
         info: UpdateInfo,
     },
+    ShowUpdateDialog {
+        window_id: u64,
+        hwnd: HWND,
+        info: UpdateInfo,
+    },
     RestartAfterSaves {
         window_id: u64,
         exe: PathBuf,
@@ -833,6 +886,11 @@ pub(super) fn execute_modal_task(
             hwnd,
             info,
         } => confirm_update(window_id, hwnd, info, app_access, ui),
+        ModalTask::ShowUpdateDialog {
+            window_id,
+            hwnd,
+            info,
+        } => show_update_dialog(window_id, hwnd, info, app_access, ui),
         ModalTask::RestartAfterSaves { window_id, exe } => {
             restart_after_saves(window_id, exe, app_access, ui)
         }

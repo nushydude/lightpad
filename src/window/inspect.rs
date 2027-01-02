@@ -113,6 +113,14 @@ impl App {
                         "",
                     ))
                 } else {
+                    let raw_owned;
+                    let raw = match raw_text.as_deref() {
+                        Some(s) => s,
+                        None => {
+                            raw_owned = editor::text(edit);
+                            raw_owned.as_str()
+                        }
+                    };
                     let mut out = format_block(
                         format!(
                             "Current page of {} ({}–{})",
@@ -120,7 +128,7 @@ impl App {
                             byte_size(*start),
                             byte_size(*end),
                         ),
-                        document::count_text_stats(raw_text),
+                        document::count_text_stats(raw),
                         " (current page)",
                     );
                     out.push_str(&format!(
@@ -175,7 +183,15 @@ impl App {
                 raw_text,
                 ..
             } => {
-                let page_stats = document::count_text_stats(raw_text);
+                let raw_owned;
+                let raw = match raw_text.as_deref() {
+                    Some(s) => s,
+                    None => {
+                        raw_owned = editor::text(edit);
+                        raw_owned.as_str()
+                    }
+                };
+                let page_stats = document::count_text_stats(raw);
                 let mut s = format!(
                     "Current page ({}–{}): {}\nWhole-file size: {}",
                     byte_size(*start),

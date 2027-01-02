@@ -420,13 +420,35 @@ impl App {
                 let canonical = tab.canonical.as_ref();
                 let canonical = canonical.and_then(|p| p.to_str()).map(str::to_owned);
                 match &tab.mode {
-                    // The entry it came from still says all there is to know.
-                    Mode::Unloaded(unloaded) => tabs_out.push(SavedTab {
-                        language: tab.language,
-                        language_locked: tab.language_locked,
-                        pinned: tab.pinned,
-                        ..unloaded.saved.clone()
-                    }),
+                    // The entry it came from still says all there is to know, except when an
+                    // in-memory hibernated dirty tab has not been flushed to a draft yet.
+                    Mode::Unloaded(unloaded) => {
+                        let mut saved = SavedTab {
+                            language: tab.language,
+                            language_locked: tab.language_locked,
+                            pinned: tab.pinned,
+                            ..unloaded.saved.clone()
+                        };
+                        if let Some(text) = unloaded.hibernated_text.as_deref() {
+                            let kept = tab.draft_id.clone().filter(|id| {
+                                tab.saved_draft_seq == tab.draft_seq
+                                    && session::draft_exists(&base_dir, id)
+                            });
+                            let id = kept.unwrap_or_else(|| {
+                                let id = session::new_draft_id(tab.id);
+                                drafts.push(NewDraft {
+                                    id: id.clone(),
+                                    label: tab.label.clone(),
+                                    text: text.to_owned(),
+                                });
+                                marks.written.push((tab.id, id.clone(), tab.draft_seq));
+                                id
+                            });
+                            saved.draft_id = Some(id);
+                            saved.dirty = true;
+                        }
+                        tabs_out.push(saved);
+                    }
                     Mode::View { start, pretty, .. } => {
                         if tab.draft_id.is_some() {
                             marks.cleared.push(tab.id);
@@ -527,8 +549,12 @@ impl App {
                 .collect();
             for (tab_id, id, seq) in marks.written {
                 if let Some(tab) = tabs.get_mut(&tab_id) {
-                    tab.draft_id = Some(id);
+                    tab.draft_id = Some(id.clone());
                     tab.saved_draft_seq = seq;
+                    if let Some(unloaded) = tab.unloaded_mut() {
+                        unloaded.saved.draft_id = Some(id);
+                        unloaded.saved.dirty = true;
+                    }
                     sync_dirty_tab(tab);
                 }
             }

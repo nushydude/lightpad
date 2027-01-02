@@ -244,9 +244,16 @@ pub fn open_default_apps_settings(hwnd: HWND) -> bool {
     })
 }
 
+/// Runs moved-EXE registration healing on a background thread so disconnected network shares
+/// never block startup first paint.
 #[cfg_attr(any(test, debug_assertions), allow(dead_code))]
 pub fn heal_registration_if_moved(current_exe: &Path) {
-    heal_registration_if_moved_in(LIVE_ROOTS, current_exe);
+    let exe = current_exe.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("lightpad-heal-assoc".into())
+        .spawn(move || {
+            heal_registration_if_moved_in(LIVE_ROOTS, &exe);
+        });
 }
 
 fn heal_registration_if_moved_in(roots: RegRoots<'_>, current_exe: &Path) {

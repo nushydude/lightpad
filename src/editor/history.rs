@@ -36,6 +36,18 @@ thread_local! {
     pub(super) static IN_MOUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Exact edit delta captured for the outermost active `Recording`, avoiding a full-doc copy/diff.
+#[derive(Default)]
+pub(super) enum PendingDelta {
+    #[default]
+    None,
+    Exact {
+        change: Change,
+        units: Vec<u16>,
+    },
+    Fallback,
+}
+
 #[derive(Default)]
 pub(super) struct HistoryState {
     /// Whether the control may have held characters that join, which changes it for good.
@@ -46,10 +58,51 @@ pub(super) struct HistoryState {
     pub(super) exact: Option<Box<History>>,
     /// How many `Recording`s there are; only the outermost one records.
     pub(super) recording_depth: u32,
+    /// Exact delta for the active `Recording`, if a single known edit occurred.
+    pub(super) pending_delta: PendingDelta,
     /// Where the caret was before text was dropped that `exact` does not have yet.
     pub(super) pending_drop_caret: Option<i32>,
     /// Dropped text that is inserted once the drop is over.
     pub(super) pending_drop_units: Option<Vec<u16>>,
+}
+
+pub(super) fn needs_pending_delta(control: HWND) -> bool {
+    with_state(control, |state| {
+        state.history.exact.is_some()
+            && state.history.recording_depth > 0
+            && matches!(state.history.pending_delta, PendingDelta::None)
+    })
+    .unwrap_or(false)
+}
+
+pub(super) fn record_pending_delta(control: HWND, change: Change, units: Option<&[u16]>) {
+    if !needs_pending_delta(control) {
+        mark_pending_delta_fallback(control);
+        return;
+    }
+    let Some(units) = units else {
+        mark_pending_delta_fallback(control);
+        return;
+    };
+    with_state(control, |state| {
+        if state.history.exact.is_some() && state.history.recording_depth > 0 {
+            state.history.pending_delta = match state.history.pending_delta {
+                PendingDelta::None => PendingDelta::Exact {
+                    change,
+                    units: units.to_vec(),
+                },
+                PendingDelta::Exact { .. } | PendingDelta::Fallback => PendingDelta::Fallback,
+            };
+        }
+    });
+}
+
+pub(super) fn mark_pending_delta_fallback(control: HWND) {
+    with_state(control, |state| {
+        if state.history.exact.is_some() && state.history.recording_depth > 0 {
+            state.history.pending_delta = PendingDelta::Fallback;
+        }
+    });
 }
 
 /// RichEdit's own undo loses its place in lines of 64K units and more with characters that join,
@@ -513,6 +566,9 @@ impl Recording {
         if !outer {
             return recording;
         }
+        with_state(control, |state| {
+            state.history.pending_delta = PendingDelta::None;
+        });
         recording.kind = kind;
         recording.before = caret;
         let steps =
@@ -547,7 +603,11 @@ impl Drop for Recording {
     fn drop(&mut self) {
         let should_record = with_state(self.control, |state| {
             state.history.recording_depth = state.history.recording_depth.saturating_sub(1);
-            state.history.recording_depth == 0 && self.before >= 0
+            let outer = state.history.recording_depth == 0;
+            if outer && self.before < 0 {
+                state.history.pending_delta = PendingDelta::None;
+            }
+            outer && self.before >= 0
         })
         .unwrap_or(false);
         if should_record {
@@ -567,6 +627,25 @@ pub(super) fn end_history(control: HWND) {
 pub(super) fn record(control: HWND, before: i32, after: i32, kind: EditKind) {
     if records_natively(control) {
         return;
+    }
+    let delta = with_state(control, |state| {
+        std::mem::take(&mut state.history.pending_delta)
+    })
+    .unwrap_or(PendingDelta::None);
+    if let PendingDelta::Exact { change, units } = delta {
+        let len = length(control).max(0) as usize;
+        let recorded = with_state(control, |state| {
+            let Some(history) = state.history.exact.as_mut() else {
+                return true;
+            };
+            let removed = (change.old_end - change.start).max(0) as usize;
+            let expected = history.text().len().saturating_sub(removed) + units.len();
+            expected == len && history.record_change(change, &units, before, after, kind)
+        })
+        .unwrap_or(true);
+        if recorded {
+            return;
+        }
     }
     let now = raw_utf16(control);
     with_state(control, |state| {
@@ -783,5 +862,35 @@ mod bl141_tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn bl148_second_edit_in_one_recording_marks_fallback() {
+        let mut state = PendingDelta::None;
+        let record_next = |delta: &mut PendingDelta, change: Change, units: &[u16]| {
+            *delta = match *delta {
+                PendingDelta::None => PendingDelta::Exact {
+                    change,
+                    units: units.to_vec(),
+                },
+                PendingDelta::Exact { .. } | PendingDelta::Fallback => PendingDelta::Fallback,
+            };
+        };
+        let c1 = Change {
+            start: 0,
+            old_end: 0,
+            new_end: 1,
+        };
+        let c2 = Change {
+            start: 1,
+            old_end: 2,
+            new_end: 1,
+        };
+        record_next(&mut state, c1, &[b'a' as u16]);
+        assert!(matches!(state, PendingDelta::Exact { .. }));
+        // A second delta inside the same Recording must downgrade to Fallback so `History::record`
+        // cannot apply only the first delta when total document length happens to match.
+        record_next(&mut state, c2, &[]);
+        assert!(matches!(state, PendingDelta::Fallback));
     }
 }

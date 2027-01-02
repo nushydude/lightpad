@@ -313,6 +313,20 @@ pub(super) unsafe extern "system" fn notify_proc(
         with_app(App::try_take_over_session);
         return 0;
     }
+    if msg == WM_TIMER && w == jobs::STARTUP_UPDATE_TIMER {
+        unsafe { KillTimer(hwnd, jobs::STARTUP_UPDATE_TIMER) };
+        with_app(|app| {
+            if !app.checking_update && app.update_check_id == 0 {
+                if let Some(window_id) = app
+                    .last_active_window
+                    .or_else(|| app.windows.first().map(|win| win.id))
+                {
+                    app.start_update_check(window_id, false);
+                }
+            }
+        });
+        return 0;
+    }
     if msg == WM_COPYDATA && l != 0 {
         let cds = unsafe { &*(l as *const COPYDATASTRUCT) };
         if cds.dwData == IPC_ACTIVATE_MAGIC {

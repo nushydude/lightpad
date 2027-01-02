@@ -18,6 +18,13 @@ fn would_exceed_edit_limit(doc_u16: usize, old_u16: usize, new_u16: usize, limit
     doc_u16.saturating_sub(old_u16).saturating_add(new_u16) > limit
 }
 
+#[derive(Clone)]
+struct CachedQuery {
+    query: String,
+    options: SearchOptions,
+    compiled: Arc<CompiledQuery>,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct TabSearchState {
     panel: Panel,
@@ -30,6 +37,28 @@ pub(super) struct TabSearchState {
     pub(super) multiline: bool,
     pub(super) anchor: Option<i32>,
     pub(super) results: Option<SearchResults>,
+    cached_query: Option<CachedQuery>,
+}
+
+impl TabSearchState {
+    pub(super) fn compile_cached(
+        &mut self,
+        query: &str,
+        options: SearchOptions,
+    ) -> Result<Arc<CompiledQuery>, String> {
+        if let Some(hit) = &self.cached_query {
+            if hit.query == query && hit.options == options {
+                return Ok(Arc::clone(&hit.compiled));
+            }
+        }
+        let compiled = Arc::new(CompiledQuery::compile(query, options)?);
+        self.cached_query = Some(CachedQuery {
+            query: query.to_owned(),
+            options,
+            compiled: Arc::clone(&compiled),
+        });
+        Ok(compiled)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -366,8 +395,12 @@ impl Window {
         &mut self,
         query: &str,
         options: SearchOptions,
-    ) -> Option<CompiledQuery> {
-        match CompiledQuery::compile(query, options) {
+    ) -> Option<Arc<CompiledQuery>> {
+        let result = match self.selected_mut() {
+            Some(tab) => tab.search.compile_cached(query, options),
+            None => CompiledQuery::compile(query, options).map(Arc::new),
+        };
+        match result {
             Ok(compiled) => Some(compiled),
             Err(err) => {
                 self.set_notice(err);
@@ -586,6 +619,8 @@ pub(super) struct PagedSearchHandle {
     pub(super) hits: Arc<AtomicU64>,
 }
 
+const MAX_SEARCH_HISTORY_ENTRY_BYTES: usize = 4 * 1024;
+
 #[derive(Default)]
 pub(super) struct InputHistory {
     pub(super) entries: Vec<String>,
@@ -598,16 +633,21 @@ impl InputHistory {
         if value.is_empty() {
             return;
         }
+        self.cursor = None;
+        self.draft.clear();
+        if value.len() > MAX_SEARCH_HISTORY_ENTRY_BYTES {
+            return;
+        }
         if let Some(pos) = self.entries.iter().position(|e| e == value) {
             self.entries.remove(pos);
         }
         self.entries.insert(0, value.to_owned());
         self.entries.truncate(MAX_SEARCH_HISTORY);
-        self.cursor = None;
     }
 
     pub(super) fn reset_cursor(&mut self) {
         self.cursor = None;
+        self.draft.clear();
     }
 
     pub(super) fn step(&mut self, current: &str, up: bool) -> Option<String> {
@@ -633,7 +673,7 @@ impl InputHistory {
                 None => None,
                 Some(0) => {
                     self.cursor = None;
-                    Some(self.draft.clone())
+                    Some(std::mem::take(&mut self.draft))
                 }
                 Some(idx) => {
                     let next = idx - 1;
@@ -818,9 +858,16 @@ impl App {
                     })
                     .and_then(|result| {
                         if result.is_none() && offset > 0 {
-                            source.find_with_progress(&query, 0, options, stopped, |pos, _| {
-                                progress.store(pos, Ordering::Relaxed);
-                            })
+                            source.find_in_range_with_progress(
+                                &query,
+                                0,
+                                offset,
+                                options,
+                                stopped,
+                                |pos, _| {
+                                    progress.store(pos, Ordering::Relaxed);
+                                },
+                            )
                         } else {
                             Ok(result)
                         }
@@ -930,14 +977,16 @@ impl App {
         let replaced = if let Some(sel) = in_selection {
             let (bs, be, s_clamped) = clamped_selection_bytes(source, max_u16, sel);
             compiled
-                .replace_all_bounded_in_range(source, bs, be, replacement, editor::EDIT_LIMIT)
+                .replace_all_bounded_in_range_opt(source, bs, be, replacement, editor::EDIT_LIMIT)
                 .map(|(count, out, new_be)| {
-                    let new_e_u16 = search::byte_to_utf16(&out, new_be);
+                    let new_e_u16 = out
+                        .as_deref()
+                        .map_or(sel.1, |text| search::byte_to_utf16(text, new_be));
                     (count, out, Some((s_clamped, new_e_u16)))
                 })
         } else {
             compiled
-                .replace_all_bounded(source, replacement, editor::EDIT_LIMIT)
+                .replace_all_bounded_opt(source, replacement, editor::EDIT_LIMIT)
                 .map(|(count, out)| (count, out, None))
         };
         let Ok((count, output, updated_sel)) = replaced else {
@@ -947,7 +996,7 @@ impl App {
             );
             return;
         };
-        if count > 0 && output != source {
+        if let Some(output) = output.filter(|out| count > 0 && out != source) {
             editor::replace_text(edit, &output);
             editor::collapse_selection(edit);
             self.text_changed(win_idx, edit);
@@ -1022,7 +1071,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::would_exceed_edit_limit;
+    use super::*;
 
     #[test]
     fn replace_next_edit_limit_guard() {
@@ -1030,5 +1079,61 @@ mod tests {
         assert!(!would_exceed_edit_limit(95, 5, 10, 100));
         assert!(would_exceed_edit_limit(95, 5, 11, 100));
         assert!(would_exceed_edit_limit(usize::MAX - 2, 0, 10, 100));
+    }
+
+    #[test]
+    fn tab_search_state_caches_compiled_query() {
+        let mut state = TabSearchState::default();
+        let opts = SearchOptions {
+            match_case: false,
+            regex: true,
+            whole_word: false,
+        };
+        let q1 = state.compile_cached(r"foo\d+", opts).unwrap();
+        let q2 = state.compile_cached(r"foo\d+", opts).unwrap();
+        assert!(Arc::ptr_eq(&q1, &q2));
+
+        let opts_case = SearchOptions {
+            match_case: true,
+            ..opts
+        };
+        let q3 = state.compile_cached(r"foo\d+", opts_case).unwrap();
+        assert!(!Arc::ptr_eq(&q1, &q3));
+
+        let q4 = state.compile_cached(r"bar\d+", opts_case).unwrap();
+        assert!(!Arc::ptr_eq(&q3, &q4));
+    }
+
+    #[test]
+    fn input_history_clears_draft_and_caps_entry_size() {
+        let mut h = InputHistory::default();
+        h.push("first");
+        assert_eq!(h.step("in-progress", true).as_deref(), Some("first"));
+        assert_eq!(h.draft, "in-progress");
+
+        // push clears draft and cursor.
+        h.push("second");
+        assert!(h.draft.is_empty());
+        assert_eq!(h.cursor, None);
+
+        // reset_cursor clears draft and cursor.
+        assert_eq!(h.step("another-draft", true).as_deref(), Some("second"));
+        assert_eq!(h.draft, "another-draft");
+        h.reset_cursor();
+        assert!(h.draft.is_empty());
+        assert_eq!(h.cursor, None);
+
+        // Oversized entry is rejected and still clears draft.
+        assert_eq!(h.step("temp-draft", true).as_deref(), Some("second"));
+        let huge = "x".repeat(MAX_SEARCH_HISTORY_ENTRY_BYTES + 1);
+        h.push(&huge);
+        assert!(h.draft.is_empty());
+        assert_eq!(h.entries.len(), 2);
+        assert_eq!(h.entries[0], "second");
+
+        // Stepping back down from cursor 0 returns and clears draft.
+        assert_eq!(h.step("keep-me", true).as_deref(), Some("second"));
+        assert_eq!(h.step("ignored", false).as_deref(), Some("keep-me"));
+        assert!(h.draft.is_empty());
     }
 }

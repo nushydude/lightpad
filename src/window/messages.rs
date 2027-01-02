@@ -205,8 +205,13 @@ impl App {
                     .left_tab()
                     .is_some_and(|tab| tab.edit as isize == l) =>
             {
-                refresh(hwnd);
-                self.windows[win_idx].sync_preview_scroll();
+                let win = &self.windows[win_idx];
+                if win.gutter_width > 0 {
+                    let (editor_top, editor_h, _) = win.editor_vertical_bounds();
+                    win.chrome
+                        .invalidate_gutter(hwnd, win.gutter_width, editor_top, editor_h);
+                }
+                win.sync_preview_scroll();
             }
             _ if code == EN_CHANGE => {
                 self.on_editor_changed(win_idx, l as HWND);
@@ -219,10 +224,19 @@ impl App {
     pub(super) fn on_notify(&mut self, win_idx: usize, hwnd: HWND, l: LPARAM) {
         let header = unsafe { &*(l as *const NMHDR) };
         if header.code == editor::SEL_CHANGE {
-            refresh(hwnd);
-            self.windows[win_idx].sync_preview_scroll();
+            let win = &self.windows[win_idx];
+            let c = client(hwnd);
+            win.chrome.invalidate_status(hwnd, c.right, c.bottom);
+            if win.gutter_width > 0 {
+                let (editor_top, editor_h, _) = win.editor_vertical_bounds();
+                win.chrome
+                    .invalidate_gutter(hwnd, win.gutter_width, editor_top, editor_h);
+            }
+            win.sync_preview_scroll();
             unsafe { SetTimer(hwnd, SEL_OVERLAY_TIMER, SEL_OVERLAY_DEBOUNCE_MS, None) };
-        } else if header.code == editor::EN_LINK && header.hwndFrom == self.windows[win_idx].preview
+        } else if header.code == editor::EN_LINK
+            && !self.windows[win_idx].preview.is_null()
+            && header.hwndFrom == self.windows[win_idx].preview
         {
             let link = unsafe { &*(l as *const editor::EnLink) };
             let msg = link.msg;
@@ -252,7 +266,7 @@ impl App {
         window.focus_pane(target);
         let kind = if window.selected().is_some() && window.active_edit() == target {
             MenuKind::EditorContext
-        } else if window.right_pane_shown && window.preview == target {
+        } else if window.right_pane_shown && !window.preview.is_null() && window.preview == target {
             MenuKind::PreviewContext
         } else {
             return None;
@@ -323,6 +337,7 @@ impl App {
                 self.live_search(win_idx);
             }
             TOAST_TIMER => self.windows[win_idx].hide_toast(),
+            HIBERNATE_TIMER => self.hibernate_idle_tabs(win_idx),
             FOLLOW_TIMER => self.poll_followed(win_idx),
             COMPARE_TIMER => {
                 self.update_comparison(win_idx);
@@ -366,7 +381,10 @@ impl App {
                 if msg == WM_SYSCOLORCHANGE {
                     // Windows tells top-level windows only; Rich Edit needs it for selections.
                     let window = &self.windows[win_idx];
-                    for edit in window.editors().chain([window.preview]) {
+                    for edit in window
+                        .editors()
+                        .chain((!window.preview.is_null()).then_some(window.preview))
+                    {
                         message(edit, msg, 0, 0);
                     }
                 }
@@ -411,12 +429,15 @@ impl App {
                 let window = &mut self.windows[win_idx];
                 if std::mem::take(&mut window.chord_pending) {
                     window.notice.clear();
-                    refresh(hwnd);
+                    let c = client(hwnd);
+                    window.chrome.invalidate_status(hwnd, c.right, c.bottom);
                 }
             }
             msg if msg == editor::WM_APP_CLIPBOARD_FAILED => {
-                self.windows[win_idx].notice = "Clipboard busy — text was not cut.".into();
-                refresh(hwnd);
+                let window = &mut self.windows[win_idx];
+                window.notice = "Clipboard busy — text was not cut.".into();
+                let c = client(hwnd);
+                window.chrome.invalidate_status(hwnd, c.right, c.bottom);
             }
             WM_SETFOCUS => {
                 self.last_active_window = Some(self.windows[win_idx].id);

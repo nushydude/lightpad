@@ -3,8 +3,8 @@ use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     Graphics::Gdi::{
         BeginPaint, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-        DT_VCENTER, DrawTextW, EndPaint, HDC, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor,
-        TRANSPARENT,
+        DT_VCENTER, DrawTextW, EndPaint, HDC, IntersectClipRect, PAINTSTRUCT, RestoreDC, SaveDC,
+        SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     },
     UI::WindowsAndMessaging::GetClientRect,
 };
@@ -12,9 +12,39 @@ use windows_sys::Win32::{
 use super::{
     Banner, Chrome, Gutter, Hit, Palette, ParseState, View,
     gdi::{OffscreenDC, fill, format_i32_utf16, frame, inset_h, round_rect, text},
-    layout::BannerBtnStyle,
+    layout::{BannerBtnStyle, rects_intersect},
     palette::tab_badge,
 };
+
+/// UTF-16 encoding of `"📌 "` prepended to pinned tab labels without heap allocation.
+const PIN_PREFIX_U16: [u16; 3] = [0xD83D, 0xDCCC, 0x0020];
+
+pub(super) fn encode_pinned_label(label: &str, out: &mut Vec<u16>) {
+    out.clear();
+    out.reserve(PIN_PREFIX_U16.len() + label.len());
+    out.extend_from_slice(&PIN_PREFIX_U16);
+    out.extend(label.encode_utf16());
+}
+
+unsafe fn draw_pinned_tab_label(dc: HDC, label: &str, mut rect: RECT, color: u32) {
+    let mut stack = [0u16; 128];
+    let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
+    unsafe { SetTextColor(dc, color) };
+    // UTF-8 byte length is always >= UTF-16 code unit count.
+    if PIN_PREFIX_U16.len() + label.len() <= stack.len() {
+        stack[..PIN_PREFIX_U16.len()].copy_from_slice(&PIN_PREFIX_U16);
+        let mut len = PIN_PREFIX_U16.len();
+        for unit in label.encode_utf16() {
+            stack[len] = unit;
+            len += 1;
+        }
+        unsafe { DrawTextW(dc, stack.as_ptr(), len as i32, &mut rect, flags) };
+    } else {
+        let mut wide = Vec::new();
+        encode_pinned_label(label, &mut wide);
+        unsafe { DrawTextW(dc, wide.as_ptr(), wide.len() as i32, &mut rect, flags) };
+    }
+}
 
 impl Chrome {
     pub fn paint(&self, hwnd: HWND, view: &View<'_>) {
@@ -29,13 +59,31 @@ impl Chrome {
             let width = client.right.max(0);
             let height = client.bottom.max(0);
             if width > 0 && height > 0 {
-                self.paint_client(dc, width, height, view);
+                self.paint_client(dc, width, height, ps.rcPaint, view);
             }
             EndPaint(hwnd, &ps);
         }
     }
 
-    unsafe fn paint_client(&self, dc: HDC, width: i32, height: i32, view: &View<'_>) {
+    unsafe fn paint_client(
+        &self,
+        dc: HDC,
+        width: i32,
+        height: i32,
+        rc_paint: RECT,
+        view: &View<'_>,
+    ) {
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        let dirty = if rc_paint.right > rc_paint.left && rc_paint.bottom > rc_paint.top {
+            rc_paint
+        } else {
+            full
+        };
         let p = Palette::for_theme(view.dark);
         let bottom = self.bottom().min(height);
         let banner_h = self.banner_h(&view.banner);
@@ -47,62 +95,100 @@ impl Chrome {
 
         unsafe {
             if self.distraction_free {
-                fill(
-                    dc,
-                    RECT {
-                        left: 0,
-                        top: 0,
-                        right: width,
-                        bottom: height,
-                    },
-                    p.paper,
-                );
+                fill(dc, dirty, p.paper);
             }
-            if view.tabs.is_empty() && upper < height - bottom {
-                fill(
-                    dc,
-                    RECT {
-                        left: 0,
-                        top: upper,
-                        right: width,
-                        bottom: height - bottom,
-                    },
-                    p.paper,
-                );
+            let body = RECT {
+                left: 0,
+                top: upper,
+                right: width,
+                bottom: height - bottom,
+            };
+            if view.tabs.is_empty() && upper < height - bottom && rects_intersect(dirty, body) {
+                fill(dc, body, p.paper);
             }
             if view.results_height > 0 {
-                self.paint_results_header(
-                    dc,
-                    width,
-                    height,
-                    upper,
-                    bottom,
-                    view.results_height,
-                    &p,
-                );
+                let res_top = (height - bottom - view.results_height).max(upper);
+                let hdr_rect = RECT {
+                    left: 0,
+                    top: res_top,
+                    right: width,
+                    bottom: (res_top + self.scale(28)).min(height - bottom),
+                };
+                if rects_intersect(dirty, hdr_rect) {
+                    self.paint_results_header(
+                        dc,
+                        width,
+                        height,
+                        upper,
+                        bottom,
+                        view.results_height,
+                        &p,
+                    );
+                }
             }
             if let Some(gutter) = &view.gutter {
                 if gutter.width > 0 && gutter.height > 0 {
-                    if let Some(buf) = OffscreenDC::new(dc, gutter.width, gutter.height) {
-                        self.draw_gutter(buf.dc(), gutter, &p);
-                        buf.blit_to(dc, 0, gutter.top, gutter.width, gutter.height, 0);
+                    let g_rect = self.gutter_rect(gutter.width, gutter.top, gutter.height);
+                    if rects_intersect(dirty, g_rect) {
+                        if let Some(buf) = OffscreenDC::new(dc, gutter.width, gutter.height) {
+                            self.draw_gutter_at(buf.dc(), 0, gutter, &p);
+                            buf.blit_to(dc, 0, gutter.top, gutter.width, gutter.height, 0);
+                        } else {
+                            let saved = SaveDC(dc);
+                            if saved != 0 {
+                                IntersectClipRect(
+                                    dc,
+                                    0,
+                                    gutter.top,
+                                    gutter.width,
+                                    gutter.top + gutter.height,
+                                );
+                            }
+                            self.draw_gutter_at(dc, gutter.top, gutter, &p);
+                            if saved != 0 {
+                                RestoreDC(dc, saved);
+                            }
+                        }
                     }
                 }
             }
             if let Some((gap, x)) = view.divider {
-                self.paint_divider(dc, gap, x, view.hover == Hit::PreviewDivider, &p);
+                if rects_intersect(dirty, gap) {
+                    self.paint_divider(dc, gap, x, view.hover == Hit::PreviewDivider, &p);
+                }
             }
-            if upper > 0 || bottom > 0 {
+            let need_top = upper > 0
+                && rects_intersect(
+                    dirty,
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: width,
+                        bottom: upper,
+                    },
+                );
+            let need_bottom = bottom > 0 && rects_intersect(dirty, self.status_rect(width, height));
+            if need_top && need_bottom {
                 if let Some(buf) = OffscreenDC::new(dc, width, (upper + bottom).max(1)) {
                     self.draw(buf.dc(), width, upper, upper, view, &p);
-                    if upper > 0 {
-                        buf.blit_to(dc, 0, 0, width, upper, 0);
-                    }
-                    if bottom > 0 {
-                        buf.blit_to(dc, 0, height - bottom, width, bottom, upper);
-                    }
+                    buf.blit_to(dc, 0, 0, width, upper, 0);
+                    buf.blit_to(dc, 0, height - bottom, width, bottom, upper);
                 } else {
                     self.draw(dc, width, upper, height - bottom, view, &p);
+                }
+            } else if need_top {
+                if let Some(buf) = OffscreenDC::new(dc, width, upper) {
+                    self.draw_top(buf.dc(), width, upper, view, &p);
+                    buf.blit_to(dc, 0, 0, width, upper, 0);
+                } else {
+                    self.draw_top(dc, width, upper, view, &p);
+                }
+            } else if need_bottom {
+                if let Some(buf) = OffscreenDC::new(dc, width, bottom) {
+                    self.draw_bottom(buf.dc(), width, 0, view, &p);
+                    buf.blit_to(dc, 0, height - bottom, width, bottom, 0);
+                } else {
+                    self.draw_bottom(dc, width, height - bottom, view, &p);
                 }
             }
         }
@@ -166,16 +252,16 @@ impl Chrome {
         }
     }
 
-    unsafe fn draw_gutter(&self, dc: HDC, gutter: &Gutter<'_>, p: &Palette) {
+    unsafe fn draw_gutter_at(&self, dc: HDC, origin_y: i32, gutter: &Gutter<'_>, p: &Palette) {
         let s = |v| self.scale(v);
         unsafe {
             fill(
                 dc,
                 RECT {
                     left: 0,
-                    top: 0,
+                    top: origin_y,
                     right: gutter.width,
-                    bottom: gutter.height,
+                    bottom: origin_y + gutter.height,
                 },
                 p.gutter_bg,
             );
@@ -183,9 +269,9 @@ impl Chrome {
                 dc,
                 RECT {
                     left: (gutter.width - s(1)).max(0),
-                    top: 0,
+                    top: origin_y,
                     right: gutter.width,
-                    bottom: gutter.height,
+                    bottom: origin_y + gutter.height,
                 },
                 p.line,
             );
@@ -205,9 +291,9 @@ impl Chrome {
                 let wide = format_i32_utf16(item.line, &mut digits);
                 let mut r = RECT {
                     left: s(4),
-                    top: item.y,
+                    top: origin_y + item.y,
                     right: (gutter.width - pad_r).max(s(4)),
-                    bottom: item.y + row_h,
+                    bottom: origin_y + item.y + row_h,
                 };
                 SetTextColor(dc, if item.active { p.ink } else { p.muted });
                 DrawTextW(
@@ -218,6 +304,64 @@ impl Chrome {
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
             }
+            if !old.is_null() {
+                SelectObject(dc, old);
+            }
+        }
+    }
+
+    pub(super) unsafe fn draw_top(
+        &self,
+        dc: HDC,
+        width: i32,
+        upper: i32,
+        view: &View<'_>,
+        p: &Palette,
+    ) {
+        unsafe {
+            let banner_bottom = self.draw_top_surfaces(dc, width, upper, &view.banner, p);
+            let initial_font = [self.regular, self.small, self.semibold, self.badge]
+                .into_iter()
+                .find(|f| !f.is_null());
+            let old = match initial_font {
+                Some(font) => SelectObject(dc, font as _),
+                None => null_mut(),
+            };
+            SetBkMode(dc, TRANSPARENT as i32);
+            if self.distraction_free {
+                self.draw_banner(dc, width, banner_bottom, view, p);
+            } else {
+                self.draw_menu_bar(dc, view, p);
+                self.draw_right_controls(dc, width, view, p);
+                self.draw_tab_strip(dc, width, upper, view, p);
+                self.draw_banner(dc, width, banner_bottom, view, p);
+            }
+            if !old.is_null() {
+                SelectObject(dc, old);
+            }
+        }
+    }
+
+    unsafe fn draw_bottom(
+        &self,
+        dc: HDC,
+        width: i32,
+        status_top: i32,
+        view: &View<'_>,
+        p: &Palette,
+    ) {
+        if self.distraction_free {
+            return;
+        }
+        unsafe {
+            self.draw_status_surface(dc, width, status_top, p);
+            let old = if !self.small.is_null() {
+                SelectObject(dc, self.small as _)
+            } else {
+                null_mut()
+            };
+            SetBkMode(dc, TRANSPARENT as i32);
+            self.draw_status(dc, width, status_top, view, p);
             if !old.is_null() {
                 SelectObject(dc, old);
             }
@@ -235,46 +379,22 @@ impl Chrome {
         p: &Palette,
     ) {
         unsafe {
-            let banner_bottom = self.draw_surfaces(dc, width, upper, status_top, &view.banner, p);
-            let initial_font = [self.regular, self.small, self.semibold, self.badge]
-                .into_iter()
-                .find(|f| !f.is_null());
-            let old = match initial_font {
-                Some(font) => SelectObject(dc, font as _),
-                None => null_mut(),
-            };
-            SetBkMode(dc, TRANSPARENT as i32);
-            if self.distraction_free {
-                self.draw_banner(dc, width, banner_bottom, view, p);
-                if !old.is_null() {
-                    SelectObject(dc, old);
-                }
-                return;
-            }
-            self.draw_menu_bar(dc, view, p);
-            self.draw_right_controls(dc, width, view, p);
-            self.draw_tab_strip(dc, width, upper, view, p);
-            self.draw_banner(dc, width, banner_bottom, view, p);
-            self.draw_status(dc, width, status_top, view, p);
-            if !old.is_null() {
-                SelectObject(dc, old);
-            }
+            self.draw_top(dc, width, upper, view, p);
+            self.draw_bottom(dc, width, status_top, view, p);
         }
     }
 
-    unsafe fn draw_surfaces(
+    unsafe fn draw_top_surfaces(
         &self,
         dc: HDC,
         width: i32,
         upper: i32,
-        status_top: i32,
         banner: &Banner<'_>,
         p: &Palette,
     ) -> i32 {
         let s = |v| self.scale(v);
         let banner_h = self.banner_h(banner);
         let banner_bottom = (self.top() + banner_h).min(upper);
-        let height = status_top + self.bottom();
         unsafe {
             fill(
                 dc,
@@ -340,6 +460,14 @@ impl Chrome {
                     p.line,
                 );
             }
+        }
+        banner_bottom
+    }
+
+    unsafe fn draw_status_surface(&self, dc: HDC, width: i32, status_top: i32, p: &Palette) {
+        let s = |v| self.scale(v);
+        let height = status_top + self.bottom();
+        unsafe {
             fill(
                 dc,
                 RECT {
@@ -361,7 +489,6 @@ impl Chrome {
                 p.line,
             );
         }
-        banner_bottom
     }
 
     unsafe fn draw_menu_bar(&self, dc: HDC, view: &View<'_>, p: &Palette) {
@@ -594,13 +721,12 @@ impl Chrome {
                 right: (r.right - s(30)).max(r.left + s(33)),
                 bottom: r.bottom,
             };
-            text(
-                dc,
-                tab.label,
-                label,
-                if is_active { p.ink } else { p.muted },
-                DT_LEFT,
-            );
+            let label_ink = if is_active { p.ink } else { p.muted };
+            if tab.pinned {
+                draw_pinned_tab_label(dc, tab.label, label, label_ink);
+            } else {
+                text(dc, tab.label, label, label_ink, DT_LEFT);
+            }
             let close = RECT {
                 left: r.right - s(24),
                 top: r.top + s(7),

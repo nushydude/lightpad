@@ -76,7 +76,29 @@ impl Diagnostic {
 
 /// The parsers recurse on nested input, and overflowing a stack ends the process. 200 nested
 /// arrays in JavaScript can use up the UI thread's 1 MiB. This is only reserved, not committed.
-const PARSER_STACK_BYTES: usize = 64 * 1024 * 1024;
+pub const PARSER_STACK_BYTES: usize = 64 * 1024 * 1024;
+
+/// Reusable parser arena pools owned by a long-lived worker thread (such as `ValidationWorker`).
+///
+/// Note: `dprint-plugin-typescript` 0.101 does not re-export its `dprint-core` 0.77 `ArenaPool`,
+/// so currently only the Markdown `ArenaPool` can be reused across calls without changing deps.
+pub struct ParserArenas {
+    md: dprint_plugin_markdown::ArenaPool,
+}
+
+impl ParserArenas {
+    pub fn new() -> Self {
+        Self {
+            md: dprint_plugin_markdown::ArenaPool::new(),
+        }
+    }
+}
+
+impl Default for ParserArenas {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Text that makes everything guarded against panics panic.
 #[cfg(test)]
@@ -118,9 +140,32 @@ pub fn format_document_for(
     input: &str,
     options: FormatOptions,
 ) -> Result<String, String> {
+    if matches!(language, Language::Json | Language::Plain) {
+        return catch_panic(input, |input| {
+            format_with_parser(language, extension, input, options, None)
+        })
+        .ok_or_else(|| "The formatter failed on this document".into())
+        .and_then(|result| result);
+    }
     isolated(input, |input| {
-        format_with_parser(language, extension, input, options)
+        format_with_parser(language, extension, input, options, None)
     })
+    .and_then(|result| result)
+}
+
+/// Formats `input` directly on the caller's thread (expected to have `PARSER_STACK_BYTES` stack),
+/// catching panics and reusing `arenas` without spawning a second thread.
+pub fn format_document_on_stack(
+    language: Language,
+    extension: Option<&str>,
+    input: &str,
+    options: FormatOptions,
+    arenas: &ParserArenas,
+) -> Result<String, String> {
+    catch_panic(input, |input| {
+        format_with_parser(language, extension, input, options, Some(arenas))
+    })
+    .ok_or_else(|| "The formatter failed on this document".into())
     .and_then(|result| result)
 }
 
@@ -129,6 +174,7 @@ fn format_with_parser(
     extension: Option<&str>,
     input: &str,
     options: FormatOptions,
+    arenas: Option<&ParserArenas>,
 ) -> Result<String, String> {
     match language {
         Language::Json => format_json(input, options.indent),
@@ -144,8 +190,15 @@ fn format_with_parser(
                 .code_block_preserve_indentation(true)
                 .code_block_preserve_blank_lines(true)
                 .build();
-            let pool = dprint_plugin_markdown::ArenaPool::new();
-            dprint_plugin_markdown::format_text(input, &config, &pool, |_, _, _| Ok(None))
+            let owned_pool;
+            let pool = match arenas {
+                Some(arenas) => &arenas.md,
+                None => {
+                    owned_pool = dprint_plugin_markdown::ArenaPool::new();
+                    &owned_pool
+                }
+            };
+            dprint_plugin_markdown::format_text(input, &config, pool, |_, _, _| Ok(None))
                 .map(|result| result.unwrap_or_else(|| input.to_owned()))
                 .map_err(|e| e.to_string())
         }
@@ -156,6 +209,7 @@ fn format_with_parser(
     }
 }
 
+#[cfg(test)]
 pub fn validate_document(
     language: Language,
     extension: Option<&str>,
@@ -164,7 +218,7 @@ pub fn validate_document(
     if input.trim().is_empty() {
         return Ok(());
     }
-    let result = if matches!(language, Language::Json | Language::Xml) {
+    let result = if matches!(language, Language::Json | Language::Xml | Language::Plain) {
         catch_panic(input, |input| {
             validate_with_parser(language, extension, input)
         })
@@ -175,6 +229,30 @@ pub fn validate_document(
         })
     };
     result.unwrap_or_else(|message| {
+        Err(Diagnostic {
+            line: None,
+            column: None,
+            message,
+        })
+    })
+}
+
+/// Validates `input` directly on the caller's thread (expected to have `PARSER_STACK_BYTES` stack),
+/// catching panics without spawning a second thread.
+pub fn validate_document_on_stack(
+    language: Language,
+    extension: Option<&str>,
+    input: &str,
+    _arenas: &ParserArenas,
+) -> Result<(), Diagnostic> {
+    if input.trim().is_empty() || matches!(language, Language::Plain) {
+        return Ok(());
+    }
+    catch_panic(input, |input| {
+        validate_with_parser(language, extension, input)
+    })
+    .ok_or_else(|| "The formatter failed on this document".to_owned())
+    .unwrap_or_else(|message| {
         Err(Diagnostic {
             line: None,
             column: None,
@@ -500,8 +578,16 @@ fn format_parsed_markup(input: &str, xml: bool, indent: Indent) -> Result<String
     Ok(formatted)
 }
 
+#[cfg(test)]
 pub fn minify_json(input: &str) -> Result<String, String> {
-    isolated(input, minify_json_tokens).and_then(|result| result)
+    minify_json_on_stack(input)
+}
+
+/// Minifies JSON directly on the caller's thread while catching panics.
+pub fn minify_json_on_stack(input: &str) -> Result<String, String> {
+    catch_panic(input, minify_json_tokens)
+        .ok_or_else(|| "The formatter failed on this document".into())
+        .and_then(|result| result)
 }
 
 fn scan_json_string(bytes: &[u8], start: usize) -> usize {
@@ -1115,6 +1201,44 @@ mod tests {
         assert!(
             xml_out.contains("  <link>https://example.com</link>\n</feed>"),
             "{xml_out}"
+        );
+    }
+
+    #[test]
+    fn on_stack_helpers_reuse_arenas_and_catch_panics() {
+        let arenas = ParserArenas::new();
+        let md = format_document_on_stack(
+            Language::Markdown,
+            None,
+            "#   Title\n\nhello",
+            FormatOptions::default(),
+            &arenas,
+        )
+        .unwrap();
+        assert!(md.contains("# Title"));
+        let md2 = format_document_on_stack(
+            Language::Markdown,
+            None,
+            "##   Second\n\nworld",
+            FormatOptions::default(),
+            &arenas,
+        )
+        .unwrap();
+        assert!(md2.contains("## Second"));
+        assert!(
+            validate_document_on_stack(Language::Plain, None, TEST_PANIC, &arenas).is_ok(),
+            "Plain skips parsing"
+        );
+        assert!(validate_document_on_stack(Language::Json, None, TEST_PANIC, &arenas).is_err());
+        assert!(minify_json_on_stack(TEST_PANIC).is_err());
+        assert!(
+            format_document_for(Language::Json, None, r#"{"a":1}"#, FormatOptions::default())
+                .is_ok()
+        );
+        assert!(format_document_for(Language::Xml, None, "<a/>", FormatOptions::default()).is_ok());
+        assert_eq!(
+            format_document_for(Language::Plain, None, "raw", FormatOptions::default()).unwrap(),
+            "raw"
         );
     }
 }

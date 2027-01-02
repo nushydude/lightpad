@@ -157,17 +157,37 @@ fn windows() -> MutexGuard<'static, HashMap<usize, Shown>> {
     WINDOWS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether anyone wants to know what is in the window.
-pub fn wanted(hwnd: HWND) -> bool {
+/// Whether any UI Automation client is currently listening.
+pub fn clients_listening() -> bool {
+    unsafe { UiaClientsAreListening() != 0 }
+}
+
+fn is_registered(hwnd: HWND) -> bool {
     windows().contains_key(&(hwnd as usize))
+}
+
+/// Whether anyone wants to know what is in the window and a UIA client is listening.
+pub fn wanted(hwnd: HWND) -> bool {
+    wanted_with(hwnd, clients_listening())
+}
+
+fn wanted_with(hwnd: HWND, listening: bool) -> bool {
+    listening && is_registered(hwnd)
 }
 
 /// Takes note of what the window shows now.
 pub fn show(hwnd: HWND, tree: Tree) {
+    show_with(hwnd, tree, clients_listening());
+}
+
+fn show_with(hwnd: HWND, tree: Tree, listening: bool) -> bool {
+    if !listening {
+        return false;
+    }
     let should_post = {
         let mut windows = windows();
         let Some(shown) = windows.get_mut(&(hwnd as usize)) else {
-            return;
+            return false;
         };
         let events = changes(&shown.tree, &tree);
         shown.tree = tree;
@@ -183,6 +203,7 @@ pub fn show(hwnd: HWND, tree: Tree) {
         // Telling can bring questions and messages, so the app must be done first.
         unsafe { PostMessageW(hwnd, TELL, 0, 0) };
     }
+    should_post
 }
 
 fn changes(old: &Tree, new: &Tree) -> Vec<Event> {
@@ -216,7 +237,7 @@ pub fn tell(hwnd: HWND) {
         Some(shown) => std::mem::take(&mut shown.events),
         None => return,
     };
-    if unsafe { UiaClientsAreListening() } == 0 {
+    if !clients_listening() {
         return;
     }
     for event in events {
@@ -294,7 +315,7 @@ pub fn answer(
     if l as i32 != UiaRootObjectId {
         return None;
     }
-    if !wanted(hwnd) {
+    if !is_registered(hwnd) {
         let tree = describe()?;
         let events = Vec::new();
         windows().insert(hwnd as usize, Shown { tree, events });
@@ -946,5 +967,37 @@ mod tests {
             assert_eq!(release_one::<SIMPLE>(root as This), 1);
             assert_eq!(release_one::<FRAGMENT>(fragment), 0);
         }
+    }
+
+    #[test]
+    fn wanted_and_show_short_circuit_when_no_uia_client_listens() {
+        // Unique fake HWND value used only as a HashMap key.
+        let hwnd = (&raw const ROOT_VTABLE) as HWND;
+        let initial = tree();
+        windows().insert(
+            hwnd as usize,
+            Shown {
+                tree: initial.clone(),
+                events: Vec::new(),
+            },
+        );
+
+        assert!(!wanted_with(hwnd, false));
+        assert!(wanted_with(hwnd, true));
+
+        let mut updated = initial.clone();
+        updated.news[1] = "Updated notice".into();
+        // When no UIA client is listening, show_with returns false and leaves stored state untouched.
+        assert!(!show_with(hwnd, updated.clone(), false));
+        {
+            let map = windows();
+            let shown = map.get(&(hwnd as usize)).unwrap();
+            assert_eq!(shown.tree.news[1], "");
+            assert!(shown.events.is_empty());
+        }
+
+        // Clean up fake entry.
+        windows().remove(&(hwnd as usize));
+        assert!(!wanted_with(hwnd, true));
     }
 }

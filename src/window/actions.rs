@@ -748,6 +748,9 @@ impl App {
             }
             Copy | PreviewCopy => {
                 let target = if matches!(action, PreviewCopy) {
+                    if preview.is_null() {
+                        return;
+                    }
                     preview
                 } else {
                     edit
@@ -777,7 +780,7 @@ impl App {
                 edited = seen;
             }
             SelectAll => editor::select(edit, 0, -1, false),
-            PreviewSelectAll => editor::select(preview, 0, -1, false),
+            PreviewSelectAll if !preview.is_null() => editor::select(preview, 0, -1, false),
             _ => {}
         }
         if edited {
@@ -849,7 +852,9 @@ impl App {
                     editor::set_view(edit, window.wrap, window.zoom);
                 }
                 window.keep_following(followed);
-                editor::set_view(window.preview, true, window.zoom);
+                if !window.preview.is_null() {
+                    editor::set_view(window.preview, true, window.zoom);
+                }
                 window.update_preview(false);
                 let hwnd = window.hwnd;
                 self.save_settings();

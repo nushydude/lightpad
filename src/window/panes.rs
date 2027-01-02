@@ -99,7 +99,7 @@ impl Window {
 
     /// The editor whose caret and selection commands use.
     pub(super) fn active_edit(&self) -> HWND {
-        if self.clone_focused && self.clone_tab().is_some() {
+        if self.clone_focused && self.clone_tab().is_some() && !self.split_clone.is_null() {
             return self.split_clone;
         }
         self.selected().map_or(null_mut(), |tab| tab.edit)
@@ -262,12 +262,16 @@ impl Window {
     ) {
         let (syntax_highlight, dark) = (self.syntax_highlight, self.dark);
         let active = self.active_edit();
-        let clone = self.clone_tab().map(|_| self.split_clone);
+        let clone = self
+            .clone_tab()
+            .map(|_| self.split_clone)
+            .filter(|edit| !edit.is_null());
         let clone_rev = self.clone_rev;
         let clone_tab_id = self.clone_tab;
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
+        let tab_edit = tab.edit;
         let clone_is_current = clone_tab_id == tab.id && clone_rev == Some(tab.text_rev());
         let Mode::View {
             file,
@@ -291,7 +295,7 @@ impl Window {
         *bom = grown.bom();
         *total = grown.len();
         *file = Some(grown);
-        let panes: Vec<_> = [Some(tab.edit), clone]
+        let panes: Vec<_> = [Some(tab_edit), clone]
             .into_iter()
             .flatten()
             .map(|edit| {
@@ -309,26 +313,36 @@ impl Window {
                 back.clear();
                 *match_end = None;
             }
-            let added = page
-                .text
-                .strip_prefix(raw_text.as_str())
-                .filter(|_| same_page && !*pretty)
-                .map(str::to_owned);
+            let added = if same_page && !*pretty {
+                let current_raw = raw_text
+                    .as_deref()
+                    .map(std::borrow::Cow::Borrowed)
+                    .unwrap_or_else(|| std::borrow::Cow::Owned(editor::text(tab_edit)));
+                page.text
+                    .strip_prefix(current_raw.as_ref())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
             if let (Some(added), Mode::View { end, raw_text, .. }) = (added, &mut tab.mode) {
                 *end = page.end;
-                *raw_text = page.text;
-                editor::append(tab.edit, &added);
+                if let Some(raw) = raw_text.as_mut() {
+                    raw.push_str(&added);
+                } else {
+                    *raw_text = Some(page.text);
+                }
+                editor::append(tab_edit, &added);
                 if let Some(clone) = clone.filter(|_| clone_is_current) {
                     editor::append(clone, &added);
                     self.clone_rev = Some(tab.text_rev());
                 }
             } else {
-                let view = editor::view_state(tab.edit);
+                let view = editor::view_state(tab_edit);
                 put_page(tab, page, indent, syntax_highlight, dark);
                 if same_page {
-                    editor::restore_view(tab.edit, &view, None);
+                    editor::restore_view(tab_edit, &view, None);
                 } else {
-                    editor::collapse_to_end(tab.edit);
+                    editor::collapse_to_end(tab_edit);
                 }
             }
         }
@@ -422,6 +436,9 @@ impl Window {
         self.sync_comparison();
         let tab = self.clone_tab()?;
         let (id, edit, read_only, rev) = (tab.id, tab.edit, tab.is_read_only(), tab.text_rev());
+        if self.ensure_split_clone().is_null() {
+            return None;
+        }
         if self.clone_tab == id && self.clone_rev == Some(rev) {
             return None;
         }
@@ -482,6 +499,9 @@ impl Window {
 
     /// Recolours the clone for the current language and theme.
     pub(super) fn highlight_clone(&self) {
+        if self.split_clone.is_null() {
+            return;
+        }
         let coloured = self.clone_tab().filter(|tab| tab.follow.is_none());
         let language = coloured.map_or(Language::Plain, |tab| tab.language);
         highlight_edit_now(self.split_clone, language, self.syntax_highlight, self.dark);
@@ -592,14 +612,19 @@ impl App {
         let (id, rev) = (tab.id, tab.text_rev());
         tab.polling = true;
         let worker = self.worker();
-        thread::spawn(move || {
-            worker.send(Job::Followed {
+        let reply = worker.clone();
+        if !worker.spawn(move || {
+            reply.send(Job::Followed {
                 tab: id,
                 rev,
                 to_end,
                 result: document::follow(&path, &from),
             });
-        });
+        }) {
+            if let Some(tab) = self.windows[win_idx].selected_mut() {
+                tab.polling = false;
+            }
+        }
     }
 
     pub(super) fn finish_poll(

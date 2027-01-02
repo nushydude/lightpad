@@ -120,7 +120,7 @@ use session_flow::{Autosaving, CloseAttempt};
 use tabs::load;
 use tabs::{
     ClosedTab, DraftFile, Loaded, Mode, OpenBatch, ReloadSpec, Restored, Tab, file_label,
-    fill_draft_tab, fill_tab,
+    fill_draft_tab, fill_tab, restored_text,
 };
 use validation::*;
 use worker::{Pending, QUICK, Worker, soon};
@@ -137,7 +137,12 @@ const TOAST_TIMER: usize = 6;
 const SEL_OVERLAY_TIMER: usize = 7;
 const COMPARE_TIMER: usize = 8;
 const FOLLOW_TIMER: usize = 9;
+const HIBERNATE_TIMER: usize = 10;
 const FOLLOW_POLL_MS: u32 = 500;
+const HIBERNATE_TIMER_MS: u32 = 15_000;
+// Wired in `src/window/messages.rs` (`on_timer` -> `HIBERNATE_TIMER`).
+const HIBERNATE_IDLE_DURATION: Duration = Duration::from_secs(60);
+const HOT_HYDRATED_TABS: usize = 5;
 const SEL_OVERLAY_DEBOUNCE_MS: u32 = 120;
 const VALIDATE_DEBOUNCE_MS: u32 = 250;
 const PROGRESS_REFRESH_MS: u32 = 120;
@@ -397,13 +402,67 @@ impl Window {
         refresh(self.hwnd);
     }
 
-    /// Every control that shows document text.
+    /// Every live control that shows document text.
     fn editors(&self) -> impl Iterator<Item = HWND> + '_ {
         self.tabs
             .iter()
             .map(|tab| tab.edit)
             .filter(|edit| !edit.is_null())
-            .chain([self.split_clone])
+            .chain((!self.split_clone.is_null()).then_some(self.split_clone))
+    }
+
+    /// Lazily creates the secondary RichEdit used for same-document split editing.
+    pub(super) fn ensure_split_clone(&mut self) -> HWND {
+        if !self.split_clone.is_null() {
+            return self.split_clone;
+        }
+        let instance = unsafe { GetModuleHandleW(null()) };
+        let split_clone = editor::create(self.hwnd, instance, self.fonts.edit);
+        if split_clone.is_null() {
+            return null_mut();
+        }
+        let palette = Palette::for_theme(self.dark);
+        editor::set_background(split_clone, palette.paper, self.dark);
+        editor::set_view(split_clone, self.wrap, self.zoom);
+        editor::set_visual_aids(split_clone, self.visual_aids);
+        editor::make_mirror(split_clone);
+        unsafe { ShowWindow(split_clone, SW_HIDE) };
+        self.split_clone = split_clone;
+        split_clone
+    }
+
+    /// Drops the text held in the split-view mirror when it is hidden.
+    pub(super) fn clear_split_clone(&mut self) {
+        if !self.split_clone.is_null()
+            && should_clear_split_clone(
+                true,
+                self.clone_rev.is_some(),
+                editor::length(self.split_clone),
+            )
+        {
+            editor::load(self.split_clone, "", false);
+        }
+        self.clone_tab = 0;
+        self.clone_rev = None;
+        self.clone_focused = false;
+    }
+
+    /// Lazily creates the read-only RichEdit used for side-by-side Markdown preview.
+    pub(super) fn ensure_preview(&mut self) -> HWND {
+        if !self.preview.is_null() {
+            return self.preview;
+        }
+        let instance = unsafe { GetModuleHandleW(null()) };
+        let preview = editor::create_preview(self.hwnd, instance, self.fonts.preview);
+        if preview.is_null() {
+            return null_mut();
+        }
+        let palette = Palette::for_theme(self.dark);
+        editor::set_background(preview, palette.paper, self.dark);
+        editor::set_view(preview, true, self.zoom);
+        unsafe { ShowWindow(preview, SW_HIDE) };
+        self.preview = preview;
+        preview
     }
 
     /// Turns word wrap on if a document with very long lines needs it.
@@ -1306,20 +1365,9 @@ fn create_window_children(
     hwnd: HWND,
     instance: HINSTANCE,
     fonts: &WindowFonts,
-    palette: Palette,
     dark: bool,
-    wrap: bool,
-    zoom: usize,
 ) -> (Controls, HWND, HWND, HWND) {
     let controls = Controls::new(hwnd, instance);
-    let preview = editor::create_preview(hwnd, instance, fonts.preview);
-    editor::set_background(preview, palette.paper, dark);
-    editor::set_view(preview, true, zoom);
-    let split_clone = editor::create(hwnd, instance, fonts.edit);
-    editor::set_background(split_clone, palette.paper, dark);
-    editor::set_view(split_clone, wrap, zoom);
-    editor::set_visual_aids(split_clone, editor::VisualAids::default());
-    editor::make_mirror(split_clone);
     let toast = unsafe {
         CreateWindowExW(
             0,
@@ -1348,7 +1396,17 @@ fn create_window_children(
         message(control, WM_SETFONT, fonts.list as usize, 1);
         editor::set_control_dark_theme(control, dark);
     }
-    (controls, preview, split_clone, toast)
+    // `preview` and `split_clone` are created lazily on first use.
+    (controls, null_mut(), null_mut(), toast)
+}
+
+fn should_clear_split_clone(is_non_null: bool, has_clone_rev: bool, text_len: i32) -> bool {
+    is_non_null && (has_clone_rev || text_len > 0)
+}
+
+#[cfg(test)]
+fn needs_lazy_hwnd(is_null: bool, requested: bool) -> bool {
+    is_null && requested
 }
 
 impl App {
@@ -1552,7 +1610,7 @@ impl App {
         let window = self.windows.get_mut(win_idx)?;
         editor::text_edited(edit);
         let pane = edit;
-        let edit = if edit == window.split_clone {
+        let edit = if !window.split_clone.is_null() && edit == window.split_clone {
             window.take_clone_edit()?
         } else {
             edit
@@ -1640,15 +1698,8 @@ impl App {
         let fonts = WindowFonts::new(&chrome);
         let paper_brush = unsafe { CreateSolidBrush(palette.paper) };
         let input_brush = unsafe { CreateSolidBrush(palette.input_bg) };
-        let (controls, preview, split_clone, toast) = create_window_children(
-            hwnd,
-            self.instance,
-            &fonts,
-            palette,
-            dark,
-            self.settings.wrap,
-            self.settings.zoom,
-        );
+        let (controls, preview, split_clone, toast) =
+            create_window_children(hwnd, self.instance, &fonts, dark);
         let id = self.id();
         let index = self.windows.len();
         self.windows.push(Window {

@@ -43,13 +43,13 @@ use history::{
     insert_dropped, is_alt_backspace, prepare_drag, record_message, record_unannounced,
     report_deletion,
 };
-use ink::{COLOR_TIMER, color_visible, queue_colors};
+use ink::{COLOR_TIMER, color_visible, invalidate_ink_view, queue_colors};
 use line_index::{LineIndex, LineIndexState, invalidate_line_index, with_line_index};
-use overlays::{OverlayState, char_pos, overlay_line_height, paint_with_cursors};
+use overlays::{OverlayState, char_pos, overlay_line_height, paint_with_cursors, units_around};
 use preview::{SFF_SELECTION, STREAM_IN, stream_plain};
 use sync::{
     SyncState, begin_typing, end_typing, is_mirror, is_simple_utf16_unit, logical_line_start,
-    triggers_shaping_mode,
+    read_line_slice, triggers_shaping_mode,
 };
 use tom::{BASE_EVENT_MASK, InvalidateOnDrop, RedrawEventGuard, SuppressState};
 
@@ -73,9 +73,10 @@ pub use overlays::{
 pub use preview::{
     EN_LINK, EnLink, create_preview, render_preview, scroll_preview_to, sync_preview_scroll,
 };
+#[cfg(test)]
+pub use sync::unit_at;
 pub use sync::{
-    Change, Mirrored, make_mirror, mirror, replace_text, restore_view, text_edited, unit_at,
-    view_state,
+    Change, Mirrored, make_mirror, mirror, replace_text, restore_view, text_edited, view_state,
 };
 
 pub(super) const EX_GET_SEL: u32 = WM_USER + 52;
@@ -332,6 +333,66 @@ unsafe fn dispatch_subclass_event(
     None
 }
 
+fn line_and_visual_col_at(
+    hwnd: HWND,
+    char_u16: usize,
+    tab_width: usize,
+) -> ((usize, usize), usize) {
+    let (line_0based, line_start, clamped) = with_line_index(hwnd, |index| {
+        let clamped = char_u16.min(index.len as usize);
+        let (line_1based, _) = index.logical_caret(clamped);
+        let line_0based = (line_1based - 1).max(0) as usize;
+        let line_start = index.starts[line_0based] as usize;
+        (line_0based, line_start, clamped)
+    });
+    if line_start >= clamped {
+        return ((line_0based, 0), clamped);
+    }
+    let (base, buf) = match read_line_slice(hwnd, line_start as i32, clamped as i32) {
+        Some(units) => (line_start as i32, units),
+        None => units_around(hwnd, line_start as i32, clamped as i32),
+    };
+    let rel_s = (line_start as i32 - base).max(0) as usize;
+    let rel_e = (clamped as i32 - base).clamp(rel_s as i32, buf.len() as i32) as usize;
+    let (_, col) =
+        crate::multi_cursor::line_and_visual_col(&buf[rel_s..rel_e], rel_e - rel_s, tab_width);
+    ((line_0based, col), clamped)
+}
+
+fn box_select_at(
+    hwnd: HWND,
+    anchor: (usize, usize),
+    active: (usize, usize),
+    tab_width: usize,
+) -> crate::multi_cursor::Cursors {
+    let (anchor_rel, active_rel, band_start, band_end) = with_line_index(hwnd, |index| {
+        let last_line = index.starts.len().saturating_sub(1);
+        let a_line = anchor.0.min(last_line);
+        let b_line = active.0.min(last_line);
+        let top = a_line.min(b_line);
+        let bottom = a_line.max(b_line);
+        let start = index.starts[top] as usize;
+        let end = index.starts.get(bottom + 1).copied().unwrap_or(index.len) as usize;
+        (a_line - top, b_line - top, start, end)
+    });
+    let (base, buf) = units_around(hwnd, band_start as i32, band_end as i32);
+    let rel_s = (band_start as i32 - base).max(0) as usize;
+    let rel_e = (band_end as i32 - base).clamp(rel_s as i32, buf.len() as i32) as usize;
+    let mut cursors = crate::multi_cursor::box_select(
+        &buf[rel_s..rel_e],
+        anchor_rel,
+        anchor.1,
+        active_rel,
+        active.1,
+        tab_width,
+    );
+    for sel in &mut cursors.sels {
+        sel.anchor += band_start;
+        sel.active += band_start;
+    }
+    cursors
+}
+
 unsafe fn handle_lbutton_down(hwnd: HWND, l: LPARAM) -> bool {
     let pt = point_from_lparam(l);
     if key_down(VK_MENU) && !key_down(VK_CONTROL) && !key_down(VK_SHIFT) {
@@ -340,15 +401,13 @@ unsafe fn handle_lbutton_down(hwnd: HWND, l: LPARAM) -> bool {
             SetCapture(hwnd);
         }
         let char_u16 = char_from_pos(hwnd, pt) as usize;
-        let units = raw_utf16(hwnd);
-        let anchor = crate::multi_cursor::line_and_visual_col(&units, char_u16, 4);
+        let (anchor, pos) = line_and_visual_col_at(hwnd, char_u16, 4);
         with_state(hwnd, |state| {
             state.cursor.box_anchor = Some(anchor);
             state.cursor.box_active = Some(anchor);
             state.cursor.box_dragging = true;
             state.click.has_dblclk = false;
         });
-        let pos = char_u16.min(units.len());
         select(hwnd, pos as i32, pos as i32, false);
         store_cursors(
             hwnd,
@@ -400,8 +459,7 @@ unsafe fn handle_lbutton_down(hwnd: HWND, l: LPARAM) -> bool {
 unsafe fn handle_box_drag_move(hwnd: HWND, l: LPARAM) {
     let pt = point_from_lparam(l);
     let char_u16 = char_from_pos(hwnd, pt) as usize;
-    let units = raw_utf16(hwnd);
-    let active = crate::multi_cursor::line_and_visual_col(&units, char_u16, 4);
+    let (active, _) = line_and_visual_col_at(hwnd, char_u16, 4);
     let Some((changed, anchor)) = with_state(hwnd, |state| {
         let cursor = &mut state.cursor;
         let changed = cursor.box_active != Some(active);
@@ -411,8 +469,7 @@ unsafe fn handle_box_drag_move(hwnd: HWND, l: LPARAM) {
         return;
     };
     if changed {
-        let cursors =
-            crate::multi_cursor::box_select(&units, anchor.0, anchor.1, active.0, active.1, 4);
+        let cursors = box_select_at(hwnd, anchor, active, 4);
         show_primary(hwnd, &cursors, false);
         store_cursors(hwnd, cursors);
         invalidate_with_parent(hwnd);
@@ -423,10 +480,24 @@ unsafe fn handle_return_keydown(hwnd: HWND, orig_proc: WNDPROC) -> bool {
     // RichEdit's own Shift+Enter inserts a 0x0B "soft" break, so it is handled here too.
     let shift = key_down(VK_SHIFT);
     let sel = selection(hwnd);
-    let blank = |&unit: &u16| unit == b' ' as u16 || unit == b'\t' as u16;
-    let indent: Vec<u16> = (logical_line_start(hwnd, sel.start)..sel.start)
-        .map_while(|at| unit_at(hwnd, at).filter(blank))
-        .collect();
+    let limit = sel.start.min(length(hwnd));
+    let blank = |unit: u16| unit == b' ' as u16 || unit == b'\t' as u16;
+    let mut indent = Vec::new();
+    let mut at = logical_line_start(hwnd, limit);
+    let mut chunk = 64i32;
+    while at < limit {
+        let end = (at + chunk).min(limit);
+        let Some(slice) = read_line_slice(hwnd, at, end) else {
+            break;
+        };
+        let count = slice.iter().take_while(|&&unit| blank(unit)).count();
+        indent.extend_from_slice(&slice[..count]);
+        if count < slice.len() {
+            break;
+        }
+        at = end;
+        chunk = (chunk * 4).min(4096);
+    }
     if !shift && indent.is_empty() {
         return false;
     }
@@ -487,7 +558,9 @@ fn is_format_shortcut(key: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
 /// Whether a key is held down. Tests only see the keys that they hold themselves.
 pub fn key_down(key: u16) -> bool {
     #[cfg(test)]
-    return HELD_KEYS.with_borrow(|held| held.contains(&key));
+    return HELD_KEYS
+        .try_with(|held| held.borrow().contains(&key))
+        .unwrap_or(false);
     #[cfg(not(test))]
     return unsafe { GetKeyState(key as i32) } < 0;
 }
@@ -862,6 +935,7 @@ pub fn create(parent: HWND, instance: HINSTANCE, font: HFONT) -> HWND {
 
 pub fn set_font(control: HWND, font: HFONT) {
     message(control, WM_SETFONT, font as usize, 1);
+    invalidate_ink_view(control);
 }
 
 pub fn set_padding(control: HWND, horizontal: i32, top: i32, bottom: i32) {
@@ -872,12 +946,14 @@ pub fn set_padding(control: HWND, horizontal: i32, top: i32, bottom: i32) {
         rect.top = top.min(rect.bottom);
         rect.bottom = (rect.bottom - bottom).max(rect.top);
         message(control, EM_SETRECT, 0, &rect as *const RECT as isize);
+        invalidate_ink_view(control);
     }
 }
 
 pub fn set_view(control: HWND, wrap: bool, zoom: usize) {
     message(control, SET_TARGET, 0, isize::from(!wrap));
     message(control, SET_ZOOM, zoom, 100);
+    invalidate_ink_view(control);
 }
 
 pub fn zoom(control: HWND) -> Option<usize> {

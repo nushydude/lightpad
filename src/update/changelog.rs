@@ -206,10 +206,17 @@ fn parse_compare_commits(compare_json: &[u8]) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn build_combined_changelog(
+fn parse_releases_json(bytes: &[u8]) -> Option<Vec<serde_json::Value>> {
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(serde_json::Value::Array(items)) => Some(items),
+        _ => None,
+    }
+}
+
+pub(super) fn build_combined_changelog_from_items(
     current_version: &str,
     target: &UpdateInfo,
-    releases_json: Option<&[u8]>,
+    releases_items: Option<&[serde_json::Value]>,
     compare_json: Option<&[u8]>,
 ) -> (String, bool) {
     let cur = SemVer::parse(current_version).ok();
@@ -218,38 +225,34 @@ pub(super) fn build_combined_changelog(
     let mut matched: Vec<(SemVer, String, String)> = Vec::new();
     let mut has_empty_release = false;
 
-    if let (Some(cur), Some(tgt), Some(bytes)) = (cur, tgt, releases_json) {
-        if let Ok(serde_json::Value::Array(items)) =
-            serde_json::from_slice::<serde_json::Value>(bytes)
-        {
-            for item in items {
-                if item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
-                    continue;
+    if let (Some(cur), Some(tgt), Some(items)) = (cur, tgt, releases_items) {
+        for item in items {
+            if item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let is_pre = item
+                .get("prerelease")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if target.channel == UpdateChannel::Stable && is_pre {
+                continue;
+            }
+            let Some(tag) = item.get("tag_name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Ok(ver) = SemVer::parse(tag) else {
+                continue;
+            };
+            if ver.cmp_precedence(&cur) == Ordering::Greater
+                && ver.cmp_precedence(&tgt) != Ordering::Greater
+            {
+                let ver_label = trim_version_prefix(tag).to_owned();
+                let body = item.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                let formatted = format_markdown_notes(body);
+                if formatted.is_empty() {
+                    has_empty_release = true;
                 }
-                let is_pre = item
-                    .get("prerelease")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if target.channel == UpdateChannel::Stable && is_pre {
-                    continue;
-                }
-                let Some(tag) = item.get("tag_name").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let Ok(ver) = SemVer::parse(tag) else {
-                    continue;
-                };
-                if ver.cmp_precedence(&cur) == Ordering::Greater
-                    && ver.cmp_precedence(&tgt) != Ordering::Greater
-                {
-                    let ver_label = trim_version_prefix(tag).to_owned();
-                    let body = item.get("body").and_then(|v| v.as_str()).unwrap_or("");
-                    let formatted = format_markdown_notes(body);
-                    if formatted.is_empty() {
-                        has_empty_release = true;
-                    }
-                    matched.push((ver, ver_label, formatted));
-                }
+                matched.push((ver, ver_label, formatted));
             }
         }
     }
@@ -302,35 +305,39 @@ pub(super) fn build_combined_changelog(
     (text, needs_compare)
 }
 
-pub(super) fn enrich_update_changelog(info: &mut UpdateInfo) {
-    info.compare_url = compare_web_url(CURRENT_VERSION, &info.version);
-    let releases = http_get_with_accept(
-        GITHUB_RELEASES_API,
-        MAX_API_BYTES,
-        Some(GITHUB_ACCEPT_HEADER),
-        UrlPolicy::AnyHttps,
-    )
-    .ok();
+#[cfg(test)]
+pub(super) fn build_combined_changelog(
+    current_version: &str,
+    target: &UpdateInfo,
+    releases_json: Option<&[u8]>,
+    compare_json: Option<&[u8]>,
+) -> (String, bool) {
+    let items = releases_json.and_then(parse_releases_json);
+    build_combined_changelog_from_items(current_version, target, items.as_deref(), compare_json)
+}
+
+pub(super) fn enrich_update_changelog_with(
+    info: &mut UpdateInfo,
+    current_version: &str,
+    mut fetch: impl FnMut(&str) -> Option<Vec<u8>>,
+    mut parse_releases: impl FnMut(&[u8]) -> Option<Vec<serde_json::Value>>,
+) {
+    info.compare_url = compare_web_url(current_version, &info.version);
+    let releases_items = fetch(GITHUB_RELEASES_API).and_then(|bytes| parse_releases(&bytes));
     let (changelog, needs_compare) =
-        build_combined_changelog(CURRENT_VERSION, info, releases.as_deref(), None);
-    info.changelog = if releases.is_none() || needs_compare {
+        build_combined_changelog_from_items(current_version, info, releases_items.as_deref(), None);
+    info.changelog = if releases_items.is_none() || needs_compare {
         let url = format!(
             "{GITHUB_COMPARE_API_BASE}/v{}...v{}",
-            trim_version_prefix(CURRENT_VERSION),
+            trim_version_prefix(current_version),
             trim_version_prefix(&info.version),
         );
-        let compare = http_get_with_accept(
-            &url,
-            MAX_API_BYTES,
-            Some(GITHUB_ACCEPT_HEADER),
-            UrlPolicy::AnyHttps,
-        )
-        .ok();
+        let compare = fetch(&url);
         if compare.is_some() {
-            build_combined_changelog(
-                CURRENT_VERSION,
+            build_combined_changelog_from_items(
+                current_version,
                 info,
-                releases.as_deref(),
+                releases_items.as_deref(),
                 compare.as_deref(),
             )
             .0
@@ -340,4 +347,99 @@ pub(super) fn enrich_update_changelog(info: &mut UpdateInfo) {
     } else {
         changelog
     };
+}
+
+pub fn enrich_update_changelog(info: &mut UpdateInfo) {
+    enrich_update_changelog_with(
+        info,
+        CURRENT_VERSION,
+        |url| {
+            http_get_with_accept(
+                url,
+                MAX_API_BYTES,
+                Some(GITHUB_ACCEPT_HEADER),
+                UrlPolicy::AnyHttps,
+            )
+            .ok()
+        },
+        parse_releases_json,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_info(version: &str, notes: &str) -> UpdateInfo {
+        UpdateInfo {
+            version: version.into(),
+            notes: notes.into(),
+            changelog: notes.into(),
+            compare_url: String::new(),
+            url: "https://github.com/nushydude/lightpad/releases/download/v0.9.0/app.exe".into(),
+            sha256: "0".repeat(64),
+            channel: UpdateChannel::Stable,
+        }
+    }
+
+    #[test]
+    fn enrich_parses_releases_json_once_even_on_compare_fallback() {
+        let mut info = sample_info("0.9.2", "manifest notes");
+        let sparse_releases = br####"[
+            { "tag_name": "v0.9.2", "draft": false, "prerelease": false, "body": "### Features\n- Dialog" },
+            { "tag_name": "v0.9.1", "draft": false, "prerelease": false, "body": "" }
+        ]"####;
+        let compare = br#"{
+            "commits": [
+                { "commit": { "message": "fix(core): handle sparse release" } }
+            ]
+        }"#;
+        let mut fetches = Vec::new();
+        let mut parse_calls = 0usize;
+        enrich_update_changelog_with(
+            &mut info,
+            "0.9.0",
+            |url| {
+                fetches.push(url.to_owned());
+                if url == GITHUB_RELEASES_API {
+                    Some(sparse_releases.to_vec())
+                } else {
+                    Some(compare.to_vec())
+                }
+            },
+            |bytes| {
+                parse_calls += 1;
+                parse_releases_json(bytes)
+            },
+        );
+        assert_eq!(parse_calls, 1, "releases JSON must be parsed only once");
+        assert_eq!(fetches.len(), 2);
+        assert!(info.changelog.contains("v0.9.2\nFeatures\n• Dialog"));
+        assert!(info.changelog.contains("Handle sparse release"));
+    }
+
+    #[test]
+    fn enrich_skips_compare_fetch_when_releases_cover_all_versions() {
+        let mut info = sample_info("0.9.1", "manifest notes");
+        let rich_releases = br####"[
+            { "tag_name": "v0.9.1", "draft": false, "prerelease": false, "body": "### Features\n- Fast paint" }
+        ]"####;
+        let mut fetches = 0usize;
+        let mut parse_calls = 0usize;
+        enrich_update_changelog_with(
+            &mut info,
+            "0.9.0",
+            |_url| {
+                fetches += 1;
+                Some(rich_releases.to_vec())
+            },
+            |bytes| {
+                parse_calls += 1;
+                parse_releases_json(bytes)
+            },
+        );
+        assert_eq!(fetches, 1);
+        assert_eq!(parse_calls, 1);
+        assert_eq!(info.changelog, "Features\n• Fast paint");
+    }
 }

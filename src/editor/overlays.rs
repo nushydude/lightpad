@@ -15,7 +15,7 @@ use super::{
     length,
     line_index::with_line_index,
     message, read_range, read_range_into, select, selection,
-    sync::{is_simple_utf16_unit, unit_at},
+    sync::{is_simple_utf16_unit, read_line_slice},
     with_state, zoom,
 };
 
@@ -43,40 +43,51 @@ pub(super) const MAX_BRACKET_SCAN: usize = 65_536;
 pub(super) const MAX_OCCURRENCE_SCAN: usize = 262_144;
 pub(super) const MAX_OCCURRENCE_HITS: usize = 200;
 
-/// Finds the matching bracket `(pos_a, pos_b)` for a delimiter at or immediately before `caret`.
-/// Bounded to `MAX_BRACKET_SCAN` UTF-16 units; returns `None` if unmatched or not on a bracket.
-pub(super) fn find_matching_bracket(units: &[u16], caret: usize) -> Option<(usize, usize)> {
-    if units.is_empty() {
+fn classify_bracket(u: u16) -> Option<(u16, bool)> {
+    if u >= 128 {
         return None;
     }
-    let classify = |u: u16| -> Option<(u16, bool)> {
-        match u as u8 as char {
-            '(' if u < 128 => Some((b')' as u16, true)),
-            '[' if u < 128 => Some((b']' as u16, true)),
-            '{' if u < 128 => Some((b'}' as u16, true)),
-            ')' if u < 128 => Some((b'(' as u16, false)),
-            ']' if u < 128 => Some((b'[' as u16, false)),
-            '}' if u < 128 => Some((b'{' as u16, false)),
-            _ => None,
-        }
-    };
-    let (origin, (target, forward)) = if let Some(&u) = units.get(caret) {
-        if let Some(info) = classify(u) {
-            (caret, info)
-        } else if caret > 0 {
-            let prev = caret - 1;
-            (prev, classify(*units.get(prev)?)?)
-        } else {
-            return None;
-        }
-    } else if caret > 0 {
-        let prev = caret - 1;
-        (prev, classify(*units.get(prev)?)?)
-    } else {
-        return None;
-    };
+    match u as u8 as char {
+        '(' => Some((b')' as u16, true)),
+        '[' => Some((b']' as u16, true)),
+        '{' => Some((b'}' as u16, true)),
+        ')' => Some((b'(' as u16, false)),
+        ']' => Some((b'[' as u16, false)),
+        '}' => Some((b'{' as u16, false)),
+        _ => None,
+    }
+}
 
-    let open = units[origin];
+/// Probes only the 2 UTF-16 units around `caret` (`right` at `caret`, then `left` at `caret - 1`).
+/// Returns `(origin, open_unit, target_unit, forward)` when touching a bracket.
+pub(super) fn probe_bracket(
+    caret: usize,
+    left: Option<u16>,
+    right: Option<u16>,
+) -> Option<(usize, u16, u16, bool)> {
+    if let Some(u) = right {
+        if let Some((target, forward)) = classify_bracket(u) {
+            return Some((caret, u, target, forward));
+        }
+    }
+    if caret > 0 {
+        if let Some(u) = left {
+            if let Some((target, forward)) = classify_bracket(u) {
+                return Some((caret - 1, u, target, forward));
+            }
+        }
+    }
+    None
+}
+
+/// Scans in a single direction from `origin` within `units`, bounded to `MAX_BRACKET_SCAN`.
+pub(super) fn scan_bracket_direction(
+    units: &[u16],
+    origin: usize,
+    open: u16,
+    target: u16,
+    forward: bool,
+) -> Option<(usize, usize)> {
     let mut depth = 1usize;
     if forward {
         let limit = (origin + 1 + MAX_BRACKET_SCAN).min(units.len());
@@ -107,8 +118,79 @@ pub(super) fn find_matching_bracket(units: &[u16], caret: usize) -> Option<(usiz
     None
 }
 
+/// Finds the matching bracket `(pos_a, pos_b)` for a delimiter at or immediately before `caret`.
+/// Bounded to `MAX_BRACKET_SCAN` UTF-16 units; returns `None` if unmatched or not on a bracket.
+#[cfg(test)]
+pub(super) fn find_matching_bracket(units: &[u16], caret: usize) -> Option<(usize, usize)> {
+    if units.is_empty() {
+        return None;
+    }
+    let left = caret.checked_sub(1).and_then(|i| units.get(i).copied());
+    let right = units.get(caret).copied();
+    let (origin, open, target, forward) = probe_bracket(caret, left, right)?;
+    scan_bracket_direction(units, origin, open, target, forward)
+}
+
+fn is_valid_occurrence_needle(needle: &[u16]) -> bool {
+    !needle.is_empty()
+        && needle.len() <= 256
+        && !needle.iter().any(|&u| u == CR || u == b'\n' as u16)
+        && !needle
+            .iter()
+            .all(|&u| u == b' ' as u16 || u == b'\t' as u16)
+}
+
+/// Computes the bounded scan window `[start, end)` of size at most `max_scan` centered on `center`.
+pub(super) fn occurrence_scan_window(
+    doc_len: usize,
+    center: usize,
+    max_scan: usize,
+) -> (usize, usize) {
+    if doc_len <= max_scan {
+        return (0, doc_len);
+    }
+    let half = max_scan / 2;
+    let start = center.saturating_sub(half).min(doc_len - max_scan);
+    (start, start + max_scan)
+}
+
+/// Searches `window` (which starts at document offset `window_start`) for up to `max_hits` exact
+/// occurrences of `needle`, excluding `sel_start..sel_end`, returning document-relative offsets.
+pub(super) fn find_selection_occurrences_in(
+    window: &[u16],
+    window_start: usize,
+    needle: &[u16],
+    sel_start: usize,
+    sel_end: usize,
+    max_hits: usize,
+) -> Vec<(usize, usize)> {
+    if max_hits == 0 || needle.len() > window.len() || !is_valid_occurrence_needle(needle) {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let mut i = 0usize;
+    let last = window.len() - needle.len();
+    while i <= last {
+        if &window[i..i + needle.len()] == needle {
+            let abs_start = window_start + i;
+            let abs_end = abs_start + needle.len();
+            if !(abs_start == sel_start && abs_end == sel_end) {
+                hits.push((abs_start, abs_end));
+                if hits.len() >= max_hits {
+                    break;
+                }
+            }
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    hits
+}
+
 /// Finds up to `max_hits` other exact occurrences of `units[sel_start..sel_end]` (excluding
 /// `sel_start..sel_end` itself) within a bounded scan window, without touching Find state.
+#[cfg(test)]
 pub(super) fn find_selection_occurrences(
     units: &[u16],
     sel_start: usize,
@@ -119,36 +201,8 @@ pub(super) fn find_selection_occurrences(
         return Vec::new();
     }
     let needle = &units[sel_start..sel_end];
-    if needle.len() > 256
-        || needle.iter().any(|&u| u == CR || u == b'\n' as u16)
-        || needle
-            .iter()
-            .all(|&u| u == b' ' as u16 || u == b'\t' as u16)
-    {
-        return Vec::new();
-    }
     let scan_end = units.len().min(MAX_OCCURRENCE_SCAN);
-    if needle.len() > scan_end {
-        return Vec::new();
-    }
-    let mut hits = Vec::new();
-    let mut i = 0usize;
-    let last = scan_end - needle.len();
-    while i <= last {
-        if &units[i..i + needle.len()] == needle {
-            let end = i + needle.len();
-            if !(i == sel_start && end == sel_end) {
-                hits.push((i, end));
-                if hits.len() >= max_hits {
-                    break;
-                }
-            }
-            i = end;
-        } else {
-            i += 1;
-        }
-    }
-    hits
+    find_selection_occurrences_in(&units[..scan_end], 0, needle, sel_start, sel_end, max_hits)
 }
 
 #[derive(Default)]
@@ -237,9 +291,11 @@ pub(super) fn safe_boundary_step(control: HWND, at: i32, len: i32) -> Option<boo
     if at <= 0 || at >= len {
         return Some(true);
     }
-    let left = unit_at(control, at - 1)?;
-    let right = unit_at(control, at)?;
-    Some(is_simple_utf16_unit(left) && is_simple_utf16_unit(right))
+    let pair = read_line_slice(control, at - 1, at + 1)?;
+    if pair.len() < 2 {
+        return None;
+    }
+    Some(is_simple_utf16_unit(pair[0]) && is_simple_utf16_unit(pair[1]))
 }
 
 /// The text of `start..end`, grown to ends that RichEdit does not move, and where it starts.
@@ -261,32 +317,105 @@ pub(super) fn units_around(control: HWND, start: i32, end: i32) -> (i32, Vec<u16
     (start, read_range(control, start, end))
 }
 
-/// `find_matching_bracket` for a control, reading only the text it can look at.
+/// `find_matching_bracket` for a control: probes only the 2 UTF-16 units around `caret`, then
+/// scans in a single direction when touching a bracket.
 pub(super) fn bracket_pair_at(control: HWND, caret: i32) -> Option<(usize, usize)> {
-    let reach = MAX_BRACKET_SCAN as i32 + 2;
-    let (start, units) = units_around(control, caret - reach, caret + reach);
-    let (a, b) = find_matching_bracket(&units, usize::try_from(caret - start).ok()?)?;
+    let len = length(control);
+    if len <= 0 || caret < 0 || caret > len {
+        return None;
+    }
+    let probe_lo = (caret - 1).max(0);
+    let probe_hi = (caret + 1).min(len);
+    let (probe_base, probe) = match read_line_slice(control, probe_lo, probe_hi) {
+        Some(units) => (probe_lo, units),
+        None => units_around(control, probe_lo, probe_hi),
+    };
+    let left = (caret > 0)
+        .then(|| {
+            usize::try_from(caret - 1 - probe_base)
+                .ok()
+                .and_then(|i| probe.get(i).copied())
+        })
+        .flatten();
+    let right = (caret < len)
+        .then(|| {
+            usize::try_from(caret - probe_base)
+                .ok()
+                .and_then(|i| probe.get(i).copied())
+        })
+        .flatten();
+    let (origin, open, target, forward) = probe_bracket(caret as usize, left, right)?;
+    let origin_i32 = origin as i32;
+    let (win_start, win_end) = if forward {
+        (origin_i32, origin_i32 + MAX_BRACKET_SCAN as i32 + 1)
+    } else {
+        (origin_i32 - MAX_BRACKET_SCAN as i32, origin_i32 + 1)
+    };
+    let (start, units) = units_around(control, win_start, win_end);
+    let rel_origin = usize::try_from(origin_i32 - start).ok()?;
+    let (a, b) = scan_bracket_direction(&units, rel_origin, open, target, forward)?;
     Some((a + start as usize, b + start as usize))
 }
 
-/// `find_selection_occurrences` for a control, reading only the text it can look at.
+fn viewport_center_char(control: HWND, len: i32) -> usize {
+    if len <= 0 {
+        return 0;
+    }
+    let first_line = message(control, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize;
+    let top_char = message(control, EM_LINEINDEX, first_line, 0).clamp(0, len as isize) as usize;
+    let mut client = RECT::default();
+    if unsafe { GetClientRect(control, &mut client) } != 0 && client.bottom > 0 {
+        let bottom_char = char_from_pos(
+            control,
+            POINT {
+                x: 0,
+                y: client.bottom,
+            },
+        )
+        .clamp(0, len) as usize;
+        return top_char.saturating_add(bottom_char) / 2;
+    }
+    top_char
+}
+
+/// `find_selection_occurrences` for a control, centering the bounded scan window around the
+/// visible viewport so occurrence highlighting works past 262K without scanning off-screen hits.
 pub(super) fn occurrences_of(control: HWND, sel: Selection) -> Vec<(usize, usize)> {
-    let scan = MAX_OCCURRENCE_SCAN as i32;
-    if sel.end - sel.start > 256 {
+    let sel_start = sel.start.max(0) as usize;
+    let sel_end = sel.end.max(0) as usize;
+    if sel_end <= sel_start || sel_end - sel_start > 256 {
         return Vec::new();
     }
-    let (_, mut units) = units_around(control, 0, scan);
-    let mut start = sel.start.max(0) as usize;
-    let len = (sel.end - sel.start) as usize;
-    if start + len > units.len() {
-        // The selection is not in the part that is searched, so its text goes after that part.
-        let (from, own) = units_around(control, sel.start, sel.end);
-        let own = own.get((sel.start - from) as usize..).unwrap_or_default();
-        units.truncate(start.min(units.len()));
-        start = units.len();
-        units.extend(own.iter().take(len));
+    let doc_len = length(control).max(0) as usize;
+    if doc_len == 0 || sel_end > doc_len {
+        return Vec::new();
     }
-    find_selection_occurrences(&units, start, start + len, MAX_OCCURRENCE_HITS)
+    let center = viewport_center_char(control, doc_len as i32);
+    let (win_start, win_end) = occurrence_scan_window(doc_len, center, MAX_OCCURRENCE_SCAN);
+    let (actual_start, units) = units_around(control, win_start as i32, win_end as i32);
+    let base = actual_start.max(0) as usize;
+    let slice_start = win_start.saturating_sub(base).min(units.len());
+    let slice_end = (slice_start + MAX_OCCURRENCE_SCAN).min(units.len());
+    let scan_units = &units[slice_start..slice_end];
+    let scan_base = base + slice_start;
+    let own_buf: Vec<u16>;
+    let needle = if sel_start >= base && sel_end <= base + units.len() {
+        &units[sel_start - base..sel_end - base]
+    } else {
+        let (from, own) = units_around(control, sel_start as i32, sel_end as i32);
+        let rel_s = (sel_start as i32 - from).max(0) as usize;
+        let rel_e = (sel_end as i32 - from).clamp(rel_s as i32, own.len() as i32) as usize;
+        own_buf = own[rel_s..rel_e].to_vec();
+        &own_buf
+    };
+    find_selection_occurrences_in(
+        scan_units,
+        scan_base,
+        needle,
+        sel_start,
+        sel_end,
+        MAX_OCCURRENCE_HITS,
+    )
 }
 
 /// Recomputes bracket-match and selection-occurrence overlays for `control`.
@@ -434,11 +563,16 @@ pub(super) unsafe fn paint_with_cursors(
 ) -> LRESULT {
     let multi = multi_cursor_snapshot(hwnd);
     let (aids, dark, bracket_pair, occurrences, comparing) = match with_state(hwnd, |state| {
+        let occurrences = if state.overlay.occurrence_hits.is_empty() {
+            Vec::new()
+        } else {
+            state.overlay.occurrence_hits.clone()
+        };
         (
             state.overlay.visual_aids,
             state.overlay.dark,
             state.overlay.bracket_pair,
-            state.overlay.occurrence_hits.clone(),
+            occurrences,
             !state.overlay.diff_bands.is_empty(),
         )
     }) {
@@ -463,7 +597,8 @@ pub(super) unsafe fn paint_with_cursors(
             let dc = GetDC(hwnd);
             if !dc.is_null() {
                 SelectClipRgn(dc, region);
-                let tinter = if needs_tint {
+                let contrast = crate::chrome::contrast();
+                let tinter = if needs_tint && contrast.is_none() {
                     AlphaTinter::new(dc)
                 } else {
                     None
@@ -508,7 +643,7 @@ pub(super) unsafe fn draw_visual_overlays(
     let len = length(control).max(0) as usize;
     let contrast = crate::chrome::contrast();
 
-    if let Some(tinter) = tinter {
+    if tinter.is_some() || contrast.is_some() {
         unsafe {
             draw_tinted_overlays(
                 control,
@@ -538,7 +673,7 @@ pub(super) unsafe fn draw_visual_overlays(
 unsafe fn draw_tinted_overlays(
     control: HWND,
     dc: HDC,
-    tinter: &AlphaTinter,
+    tinter: Option<&AlphaTinter>,
     client: RECT,
     line_h: i32,
     char_w: i32,
@@ -550,6 +685,7 @@ unsafe fn draw_tinted_overlays(
     occurrences: &[(usize, usize)],
     has_multi: bool,
 ) {
+    let contrast_brush = contrast.map(|palette| unsafe { CreateSolidBrush(palette.ink) });
     // Tints the text, or frames it in high contrast, where a tint could make it unreadable.
     let mark = |left: i32, top: i32, width: i32, height: i32, tint: u32, alpha: u8| {
         let rect = RECT {
@@ -558,15 +694,15 @@ unsafe fn draw_tinted_overlays(
             right: left + width,
             bottom: top + height,
         };
-        if let Some(palette) = contrast {
-            unsafe {
-                let brush = CreateSolidBrush(palette.ink);
-                FrameRect(dc, &rect, brush);
-                DeleteObject(brush as _);
+        if let Some(brush) = contrast_brush {
+            if !brush.is_null() {
+                unsafe { FrameRect(dc, &rect, brush) };
             }
             return;
         }
-        unsafe { tinter.blend_rect(dc, rect, tint, alpha) };
+        if let Some(tinter) = tinter {
+            unsafe { tinter.blend_rect(dc, rect, tint, alpha) };
+        }
     };
 
     // Lines that differ from the other pane (BL-066).
@@ -639,6 +775,12 @@ unsafe fn draw_tinted_overlays(
                 char_w
             };
             mark(p0.x, p0.y, w, line_h, tint, alpha);
+        }
+    }
+
+    if let Some(brush) = contrast_brush {
+        if !brush.is_null() {
+            unsafe { DeleteObject(brush as _) };
         }
     }
 }
@@ -809,5 +951,109 @@ pub(super) unsafe fn draw_cursors(
             FillRect(dc, &rect, brush);
         }
         DeleteObject(brush as _);
+    }
+}
+
+#[cfg(test)]
+mod bl148_tests {
+    use super::*;
+
+    fn u(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    #[test]
+    fn bl148_probe_bracket_checks_only_adjacent_two_units_and_prefers_right() {
+        assert_eq!(probe_bracket(5, Some(b'a' as u16), Some(b'b' as u16)), None);
+        assert_eq!(probe_bracket(0, Some(b'(' as u16), Some(b'a' as u16)), None);
+        assert_eq!(
+            probe_bracket(5, Some(b')' as u16), Some(b'(' as u16)),
+            Some((5, b'(' as u16, b')' as u16, true))
+        );
+        assert_eq!(
+            probe_bracket(5, Some(b')' as u16), Some(b'a' as u16)),
+            Some((4, b')' as u16, b'(' as u16, false))
+        );
+        assert_eq!(probe_bracket(5, Some(0xD83D), Some(0xDE00)), None);
+    }
+
+    #[test]
+    fn bl148_scan_bracket_direction_respects_direction_and_bound() {
+        let units = u("(a[b]c)");
+        assert_eq!(
+            scan_bracket_direction(&units, 0, b'(' as u16, b')' as u16, true),
+            Some((0, 6))
+        );
+        assert_eq!(
+            scan_bracket_direction(&units, 6, b')' as u16, b'(' as u16, false),
+            Some((0, 6))
+        );
+        // Forward scan from a closing bracket finds nothing because it only scans forward.
+        assert_eq!(
+            scan_bracket_direction(&units, 6, b')' as u16, b'(' as u16, true),
+            None
+        );
+
+        let mut far = vec![b'(' as u16];
+        far.extend(std::iter::repeat_n(b'x' as u16, MAX_BRACKET_SCAN));
+        far.push(b')' as u16);
+        assert_eq!(
+            scan_bracket_direction(&far, 0, b'(' as u16, b')' as u16, true),
+            None
+        );
+        far.remove(1);
+        assert_eq!(
+            scan_bracket_direction(&far, 0, b'(' as u16, b')' as u16, true),
+            Some((0, MAX_BRACKET_SCAN))
+        );
+    }
+
+    #[test]
+    fn bl148_occurrence_window_centers_past_262k_and_shifts_offsets() {
+        let doc_len = MAX_OCCURRENCE_SCAN * 3;
+        assert_eq!(
+            occurrence_scan_window(100, 50, MAX_OCCURRENCE_SCAN),
+            (0, 100)
+        );
+        assert_eq!(
+            occurrence_scan_window(doc_len, 0, MAX_OCCURRENCE_SCAN),
+            (0, MAX_OCCURRENCE_SCAN)
+        );
+        assert_eq!(
+            occurrence_scan_window(doc_len, doc_len, MAX_OCCURRENCE_SCAN),
+            (doc_len - MAX_OCCURRENCE_SCAN, doc_len)
+        );
+        let center = MAX_OCCURRENCE_SCAN + 100_000;
+        let (ws, we) = occurrence_scan_window(doc_len, center, MAX_OCCURRENCE_SCAN);
+        assert_eq!(we - ws, MAX_OCCURRENCE_SCAN);
+        assert_eq!(ws, center - MAX_OCCURRENCE_SCAN / 2);
+
+        let mut window = vec![b' ' as u16; 100];
+        let needle = u("needle");
+        window[10..16].copy_from_slice(&needle);
+        window[40..46].copy_from_slice(&needle);
+        window[80..86].copy_from_slice(&needle);
+        let window_start = 300_000;
+        let hits = find_selection_occurrences_in(
+            &window,
+            window_start,
+            &needle,
+            window_start + 40,
+            window_start + 46,
+            MAX_OCCURRENCE_HITS,
+        );
+        assert_eq!(
+            hits,
+            vec![
+                (window_start + 10, window_start + 16),
+                (window_start + 80, window_start + 86)
+            ]
+        );
+        assert!(
+            find_selection_occurrences_in(&window, window_start, &u("  "), 0, 2, 10).is_empty()
+        );
+        assert!(
+            find_selection_occurrences_in(&window, window_start, &u("a\nb"), 0, 3, 10).is_empty()
+        );
     }
 }

@@ -1,7 +1,7 @@
 use std::ops::ControlFlow;
 use windows_sys::Win32::{
-    Foundation::{POINT, RECT},
-    Graphics::Gdi::HDC,
+    Foundation::{HWND, POINT, RECT},
+    Graphics::Gdi::{HDC, InvalidateRect},
 };
 
 use super::{Banner, Chrome, Hit, HitInput, StatusSegments, TopMenu, gdi::measure_text_width};
@@ -47,10 +47,70 @@ pub(super) enum BannerBtnStyle {
     Danger,
 }
 
+pub(super) const fn rects_intersect(a: RECT, b: RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+pub fn invalidate_rect(hwnd: HWND, rect: RECT) {
+    if rect.right > rect.left && rect.bottom > rect.top {
+        unsafe { InvalidateRect(hwnd, &rect, 0) };
+    }
+}
+
 impl Chrome {
     pub fn gutter_width(&self, total_lines: i32) -> i32 {
         let digits = (total_lines.max(1).ilog10() as i32 + 1).max(3);
         self.scale(18 + digits * 9)
+    }
+
+    /// Top chrome band covering the menu bar, tab strip, optional banner, and optional panel.
+    pub fn chrome_rect(&self, width: i32, banner_h: i32, panel_h: i32) -> RECT {
+        let bottom = self
+            .top()
+            .saturating_add(banner_h.max(0))
+            .saturating_add(panel_h.max(0));
+        RECT {
+            left: 0,
+            top: 0,
+            right: width.max(0),
+            bottom: bottom.max(0),
+        }
+    }
+
+    /// Bottom status bar band.
+    pub fn status_rect(&self, width: i32, height: i32) -> RECT {
+        let h = height.max(0);
+        let bottom_h = self.bottom().min(h);
+        RECT {
+            left: 0,
+            top: h - bottom_h,
+            right: width.max(0),
+            bottom: h,
+        }
+    }
+
+    /// Left line-number gutter strip.
+    pub fn gutter_rect(&self, gutter_width: i32, editor_top: i32, editor_h: i32) -> RECT {
+        let top = editor_top.max(0);
+        let bottom = top.saturating_add(editor_h.max(0));
+        RECT {
+            left: 0,
+            top,
+            right: gutter_width.max(0),
+            bottom,
+        }
+    }
+
+    pub fn invalidate_chrome(&self, hwnd: HWND, width: i32, banner_h: i32, panel_h: i32) {
+        invalidate_rect(hwnd, self.chrome_rect(width, banner_h, panel_h));
+    }
+
+    pub fn invalidate_status(&self, hwnd: HWND, width: i32, height: i32) {
+        invalidate_rect(hwnd, self.status_rect(width, height));
+    }
+
+    pub fn invalidate_gutter(&self, hwnd: HWND, gutter_width: i32, editor_top: i32, editor_h: i32) {
+        invalidate_rect(hwnd, self.gutter_rect(gutter_width, editor_top, editor_h));
     }
 
     pub fn menu_bar_height(&self) -> i32 {

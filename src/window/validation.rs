@@ -59,60 +59,69 @@ impl ValidationWorker {
         self.active_cancel = Some(Arc::clone(&req.cancel));
         if self.handle.is_none() {
             let state = Arc::clone(&self.state);
-            self.handle = Some(thread::spawn(move || {
-                loop {
-                    let req = {
-                        let mut guard = state
-                            .latest
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        loop {
-                            if state.shutdown.load(Ordering::Acquire) {
-                                return;
-                            }
-                            if let Some(req) = guard.take() {
-                                break req;
-                            }
-                            guard = state
-                                .wake
-                                .wait(guard)
+            let spawned = thread::Builder::new()
+                .name("lightpad-validate".into())
+                .stack_size(format::PARSER_STACK_BYTES)
+                .spawn(move || {
+                    let arenas = format::ParserArenas::new();
+                    loop {
+                        let req = {
+                            let mut guard = state
+                                .latest
+                                .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            loop {
+                                if state.shutdown.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                if let Some(req) = guard.take() {
+                                    break req;
+                                }
+                                guard = state
+                                    .wake
+                                    .wait(guard)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            }
+                        };
+                        if req.cancel.load(Ordering::Relaxed) {
+                            continue;
                         }
-                    };
-                    if req.cancel.load(Ordering::Relaxed) {
-                        continue;
+                        let result = if req.should_validate && !req.cancel.load(Ordering::Relaxed) {
+                            Some(format::validate_document_on_stack(
+                                req.language,
+                                req.extension.as_deref(),
+                                &req.text,
+                                &arenas,
+                            ))
+                        } else {
+                            None
+                        };
+                        if req.cancel.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let spans = if req.should_highlight {
+                            highlight::tokenize(req.language, &req.text, req.dark)
+                        } else {
+                            Vec::new()
+                        };
+                        if req.cancel.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        worker.send(Job::Validated {
+                            tab: req.tab_id,
+                            seq: req.seq,
+                            language: req.language,
+                            dark: req.dark,
+                            result,
+                            spans,
+                            explicit: req.explicit,
+                        });
                     }
-                    let result = if req.should_validate && !req.cancel.load(Ordering::Relaxed) {
-                        Some(format::validate_document(
-                            req.language,
-                            req.extension.as_deref(),
-                            &req.text,
-                        ))
-                    } else {
-                        None
-                    };
-                    if req.cancel.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    let spans = if req.should_highlight {
-                        highlight::tokenize(req.language, &req.text, req.dark)
-                    } else {
-                        Vec::new()
-                    };
-                    if req.cancel.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    worker.send(Job::Validated {
-                        tab: req.tab_id,
-                        seq: req.seq,
-                        language: req.language,
-                        dark: req.dark,
-                        result,
-                        spans,
-                        explicit: req.explicit,
-                    });
-                }
-            }));
+                });
+            match spawned {
+                Ok(handle) => self.handle = Some(handle),
+                Err(_) => return,
+            }
         }
         let mut guard = self
             .state
@@ -368,27 +377,44 @@ impl App {
         };
         refresh(window.hwnd);
         let worker = self.worker();
-        thread::spawn(move || {
-            let formatted = if minify_json {
-                format::minify_json(&before)
-            } else {
-                format::format_document_for(language, extension.as_deref(), &before, options)
-            };
-            let result = formatted.and_then(|result| {
-                if result.encode_utf16().count() > editor::EDIT_LIMIT {
-                    Err("Formatting would exceed Lightpad's editable buffer limit.".into())
+        let spawned = thread::Builder::new()
+            .name("lightpad-format".into())
+            .stack_size(format::PARSER_STACK_BYTES)
+            .spawn(move || {
+                let formatted = if minify_json {
+                    format::minify_json_on_stack(&before)
                 } else {
-                    Ok(result)
-                }
+                    let arenas = format::ParserArenas::new();
+                    format::format_document_on_stack(
+                        language,
+                        extension.as_deref(),
+                        &before,
+                        options,
+                        &arenas,
+                    )
+                };
+                let result = formatted.and_then(|result| {
+                    if result.encode_utf16().count() > editor::EDIT_LIMIT {
+                        Err("Formatting would exceed Lightpad's editable buffer limit.".into())
+                    } else {
+                        Ok(result)
+                    }
+                });
+                worker.send(Job::Formatted {
+                    tab: id,
+                    language,
+                    before,
+                    label,
+                    result,
+                });
             });
-            worker.send(Job::Formatted {
-                tab: id,
-                language,
-                before,
-                label,
-                result,
-            });
-        });
+        if spawned.is_err() {
+            if let Some(tab) = self.windows[win_idx].selected_mut() {
+                tab.formatting = false;
+            }
+            self.windows[win_idx].notice = "Could not start formatter thread".into();
+            refresh(self.windows[win_idx].hwnd);
+        }
     }
 
     pub(super) fn apply_edit_transform(
@@ -466,5 +492,62 @@ mod tests {
         })
         .join();
         drop(validation);
+    }
+
+    #[test]
+    fn persistent_thread_is_reused_and_handles_deep_js_nesting() {
+        let (send, recv) = mpsc::channel();
+        let worker = Worker::for_test(send);
+        let mut validation = ValidationWorker::new();
+        let deep_js = format!("x = {}1{};", "[".repeat(300), "]".repeat(300));
+
+        let req1 = ValidationRequest {
+            tab_id: 1,
+            seq: 1,
+            language: Language::JavaScript,
+            extension: Some("js".into()),
+            text: deep_js,
+            should_validate: true,
+            should_highlight: false,
+            dark: false,
+            explicit: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        validation.submit(req1, worker.clone());
+        let first_id = validation.handle.as_ref().unwrap().thread().id();
+        let job1 = recv.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(
+            job1,
+            Job::Validated {
+                seq: 1,
+                result: Some(Ok(())),
+                ..
+            }
+        ));
+
+        let req2 = ValidationRequest {
+            tab_id: 1,
+            seq: 2,
+            language: Language::Json,
+            extension: Some("json".into()),
+            text: r#"{"ok":true}"#.into(),
+            should_validate: true,
+            should_highlight: false,
+            dark: false,
+            explicit: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        validation.submit(req2, worker);
+        let second_id = validation.handle.as_ref().unwrap().thread().id();
+        assert_eq!(first_id, second_id);
+        let job2 = recv.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(
+            job2,
+            Job::Validated {
+                seq: 2,
+                result: Some(Ok(())),
+                ..
+            }
+        ));
     }
 }

@@ -9,10 +9,10 @@ mod http;
 
 use std::{cmp::Ordering, fs, io::Write, path::PathBuf, process::Command, thread, time::Duration};
 
-use changelog::{NO_RELEASE_NOTES, compare_web_url, enrich_update_changelog};
+use changelog::{NO_RELEASE_NOTES, compare_web_url};
 use http::{Sha256Hasher, UrlPolicy, http_get, http_stream_with_accept};
 
-pub use changelog::format_markdown_notes;
+pub use changelog::{enrich_update_changelog, format_markdown_notes};
 #[cfg(test)]
 pub use http::sha256_hex;
 
@@ -391,10 +391,10 @@ fn fetch_manifest(
 }
 
 pub fn check_for_update(channel: UpdateChannel) -> Result<Option<UpdateInfo>, String> {
-    let mut found = match channel {
+    match channel {
         UpdateChannel::Stable => {
             let stable = fetch_manifest(STABLE_UPDATE_ENDPOINT, UpdateChannel::Stable)?;
-            select_newest_update(CURRENT_VERSION, stable)?
+            select_newest_update(CURRENT_VERSION, stable)
         }
         UpdateChannel::Preview => {
             let preview_handle =
@@ -403,13 +403,9 @@ pub fn check_for_update(channel: UpdateChannel) -> Result<Option<UpdateInfo>, St
             let preview = preview_handle
                 .join()
                 .unwrap_or_else(|_| Err("Preview feed thread panicked".into()));
-            combine_preview_candidates(CURRENT_VERSION, stable, preview)?
+            combine_preview_candidates(CURRENT_VERSION, stable, preview)
         }
-    };
-    if let Some(info) = found.as_mut() {
-        enrich_update_changelog(info);
     }
-    Ok(found)
 }
 
 fn stream_verified_to_file(
@@ -847,5 +843,20 @@ mod tests {
         cleanup_old_binary_at(&exe, 20, Duration::from_millis(40));
         releaser.join().unwrap();
         assert!(!old.exists());
+    }
+
+    #[test]
+    fn parse_manifest_defers_changelog_enrichment() {
+        let manifest = br####"{
+            "version": "9.9.9",
+            "notes": "### Features\n- Fast startup",
+            "url": "https://github.com/nushydude/lightpad/releases/download/v9.9.9/lightpad.exe",
+            "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        }"####;
+        let info = parse_manifest(manifest, UpdateChannel::Stable).unwrap();
+        // Manifest parsing preserves formatted notes immediately without calling GitHub APIs.
+        assert_eq!(info.notes, "### Features\n- Fast startup");
+        assert_eq!(info.changelog, "Features\n• Fast startup");
+        assert!(info.compare_url.contains("v9.9.9"));
     }
 }

@@ -60,6 +60,7 @@ impl History {
     pub fn prepend(&mut self, old: &[u16], new: &[u16], before: i32, after: i32) {
         if let Some(step) = step_between(old, new, before, after, EditKind::Command) {
             self.undo.insert(0, step);
+            self.trim();
         }
     }
 
@@ -84,6 +85,96 @@ impl History {
         let Some(step) = step_between(&self.text, &now, before, after, kind) else {
             return;
         };
+        self.push_step(step);
+        self.text = now;
+        self.trim();
+    }
+
+    /// Records an edit whose exact replaced span and new units are already known, avoiding a
+    /// full-document copy and diff. Returns `false` if the delta does not fit the current text.
+    pub fn record_change(
+        &mut self,
+        change: Change,
+        inserted: &[u16],
+        before: i32,
+        after: i32,
+        kind: EditKind,
+    ) -> bool {
+        let (Ok(start), Ok(old_end), Ok(new_end)) = (
+            usize::try_from(change.start),
+            usize::try_from(change.old_end),
+            usize::try_from(change.new_end),
+        ) else {
+            return false;
+        };
+        if start > old_end
+            || old_end > self.text.len()
+            || new_end.checked_sub(start) != Some(inserted.len())
+        {
+            return false;
+        }
+        let old_slice = &self.text[start..old_end];
+        let same = |(a, b): &(&u16, &u16)| a == b;
+        let prefix = old_slice.iter().zip(inserted).take_while(same).count();
+        let suffix = old_slice[prefix..]
+            .iter()
+            .rev()
+            .zip(inserted[prefix..].iter().rev())
+            .take_while(same)
+            .count();
+        let trim_start = start + prefix;
+        let trim_old_end = old_end - suffix;
+        let trim_new_end = inserted.len() - suffix;
+        if trim_start == trim_old_end && prefix == trim_new_end {
+            return true;
+        }
+        let mut step_start = trim_start;
+        let mut step_old_end = trim_old_end;
+        let new_mid = &inserted[prefix..trim_new_end];
+        let mut step_new = new_mid.to_vec();
+        // Match `step_between` + `align`: slide a pure insertion or deletion left to `before.min(after)`
+        // when the surrounding units are identical, so repeated Backspaces/typing merge properly.
+        if let Ok(at) = usize::try_from(before.min(after)) {
+            if at < trim_start {
+                if new_mid.is_empty() {
+                    let del = trim_old_end - trim_start;
+                    if self.text[at + del..trim_old_end] == self.text[at..trim_start] {
+                        step_start = at;
+                        step_old_end = at + del;
+                    }
+                } else if trim_start == trim_old_end {
+                    let ins = new_mid.len();
+                    let unchanged = &self.text[at..trim_start];
+                    let new_tail = |i: usize| {
+                        if i < unchanged.len() {
+                            unchanged[i]
+                        } else {
+                            new_mid[i - unchanged.len()]
+                        }
+                    };
+                    if (0..unchanged.len()).all(|i| unchanged[i] == new_tail(i + ins)) {
+                        step_start = at;
+                        step_old_end = at;
+                        step_new = (0..ins).map(new_tail).collect();
+                    }
+                }
+            }
+        }
+        let step = Step {
+            start: step_start,
+            old: self.text[step_start..step_old_end].to_vec(),
+            new: step_new,
+            before,
+            after,
+            kind,
+        };
+        self.push_step(step);
+        self.text.splice(start..old_end, inserted.iter().copied());
+        self.trim();
+        true
+    }
+
+    fn push_step(&mut self, step: Step) {
         let joins = !self.sealed && self.undo.last().is_some_and(|last| joins(last, &step));
         let step = match self.undo.pop_if(|_| joins) {
             Some(last) => merge(last, step, &self.text),
@@ -92,8 +183,6 @@ impl History {
         self.undo.push(step);
         self.redo.clear();
         self.sealed = false;
-        self.text = now;
-        self.trim();
     }
 
     fn trim(&mut self) {
@@ -345,6 +434,107 @@ mod tests {
         assert_eq!(
             walk(&mut history, History::undo),
             owned(&[("abあ", 3), ("ab", 2), ("a", 1), ("", 0)])
+        );
+    }
+
+    #[test]
+    fn bl148_prepend_enforces_step_trim_limit() {
+        let total = MAX_STEPS + 20;
+        let mut history = History::new(units(&format!("v{total}")));
+        for i in (0..total).rev() {
+            let old = units(&format!("v{i}"));
+            let new = units(&format!("v{}", i + 1));
+            history.prepend(&old, &new, 0, 1);
+        }
+        let undone = walk(&mut history, History::undo);
+        assert_eq!(undone.len(), MAX_STEPS);
+        assert_eq!(undone.last().unwrap().0, "v20");
+    }
+
+    #[test]
+    fn bl148_record_change_feeds_exact_deltas_and_validates_bounds() {
+        let mut history = History::new(units("hello world"));
+        // Typing inserts merge just like `record`.
+        assert!(history.record_change(
+            Change {
+                start: 5,
+                old_end: 5,
+                new_end: 6,
+            },
+            &units("!"),
+            5,
+            6,
+            EditKind::Typing,
+        ));
+        assert!(history.record_change(
+            Change {
+                start: 6,
+                old_end: 6,
+                new_end: 7,
+            },
+            &units("?"),
+            6,
+            7,
+            EditKind::Typing,
+        ));
+        assert_eq!(String::from_utf16(history.text()).unwrap(), "hello!? world");
+
+        // No-op delta succeeds without creating a step.
+        assert!(history.record_change(
+            Change {
+                start: 0,
+                old_end: 5,
+                new_end: 5,
+            },
+            &units("hello"),
+            0,
+            5,
+            EditKind::Command,
+        ));
+
+        // Out-of-bounds or mismatched length delta returns false and leaves text unchanged.
+        assert!(!history.record_change(
+            Change {
+                start: 0,
+                old_end: 99,
+                new_end: 1,
+            },
+            &units("x"),
+            0,
+            1,
+            EditKind::Command,
+        ));
+        assert!(!history.record_change(
+            Change {
+                start: 0,
+                old_end: 1,
+                new_end: 3,
+            },
+            &units("x"),
+            0,
+            1,
+            EditKind::Command,
+        ));
+
+        // Command replacement clears redo and records exact delta.
+        history.undo();
+        assert!(history.has_redo());
+        assert!(history.record_change(
+            Change {
+                start: 6,
+                old_end: 11,
+                new_end: 10,
+            },
+            &units("rust"),
+            6,
+            10,
+            EditKind::Command,
+        ));
+        assert!(!history.has_redo());
+        assert_eq!(String::from_utf16(history.text()).unwrap(), "hello rust");
+        assert_eq!(
+            walk(&mut history, History::undo),
+            owned(&[("hello world", 6)])
         );
     }
 }

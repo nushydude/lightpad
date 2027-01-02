@@ -12,7 +12,10 @@ use super::{
     Selection, can_redo, can_undo, clear_cursors,
     cursors::normalize_breaks,
     dirty,
-    history::{Edit, Recording, in_exact_line, records_natively, slow_stretch},
+    history::{
+        Edit, Recording, in_exact_line, mark_pending_delta_fallback, needs_pending_delta,
+        record_pending_delta, records_natively, slow_stretch,
+    },
     ink::expire_colors,
     is_high_surrogate, is_low_surrogate, is_safe_slice_boundary, length,
     line_index::{invalidate_line_index, with_line_index},
@@ -180,17 +183,49 @@ pub(super) fn widen(change: Change, old: &[u16], new: &[u16]) -> Change {
     }
 }
 
+/// Reads `start..end` UTF-16 units via `EM_GETLINE` (one message per visual row, instead of one
+/// per unit), avoiding `EM_GETTEXTRANGE` range-widening. Returns `None` if a row offset exceeds
+/// `EM_GETLINE`'s `u16` buffer limit or the range runs past the end of the control.
+pub(super) fn read_line_slice(control: HWND, start: i32, end: i32) -> Option<Vec<u16>> {
+    if start < 0 || end < start {
+        return None;
+    }
+    let total = (end - start) as usize;
+    if total == 0 {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::with_capacity(total);
+    let mut cur = start;
+    while cur < end {
+        let row = message(control, EX_LINE_FROM_CHAR, 0, cur as isize).max(0) as usize;
+        let row_start = message(control, EM_LINEINDEX, row, 0) as i32;
+        if row_start < 0 {
+            return None;
+        }
+        let rel_start = usize::try_from(cur - row_start).ok()?;
+        let need = (end - cur) as usize;
+        let rel_end = rel_start.checked_add(need)?;
+        // EM_GETLINE takes the buffer length in its first u16, so offsets >= 65,534 cannot fit.
+        let buf_len = u16::try_from(rel_end.checked_add(1)?).ok()?;
+        let mut buffer = vec![0u16; buf_len as usize];
+        buffer[0] = buf_len;
+        let copied =
+            message(control, EM_GETLINE, row, buffer.as_mut_ptr() as isize).max(0) as usize;
+        if copied <= rel_start {
+            return None;
+        }
+        let take_end = copied.min(rel_end);
+        out.extend_from_slice(&buffer[rel_start..take_end]);
+        cur += (take_end - rel_start) as i32;
+    }
+    Some(out)
+}
+
 /// One UTF-16 unit of the text. Asking for a range instead can return its neighbours, because
 /// RichEdit moves the ends of ranges.
 pub fn unit_at(control: HWND, at: i32) -> Option<u16> {
-    let line = message(control, EX_LINE_FROM_CHAR, 0, at as isize).max(0) as usize;
-    let offset = usize::try_from(at - message(control, EM_LINEINDEX, line, 0) as i32).ok()?;
-    // EM_GETLINE takes the buffer length in its first u16, so offsets >= 65,534 cannot fit.
-    let buf_len = u16::try_from(offset.checked_add(2)?).ok()?;
-    let mut buffer = vec![0u16; buf_len as usize];
-    buffer[0] = buf_len;
-    let copied = message(control, EM_GETLINE, line, buffer.as_mut_ptr() as isize);
-    (copied as usize > offset).then(|| buffer[offset])
+    let end = at.checked_add(1)?;
+    read_line_slice(control, at, end)?.into_iter().next()
 }
 
 /// The longest edit read unit by unit. Enter copies the indentation, so a key can insert a lot.
@@ -213,9 +248,12 @@ pub(super) fn simple_units(control: HWND, start: i32, end: i32) -> Option<Vec<u1
     if end - start > MAX_TYPED {
         return None;
     }
-    (start..end)
-        .map(|at| unit_at(control, at).filter(|&unit| is_simple_utf16_unit(unit)))
-        .collect()
+    let units = read_line_slice(control, start, end)?;
+    units
+        .iter()
+        .copied()
+        .all(is_simple_utf16_unit)
+        .then_some(units)
 }
 
 /// `widen`'s test for one place in a control, without reading the whole text.
@@ -277,10 +315,23 @@ pub fn text_edited(control: HWND) {
     }
     let change = typed_change(control);
     match change {
-        Some(change) => note_change(control, change, None),
+        Some(change) => {
+            let units = note_change(control, change, None);
+            if needs_pending_delta(control) {
+                let inserted = units.or_else(|| {
+                    (change.new_end - change.start <= MAX_TYPED)
+                        .then(|| read_line_slice(control, change.start, change.new_end))
+                        .flatten()
+                });
+                record_pending_delta(control, change, inserted.as_deref());
+            } else {
+                mark_pending_delta_fallback(control);
+            }
+        }
         None => {
             invalidate_line_index(control);
             expire_colors(control);
+            mark_pending_delta_fallback(control);
         }
     }
     with_state(control, |state| {
@@ -292,7 +343,11 @@ pub fn text_edited(control: HWND) {
 
 /// Carries what is kept about the text over an edit that is known exactly. `units` is what the
 /// changed span holds now, which is read from the control if it is not given.
-pub(super) fn note_change(control: HWND, change: Change, units: Option<&[u16]>) {
+pub(super) fn note_change(
+    control: HWND,
+    change: Change,
+    units: Option<&[u16]>,
+) -> Option<Vec<u16>> {
     let len = length(control);
     let current = |state: &EditSubclassState| {
         !state.lines.dirty
@@ -315,25 +370,25 @@ pub(super) fn note_change(control: HWND, change: Change, units: Option<&[u16]>) 
     })
     .unwrap_or(false);
     if !should_splice {
-        return;
+        return None;
     }
-    let read = || {
-        (change.start..change.new_end)
-            .map(|at| unit_at(control, at))
-            .collect::<Option<Vec<u16>>>()
-    };
     let units = match units {
         Some(units) => Some(units.to_vec()),
-        None if change.new_end - change.start <= MAX_TYPED => read(),
+        None if change.new_end - change.start <= MAX_TYPED => {
+            read_line_slice(control, change.start, change.new_end)
+        }
         None => None,
     };
-    with_state(control, |state| match (units, &mut state.lines.index) {
-        (Some(units), Some(index)) => {
-            state.history.has_joining_chars |= !units.iter().copied().all(is_simple_utf16_unit);
-            index.splice(change, &units);
+    with_state(control, |state| {
+        match (units.as_deref(), &mut state.lines.index) {
+            (Some(units), Some(index)) => {
+                state.history.has_joining_chars |= !units.iter().copied().all(is_simple_utf16_unit);
+                index.splice(change, units);
+            }
+            _ => state.lines.dirty = true,
         }
-        _ => state.lines.dirty = true,
     });
+    units
 }
 
 /// The edit made by the typing message being handled, known without reading the document.
@@ -485,12 +540,18 @@ pub(super) fn apply_change(
     };
     if rewritten {
         expire_colors(control);
+        mark_pending_delta_fallback(control);
     } else {
         // The messages above marked the index as out of date.
         with_state(control, |state| {
             state.lines.dirty = index_dirty;
         });
         note_change(control, span, Some(units));
+        if undo_caret.is_none() && span == change {
+            record_pending_delta(control, span, Some(units));
+        } else {
+            mark_pending_delta_fallback(control);
+        }
     }
     unsafe { InvalidateRect(control, null(), 0) };
     right
